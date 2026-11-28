@@ -207,6 +207,7 @@ pub struct FieldInfo {
   pub init: f64;          // its default (a truth as 1 or 0)
   pub mutable: bool;
   pub derived: bool;
+  pub client: bool;       // lives: client: each visitor has its own, on their own machine; the server never runs or sends it
 }
 
 // The space round a part that the engines watch: a ball, in the part's own frame
@@ -242,7 +243,8 @@ pub struct Target {
 pub enum Calc {
   Num(f64);               // a number, or a truth as 1 or 0
   Field(usize);           // a field's value, by its number
-  Occupied(usize);        // is the visitor on this machine inside the area of this part (slot)?
+  Occupied(usize);        // by: me: is the visitor on this machine inside the area of this part (slot)?
+  OccupiedAny(usize);     // by: visitors: is any visitor inside the area of this part (slot)? A server's
   Choose(List[Calc]);     // if the first, the second, else the third
 }
 
@@ -253,6 +255,7 @@ pub struct DeriveInfo {
   pub reads: List[usize]; // the fields it reads
   pub uses: List[usize];  // the parts it needs: where it is written, and what it names
   pub live: bool;
+  pub client: bool;       // it runs on a visitor's machine: it reads me or a field that lives on the client, or sets one
 }
 
 // keys(target, [key(time, value), ...], loop:, ease:)
@@ -575,7 +578,7 @@ struct Checker {
         }
         g = g + 1usize;
       }
-      self.fields.push(FieldInfo(slot, fd.name, fd.at, ty, 0., false, false));
+      self.fields.push(FieldInfo(slot, fd.name, fd.at, ty, 0., false, false, false));
       f = f + 1usize;
     }
     // Its functions, so the parts inside it may be made by one
@@ -1406,7 +1409,8 @@ struct Checker {
         if place == N_SERVER || place == N_BOTH {
           self.fail(fd.options[i].value.spot(), "a field lives on each visitor's machine (lives: client), for now", "", "");
         }
-        else if place != N_CLIENT {
+        else if place == N_CLIENT { (&mut self.fields[idx]).client = true; }
+        else {
           self.fail(fd.options[i].value.spot(), "where a field lives is client, server or both", "", "");
         }
       }
@@ -1610,7 +1614,7 @@ struct Checker {
     uses.push(slot);
     uses.push(owner);
     match self.calc(&args[1].value, want, slot, &mut reads, &mut uses) {
-      case let Some(c) { self.derives.push(DeriveInfo(at, target, c, reads, uses, true)); }
+      case let Some(c) { self.derives.push(DeriveInfo(at, target, c, reads, uses, true, false)); }
       case is None {}
     }
   }
@@ -1661,8 +1665,9 @@ struct Checker {
           self.fail(call.at, "occupied(part, by: me): the part whose area is watched, and by whom", "", "");
           return None;
         }
-        if !isName(&call.args[1].value, N_ME) {
-          self.fail(call.args[1].value.spot(), "occupied(..., by: me): by the visitor on this machine, for now", "", "");
+        let anyone = isName(&call.args[1].value, N_VISITORS);
+        if !anyone && !isName(&call.args[1].value, N_ME) {
+          self.fail(call.args[1].value.spot(), "occupied(..., by: me) is the visitor on this machine, and by: visitors any visitor, for now", "", "");
           return None;
         }
         var part = scope;
@@ -1681,6 +1686,7 @@ struct Checker {
           }
         }
         uses.push(part);
+        if anyone { return Some[Calc](Calc.OccupiedAny(part)); }
         return Some[Calc](Calc.Occupied(part));
       }
       case let If(i) {
@@ -2832,6 +2838,23 @@ struct Checker {
         r = r + 1usize;
       }
       if target.prop == P_FIELD { (&mut self.fields[target.index]).derived = true; }
+      // Where it runs: a derive that reads me, or a field that lives on the client, or sets one, runs on each visitor's own
+      // machine; it may only set a field that lives there too (a server never has a `me`)
+      var readsClient = false;
+      var q = 0usize;
+      while q < self.derives[d].reads.len() { if self.fields[*self.derives[d].reads[q]].client { readsClient = true; } q = q + 1usize; }
+      let readsMe = readsBy(&self.derives[d].calc, false);
+      let setsClient = target.prop == P_FIELD && self.fields[target.index].client;
+      if readsBy(&self.derives[d].calc, true) && (readsMe || readsClient || setsClient) {
+        self.failLater(at, "by: visitors is the server's: a rule on a visitor's machine reads me, and the two do not mix", "");
+        (&mut self.derives[d]).live = false;
+      }
+      else if (readsMe || readsClient) && target.prop == P_FIELD && !setsClient && !self.vocab.meAnywhere {
+        self.failName(at, "this derive reads me, but '", self.fields[target.index].name,
+          "' lives on the server, where there is no me: write lives: client on the field");
+        (&mut self.derives[d]).live = false;
+      }
+      else { (&mut self.derives[d]).client = (readsMe || readsClient || setsClient) && !self.vocab.meAnywhere; }
       // An area to watch
       var watched = List[usize]();
       occupiedIn(&self.derives[d].calc, &mut watched);
@@ -3007,8 +3030,23 @@ fn refOf(v: &Val) usize {
 fn occupiedIn(c: &Calc, out: &mut List[usize]) {
   match c {
     case let Occupied(s) { out.push(*s); }
+    case let OccupiedAny(s) { out.push(*s); }
     case let Choose(parts) { var i = 0usize; while i < parts.len() { occupiedIn(&parts[i], out); i = i + 1usize; } }
     else {}
+  }
+}
+
+// Does a formula read `by: me` (anyone false) or `by: visitors` (anyone true)?
+fn readsBy(c: &Calc, anyone: bool) bool {
+  match c {
+    case let Occupied(s) { !anyone }
+    case let OccupiedAny(s) { anyone }
+    case let Choose(parts) {
+      var i = 0usize;
+      while i < parts.len() { if readsBy(&parts[i], anyone) { return true; } i = i + 1usize; }
+      false
+    }
+    else { false }
   }
 }
 
@@ -3226,6 +3264,7 @@ fn showCalc(w: &Understood, c: &Calc) {
     case let Num(x) { print <- *x; }
     case let Field(f) { printStr(w.names.text(w.fields[*f].name)); }
     case let Occupied(s) { print <- "occupied(#"; print <- *s; print <- ", by: me)"; }
+    case let OccupiedAny(s) { print <- "occupied(#"; print <- *s; print <- ", by: visitors)"; }
     case let Choose(parts) {
       print <- "if "; showCalc(w, &parts[0]); print <- " { "; showCalc(w, &parts[1]); print <- " } else { "; showCalc(w, &parts[2]); print <- " }";
     }
