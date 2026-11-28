@@ -57,6 +57,38 @@ pub struct ScriptPress {
 }
 alias ScriptPresses = List[ScriptPress];
 
+// A zone Player runs (W151): the first Sim's, or one it prepared for a portal's far world
+pub struct Zone {
+  pub id: u32;                      // the number the zone tells the browser it speaks as (the first is 0)
+  pub to: String;                   // the name a portal gave its world ("" for the first zone)
+  pub sim: Sim;
+  pub loader: Loader;
+  pub ready: bool;                  // the builds near its arrival are delivered
+  pub alive: bool;                  // false once retired
+}
+alias Zones = List[Zone];
+
+// The world file a portal's name stands for: that name with ".ddd", beside the world the portal is in
+fn farWorld(here: &str, to: &str) String {
+  var name = String.from(to);
+  name.append(".ddd");
+  siblingOf(here, name.view())
+}
+
+// The origin of an address: what comes before its path ("" for a file on this disk, which is its own origin)
+fn originOf(url: &str) String {
+  var out = String();
+  var slashes = 0usize;
+  var i = 0usize;
+  while i < url.len() && slashes < 3usize {
+    if url[i] == '/' { slashes = slashes + 1usize; }
+    if slashes < 3usize { out.appendByte(url[i]); }
+    i = i + 1usize;
+  }
+  if slashes < 3usize { return String(); }
+  out
+}
+
 actor Player {
   render: Render;
   loader: Loader;
@@ -76,11 +108,41 @@ actor Player {
   rays: StateReader[HandRay];       // --xr: the right controller's ray, as Render drew it
   seenPulls: u64;                   // the trigger pulls already made into presses
   xr: bool;                         // --xr: the head's yaw is the walking direction (steerYaw)
+  // Crossing a portal (W151; crossing.cone, zonerender.cone)
+  zones: Zones;                     // the zones Player runs: the first, and each one it prepared
+  current: u32;                     // the zone the person is in
+  nextZone: u32;
+  spares: List[SimStart];           // starts for zones to come (the shell makes them: a Sim takes a start whole)
+  worldUrl: String;                 // the first zone's world: a portal's far world is the file of its name beside this
+  cross: Crossing;                  // the crossing under way, if any
+  crossFrom: u32;
+  crossTo: u32;
+  crossToken: u64;                  // which crossing a time limit belongs to
+  visits: u64;                      // the handle each admit is given
+  reports: List[Receiver[bool]];    // the verdicts of the later zones' Loaders (read by no one: kept so their senders do not fail)
+  noProximity: bool;                // --no-proximity: no world is prepared on proximity (the latency runs measure each way of being ready)
+  crossAt: u64;                     // --cross-at STEP: walk into the portal's mouth from this step (0: no)
+  prepareAt: u64;                   // --prepare-at STEP: click the portal ("door") at this step (0: no)
+  askedAhead: bool;
+  limitMs: u64;                     // the time a crossing may take before it is cancelled
 
   fn init(self: &new, render: Render, loader: Loader, audio: Audio, moves: StateWriter[MoveIntent],
       looks: StateWriter[LookIntent], drawn: StateReader[DrawnFrame], rays: StateReader[HandRay], mutant: bool, xr: bool) {
+    var limit = 10000u64;
+    let e = libc.getenv("PEGASUS_CROSS_LIMIT_MS");
+    if (e as usize) != 0usize { limit = argNumber(e); }
     *self = Self(render, loader, audio, moves, looks, drawn, None[Sim], 0., -0.15, true, false, mutant, ScriptPresses(), 0usize, false,
-      rays, 0u64, xr);
+      rays, 0u64, xr, Zones(), 0u32, 1u32, List[SimStart](), String(), Crossing.idle(mutantIs("release-before-admit")), 0u32, 0u32, 0u64, 0u64,
+      List[Receiver[bool]](), false, 0u64, 0u64, false, limit);
+  }
+
+  // The starts of the zones a crossing may prepare (up to as many as are given), and the policies a run sets
+  pub async fn crossings(self, starts: List[SimStart], noProximity: bool, crossAt: u64, prepareAt: u64) {
+    spares = starts;
+    self.noProximity = noProximity;
+    self.crossAt = crossAt;
+    self.prepareAt = prepareAt;
+    if crossAt > 0u64 || prepareAt > 0u64 { pressed = true; yaw = 0. - 1.5707964; }   // the script walks +x to the door (and makes no box-a press)
   }
 
   // The presses a headless run makes instead of the one at box-a; 'still': and the person does not walk
@@ -91,9 +153,14 @@ actor Player {
 
   // Start the zone's Sim, then ask the Loader to open 'world' for it
   pub async fn start(self, world: String, start: SimStart) {
-    let s = self.startZoneSim(start);
+    var st = start;
+    st.browser = Some[BrowserSink](selfactor);
+    st.zone = 0u32;
+    let s = self.startZoneSim(st);
     render.inhabit(NO_PART, NO_PART);   // the mock world has no avatar part yet: the eye is over the person's feet
-    if world.len() > 0usize { loader.openWorld(world, s); }   // none: a client told its world's address by the server (Sim opens it)
+    if world.len() > 0usize { loader.openWorld(world.clone(), s); }   // none: a client told its world's address by the server (Sim opens it)
+    self.worldUrl = world;
+    zones.push(Zone(0u32, String(), s, loader, true, true));
     self.sim = Some[Sim](s);
   }
 
@@ -105,6 +172,170 @@ actor Player {
     let s = Sim(role, render, audio, loader, start, mutant);
     s.run();
     s
+  }
+
+  // ---- Crossing a portal (W151) ----
+
+  // The zone running the world named 'to' (a portal's name), or zones.len()
+  fn zoneFor(self: &, to: &str) usize {
+    var i = 0usize;
+    while i < zones.len() {
+      if zones[i].alive && zones[i].to.view() == to { return i; }
+      i = i + 1usize;
+    }
+    zones.len()
+  }
+
+  fn zoneIndex(self: &, id: u32) usize {
+    var i = 0usize;
+    while i < zones.len() {
+      if zones[i].id == id { return i; }
+      i = i + 1usize;
+    }
+    zones.len()
+  }
+
+  // PREPARING (design: "What preparing does"): start Sim B for the far world, ask the Loader to open it for B, nearest the arrival
+  // first, and tell this when its builds near the arrival are delivered. B holds at its first steps. Hands over nothing of the person
+  fn startZone(self: &mut, to: String) usize {
+    if spares.len() == 0usize { print <- "player: no start is left for another zone\n"; return zones.len(); }
+    var st = spares.remove(0usize);
+    let id = nextZone;
+    nextZone = nextZone + 1u32;
+    st.browser = Some[BrowserSink](selfactor);
+    st.zone = id;
+    st.prepared = true;
+    let zr = ZoneRender(render, id);
+    var rs: Sender[bool];
+    var rr: Receiver[bool];
+    rs, rr = Channel[bool].make();
+    reports.push(rr);
+    let ld = Loader(zr, rs, 0u64, false, false, false);
+    ld.watch(selfactor, id);
+    let s = Sim(SIM_WHOLE, zr, audio, ld, st, mutant);
+    s.run();
+    let url = farWorld(worldUrl.view(), to.view());
+    print <- "player: zone "; print <- id; print <- " started for the world "; printStr(url.view()); print <- "\n";
+    ld.openWorld(url, s);
+    zones.push(Zone(id, to, s, ld, false, true));
+    zones.len() - 1usize
+  }
+
+  // Sim -> Player: a portal asks that the far world be prepared. On the person's ask, always; on proximity, only when the far
+  // world is on an origin this session already talks to, so preparing tells no server anything new
+  pub async fn prepare(self, zone: u32, to: String, arrival: String, byProximity: bool) {
+    if zone != current { return; }
+    if byProximity && noProximity { return; }
+    if self.zoneFor(to.view()) < zones.len() { return; }
+    if byProximity {
+      let far = farWorld(worldUrl.view(), to.view());
+      if originOf(far.view()).view() != originOf(worldUrl.view()).view() {
+        print <- "player: not preparing "; printStr(to.view()); print <- " on proximity: it is on an origin this session does not talk to\n";
+        return;
+      }
+    }
+    _ = self.startZone(to);
+  }
+
+  // Sim A -> Player: the person is at the mouth (step 1 of the crossing)
+  pub async fn enter(self, zone: u32, to: String, arrival: String, atNs: u64) {
+    if zone != current || cross.live { return; }
+    var zi = self.zoneFor(to.view());
+    let prepared = zi < zones.len();
+    let ready = prepared && zones[zi].ready;
+    crossFrom = zone;
+    crossToken = crossToken + 1u64;
+    let d = cross.enter(prepared, ready);
+    var line = String();
+    line <- "player: crossing to ", to.view(), " (", (if prepared { "prepared" } else { "not prepared" }), ", ", (if ready { "ready" } else { "not ready" }), ")\n";
+    printStr(line.view());
+    if (d & DO_PREPARE) != 0u32 { zi = self.startZone(to.clone()); }
+    if zi >= zones.len() { self.cancelNow(); return; }
+    crossTo = zones[zi].id;
+    render.crossing(crossTo, atNs, (d & DO_SPACE) != 0u32, ready);
+    self.apply(d, arrival);
+    selfactor.watchdog(crossToken);
+  }
+
+  // The time limit: the far zone must admit the person within it
+  pub async fn watchdog(self, token: u64) {
+    _ = await aio.sleep(Duration.fromMillis(i64.from(limitMs)));
+    if token == crossToken && cross.live && !cross.admitted {
+      print <- "player: the crossing did not complete within "; print <- limitMs; print <- " ms\n";
+      selfactor.cancelCrossing();
+    }
+  }
+
+  // The browser's own controls (and the time limit): until the far zone admits the person, undo the crossing. Player retires the far
+  // zone and the zone left lets the person move again
+  pub async fn cancelCrossing(self) {
+    if cross.cancel() == 0u32 { return; }
+    let to = self.zoneIndex(crossTo);
+    let from = self.zoneIndex(crossFrom);
+    if to < zones.len() && from < zones.len() {
+      let fromLoader = zones[from].loader;
+      let keep = await fromLoader.builtKeys();
+      zones[to].sim.retire();
+      zones[to].loader.retireWorld(keep);
+      (&mut zones[to]).alive = false;
+      zones[from].sim.resume();
+    }
+    render.crossCancelled();
+    print <- "player: the crossing is cancelled; the person is in zone "; print <- crossFrom; print <- " again\n";
+  }
+
+  fn cancelNow(self: &mut) {
+    _ = cross.cancel();
+    let from = self.zoneIndex(crossFrom);
+    if from < zones.len() { zones[from].sim.resume(); }
+    render.crossCancelled();
+  }
+
+  // What the crossing's state machine says to do, in the design's order
+  fn apply(self: &mut, d: u32, arrival: String) {
+    let to = self.zoneIndex(crossTo);
+    let from = self.zoneIndex(crossFrom);
+    if to >= zones.len() || from >= zones.len() { return; }
+    if (d & DO_WELCOME) != 0u32 {
+      visits = visits + 1u64;
+      zones[to].sim.welcome(String.from("visitor"), visits, arrival);
+    }
+    if (d & DO_INHABIT) != 0u32 {
+      render.crossInto(crossTo);
+      current = crossTo;
+      self.sim = Some[Sim](zones[to].sim);
+      print <- "player: the person inhabits zone "; print <- crossTo; print <- "\n";
+    }
+    if (d & DO_RELEASE) != 0u32 {
+      zones[from].sim.release();
+    }
+  }
+
+  // Sim B -> Player (step 4)
+  pub async fn admitted(self, zone: u32) {
+    if zone != crossTo || !cross.live { return; }
+    self.apply(cross.admittedNow(), String());
+  }
+
+  // Loader -> Player: the builds near the arrival are delivered
+  pub async fn ready(self, zone: u32) {
+    let zi = self.zoneIndex(zone);
+    if zi < zones.len() { (&mut zones[zi]).ready = true; }
+    if zone == crossTo && cross.live { self.apply(cross.readyNow(), String()); }
+  }
+
+  // Sim A -> Player: Left fired (step 6): the zone left is retired and the Loader told its content is no longer used
+  pub async fn left(self, zone: u32) {
+    if cross.leftNow() == 0u32 { return; }
+    let to = self.zoneIndex(crossTo);
+    let from = self.zoneIndex(zone);
+    if to >= zones.len() || from >= zones.len() { return; }
+    let toLoader = zones[to].loader;
+    let keep = await toLoader.builtKeys();
+    zones[from].sim.retire();
+    zones[from].loader.retireWorld(keep);
+    (&mut zones[from]).alive = false;
+    print <- "player: zone "; print <- zone; print <- " retired\n";
   }
 
   // The shell's input: intents, and a press aimed along the drawn frame
@@ -150,7 +381,17 @@ actor Player {
       if !running { break; }
       let d = drawn.newest();
       var f: f32 = 0.;
-      if walks && !still && d.step >= WALK_FROM && d.step < WALK_TO { f = 1.; }
+      if walks && !still && d.step >= WALK_FROM && d.step < WALK_TO && crossAt == 0u64 && prepareAt == 0u64 { f = 1.; }
+      // --cross-at: walk into the portal's mouth from that step, until the crossing begins (the zone left then holds the person)
+      if crossAt > 0u64 && current == 0u32 && !cross.live && d.step >= crossAt { f = 1.; }
+      // --prepare-at: the person clicks the portal: "ask for it ahead"
+      if prepareAt > 0u64 && !askedAhead && current == 0u32 && d.step >= prepareAt {
+        askedAhead = true;
+        match &sim {
+          case let Some(s) { s.actAtPart(String.from("door"), d.eye, d.displayNs); }
+          case is None[Sim] {}
+        }
+      }
       moves.put(&MoveIntent(f, 0.));
       // the look moves a little every tick, so each frame has a newer pose to read
       let wobble = 0.001 * f32.from(d.frame % 7u64);
@@ -188,6 +429,12 @@ actor Player {
     match &sim {
       case let Some(s) { s.stop(); }
       case is None[Sim] {}
+    }
+    // a zone prepared and never entered (or a crossing under way) ends too, without the display: only the zone the person is in stops it
+    var i = 0usize;
+    while i < zones.len() {
+      if zones[i].alive && zones[i].id != current { zones[i].sim.retire(); }   // (its run's end stops its Loader)
+      i = i + 1usize;
     }
     self.sim = None[Sim];
   }
