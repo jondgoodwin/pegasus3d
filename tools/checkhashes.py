@@ -22,6 +22,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 WORLDS = REPO / "guidebrowser" / "worlds"
 BASELINES = Path(__file__).resolve().parent / "mesh-hashes"
+# W154: worlds of pegasus\worlds that have a baseline here are checked too (tree.ddd: built by a recursive function)
+PEGASUS_WORLDS = REPO / "pegasus" / "worlds"
+PEGASUS_BASELINES = Path(__file__).resolve().parent / "mesh-hashes-pegasus"
 SDL3 = os.environ.get("SDL3_LIB", r"C:\libs\SDL3-3.4.16\lib\x64")
 CEF = os.environ.get("CEF_RELEASE", r"C:\src\cef\cef_binary_156.0.28+g57389f0+chromium-156.0.8078.88_windows64_minimal\Release")
 LINE = re.compile(r"^.+ \d+$")
@@ -43,9 +46,14 @@ def main() -> int:
     exe = Path(args.exe)
     BASELINES.mkdir(exist_ok=True)
     bad = 0
-    for world in sorted(WORLDS.glob("*.ddd")):
-        code, lines = run(exe, world.name)
-        file = BASELINES / (world.stem + ".txt")
+    todo = [(w, BASELINES / (w.stem + ".txt"), w.name) for w in sorted(WORLDS.glob("*.ddd"))]
+    PEGASUS_BASELINES.mkdir(exist_ok=True)
+    for b in sorted(PEGASUS_BASELINES.glob("*.txt")):
+        w = PEGASUS_WORLDS / (b.stem + ".ddd")
+        if w.exists():
+            todo.append((w, b, str(w)))
+    for world, file, arg in todo:
+        code, lines = run(exe, arg)
         if args.update:
             file.write_text("".join(l + "\n" for l in lines), encoding="utf-8")
             print(f"{world.name}: {len(lines)} part(s), exit {code}, written")
