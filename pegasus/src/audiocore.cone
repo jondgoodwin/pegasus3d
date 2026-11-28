@@ -1,0 +1,132 @@
+// The mixing side of Audio (W155), with no device and no actor, so a check can drive it: the sounds the Loader moved here, the
+// newest snapshot (emitters are parts), the listener (the head as drawn) and the voices playing. Everything it does is a command
+// into the mixer's lock-free ring (`Control`), which the device's feeder thread, or an offline engine, drains and renders:
+// this side never waits for the mixer, and Audio never waits for Sim.
+//
+//   learn(SampleContent)   a decoded sound arrives (moved from the Loader): put in the mixer's table by its content key
+//   snapshot(Published)    the newest snapshot: where each part is
+//   playOn(key, part)      play sound 'key' as a 3-D source on part 'part' (distance attenuation, pan and head shadow by the mixer)
+//   listen(eye, yaw, pitch) the listener: the head as Render drew it (PEGASUS_MUTANT=listener-ignored never moves it)
+//   follow(dt)             each playing voice follows its part; a finished voice is forgotten
+
+const SOUND_GAIN: f32 = 0.8;
+const REF_DISTANCE: f32 = 1.5;          // a source nearer than this is at full gain
+const MAX_DISTANCE: f32 = 40.;          // the gain stops falling here
+const ROLLOFF: f32 = 1.0;               // the inverse-distance model's steepness
+const TAIL_SECONDS: f64 = 0.1;          // a voice is forgotten this long after its sound ended
+
+struct Playing {
+  id: u32;                              // the mixer's voice id
+  part: PartId;
+  endsAt: f64;                          // on the mix's clock
+  at: Vec3;                             // where it was last put
+}
+
+pub struct AudioMix {
+  pub control: Control;
+  keys: List[ContentKey];               // the sound table: a content key ...
+  slots: List[u32];                     // ... its number in the mixer's table
+  seconds: List[f32];                   // ... and how long it plays
+  playing: List[Playing];
+  newest: Option[Published];
+  listener: Listener;
+  pub clock: f64;                       // seconds the mix has been told have passed (`follow`)
+  pub played: u32;                      // events that started a voice
+  pub missed: u32;                      // events that did not: no such sound yet, or no such part in the snapshot
+  pub listens: u32;                     // listener updates sent
+  pub ignorePose: bool;                 // the mutant: the head pose never reaches the listener
+
+  pub fn make(control: Control, ignorePose: bool) AudioMix {
+    AudioMix(control, List[ContentKey](), List[u32](), List[f32](), List[Playing](), None[Published], Listener.make(), 0.0, 0u32, 0u32,
+      0u32, ignorePose)
+  }
+
+  // A sound decoded by the Loader, moved here (its one user)
+  pub fn learn(self: &mut, c: SampleContent) {
+    let key = c.key;
+    var s = Sound(c.rate, c.channels, List[f32]());
+    var whole = c;
+    s.samples <-> whole.samples;
+    let secs = s.seconds();
+    let slot = control.addSound(s);
+    keys.push(key);
+    slots.push(slot);
+    seconds.push(secs);
+  }
+
+  pub fn snapshot(self: &mut, s: Published) { newest = Some[Published](s); }
+
+  // Where part 'part' is in the newest snapshot
+  fn whereIs(self: &, part: PartId) Option[Vec3] {
+    match &newest {
+      case let Some(s) {
+        let parts = &(**s).parts;
+        var i = 0usize;
+        while i < parts.len() {
+          if parts[i].id == part { return Some[Vec3](parts[i].placement.translation()); }
+          i = i + 1usize;
+        }
+      }
+      case is None[Published] {}
+    }
+    None[Vec3]
+  }
+
+  // Play sound 'key' on part 'part' (an event from Sim). False when it could not start
+  pub fn playOn(self: &mut, key: ContentKey, part: PartId) bool {
+    var k = 0usize;
+    var found = false;
+    while k < keys.len() { if keys[k] == key { found = true; break; } k = k + 1usize; }
+    if !found { missed = missed + 1u32; return false; }
+    match self.whereIs(part) {
+      case let Some(pos) {
+        let att = Attenuation.inverse(REF_DISTANCE, MAX_DISTANCE, ROLLOFF);
+        let id = control.playAt(slots[k], BUS_EFFECTS, SOUND_GAIN, false, 1i32, pos, Vec3(0., 0., 0.), &att);
+        playing.push(Playing(id, part, clock + f64.from(seconds[k]) + TAIL_SECONDS, pos));
+        played = played + 1u32;
+        true
+      }
+      case is None[Vec3] { missed = missed + 1u32; false }
+    }
+  }
+
+  // The listener: the eye as Render drew it, looking the way yaw and pitch say (the renderer's own convention: yaw 0 faces -z)
+  pub fn listen(self: &mut, eye: Vec3, yaw: f32, pitch: f32) {
+    if ignorePose { return; }
+    let cp = cos(pitch);
+    let forward = Vec3(0. - sin(yaw) * cp, sin(pitch), 0. - cos(yaw) * cp);
+    let l = &listener;
+    if listens > 0u32 && eye.x == l.position.x && eye.y == l.position.y && eye.z == l.position.z
+        && forward.x == l.forward.x && forward.y == l.forward.y && forward.z == l.forward.z { return; }   // not moved: nothing to send
+    listener.position = eye;
+    listener.forward = forward;
+    listener.up = Vec3(0., 1., 0.);
+    control.setListener(&listener);
+    listens = listens + 1u32;
+  }
+
+  // 'dt' seconds have passed: each voice follows its part, and the finished ones are forgotten
+  pub fn follow(self: &mut, dt: f64) {
+    clock = clock + dt;
+    var i = 0usize;
+    while i < playing.len() {
+      let p = *playing[i];
+      if p.endsAt <= clock {
+        _ = playing.swapRemove(i);
+      } else {
+        match self.whereIs(p.part) {
+          case let Some(pos) {
+            if pos.x != p.at.x || pos.y != p.at.y || pos.z != p.at.z {
+              control.setPosition(p.id, pos, Vec3(0., 0., 0.));
+              playing.set(i, Playing(p.id, p.part, p.endsAt, pos));
+            }
+          }
+          case is None[Vec3] {}
+        }
+        i = i + 1usize;
+      }
+    }
+  }
+
+  pub fn voices(self: &) usize { playing.len() }
+}
