@@ -107,6 +107,9 @@ pub struct SimStart {
   pub stallMs: u64;
   pub finished: Sender[i32];        // told the run's verdict when 'steps' are done
   pub net: NetStart;                // the role, and what a server or a client needs of the network
+  pub browser: Option[BrowserSink]; // whom a portal speaks to (Player); none on a server and in the checks
+  pub zone: u32;                    // this Sim's number among the zones Player runs: it is told in what it sends the browser
+  pub prepared: bool;               // started to be prepared: it publishes its first steps and holds until a person is admitted (`welcome`)
 }
 
 pub actor Sim {
@@ -156,11 +159,25 @@ pub actor Sim {
   poseHistory: PoseHistory;         // each part's place at the last POSE_STEPS steps, for picking at a press's drawn time
   worldAsked: bool;                 // a client with no copy: it asked the Loader for the world at the address the server's Welcome gave
   held: PartDecls;                  // a shared zone's or a client's parts declared before the whole world is in: kept for `world`, which takes them first
+  portals: PortalDecls;             // the world's portals (a whole zone only)
+  portalAsked: List[bool];          // by portal: its far world was asked to be prepared on proximity
+  crossing: bool;                   // the person is held at a mouth, taking no more movement, until released or let go on
+  armed: bool;                      // a mouth may be crossed: false from a cancelled crossing until the person is clear of every mouth
+  holdForAdmit: bool;               // a prepared zone: held at its first steps until `welcome`
+  welcomed: bool;                   // `welcome` was told and the next step admits
+  admittedHere: bool;               // a person was admitted
+  worldStep: u64;                   // the step the world image arrived at
+  heldParts: usize;                 // while held: the parts the last published snapshot had
+  leaving: bool;                    // Player released the person: the next step removes them and fires Left
+  retired: bool;                    // Player retired this zone: it ends without stopping the display and the sound
+  atMouth: bool;                    // the person has been at a mouth (a script that walked to it walked further than the walk check expects)
 
   pub fn init(self: &new, role: u32, render: RenderSink, audio: AudioSink, loader: Loader, start: SimStart, mutant: bool) {
+    let prep = start.prepared;
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
       Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), String(), 0u64, false, 0u64, 0., 0u64, mutant, None[Published],
-      NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), false, PartDecls());
+      NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), false, PartDecls(),
+      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false);
   }
 
   // Loader -> Sim (move): the next parts of the world, declared before the whole world is in (the Loader read the files that have
@@ -206,6 +223,13 @@ pub actor Sim {
     haveImage = true;
     var behaviour = Behaviour.none();
     behaviour <-> img.behaviour;
+    worldStep = step;
+    if role == SIM_WHOLE {
+      each d in &behaviour.portals {
+        portals.push(PortalDecl(d.slot, d.to.clone(), d.arrival.clone(), d.instant, d.mouth, d.near));
+        portalAsked.push(false);
+      }
+    }
     if role == SIM_CLIENT {
       // A client builds the world from its own copy of the description, as any world arrives: nothing is declared over
       // the wire. It runs no rules, so the world's rules are not made, only read for the avatar it declares
@@ -273,6 +297,84 @@ pub actor Sim {
     running = false;
   }
 
+  // Player -> a prepared Sim (event): admit the person at the arrival (step 3 of a crossing, `worlds-and-zones.md`). 'name' and
+  // 'handle' are all Player lets the world know of the person for now. The zone admits at its next step and answers `admitted`.
+  // PEGASUS_STALL_ADMIT is a test aid: the zone never admits (the crossing's time limit is then what ends it)
+  pub async fn welcome(self, name: String, handle: u64, arrival: String) {
+    print <- "sim: zone "; print <- io.zone; print <- " asked to admit "; printStr(name.view()); print <- " (visit "; print <- handle;
+    print <- ") at the arrival '"; printStr(arrival.view()); print <- "'\n";
+    if (libc.getenv("PEGASUS_STALL_ADMIT") as usize) != 0usize { return; }
+    welcomed = true;
+  }
+
+  // Player -> Sim A (event): the person has been admitted elsewhere: the zone removes them at its next step and fires Left
+  pub async fn release(self) {
+    leaving = true;
+  }
+
+  // Player -> Sim A (event): the crossing was cancelled: the person moves again, and the mouth is not crossed again until they
+  // have stood clear of every mouth
+  pub async fn resume(self) {
+    crossing = false;
+    armed = false;
+  }
+
+  // Player -> Sim (event): the zone is no longer used. It ends without stopping the display and the sound, which go on
+  pub async fn retire(self) {
+    retired = true;
+    running = false;
+  }
+
+  // What a portal says to the browser: the person nears its far world (prepare), or is at its mouth (enter)
+  fn askPrepare(self: &mut, i: usize, byProximity: bool) {
+    let p = &portals[i];
+    print <- "sim: step "; print <- step; print <- ": portal to "; printStr(p.to.view()); print <- " asks the browser to prepare it";
+    if byProximity { print <- " (the person is near)\n"; } else { print <- " (the person asked)\n"; }
+    match &io.browser {
+      case let Some(b) { b.prepare(io.zone, p.to.clone(), p.arrival.clone(), byProximity); }
+      case is None[BrowserSink] {}
+    }
+  }
+
+  // A press landed on a part of a portal: the person's ask
+  fn portalClicked(self: &mut, slot: u32) {
+    var i = 0usize;
+    while i < portals.len() {
+      if rules.slots.within(slot, portals[i].slot) { self.askPrepare(i, false); }
+      i = i + 1usize;
+    }
+  }
+
+  // Sense: the person's feet against each portal's mouth and its near area (a whole zone's, not a server's or a client's)
+  fn sense(self: &mut) {
+    if role != SIM_WHOLE || portals.len() == 0usize || crossing || !haveImage { return; }
+    var clear = true;
+    var i = 0usize;
+    while i < portals.len() {
+      let p = &portals[i];
+      let c = rules.slots.worldPoint(p.slot, Vec3(0., 0., 0.));
+      let d = Vec3(person.feet.x - c.x, 0., person.feet.z - c.z).length();
+      if d <= p.mouth + 0.5 { clear = false; }
+      if d <= p.near && !*portalAsked[i] {
+        portalAsked.set(i, true);
+        self.askPrepare(i, true);
+      }
+      if d <= p.mouth && armed {
+        atMouth = true;
+        crossing = true;     // from this step the person is held at the mouth and takes no more movement
+        let nowNs = u64.from(Instant.now().nanos());
+        print <- "sim: step "; print <- step; print <- ": the person is at the mouth of the portal to "; printStr(p.to.view()); print <- "\n";
+        match &io.browser {
+          case let Some(b) { b.enter(io.zone, p.to.clone(), p.arrival.clone(), nowNs); }
+          case is None[BrowserSink] {}
+        }
+        return;
+      }
+      i = i + 1usize;
+    }
+    if clear { armed = true; }
+  }
+
   // The step loop: a step every STEP_NS on the steady clock, catching up by
   // whole steps when late. Other messages are taken at each await.
   pub async fn run(self) {
@@ -296,14 +398,32 @@ pub actor Sim {
     self.leaveNet();
     _ = await aio.sleep(Duration.fromMillis(150i64));   // the goodbye leaves before the socket does
     self.closeNet();
-    render.stop();
-    audio.stop();
+    if !retired { render.stop(); audio.stop(); }   // a retired zone ends alone: the display and the sound go on for the next
     loader.stop();
   }
 
   fn stepOnce(self: &mut, atNs: u64) {
     if role == SIM_CLIENT && !self.clientReady() { return; }   // before it is in, a client's steps are not counted
+    var justAdmitted = false;
+    if holdForAdmit && !admittedHere && haveImage && step > worldStep {
+      // a prepared zone holds at its first steps: nobody is in it yet. It publishes again only if more of its parts were declared
+      if !welcomed {
+        if parts.len() != heldParts { heldParts = parts.len(); self.publish(atNs); }
+        return;
+      }
+      welcomed = false;
+      admittedHere = true;
+      justAdmitted = true;
+    }
     step = step + 1u64;
+    if leaving {
+      leaving = false;
+      print <- "sim: step "; print <- step; print <- ": Left: the person left this zone\n";
+      match &io.browser {
+        case let Some(b) { b.left(io.zone); }
+        case is None[BrowserSink] {}
+      }
+    }
     if role == SIM_SERVER { self.serveJoins(); }
     if aimed.len() > 0usize { self.aimPresses(); }
     if role == SIM_CLIENT { self.admitClient(); } else { self.admit(); }
@@ -319,6 +439,13 @@ pub actor Sim {
     if role == SIM_SERVER { self.sendSnapshots(); self.hangUps(); }
     self.remember(atNs);
     self.publish(atNs);
+    if justAdmitted {
+      print <- "sim: step "; print <- step; print <- ": admitted a person in zone "; print <- io.zone; print <- "\n";
+      match &io.browser {
+        case let Some(b) { b.admitted(io.zone); }
+        case is None[BrowserSink] {}
+      }
+    }
     if step % STEP_HZ == 0u64 { self.printLine(); }
     if io.stallAtStep != 0u64 && step == io.stallAtStep { busyFor(io.stallMs); }
     if io.steps != 0u64 && step == io.steps { self.endRun(); }
@@ -437,6 +564,7 @@ pub actor Sim {
 
   // Move: the person from its intents (the body faces the look's yaw)
   fn move(self: &mut) {
+    if crossing { return; }     // held at a mouth: no more of the person's movement
     let m = io.moves.newest();
     let look = io.looks.newest();
     person.yaw = look.yaw;
@@ -895,7 +1023,6 @@ pub actor Sim {
   }
 
   // Sense: areas crossed, contacts, timers due. None in the mock world
-  fn sense(self: &mut) {}
 
   // React: the queue of triggers, in order. Actions a handler sends join the
   // back of the queue (to a depth limit, once handlers exist).
@@ -918,6 +1045,7 @@ pub actor Sim {
     if a.receiver == NO_PART { print <- "none"; }
     else { print <- a.receiver; print <- " ("; printStr(parts[usize.from(a.receiver)].name.view()); print <- ")"; }
     print <- "\n";
+    if a.verb == VERB_PRESS && a.receiver != NO_PART && role == SIM_WHOLE && portals.len() > 0usize { self.portalClicked(parts[usize.from(a.receiver)].slot); }
     if a.verb == VERB_PRESS && a.receiver != NO_PART && rules.live() {
       var asks = GlideAsks();
       _ = rules.click(parts[usize.from(a.receiver)].slot, step, &mut asks);
@@ -938,6 +1066,12 @@ pub actor Sim {
     let here = rules.slots.worldPoint(k.piece, Vec3(0., 0., 0.));
     rules.slots.startGlide(k.piece, there, k.seconds);
     landings.push(Landing(k.piece, there));
+    // the glide's sound, on the piece (FOR REVIEW: `glideSoundName`)
+    // (the piece is a group of parts: the first of them that is in it, its body, is where the sound is)
+    var voiced = false;
+    each p in &parts {
+      if !voiced && rules.slots.within(p.slot, k.piece) { audio.playOn(soundKey(glideSoundName()), p.id); voiced = true; }
+    }
     print <- "sim: step "; print <- step; print <- ", glide from ("; printF(here.x); print <- ", "; printF(here.z);
     print <- ") to ("; printF(there.x); print <- ", "; printF(there.z); print <- ") over "; printF(k.seconds); print <- " s\n";
   }
@@ -1260,7 +1394,8 @@ pub actor Sim {
     let ranTo = if step < WALK_TO { step } else { WALK_TO };
     let wantSteps = if ranTo > WALK_FROM { ranTo - WALK_FROM } else { 0u64 };
     let good = walkSteps + 10u64 >= wantSteps && walkSteps <= wantSteps + 10u64 && absf(walked - expected) < 0.01;
-    if good { print <- ": ok\n"; } else { print <- ": FAILED\n"; ok = false; }
+    if io.prepared || atMouth || portals.len() > 0usize { print <- ": not checked (the script walked to a portal's mouth, or this zone was entered by a crossing)\n"; }
+    else if good { print <- ": ok\n"; } else { print <- ": FAILED\n"; ok = false; }
     var boxA = NO_PART;
     each p in &parts { if p.name.view() == "box-a" { boxA = p.id; } }
     var hit = false;

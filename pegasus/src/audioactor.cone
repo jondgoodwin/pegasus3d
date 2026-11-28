@@ -1,13 +1,148 @@
-// Audio, a MOCK: it takes each snapshot and does nothing with it
+// Audio (W155): the sound the person hears, on its own clock, never waiting for Sim, the Loader or a world's code
+// (`pegasus\doc\actors\audio.md`). It takes four things, by the kinds of `messages.cone`'s Row 8 and Row 2:
+//   snapshot(Published)  the newest snapshot, a latest value: where the parts (the emitters) are
+//   sample(SampleContent) a sound the Loader decoded, moved here
+//   playOn(key, part)    "play sound S on part P", an event from Sim
+//   and the head as Render drew it, a latest value it reads itself (the listener)
+// and puts them into `AudioMix` (audiocore.cone), whose commands go to the mixer in a lock-free ring:
+//   AUDIO_DEVICE   the speakers: audiodevice's feeder thread renders on its own buffer clock and pushes to the device
+//   AUDIO_OFFLINE  no device (an automated run, or no device on the machine): the mixer is rendered here, a wall-clock's worth a
+//                  tick, to nowhere (a null device), so a run counts what it would have played
+//   AUDIO_SILENT   `--no-audio`: nothing is mixed
+// A server has no Audio (pegasus-server's stand-in drops what it is sent).
+
+const AU_RATE = 48000u32;
+const AU_VOICES = 32u32;
+const AU_AHEAD_MS = 40u32;            // the device keeps this much sound queued (see audio.md, "Latency target")
+const AU_CHUNK = 2048usize;           // frames rendered at a time offline
+const AU_TICK_MS = 10i64;             // the listener and the voices are brought up to date this often
+
+pub const AUDIO_SILENT = 0u32;
+pub const AUDIO_DEVICE = 1u32;
+pub const AUDIO_OFFLINE = 2u32;
+
 actor Audio {
+  mode: u32;
+  mix: AudioMix;
+  engine: Engine;                     // offline: the mixer rendered here (otherwise never used)
+  started: Option[audiodevice.Started];
+  drawn: StateReader[DrawnFrame];     // the head as drawn: the listener
+  scratch: List[f32];
+  owed: f64;                          // offline: frames of the time passed not yet rendered (the fraction)
+  frames: u64;                        // offline: frames rendered
+  peak: f32;                          // offline: the loudest sample so far
+  running: bool;
   snapshots: u64;
+  learned: u32;
 
-  fn init(self: &new) { *self = Self(0u64); }
+  fn init(self: &new, mode: u32, drawn: StateReader[DrawnFrame], ignorePose: bool) {
+    var m = mode;
+    var c: Control;
+    var rx: Receiver[Cmd];
+    c, rx = commandQueue(if mode == AUDIO_OFFLINE { 1024u64 } else { 8u64 });
+    var st = None[audiodevice.Started];
+    if mode == AUDIO_DEVICE {
+      match audiodevice.Device.start(AU_RATE, AU_VOICES, AU_AHEAD_MS) {
+        case var Ok(s) {
+          c <-> s.control;            // the device's control is ours to drive; the dummy takes its place
+          print <- "audio: device opened ("; print <- AU_RATE; print <- " Hz, "; print <- AU_VOICES; print <- " voices, ";
+          print <- AU_AHEAD_MS; print <- " ms ahead)\n";
+          st = Some[audiodevice.Started](s);
+        }
+        case is Err { m = AUDIO_OFFLINE; print <- "audio: no device; mixing to a null device\n"; }
+      }
+      if m == AUDIO_OFFLINE { c, rx = commandQueue(1024u64); }
+    }
+    *self = Self(m, AudioMix.make(c, ignorePose), Engine.make(f32.from(AU_RATE), usize.from(AU_VOICES), rx), st, drawn, List[f32](),
+      0.0, 0u64, 0., false, 0u64, 0u32);
+  }
 
-  // Sim -> Audio (latest)
-  pub async fn snapshot(self, s: Published) { snapshots = snapshots + 1u64; }
+  // Sim -> Audio (latest): where the parts are
+  pub async fn snapshot(self, s: Published) {
+    snapshots = snapshots + 1u64;
+    if mode != AUDIO_SILENT { mix.snapshot(s); }
+  }
+
+  // Loader -> Audio (move): a sound decoded
+  pub async fn sample(self, c: SampleContent) {
+    learned = learned + 1u32;
+    if mode != AUDIO_SILENT { mix.learn(c); }
+  }
+
+  // Sim -> Audio (event): play sound 'key' on part 'part'
+  pub async fn playOn(self, key: ContentKey, part: PartId) {
+    if mode == AUDIO_SILENT { return; }
+    _ = mix.playOn(key, part);
+  }
+
+  // Audio's own clock: the listener follows the head as drawn, the voices follow their parts, and offline the mixer is rendered
+  // 'ended' is told when the loop has ended (after `stop`), so the program does not end with the tick's sleep still pending
+  pub async fn run(self, ended: Sender[bool]) {
+    running = true;
+    var last = Instant.now().nanos();
+    while running {
+      _ = await aio.sleep(Duration.fromMillis(AU_TICK_MS));
+      if !running { break; }
+      let now = Instant.now().nanos();
+      let dt = f64.from(now - last) / 1000000000.0;
+      last = now;
+      self.tick(dt);
+    }
+    var e = ended;
+    e <- true;      // the loop is over: no sleep of ours is pending
+  }
+
+  fn tick(self: &mut, dt: f64) {
+    if mode == AUDIO_SILENT { return; }
+    let d = drawn.newest();
+    mix.listen(d.eye, d.yaw, d.pitch);
+    mix.follow(dt);
+    if mode == AUDIO_OFFLINE { self.renderFor(dt); }
+  }
+
+  fn renderFor(self: &mut, dt: f64) {
+    if scratch.len() == 0usize {
+      var i = 0usize;
+      while i < AU_CHUNK * 2usize { scratch.push(0.); i = i + 1usize; }
+    }
+    owed = owed + dt * f64.from(AU_RATE);
+    var n = usize.from(u64.from(libc.floor(owed)));
+    owed = owed - f64.from(n);
+    while n > 0usize {
+      let chunk = if n > AU_CHUNK { AU_CHUNK } else { n };
+      engine.render(scratch.viewMut(), chunk);
+      var i = 0usize;
+      while i < chunk * 2usize {
+        let v = libc.fabsf(*scratch[i]);
+        if v > peak { peak = v; }
+        i = i + 1usize;
+      }
+      frames = frames + u64.from(chunk);
+      n = n - chunk;
+    }
+  }
 
   pub async fn stop(self) {
-    print <- "audio (mock): "; print <- snapshots; print <- " snapshots taken\n";
+    running = false;
+    print <- "audio: "; print <- snapshots; print <- " snapshots taken, "; print <- learned; print <- " sounds, "; print <- mix.played;
+    print <- " events played, "; print <- mix.missed; print <- " missed, "; print <- mix.listens; print <- " listener updates, ";
+    print <- mix.control.refused; print <- " commands refused\n";
+    if mode == AUDIO_OFFLINE {
+      print <- "audio: null device, "; print <- frames; print <- " frames mixed, peak "; print <- peak; print <- "\n";
+    }
+    if mode == AUDIO_DEVICE {
+      var d: Option[audiodevice.Started] = None[audiodevice.Started];
+      d <-> started;
+      match d {
+        case var Some(s) {
+          print <- "audio: device "; print <- s.device.blocksPut(); print <- " buffers delivered, "; print <- s.device.underruns();
+          print <- " underruns, worst feeder wake "; print <- s.device.worstWakeLateUs(); print <- " us late\n";
+          s.control <-> mix.control;
+          var dev, var ctl = s.(device, control);
+          dev.stop(&mut ctl);
+        }
+        case is None[audiodevice.Started] {}
+      }
+    }
   }
 }
