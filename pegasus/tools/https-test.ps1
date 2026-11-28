@@ -14,13 +14,25 @@ $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
 if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }
 
+# The split world's files must be the bytes the manifest says: a checkout that turned their line ends into CRLF (a stale working copy
+# from before .gitattributes marked them -text) makes every size wrong, and the cold and warm tests fail for that and nothing else
+$splitDir = Join-Path $worlds 'split'
+foreach ($line in (Get-Content (Join-Path $splitDir 'first.world') | Where-Object { $_ -match '^\S+ \d+ ' })) {
+  $f = $line -split ' '
+  if ((Get-Item (Join-Path $splitDir $f[0])).Length -ne [int64]$f[1]) {
+    Write-Output "$($f[0]) is not the size the manifest says: the checkout's line ends are wrong (git checkout -- pegasus/worlds/split): not running"; exit 2
+  }
+}
+
 $tmp = Join-Path $env:TEMP "https-test-$PID"
 $certs = Join-Path $tmp 'certs'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $null = & (Join-Path $here 'selfsigned.ps1') $certs
 $failed = 0
 function Check($what, $good) { if ($good) { Write-Output "PASS $what" } else { Write-Output "FAIL $what"; $script:failed++ } }
-function Count($text, $pat) { @($text -split "`n" | Where-Object { $_ -match $pat }).Count }
+# Lines of $text that match $pat, case-sensitively: the refusal line is "REFUSED", and the audio line's "0 commands refused" is not it
+# (a case-insensitive match counted both, and failed all four refusal tests once Audio printed that line; W156)
+function Count($text, $pat) { @($text -split "`n" | Where-Object { $_ -cmatch $pat }).Count }
 
 $out = Join-Path $tmp 's.out'; $err = Join-Path $tmp 's.err'
 $server = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), (Resolve-Path $worlds).Path, '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
@@ -45,7 +57,9 @@ try {
   foreach ($w in @(@('first.ddd', 'first.ddd'), @('split/first.world', 'split\first.world'))) {
     Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue
     $cold = Open $w[0] $w[1]
-    Check "$($w[0]) over https, cold: answered with TLS, the run's checks pass" (($cold -match 'with TLS \(certificate verified\)') -and ($cold -match 'jobs started nearest first: yes: ok') -and ($cold -match 'check resident keys: \d+ \(want \d+\), \d+ released: ok'))
+    $okCold = (($cold -match 'with TLS \(certificate verified\)') -and ($cold -match 'jobs started nearest first: yes: ok') -and ($cold -match 'check resident keys: \d+ \(want \d+\), \d+ released: ok'))
+    Check "$($w[0]) over https, cold: answered with TLS, the run's checks pass" $okCold
+    if (-not $okCold) { $cold -split "`n" | Where-Object { $_ -match 'fetch:|arrival:|loader:|check |nearest' } | Select-Object -First 12 | ForEach-Object { Write-Output "   $_" } }
     $warm = Open $w[0] $w[1]
     $okWarm = ($warm -match 'jobs started nearest first: yes: ok') -and ($warm -match '0 built')
     if ($w[0] -like '*.world') { $okWarm = $okWarm -and ($warm -match 'arrival: 15 files: 15 kept, 0 fetched') }
@@ -64,7 +78,9 @@ try {
       if ($case[1]) { $env:PEGASUS_TEST_TRUST_CA = $case[1] } else { Remove-Item Env:PEGASUS_TEST_TRUST_CA -ErrorAction SilentlyContinue }
       Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue
       $o = Open $w ($w -replace '/', '\')
-      Check "$w with $($case[0]): refused and said once, the world not opened" ((Count $o 'REFUSED') -eq 1 -and -not ($o -match 'answered over') -and -not ($o -match 'parts declared'))
+      $okRef = ((Count $o 'REFUSED') -eq 1 -and -not ($o -match 'answered over') -and -not ($o -match 'parts declared'))
+      Check "$w with $($case[0]): refused and said once, the world not opened" $okRef
+      if (-not $okRef) { $o -split "`n" | Where-Object { $_ -match 'fetch:|arrival:|parts declared|REFUSED|loader:' } | Select-Object -First 8 | ForEach-Object { Write-Output "   $_" } }
     }
   }
   $env:PEGASUS_TEST_TRUST_CA = Join-Path $certs 'cert.pem'

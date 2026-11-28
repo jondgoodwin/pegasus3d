@@ -8,28 +8,18 @@ like, so a file is a run of whole declarations; the concatenation is the origina
 comment lines to the end of each file (a world whose files are bigger than first.ddd's few hundred bytes: the text is the same
 world, the files are heavier, so a slow link has something to carry).
 
-The manifest line of a file: NAME; SIZE, its bytes; HASH, 16 hex digits of the sum below (the Loader's `contentHash`,
-meshcache.cone `cacheSum`); PATH, the dotted path of the part declared on the file's first line, or when the file starts with
+The manifest line of a file: NAME; SIZE, its bytes; HASH, the SHA-256 of the file as 64 lower-case hex digits (the
+Loader's `contentHash`); PATH, the dotted path of the part declared on the file's first line, or when the file starts with
 something else (a field, an each, an on), of the part that line sits in.
 """
+import hashlib
 import os
 import sys
 
-MASK = (1 << 64) - 1
-FNV_OFFSET = 14695981039346656037
-FNV_PRIME = 1099511628211
-
 
 def content_hash(data):
-    """meshcache.cone `cacheSum`: a word at a time (little-endian), then byte by byte, all in 64 bits."""
-    h = FNV_OFFSET
-    words = len(data) // 8
-    for i in range(words):
-        w = int.from_bytes(data[i * 8:i * 8 + 8], "little")
-        h = ((((h ^ w) * FNV_PRIME) & MASK) ^ (h >> 29))
-    for j in range(words * 8, len(data)):
-        h = ((h ^ data[j]) * FNV_PRIME) & MASK
-    return h
+    """worldfetch.cone / meshcache.cone `contentHash`: SHA-256, 64 lower-case hex digits (W156; it was a 64-bit sum)."""
+    return hashlib.sha256(data).hexdigest()
 
 
 def part_name(stripped):
@@ -87,7 +77,7 @@ def main():
         data = text.encode("utf-8")
         with open(os.path.join(out, fname), "wb") as f:
             f.write(data)
-        entries.append("%s %d %016x %s" % (fname, len(data), content_hash(data), paths[n] or name))
+        entries.append("%s %d %s %s" % (fname, len(data), content_hash(data), paths[n] or name))
     with open(os.path.join(out, name + ".world"), "w", encoding="utf-8", newline="\n") as f:
         f.write("// the files of the world, in order: NAME SIZE HASH PATH\n" + "\n".join(entries) + "\n")
     print("%s: %d files" % (name, len(entries)))
