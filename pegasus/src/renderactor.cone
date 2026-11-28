@@ -22,6 +22,7 @@
 
 pub const UPLOAD_BUDGET_BYTES = 4194304usize;  // a frame's uploads (the island's 4 MB)
 pub const HEADLESS_HZ = 72u64;                 // a headless Render's frame rate (a Quest's display)
+const CROSS_TAIL = 60u64;                      // a crossing's longest frame gap is read to this many frames after the first of the far zone
 const XR_TRIGGER_DOWN: f32 = 0.75;             // the right trigger counts as pulled past this, and as let go below the next
 const XR_TRIGGER_UP: f32 = 0.5;
 const XR_FLOOR_MIN: f32 = 0.8;                 // a first head height above this means the room's floor is the space's origin
@@ -195,6 +196,19 @@ pub struct RenderCore {
   appliedCamera: List[f32];         // the camera's settings as last set (`cameraNumbers`)
   firstLooks: List[PartLook];       // by part id: the look first seen (only the light-stale mutant reads it)
   mutantStaleLight: bool;           // the light check's mutant: a part keeps its first light for good
+  // Crossing a portal (W151): Render draws from the snapshots of one zone, the one the person is in
+  zone: u32;                        // the zone whose snapshots are drawn (0: the first Sim's)
+  pending: Option[Published];       // the newest snapshot of another zone (the one to be crossed into), kept until Player says the person inhabits it
+  pendingZone: u32;
+  space: bool;                      // the crossing space is drawn: a plain space that holds no world, while the far zone gets ready
+  crossZone: u32;                   // the zone being crossed into
+  crossStartNs: u64;                // the step that sensed the mouth, on the clock `Instant.now().nanos()` (0: no crossing is measured)
+  crossSpaceNs: u64;                // the first frame drawn that is not the zone left
+  crossFirstNs: u64;                // the first frame drawn from the zone crossed into
+  crossLastNs: u64;                 // the last frame's time, for the longest gap
+  crossGapNs: u64;                  // the longest gap between two frames from the mouth to CROSS_TAIL frames after the first frame of the far zone
+  crossAfter: u64;                  // frames since that first frame
+  crossPrepared: bool;              // the far zone was ready when the person crossed
 
   pub fn make(looks: StateReader[LookIntent], drawnOut: StateWriter[DrawnFrame], stalePose: bool) RenderCore {
     RenderCore(None[Gfx], looks, drawnOut, None[Published], None[Published], Arrivals(), Residents(), MaterialArrivals(),
@@ -202,7 +216,90 @@ pub struct RenderCore {
       NO_PART, NO_PART, stalePose, 1., 0usize, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
       0u64, 0u64, 0u64, 0u64, 0usize, None[HeadsetFrame], None[StateWriter[HandRay]], 0., Vec3(0., 0., 0.), 0u64, XrHands.make(), false, false, ShotView.none(),
       (libc.getenv("PEGASUS_TRACE_DRAWN") as usize) != 0usize,
-      List[f32](), List[f32](), List[PartLook](), mutantIs("light-stale"))
+      List[f32](), List[f32](), List[PartLook](), mutantIs("light-stale"),
+      0u32, None[Published], 0u32, false, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false)
+  }
+
+  // A snapshot from zone 'z': drawn if the person is in that zone; else the newest of them waits for the person to cross into it
+  // (the zone left may still publish a step or two: those are kept the same way, and dropped when the next one comes)
+  pub fn takeZoneSnapshot(self: &mut, z: u32, s: Published) {
+    if z == zone { self.takeSnapshot(s); } else { pending = Some[Published](s); pendingZone = z; }
+  }
+
+  // Player's word: the person at the mouth is crossing into zone 'z' (the time is the step that sensed the mouth). 'space': the
+  // far zone is not ready, so the crossing space is drawn from now until Player says the person inhabits it
+  pub fn crossing(self: &mut, z: u32, startNs: u64, space: bool, prepared: bool) {
+    crossZone = z;
+    crossStartNs = startNs;
+    crossSpaceNs = 0u64;
+    crossFirstNs = 0u64;
+    crossLastNs = 0u64;
+    crossGapNs = 0u64;
+    crossAfter = 0u64;
+    crossPrepared = prepared;
+    self.space = space;
+  }
+
+  // Player's word: the person inhabits zone 'z' from the next frame, drawn from its newest snapshot. The head pose is Player's
+  // look slot as ever, so it carries on
+  pub fn crossInto(self: &mut, z: u32) {
+    zone = z;
+    space = false;
+    older = None[Published];
+    newer = None[Published];
+    if pendingZone == z {
+      var p = None[Published];
+      p <-> pending;
+      newer = p;
+    }
+    blendAlpha = 1.;
+  }
+
+  // The crossing is cancelled: the zone left is drawn again
+  pub fn crossCancelled(self: &mut) {
+    space = false;
+    crossStartNs = 0u64;
+  }
+
+  fn haveNewer(self: &) bool {
+    match &newer {
+      case is Some { true }
+      case is None[Published] { false }
+    }
+  }
+
+  // Each frame of a crossing: the marks the latency table is read from, and the longest gap between frames
+  fn noteCrossing(self: &mut, now: u64) {
+    if crossStartNs == 0u64 { return; }
+    if crossLastNs != 0u64 && now - crossLastNs > crossGapNs { crossGapNs = now - crossLastNs; }
+    crossLastNs = now;
+    let how = if crossPrepared { "prepared" } else { "unprepared" };
+    let haveFar = zone == crossZone && self.haveNewer();
+    if crossSpaceNs == 0u64 && (space || haveFar) {
+      crossSpaceNs = now;
+      // (each line is made whole and printed at once: Sim and Player print from other threads)
+      var line = String();
+      line <- "crossing: first frame that is not the zone left: ", (if space { "the crossing space" } else { "the zone crossed into" }), ", ",
+        (now - crossStartNs) / 1000u64, " us after the mouth (", how, ")\n";
+      printStr(line.view());
+    }
+    if crossFirstNs == 0u64 && !space && haveFar {
+      crossFirstNs = now;
+      var line = String();
+      line <- "crossing: first frame drawn from zone ", crossZone, ": ", (now - crossStartNs) / 1000u64, " us after the mouth (", how,
+        "); the person controls it from this frame\n";
+      printStr(line.view());
+    }
+    if crossFirstNs != 0u64 {
+      crossAfter = crossAfter + 1u64;
+      if crossAfter >= CROSS_TAIL {
+        var line = String();
+        line <- "crossing: longest gap between frames from the mouth to ", CROSS_TAIL, " frames after the first of the zone crossed into: ",
+          crossGapNs / 1000u64, " us\n";
+        printStr(line.view());
+        crossStartNs = 0u64;
+      }
+    }
   }
 
   // How the world is lit and its picture taken, as the newer snapshot's parts say: the sun, each lamp (where its part stands
@@ -445,6 +542,7 @@ pub struct RenderCore {
     let eye = plan.feet + head.offset;
     xrBase = plan.feet + Vec3(0., xrStand, 0.) + xrHands.shift;
     self.noteArrival();
+    self.noteCrossing(plan.nowNs);
     self.draw(eye, look, "");
     var inHeadset = false;
     match &gfx {
@@ -634,6 +732,7 @@ pub struct RenderCore {
   // one it showed before until then. (A mesh left out by its build is resident with no handle: chosen, never drawn.)
   pub fn chooseDrawn(self: &mut) List[Chosen] {
     var out = List[Chosen]();
+    if space { return out; }       // the crossing space holds no part of any world
     let snap = newer;
     match &snap {
       case let Some(s) {
@@ -1162,7 +1261,19 @@ actor Render {
   }
 
   // Sim -> Render (latest): the newest snapshot, kept with the one before
-  pub async fn snapshot(self, s: Published) { core.takeSnapshot(s); }
+  pub async fn snapshot(self, s: Published) { core.takeZoneSnapshot(0u32, s); }
+
+  // Sim of a later zone (through its ZoneRender) -> Render (latest): as `snapshot`, from zone 'zone'
+  pub async fn zoneSnapshot(self, zone: u32, s: Published) { core.takeZoneSnapshot(zone, s); }
+
+  // Player -> Render (event): the person at a mouth is crossing into zone 'zone' (see RenderCore.crossing)
+  pub async fn crossing(self, zone: u32, startNs: u64, space: bool, prepared: bool) { core.crossing(zone, startNs, space, prepared); }
+
+  // Player -> Render (event): the person inhabits zone 'zone', drawn from its newest snapshot from the next frame
+  pub async fn crossInto(self, zone: u32) { core.crossInto(zone); }
+
+  // Player -> Render (event): the crossing was cancelled
+  pub async fn crossCancelled(self) { core.crossCancelled(); }
 
   // Loader -> Render (bulk move): a key's look, uploaded under the budget
   pub async fn content(self, c: MeshContent) { core.takeContent(c); }
