@@ -7,6 +7,9 @@ $exe = Join-Path $pg "build\release\pegasus.exe"
 if ($ServerExe -eq "") { $ServerExe = Join-Path $pg "..\pegasusserver\build\release\pegasus-server.exe" }
 $oldServe = $ServerExe -like "*\pegasus.exe"
 $env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64"
+# Its own mesh cache for this run, removed after (a cache shared with another lane's run changes what a run does; W156)
+$cacheDir = Join-Path $env:TEMP "net-test-cache-$PID"
+$env:PEGASUS_MESH_CACHE = $cacheDir
 $out = Join-Path $pg "build\run-$Scenario$Tag"
 New-Item -ItemType Directory -Force $out | Out-Null
 Remove-Item "$out\*" -Force -ErrorAction SilentlyContinue
@@ -130,3 +133,4 @@ if ($Scenario -eq "lamp") {
     Write-Host "LAMP-CHECK $n render $($r.Groups[1].Value) cd | sim $($s.Groups[1].Value) cd, $ch look changes (server $sch): $(if (($cd -eq $r.Groups[1].Value) -and ($cd -eq $s.Groups[1].Value) -and ($ch -eq $sch) -and ([int]$ch -ge 2)) { 'MATCH' } else { 'DIFFER' })"
   }
 }
+Remove-Item -Recurse -Force $cacheDir -ErrorAction SilentlyContinue

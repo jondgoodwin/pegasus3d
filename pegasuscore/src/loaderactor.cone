@@ -214,6 +214,9 @@ pub actor Loader {
   filesLeftOut: u64;                // files left out: not fetched, or the wrong size or hash, or a bad manifest line
   entries: List[ManifestEntry];     // the manifest's lines, to check each file's place when all are in
   fromKept: List[bool];             // for each file, whether it came from the kept files (else it was fetched)
+  browser: Option[BrowserSink];     // whom to tell when the keys near the arrival are delivered (`watch`)
+  zone: u32;                        // this world's zone, in what it tells the browser
+  readySent: bool;
 
   pub fn init(self: &new, render: RenderSink, report: Sender[bool], expectBuilds: u64, retire: bool, offByOne: bool, simOnly: bool) {
     var ws = List[Worker]();
@@ -233,7 +236,44 @@ pub actor Loader {
     *self = Self(render, None[Sim], catalog, ws, b, false, report, expectBuilds, retire, false, simOnly,
       MeshCache.make(Path.from(cacheFolder().view()), buildStamp(), CACHE_CAP_BYTES), 0u64, 0u64, 0u64, Instant.now(), false,
       Fetcher(), String(), List[String](), Reader(), FileArrival.make(0usize, false), List[u32](), List[ContentKey](), false, String(), 0usize,
-      cov, 0u64, 0u64, 0u64, List[ManifestEntry](), List[bool]());
+      cov, 0u64, 0u64, 0u64, List[ManifestEntry](), List[bool](), None[BrowserSink], 0u32, false);
+  }
+
+  // Player -> Loader (event): tell 'browser' (as zone 'zone') when every build within READY_RADIUS metres of the arrival is delivered
+  pub async fn watch(self, browser: BrowserSink, zone: u32) {
+    self.browser = Some[BrowserSink](browser);
+    self.zone = zone;
+  }
+
+  // Player -> Loader (move out): the keys built so far, to say which another world's content is shared
+  pub async fn builtKeys(self) List[ContentKey] { core.builtKeys() }
+
+  // Player -> Loader (event): this world is no longer used (W151: the person left it, or its crossing was cancelled). Render lets
+  // go of every key built here except those in 'keep' (the keys the world used now also uses)
+  pub async fn retireWorld(self, keep: List[ContentKey]) {
+    var released = 0u64;
+    var kept = 0u64;
+    let mine = core.builtKeys();
+    each k in &mine {
+      if keep.contains(&*k) { kept = kept + 1u64; } else { render.release(*k); released = released + 1u64; }
+    }
+    var line = String();
+    line <- "loader: world retired: ", released, " keys released, ", kept, " kept (the next world uses them too)\n";
+    printStr(line.view());
+  }
+
+  // The world is ready when the builds within READY_RADIUS metres of its arrival are delivered
+  fn checkReady(self: &mut) {
+    if readySent || !core.nearReady(READY_RADIUS) { return; }
+    match &browser {
+      case let Some(b) {
+        readySent = true;
+        print <- "loader: the builds within "; printF(READY_RADIUS); print <- " m of the arrival are delivered "; print <- (Instant.now() - opened).micros() / 1000i64;
+        print <- " ms after the world was opened\n";
+        b.ready(zone);
+      }
+      case is None[BrowserSink] {}
+    }
   }
 
   // Player -> Loader (event): open world 'world' for 'sim', which Player has
@@ -278,7 +318,7 @@ pub actor Loader {
         pieces.push(String());
         fromKept.push(false);
         let n = &names[i];
-        selfactor.piece(i, siblingOf(world.view(), n.name.view()), n.name.clone(), n.size, n.hash, n.path.clone(), n.ok);
+        selfactor.piece(i, siblingOf(world.view(), n.name.view()), n.name.clone(), n.size, n.hash.clone(), n.path.clone(), n.ok);
         i = i + 1usize;
       }
       if names.len() == 0usize { self.begin(String()); }
@@ -298,7 +338,7 @@ pub actor Loader {
   // The fetch of one file of the manifest's world: put in its place, and when the last is in, the world begins
   // (a file whose line is not whole is not fetched). A file kept under its content hash is not fetched; one fetched is checked
   // against the size and hash, and if it fails it is left out (its text is empty) and said so, once
-  pub async fn piece(self, i: usize, loc: String, name: String, size: u64, hash: u64, path: String, lineOk: bool) {
+  pub async fn piece(self, i: usize, loc: String, name: String, size: u64, hash: String, path: String, lineOk: bool) {
     var text = String();
     let remote = isUrl(loc.view()) && cache.on();
     if !lineOk {
@@ -308,8 +348,8 @@ pub actor Loader {
     } else {
       var haveIt = false;
       if remote {
-        var k = await fetcher.kept(String.from(cache.dir.view()), size, hash);
-        if k.ok { text <-> k.text; haveIt = true; filesKept = filesKept + 1u64; fromKept.set(i, true); cache.touchFile(hash); cache.holdFile(hash); }
+        var k = await fetcher.kept(String.from(cache.dir.view()), size, hash.clone());
+        if k.ok { text <-> k.text; haveIt = true; filesKept = filesKept + 1u64; fromKept.set(i, true); cache.touchFile(hash.view()); cache.holdFile(hash.view()); }
       }
       if !haveIt {
         var one = await fetcher.text(loc);
@@ -318,14 +358,14 @@ pub actor Loader {
           text = String();                                   // (the fetch said what went wrong)
           filesLeftOut = filesLeftOut + 1u64;
         } else {
-          let verdict = judgeFile(size, hash, text.view(), mutantIs("manifest-skip-hash"));
+          let verdict = judgeFile(size, hash.view(), text.view(), mutantIs("manifest-skip-hash"));
           if verdict != FILE_FINE {
-            printStr(dropLine(name.view(), path.view(), verdict, text.view(), size, hash).view());
+            printStr(dropLine(name.view(), path.view(), verdict, text.view(), size, hash.view()).view());
             text = String();
             filesLeftOut = filesLeftOut + 1u64;
           } else {
             filesFetched = filesFetched + 1u64;
-            if remote { cache.holdFile(hash); fetcher.keep(String.from(cache.dir.view()), hash, text.clone()); }
+            if remote { cache.holdFile(hash.view()); fetcher.keep(String.from(cache.dir.view()), hash.clone(), text.clone()); }
           }
         }
       }
@@ -611,6 +651,7 @@ pub actor Loader {
       }
     }
     self.pump();
+    self.checkReady();
     if !arrived && core.started == expectBuilds && core.inFlight() == 0usize && core.queued() == 0usize {
       // every key the world makes has landed: how long it took from the world's opening, and what the cache did
       arrived = true;
@@ -635,6 +676,29 @@ pub actor Loader {
   // mesh may go from Render (and the entry from the catalog)
   pub async fn unused(self, key: ContentKey, part: PartId) {
     if core.unused(key, part) == UNUSED_FREED { render.release(key); }
+  }
+
+  // Player -> Loader (event): the sounds of the local world 'world' (FOR REVIEW, `glideSoundName`): the file beside the world file,
+  // decoded here and moved to 'audio'. A world with no such file (or at an address, or the mock) has no sound, and says nothing
+  pub async fn sounds(self, world: String, audio: AudioSink) {
+    if world.len() == 0usize || world.view() == "mock" || world.view() == "parts40" || isUrl(world.view()) { return; }
+    let file = siblingOf(world.view(), glideSoundName());
+    match fs.readFile(&Path.from(file.view())) {
+      case let Ok(bytes) {
+        match decodeWav(bytes.view()) {
+          case let Ok(snd) {
+            print <- "loader: sound "; printStr(glideSoundName()); print <- ", "; print <- snd.frames(); print <- " frames at ";
+            print <- snd.rate; print <- " Hz\n";
+            var samples = List[f32]();
+            var s = snd;
+            samples <-> s.samples;
+            audio.sample(SampleContent(soundKey(glideSoundName()), s.rate, s.channels, samples));
+          }
+          case is Err { print <- "loader: "; printStr(file.view()); print <- " is not a WAV file\n"; }
+        }
+      }
+      case is Err {}
+    }
   }
 
   pub async fn stop(self) {
