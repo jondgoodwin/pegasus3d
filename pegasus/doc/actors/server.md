@@ -12,6 +12,10 @@ The server owns the truth of a shared world. A world with no server runs whole o
 
 The server runs the Sim program in the server role, with a Loader that builds only what Sim needs ([Sim](sim.md), connected play).
 
+### Design choices
+
+- **A server reads its world from files deployed beside it, not by URL.** Whoever runs a world's server is its publisher, or acts for it, so the server is the world's origin and has no one to verify the world against over TLS. Deploying is copying the world's folder (its manifest and files, [Arrival](../design/arrival.md)) to the server. Provenance for people is kept where it matters: each client fetches the world from its origin over https, and at joining the server's definition sum must equal the client's, so a client never plays a world other than the one its origin signed, and a server running a stale copy is refused with a clear reason. Updating without a restart: the server watches the folder, and a new instance of a zone starts from the new definition, while running instances keep theirs ([Worlds and zones](../design/worlds-and-zones.md): an instance is never patched live). Keeping HTTP and TLS out of the server also keeps its compile under the Linux machine's memory cap. A server that fetches its world by URL, for a host running worlds it does not publish, comes later, with verification against the origin. `[design choice]`
+
 ### Who it works with
 
 The kinds of handshake are those of [Messages](messages.md); the proposed kinds are in the proposed table of messages there.
