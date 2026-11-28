@@ -20,6 +20,10 @@ const XR_DEAD_ZONE: f32 = 0.2;                // the island's stick conventions 
 const XR_SNAP_PUSH: f32 = 0.7;
 const XR_SNAP_REARM: f32 = 0.3;
 const XR_SNAP_ANGLE: f32 = 0.5235988;         // 30 degrees
+const PINCH_NEAR: f32 = 0.015;                // with no pinch strength from the runtime: the thumb tip and index tip this near (metres) are a full pinch,
+const PINCH_FAR: f32 = 0.045;                 // this far apart, none
+const HAND_JOINT_WIDTH: f32 = 0.012;          // a joint is drawn as a ball this wide (metres)
+const GPU_LOG_EVERY = 90u64;                  // the eyes' GPU times are logged every this many focused frames
 
 // A stick's axis with the dead zone taken out, -1 to 1
 fn deadZoned(v: f32) f32 {
@@ -77,6 +81,85 @@ pub fn logSessionState(headset: &Headset, last: i32) i32 {
   now
 }
 
+// ---- Hands (no controllers held): a tracked hand, reduced to what the pointer and the drawing need ----
+
+// One tracked hand in the headset's space. 'strength' and 'distance' are -1 when there is none
+struct HandView {
+  tracked: bool;                    // the runtime tracks this hand (it does not while a controller is held)
+  valid: u32;                       // how many of its 26 joints have a position
+  joint: Array[Vec3, 26];
+  jointOk: Array[bool, 26];
+  aimOk: bool;                      // XR_FB_hand_tracking_aim gave a valid aim pose
+  aimPosition: Vec3;
+  aimOrientation: Quat;
+  strength: f32;                    // the runtime's index pinch strength, 0 to 1 (-1: none)
+  distance: f32;                    // thumb tip to index tip, metres (-1: no valid tips)
+
+  fn none() HandView {
+    HandView(false, 0u32, Array[Vec3, 26]() <- fill Vec3(0., 0., 0.), Array[bool, 26]() <- fill false, false, Vec3(0., 0., 0.),
+      Quat(0., 0., 0., 1.), -1., -1.)
+  }
+}
+
+// What a located hand (the openxr package's HandJoints) comes to
+fn handViewOf(j: &openxr.HandJoints) HandView {
+  var v = HandView.none();
+  if !j.active { return v; }
+  v.tracked = true;
+  var i = 0usize;
+  while i < 26usize {
+    if j.jointValid(i) {
+      let p = j.position(i);
+      v.joint[i] = Vec3(p.x, p.y, p.z);
+      v.jointOk[i] = true;
+      v.valid = v.valid + 1u32;
+    }
+    i = i + 1usize;
+  }
+  if j.hasAim && (j.aim.status & openxr.HAND_TRACKING_AIM_VALID_BIT_FB) != 0u64 {
+    let a = j.aim.aimPose;
+    v.aimOk = true;
+    v.aimPosition = Vec3(a.position.x, a.position.y, a.position.z);
+    v.aimOrientation = Quat(a.orientation.x, a.orientation.y, a.orientation.z, a.orientation.w);
+  }
+  match j.pinchStrength() { case let Some(s) { v.strength = s; } case is None[f32] {} }
+  match j.pinchDistance() { case let Some(d) { v.distance = d; } case is None[f32] {} }
+  v
+}
+
+// How far a hand is pinched, 0 to 1: the runtime's strength where it gave one, else the fingertips' distance, from
+// PINCH_FAR (none) to PINCH_NEAR (full). Not tracked, or neither measure: 0
+fn pinchValue(v: &HandView) f32 {
+  if !v.tracked { return 0.; }
+  if v.strength >= 0. { return v.strength; }
+  if v.distance < 0. { return 0.; }
+  let t = (PINCH_FAR - v.distance) / (PINCH_FAR - PINCH_NEAR);
+  if t < 0. { return 0.; }
+  if t > 1. { return 1.; }
+  t
+}
+
+// A tracked hand as a controller the pointer path already knows: aimed along its aim pose, its trigger the pinch (so the
+// press's hysteresis, pull count, beam and log are the controller's). Inactive when the hand has no aim pose
+fn handAsPointer(v: &HandView) HeadsetHand {
+  var h = HeadsetHand.none();
+  if v.tracked && v.aimOk {
+    h.active = true;
+    h.aim = HeadsetPose(true, v.aimPosition, v.aimOrientation);
+    h.trigger = pinchValue(v);
+  }
+  h
+}
+
+// The openxr package's located hands this frame. The render package's Headset does not yet enable XR_EXT_hand_tracking
+// (its instance asks for two extensions only, and the tracker needs the instance's functions and the session), so neither
+// hand is tracked until it does. Everything after this (the pointer, the drawing, the log) is built, and driven by
+// `checkPinch` on hands made by hand
+const HAND_TRACKING_ENABLED = false;
+fn readHandJoints(frame: &HeadsetFrame) Array[openxr.HandJoints, 2] {
+  [openxr.HandJoints.none(), openxr.HandJoints.none()]
+}
+
 // What the controllers are drawn with: a unit cube (scaled to a hand's box and a beam), a ball for the dot where a beam
 // meets a part, and their materials; made on the first frame that draws them
 struct XrArt {
@@ -118,7 +201,11 @@ struct XrHands {
   state: i32;                      // the session state last logged
   said: String;                    // the input's state as last logged (a frame that differs is logged)
   focusedFrames: u64;
-  walk: f32;                       // the left stick, past the dead zone: forward (+) and to the right (+), -1 to 1
+  views: Array[HandView, 2];       // the tracked hands of this frame (none is tracked while a controller is held)
+  handsUsed: bool;                 // this frame the hands, not the controllers, are the pointers
+  handsSaid: String;               // the hands' state as last logged
+  pinchMutant: bool;               // PEGASUS_MUTANT=pinch-inverted: the pinch reads the other way round (checkPinch must catch it)
+  walk: f32;                      // the left stick, past the dead zone: forward (+) and to the right (+), -1 to 1
   strafe: f32;
   snapArmed: bool;                 // the right stick has come back under XR_SNAP_REARM since its last turn
   turn: f32;                       // the snap turns so far: how far the headset's space is turned about up in the world (radians)
@@ -126,7 +213,7 @@ struct XrHands {
 
   fn make() XrHands {
     XrHands([HeadsetHand.none(), HeadsetHand.none()], [XR_BEAM_MAX, XR_BEAM_MAX], [NO_PART, NO_PART], [false, false], [false, false],
-      0u32, XrArt.empty(), 0i32, String(), 0u64, 0., 0., true, 0., Vec3(0., 0., 0.))
+      0u32, XrArt.empty(), 0i32, String(), 0u64, [HandView.none(), HandView.none()], false, String(), mutantIs("pinch-inverted"), 0., 0., true, 0., Vec3(0., 0., 0.))
   }
 
   // The headset's space turned into the world's directions
@@ -174,6 +261,30 @@ struct XrHands {
       h = h - 1usize;
     }
     pressed
+  }
+
+  // This frame's controllers and hands: when neither controller is held (not active) the tracked hands with an aim pose are
+  // the pointers, a pinch their trigger; then as 'take'. The hand that pressed this frame, else -1
+  fn takeHands(self: &mut, read: &Array[HeadsetHand, 2], joints: &Array[openxr.HandJoints, 2]) i32 {
+    var merged = [read[0usize], read[1usize]];
+    handsUsed = false;
+    var h = 0usize;
+    while h < 2usize {
+      views[h] = handViewOf(&joints[h]);
+      h = h + 1usize;
+    }
+    if !read[0usize].active && !read[1usize].active {
+      h = 0usize;
+      while h < 2usize {
+        if views[h].tracked { handsUsed = true; }
+        if views[h].tracked && views[h].aimOk {
+          merged[h] = handAsPointer(&views[h]);
+          if pinchMutant { merged[h].trigger = 1. - merged[h].trigger; }
+        }
+        h = h + 1usize;
+      }
+    }
+    take(&merged)
   }
 
   // Each beam's length this frame: along the hand's aim ray from 'base' (where the headset's space stands in the world) to
@@ -227,6 +338,52 @@ struct XrHands {
       }
       h = h + 1usize;
     }
+    // the tracked hands' joints, as balls in the hand's colour
+    if handsUsed {
+      h = 0usize;
+      while h < 2usize {
+        var i = 0usize;
+        while i < 26usize {
+          if views[h].jointOk[i] {
+            list.add(art.ball, if h == 0usize { art.leftBody } else { art.rightBody },
+              Mat4.fromTrs(base + q * views[h].joint[i], Quat(0., 0., 0., 1.), Vec3(HAND_JOINT_WIDTH, HAND_JOINT_WIDTH, HAND_JOINT_WIDTH)));
+            list.dontCastShadow();
+          }
+          i = i + 1usize;
+        }
+        h = h + 1usize;
+      }
+    }
+  }
+
+  // The hands' state for the log: whether the headset offers hand tracking, and for each hand whether it is tracked, how many
+  // joints have a position and its pinch (the runtime's strength, or the fingertips' distance, or none)
+  fn handsText(self: &) String {
+    var t = String();
+    t <- "hands: tracking ", if HAND_TRACKING_ENABLED { "on" } else { "off (the render package's Headset does not enable XR_EXT_hand_tracking)" };
+    t <- ", pointers ", if handsUsed { "the hands" } else { "the controllers" };
+    var h = 0usize;
+    while h < 2usize {
+      let v = views[h];
+      t <- "; ", if h == 0usize { "left " } else { "right " }, if v.tracked { "tracked" } else { "not tracked" }, ", joints valid ", v.valid,
+        ", aim ", if v.aimOk { "valid" } else { "not valid" }, ", pinch ", format.fixed(f64.from(pinchValue(&v)), 1);
+      t <- if v.strength >= 0. { " (strength)" } else if v.distance >= 0. { " (fingertips)" } else { " (none)" };
+      h = h + 1usize;
+    }
+    t
+  }
+
+  // The eyes' GPU and CPU time in milliseconds, last and mean, for the log
+  fn timesText(headset: &Headset) String {
+    var t = String();
+    t <- "eye times (ms): ";
+    var e = 0usize;
+    while e < 2usize {
+      t <- if e == 0usize { "left" } else { "; right" }, " gpu ", format.fixed(headset.gpuMs(e), 2), " (mean ", format.fixed(headset.gpuMeanMs(e), 2),
+        " over ", u64.from(headset.gpuSamples(e)), "), cpu ", format.fixed(headset.cpuMs(e), 2), " (mean ", format.fixed(headset.cpuMeanMs(e), 2), ")";
+      e = e + 1usize;
+    }
+    t
   }
 
   // The log's lines for this frame: while the session is focused, the input's state every XR_LOG_EVERY frames and when
@@ -257,12 +414,24 @@ struct XrHands {
       xrLog(line.view());
       said = now;
     }
+    let handsNow = self.handsText();
+    if focusedFrames % XR_LOG_EVERY == 1u64 || handsNow != handsSaid {
+      var line = String();
+      line <- "frame ", frame, ": ", handsNow.view();
+      xrLog(line.view());
+      handsSaid = handsNow;
+    }
+    if focusedFrames % GPU_LOG_EVERY == 0u64 {
+      var line = String();
+      line <- "frame ", frame, ": ", XrHands.timesText(headset).view();
+      xrLog(line.view());
+    }
     h = 0usize;
     while h < 2usize {
       if (pulledNow & (1u32 << u32.from(h))) != 0u32 {
         let hd = hands[h];
         var line = String();
-        line <- "pull: ", if h == 0usize { "left" } else { "right" }, " trigger ", format.fixed(f64.from(hd.trigger), 2), ", frame ", frame;
+        line <- "pull: ", if h == 0usize { "left" } else { "right" }, if handsUsed { " pinch " } else { " trigger " }, format.fixed(f64.from(hd.trigger), 2), ", frame ", frame;
         if hd.aim.valid {
           let from = base + self.turned() * hd.aim.position;
           line <- ", aim at ", vecText(hd.aim.position).view(), " in the room; ray from ", vecText(from).view(), " along ",
@@ -280,3 +449,86 @@ struct XrHands {
   }
 }
 
+
+// ---- The driven check of the hands (`pegasus --checks`, W158) ----
+
+// A located right hand with an aim pose and the runtime's index pinch strength 's' (pegging the thumb and index tips 'apart' metres
+// apart on the way, so that the fingertips' own measure and the joint count are driven too)
+fn pinchingHand(s: f32, apart: f32) openxr.HandJoints {
+  var j = openxr.HandJoints.none();
+  j.active = true;
+  j.hasAim = true;
+  j.aim.status = openxr.HAND_TRACKING_AIM_VALID_BIT_FB;
+  j.aim.aimPose.position.x = 0.2;
+  j.aim.aimPose.position.y = 1.1;
+  j.aim.aimPose.position.z = -0.3;
+  j.aim.pinchStrengthIndex = s;
+  j.joints[openxr.HAND_JOINT_THUMB_TIP_EXT].locationFlags = openxr.SPACE_LOCATION_POSITION_VALID_BIT;
+  j.joints[openxr.HAND_JOINT_INDEX_TIP_EXT].locationFlags = openxr.SPACE_LOCATION_POSITION_VALID_BIT;
+  j.joints[openxr.HAND_JOINT_INDEX_TIP_EXT].pose.position.x = apart;
+  j
+}
+
+// A pinch is a press along the hand's aim ray, only with the controllers put down, with the trigger's hysteresis; the
+// fingertips' distance stands in for a strength the runtime does not give. PEGASUS_MUTANT=pinch-inverted (an open hand
+// presses) must fail it
+fn checkPinch(mutant: bool) bool {
+  var x = XrHands.make();
+  x.pinchMutant = mutant;
+  let none = [HeadsetHand.none(), HeadsetHand.none()];
+  let off = openxr.HandJoints.none();
+  var ok = true;
+  var said = String();
+  // an open hand: no press; the hand is the pointer, its ray is the aim pose's
+  var joints = [off, pinchingHand(0.1, 0.08)];
+  var pressed = x.takeHands(&none, &joints);
+  if pressed != -1i32 || !x.handsUsed || !x.hands[1usize].active || x.hands[1usize].aim.position.x != 0.2 { ok = false; said <- " open hand wrong;"; }
+  if x.views[1usize].valid != 2u32 { ok = false; said <- " joint count wrong;"; }
+  // a pinch: the right hand presses, once
+  joints = [off, pinchingHand(0.9, 0.01)];
+  pressed = x.takeHands(&none, &joints);
+  if pressed != 1i32 || x.pulledNow != 2u32 { ok = false; said <- " pinch gave no press;"; }
+  // held, loosened a little (between the thresholds): still down, no new press
+  joints = [off, pinchingHand(0.6, 0.02)];
+  pressed = x.takeHands(&none, &joints);
+  if pressed != -1i32 || !x.down[1usize] { ok = false; said <- " the loosened pinch let go or pressed again;"; }
+  // let go, then pinch again: a second press
+  joints = [off, pinchingHand(0.2, 0.05)];
+  pressed = x.takeHands(&none, &joints);
+  if pressed != -1i32 || x.down[1usize] { ok = false; said <- " the open hand held;"; }
+  joints = [off, pinchingHand(0.95, 0.01)];
+  pressed = x.takeHands(&none, &joints);
+  if pressed != 1i32 { ok = false; said <- " the second pinch gave no press;"; }
+  // the left hand presses too, along its own ray
+  var y = XrHands.make();
+  y.pinchMutant = mutant;
+  joints = [pinchingHand(0.9, 0.01), off];
+  pressed = y.takeHands(&none, &joints);
+  if pressed != 0i32 { ok = false; said <- " the left pinch gave no press;"; }
+  // a controller held: the hands are not the pointers, a pinch presses nothing
+  var z = XrHands.make();
+  z.pinchMutant = mutant;
+  var held = [HeadsetHand.none(), HeadsetHand.none()];
+  held[0usize].active = true;
+  joints = [off, pinchingHand(0.95, 0.01)];
+  pressed = z.takeHands(&held, &joints);
+  if pressed != -1i32 || z.handsUsed { ok = false; said <- " a pinch pressed with a controller held;"; }
+  // a hand that is not tracked presses nothing; and with no strength, the fingertips' distance says how far
+  var cold = pinchingHand(0.95, 0.01);
+  cold.active = false;
+  var w = XrHands.make();
+  joints = [off, cold];
+  pressed = w.takeHands(&none, &joints);
+  if pressed != -1i32 || w.handsUsed { ok = false; said <- " an untracked hand pressed;"; }
+  var tips = handViewOf(&pinchingHand(0.5, 0.01));
+  tips.strength = -1.;
+  let closeValue = pinchValue(&tips);
+  tips.distance = 0.03;
+  let midValue = pinchValue(&tips);
+  tips.distance = 0.08;
+  let farValue = pinchValue(&tips);
+  if closeValue != 1. || farValue != 0. || midValue < 0.45 || midValue > 0.55 { ok = false; said <- " the fingertips' distance reads wrong;"; }
+  print <- "check hands: a pinch presses along the aim ray with the controllers put down (hysteresis, both hands, untracked, held)";
+  if ok { print <- ": ok\n"; } else { print <- ": FAILED:"; print <- said.view(); print <- "\n"; }
+  ok
+}
