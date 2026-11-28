@@ -5,9 +5,12 @@
 #   cold       nothing fetched, nothing built before: the crossing prepares portalb itself        (--no-proximity)
 #   ask        the person clicks the door 10 s ahead: portalb is prepared on the ask            (--no-proximity --prepare-at)
 #   proximity  the person comes within the door's near area: portalb is prepared on proximity   (the default)
-#   warm       the mesh cache kept from an earlier run, nothing prepared ahead                  (--no-proximity)
+#   warm       the mesh cache kept from an earlier run of portala alone, nothing prepared ahead   (--no-proximity); portalb's meshes
+#              are in the cache only from the second run on (each run stores them)
+#   warmb      the same, but the cache is filled by a run that crosses (portalb's meshes and files are in it from the first run)
+#   -Marks DIR sets PEGASUS_MARKS=1 and saves each run's whole output as DIR\MODE-N.txt, for crossmarks.py (W157)
 # Prints each run's figures, then the median and range of each. Run from anywhere:  pwsh tools\portal-test.ps1 [-Runs 5] [-Url https://host/dir]
-param([int]$Runs = 5, [string]$Url = '', [string[]]$Modes = @('cold', 'ask', 'proximity', 'warm'))
+param([int]$Runs = 5, [string]$Url = '', [string[]]$Modes = @('cold', 'ask', 'proximity', 'warm'), [string]$Marks = '')
 $here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $worlds = Join-Path $here '..\worlds'
@@ -19,6 +22,7 @@ $tmp = Join-Path $env:TEMP "portal-test-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $cache = Join-Path $tmp 'cache'
 $env:PEGASUS_MESH_CACHE = $cache
+if ($Marks) { $env:PEGASUS_MARKS = '1' }
 $server = $null
 try {
   if ($Url) { $base = $Url.TrimEnd('/') }
@@ -49,12 +53,15 @@ try {
       'ask'       { @('--no-proximity', '--prepare-at', '120', '--cross-at', '60') }
       'proximity' { @('--cross-at', '60') }
       'warm'      { @('--no-proximity', '--cross-at', '60') }
+      'warmb'     { @('--no-proximity', '--cross-at', '60') }
     }
     $first = @(); $space = @(); $gap = @(); $released = @(); $bad = 0
     if ($mode -eq 'warm') { Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue; $null = & $exe --world "$base/portala.ddd" --steps 900 @flags 2>&1 }   # fills the cache
+    if ($mode -eq 'warmb') { Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue; $null = & $exe --world "$base/portala.ddd" --steps 1500 @flags 2>&1 }   # fills it, portalb's too
     for ($r = 1; $r -le $Runs; $r++) {
-      if ($mode -ne 'warm') { Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue }
+      if ($mode -ne 'warm' -and $mode -ne 'warmb') { Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue }
       $o = & $exe --world "$base/portala.ddd" --steps 1500 @flags 2>&1 | Out-String
+      if ($Marks) { New-Item -ItemType Directory -Force $Marks | Out-Null; Set-Content -Path (Join-Path $Marks "$mode-$r.txt") -Value $o }
       $f = (Figure $o 'first frame drawn from zone 1: (\d+) us') / 1000
       $s = (Figure $o 'first frame that is not the zone left: [a-z ]+, (\d+) us') / 1000
       $g = (Figure $o 'longest gap between frames from the mouth to \d+ frames after the first of the zone crossed into: (\d+) us') / 1000
