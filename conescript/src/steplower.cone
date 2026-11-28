@@ -70,6 +70,12 @@ fn emitStep(lw: &mut Lowering, w: &Understood, e: &FnExpr) {
   if op == SX_LOCAL { lw.cw.opU(OP_LOCAL_GET, e.index); return; }
   if op == SX_PART { lw.cw.opU(OP_PART_CONST, e.index); return; }
   if op == SX_VAL { let within = lw.within; lw.val(w, within, &e.val, e.vty, &List[u64]()); return; }
+  if op == SX_CALL {
+    var i = 0usize;
+    while i < e.args.len() { emitStep(lw, w, &e.args[i]); i = i + 1usize; }
+    lw.cw.opU(OP_CALL, *lw.fnUnits[usize.from(e.index)]);
+    return;
+  }
   if op == SX_PLACE {
     emitStep(lw, w, &e.args[0usize]);
     let n = hostImport(lw, HOST_PLACE, 0u32);
@@ -152,12 +158,50 @@ fn emitStep(lw: &mut Lowering, w: &Understood, e: &FnExpr) {
   if op == SX_LENGTH { lw.cw.op(OP_F64_SQRT); }
 }
 
-fn emitStmts(lw: &mut Lowering, w: &Understood, l: &List[FnStmt]) {
+// What the structured code round a statement is, innermost last, for break and continue to count how far out they branch
+const CTL_PLAIN = 0u32;             // an if's block
+const CTL_EXIT = 1u32;              // a loop's outer block: a break goes to its end
+const CTL_HEAD = 2u32;              // the loop itself
+const CTL_PASS = 3u32;              // a loop's inner block, round one pass of the body: a continue goes to its end
+
+fn emitStmts(lw: &mut Lowering, w: &Understood, l: &List[FnStmt], ctl: &mut List[u32]) {
   var i = 0usize;
-  while i < l.len() { emitStmt(lw, w, &l[i]); i = i + 1usize; }
+  while i < l.len() { emitStmt(lw, w, &l[i], ctl); i = i + 1usize; }
 }
 
-fn emitStmt(lw: &mut Lowering, w: &Understood, s: &FnStmt) {
+// How many blocks out the innermost one of this kind is
+fn depthOf(ctl: &List[u32], kind: u32) u32 {
+  var k = ctl.len();
+  while k > 0usize {
+    k = k - 1usize;
+    if *ctl[k] == kind { return u32.from(ctl.len() - 1usize - k); }
+  }
+  0u32
+}
+
+// Does a loop's body have a continue, in it or in a loop inside it? Only then does a pass have a block of its own
+fn hasContinue(l: &List[FnStmt]) bool {
+  var i = 0usize;
+  while i < l.len() {
+    if l[i].op == SS_CONTINUE || hasContinue(&l[i].body) || hasContinue(&l[i].other) { return true; }
+    i = i + 1usize;
+  }
+  false
+}
+
+// The body of one pass of a loop; the pass is a block of its own when the body has a continue
+fn emitPass(lw: &mut Lowering, w: &Understood, body: &List[FnStmt], ctl: &mut List[u32]) {
+  let own = hasContinue(body);
+  if own {
+    let bt = voidBlock(&mut lw.cw);
+    lw.cw.opU(OP_BLOCK, bt);
+    ctl.push(CTL_PASS);
+  }
+  emitStmts(lw, w, body, ctl);
+  if own { lw.cw.op(OP_END); _ = ctl.pop(); }
+}
+
+fn emitStmt(lw: &mut Lowering, w: &Understood, s: &FnStmt, ctl: &mut List[u32]) {
   if s.op == SS_SET {
     emitStep(lw, w, &s.value[0usize]);
     lw.cw.opU(OP_LOCAL_SET, s.index);
@@ -167,18 +211,71 @@ fn emitStmt(lw: &mut Lowering, w: &Understood, s: &FnStmt) {
     emitStep(lw, w, &s.value[0usize]);
     let bt = voidBlock(&mut lw.cw);
     lw.cw.opU(OP_IF, bt);
-    emitStmts(lw, w, &s.body);
-    if s.other.len() > 0usize { lw.cw.op(OP_ELSE); emitStmts(lw, w, &s.other); }
+    ctl.push(CTL_PLAIN);
+    emitStmts(lw, w, &s.body, ctl);
+    if s.other.len() > 0usize { lw.cw.op(OP_ELSE); emitStmts(lw, w, &s.other, ctl); }
     lw.cw.op(OP_END);
+    _ = ctl.pop();
+    return;
+  }
+  if s.op == SS_BREAK { lw.cw.opU(OP_BR, depthOf(ctl, CTL_EXIT)); return; }
+  if s.op == SS_CONTINUE { lw.cw.opU(OP_BR, depthOf(ctl, CTL_PASS)); return; }
+  if s.op == SS_RETURN { emitStep(lw, w, &s.value[0usize]); lw.cw.op(OP_RETURN); return; }
+  if s.op == SS_WHILE {
+    // block { loop { if !cond break; pass; br 0 } }
+    let bt = voidBlock(&mut lw.cw);
+    lw.cw.opU(OP_BLOCK, bt);
+    lw.cw.opU(OP_LOOP, bt);
+    ctl.push(CTL_EXIT);
+    ctl.push(CTL_HEAD);
+    emitStep(lw, w, &s.value[0usize]);
+    lw.cw.op(OP_BOOL_NOT);
+    lw.cw.opU(OP_BR_IF, 1u32);
+    emitPass(lw, w, &s.body, ctl);
+    lw.cw.opU(OP_BR, 0u32);
+    lw.cw.op(OP_END);
+    lw.cw.op(OP_END);
+    _ = ctl.pop();
+    _ = ctl.pop();
+    return;
+  }
+  if s.op == SS_FOR {
+    // i = a; end = b (once); block { loop { if !(i < end) break; pass; i = i + 1; br 0 } }
+    emitStep(lw, w, &s.value[0usize]);
+    lw.cw.opU(OP_LOCAL_SET, s.index);
+    emitStep(lw, w, &s.value[1usize]);
+    lw.cw.opU(OP_LOCAL_SET, s.count);
+    let bt = voidBlock(&mut lw.cw);
+    lw.cw.opU(OP_BLOCK, bt);
+    lw.cw.opU(OP_LOOP, bt);
+    ctl.push(CTL_EXIT);
+    ctl.push(CTL_HEAD);
+    lw.cw.opU(OP_LOCAL_GET, s.index);
+    lw.cw.opU(OP_LOCAL_GET, s.count);
+    lw.cw.op(if s.n == 1u32 { OP_F64_LE } else { OP_F64_LT });
+    lw.cw.op(OP_BOOL_NOT);
+    lw.cw.opU(OP_BR_IF, 1u32);
+    emitPass(lw, w, &s.body, ctl);
+    lw.cw.opU(OP_LOCAL_GET, s.index);
+    lw.cw.f64Const(1.);
+    lw.cw.op(OP_F64_ADD);
+    lw.cw.opU(OP_LOCAL_SET, s.index);
+    lw.cw.opU(OP_BR, 0u32);
+    lw.cw.op(OP_END);
+    lw.cw.op(OP_END);
+    _ = ctl.pop();
+    _ = ctl.pop();
     return;
   }
   if s.op == SS_EACH {
-    // k = 0; loop { if !(k < n) break; o = host.child(holder, k); body; k = k + 1 }
+    // k = 0; loop { if !(k < n) break; o = host.child(holder, k); pass; k = k + 1 }
     let bt = voidBlock(&mut lw.cw);
     lw.cw.i64Const(0i64);
     lw.cw.opU(OP_LOCAL_SET, s.count);
     lw.cw.opU(OP_BLOCK, bt);
     lw.cw.opU(OP_LOOP, bt);
+    ctl.push(CTL_EXIT);
+    ctl.push(CTL_HEAD);
     lw.cw.opU(OP_LOCAL_GET, s.count);
     lw.cw.i64Const(i64.from(s.n));
     lw.cw.op(OP_I64_LT);
@@ -189,7 +286,7 @@ fn emitStmt(lw: &mut Lowering, w: &Understood, s: &FnStmt) {
     let n = hostImport(lw, HOST_CHILD, 2u32);
     lw.cw.opU(OP_IMPORT, n);
     lw.cw.opU(OP_LOCAL_SET, s.index);
-    emitStmts(lw, w, &s.body);
+    emitPass(lw, w, &s.body, ctl);
     lw.cw.opU(OP_LOCAL_GET, s.count);
     lw.cw.i64Const(1i64);
     lw.cw.op(OP_I64_ADD);
@@ -197,6 +294,8 @@ fn emitStmt(lw: &mut Lowering, w: &Understood, s: &FnStmt) {
     lw.cw.opU(OP_BR, 0u32);
     lw.cw.op(OP_END);
     lw.cw.op(OP_END);
+    _ = ctl.pop();
+    _ = ctl.pop();
     return;
   }
   // the acts: the part, the field's number for a place field, the point
@@ -219,7 +318,8 @@ fn lowerFn(lw: &mut Lowering, w: &Understood, f: usize, stub: bool) u32 {
   var ins = List[u32]();
   var k = 0usize;
   while k < info.params.len() {
-    ins.push(localForm(&mut lw.cw.code.types, &info.locals[k]));
+    let pl = FnLocal(info.params[k].st, info.params[k].ty);
+    ins.push(localForm(&mut lw.cw.code.types, &pl));
     k = k + 1usize;
   }
   let rt = formTypeOf(&mut lw.cw.code.types, info.ty);
@@ -237,7 +337,8 @@ fn lowerFn(lw: &mut Lowering, w: &Understood, f: usize, stub: bool) u32 {
     _ = lw.cw.local(t);
     k = k + 1usize;
   }
-  emitStmts(lw, w, &info.body);
+  var ctl = List[u32]();
+  emitStmts(lw, w, &info.body, &mut ctl);
   emitStep(lw, w, &info.result);
   lw.cw.endUnit();
   u
