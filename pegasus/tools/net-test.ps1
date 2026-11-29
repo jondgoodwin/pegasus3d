@@ -128,14 +128,14 @@ if ($Scenario -eq "lamp") {
   $cd = $srvLamp.Groups[2].Value
   $sch = [regex]::Match((Get-Content "$out\server.log" | Select-String -Pattern "^sim: light: .* (\d+) look changes").Line, "(\d+) look changes").Groups[1].Value
   $stints = (Get-Content "$out\server.log" | Select-String -Pattern 'tint set to').Count
-  Write-Host "LAMP-CHECK server: lamp $cd cd, $stints tint changes, $sch look changes: $(if (($cd -eq '400') -and ($stints -eq 0) -and ($sch -eq '0')) { 'MATCH' } else { 'DIFFER' })"
+  Write-Host "LAMP-CHECK server: lamp $cd cd, $stints tint changes, $sch look changes: $(if (([double]$cd -eq 400) -and ($stints -eq 0) -and ($sch -eq '0')) { 'MATCH' } else { 'DIFFER' })"
   foreach ($n in @(@("clientA", "400", 2), @("clientB", "0", 1))) {
     $name = $n[0]; $want = $n[1]; $wantChanges = $n[2]
     $r = (Get-Content "$out\$name.log" -ErrorAction SilentlyContinue | Select-String -Pattern "^render: light: .*?\(first ([\d.]+) cd\)").Matches | Select-Object -First 1
     $s = (Get-Content "$out\$name.log" -ErrorAction SilentlyContinue | Select-String -Pattern "^sim: light: .*?\(first ([\d.]+) cd\)").Matches | Select-Object -First 1
     $ch = [regex]::Match((Get-Content "$out\$name.log" | Select-String -Pattern "^sim: light: .* (\d+) look changes").Line, "(\d+) look changes").Groups[1].Value
     $hash = (Get-Content "$out\$name.log" | Select-String -Pattern "^check part hashes: .*differed: ok").Count
-    $good = ($r.Groups[1].Value -eq $want) -and ($s.Groups[1].Value -eq $want) -and ($ch -eq "$wantChanges") -and ($hash -eq 1)
+    $good = ([double]$r.Groups[1].Value -eq [double]$want) -and ([double]$s.Groups[1].Value -eq [double]$want) -and ($ch -eq "$wantChanges") -and ($hash -eq 1)
     Write-Host "LAMP-CHECK $name render $($r.Groups[1].Value) cd | sim $($s.Groups[1].Value) cd, $ch look changes, part hashes $(if ($hash -eq 1) { 'match' } else { 'DIFFER' }) (wanted $want cd, $wantChanges changes): $(if ($good) { 'MATCH' } else { 'DIFFER' })"
   }
 }
