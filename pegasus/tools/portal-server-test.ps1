@@ -109,6 +109,17 @@ try {
   Check 'an unreachable server cancels back into A' (($o4 -match 'the crossing is cancelled; the person is in zone 0 again') -and ($o4 -notmatch 'the person inhabits zone 1'))
   ($o4 -split "`n") | Where-Object { $_ -match 'could not be joined|cancelled|not joined' } | Select-Object -First 3 | ForEach-Object { Write-Output "   $_" }
 
+  # --- 4b: the return trip: A to B (server), then through B's door back into A; the server then holds no person
+  $s5 = Start-Server $dir $udp 'back'
+  $null = Wait-Text $s5.out "Serving on UDP port $udp" 30
+  $o5 = & $exe --world "$base/portalsa.ddd" --steps 1500 --no-proximity --cross-at 60 --cross-back-at 120 2>&1 | Out-String
+  Check 'the person crossed into the server''s world and back: Player inhabits zone 2 (a new zone of portalsa) and zone 1 is retired' (($o5 -match 'the person inhabits zone 1') -and ($o5 -match 'the person inhabits zone 2') -and ($o5 -match 'zone 1 retired'))
+  Start-Sleep -Milliseconds 800
+  $srv5 = Get-Content $s5.out -Raw
+  Check 'the server saw the person leave, and holds none' (($srv5 -match 'net server: person \d+ left') -and ($srv5 -match 'sim: person \d+ admitted'))
+  ($o5 -split "`n") | Where-Object { $_ -match 'player: crossing|inhabits|retired' } | Select-Object -First 8 | ForEach-Object { Write-Output "   $_" }
+  Stop-Process -Id $s5.proc.Id -Force -ErrorAction SilentlyContinue
+
   # --- 5: latency
   if ($Latency) {
     $table = @()
