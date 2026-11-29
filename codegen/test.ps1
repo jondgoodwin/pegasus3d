@@ -18,4 +18,17 @@ foreach ($m in @("no-trap-switch", "gg")) {
   Remove-Item Env:CODEGEN_MUTANT
   if ($code -ne 0) { "mutant ${m}: the test binary fails (exit $code), as it must" } else { "MUTANT ${m} NOT CAUGHT" }
 }
+# NB9, the TEB's stack limits (Windows):
+#   teb  CODEGEN_MUTANT=no-teb-trap-restore  a trap's unwind leaves the native stack's limits in the TEB: the host recursing deep
+#                                            on a thread of its own, after a run that traps, must fail (it crashes or finds no frames)
+#   dump CODEGEN_MUTANT=no-teb-swap          the stub and thunk leave the TEB alone: the dump of a crash in generated code lacks the
+#                                            native stack, and the checks on it fail
+foreach ($pair in @(@("teb", "no-teb-trap-restore"), @("dump", "no-teb-swap"))) {
+  $exe2 = "$PSScriptRoot\build\release\tests\$($pair[0])\$($pair[0]).exe"
+  $env:CODEGEN_MUTANT = $pair[1]
+  & $exe2 2>&1 | Select-Object -Last 2 | Out-Null
+  $code = $LASTEXITCODE
+  Remove-Item Env:CODEGEN_MUTANT
+  if ($code -ne 0) { "mutant $($pair[1]): the $($pair[0]) test binary fails (exit $code), as it must" } else { "MUTANT $($pair[1]) NOT CAUGHT" }
+}
 Pop-Location

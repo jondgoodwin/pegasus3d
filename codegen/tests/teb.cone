@@ -1,0 +1,207 @@
+// The thread's stack limits in the TEB (Windows, NB9): the entry stub and the gate thunk swap StackBase, StackLimit and
+// DeallocationStack as a fiber switch does, so that the system sees the stack the thread is on. This checks, with
+// GetCurrentThreadStackLimits (which reads the first two), that
+//   - after a normal run, a run that traps, and a run that calls an import, the thread's limits are its own again;
+//   - inside an import (the gate runs on the host's stack) they are the host's;
+//   - after a run that traps, the host can recurse deep (its stack grows by guard-page faults, which the system checks against
+//     the TEB: a trap that left the native stack's limits there makes the first fault past the committed part a crash).
+// The last runs on a thread of its own with a small committed stack. 'CODEGEN_MUTANT=no-teb-trap-restore' (test.ps1) runs it with
+// the trap path's restore left out, which must make the process fail.
+
+mod teb;
+
+import testing use *;
+import stdio use *;
+import collections use *;
+import codegen use *;
+import libc;
+
+extern {
+  fn @c(system) GetCurrentThreadStackLimits(lo: *usize, hi: *usize);
+  fn @c(system) CreateThread(sec: *u8, stack: usize, start: usize, param: *u8, flags: u32, id: *u32) usize;
+  fn @c(system) WaitForSingleObject(h: usize, ms: u32) u32;
+  fn @c(system) CloseHandle(h: usize) i32;
+  fn @c(system) RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *u64, hash: *u32) u16;
+}
+
+struct Seen { lo: usize; hi: usize; calls: u32; }
+
+fn @c seeGate(ctx: *u8, k: u64, slots: *u64) u64 {
+  let nc = ctx as *NativeCtx;
+  let s = &mut *((*nc).user as *Seen);
+  var lo = 0usize;
+  var hi = 0usize;
+  GetCurrentThreadStackLimits(&mut lo as *usize, &mut hi as *usize);
+  s.lo = lo; s.hi = hi; s.calls = s.calls + 1u32;
+  *slots = *slots + 1u64;
+  1u64
+}
+
+fn take(b: &mut FuncBuilder) Func {
+  var f = Func(String(), List[u8](), List[Block](), 0u32, 0u32, 0u64);
+  f <-> b.func;
+  f
+}
+
+// 0: area[0] + 1.  1: traps.  2: calls the import, which adds one.
+fn program() Funcs {
+  var fs = Funcs();
+  {
+    var b = FuncBuilder.make("plain", 1u32, 0x10u64);
+    let n = b.vreg(CLASS_INT);
+    let one = b.vreg(CLASS_INT);
+    b.opImm(IR_ARG_GET, n, NO_REG, 0u64);
+    b.opImm(IR_ICONST, one, NO_REG, 1u64);
+    b.op3(IR_IADD, n, n, one);
+    b.opImm(IR_ARG_SET, NO_REG, n, 0u64);
+    b.ret();
+    fs.push(take(&mut b));
+  }
+  {
+    var b = FuncBuilder.make("traps", 1u32, 0x20u64);
+    b.trap(TRAP_UNREACHABLE, 0x21u64);
+    fs.push(take(&mut b));
+  }
+  {
+    var b = FuncBuilder.make("gates", 1u32, 0x30u64);
+    b.needOut(1u32);
+    let n = b.vreg(CLASS_INT);
+    let r = b.vreg(CLASS_INT);
+    b.opImm(IR_ARG_GET, n, NO_REG, 0u64);
+    b.opImm(IR_OUT_SET, NO_REG, n, 0u64);
+    b.sited(IR_GATE, 1u64, 0x31u64);
+    b.opImm(IR_OUT_GET, r, NO_REG, 0u64);
+    b.opImm(IR_ARG_SET, NO_REG, r, 0u64);
+    b.ret();
+    fs.push(take(&mut b));
+  }
+  fs
+}
+
+fn limits() Seen {
+  var lo = 0usize;
+  var hi = 0usize;
+  GetCurrentThreadStackLimits(&mut lo as *usize, &mut hi as *usize);
+  Seen(lo, hi, 0u32)
+}
+
+// The host recursing, a few hundred bytes a frame, every local live across the call so that the frame is really used
+// At the bottom it asks the system for a back trace (62 frames, what RtlCaptureStackBackTrace walks while the frames are inside
+// the thread's stack limits in its TEB) and puts how many it found in 'found'.
+fn deep(n: u64, buf: *u64, found: *u64) u64 {
+  if n == 0u64 {
+    *found = u64.from(RtlCaptureStackBackTrace(0u32, 62u32, buf, null as *u32));
+    return 1u64;
+  }
+  let a0 = n * 3u64; let a1 = n * 5u64; let a2 = n * 7u64; let a3 = n * 11u64; let a4 = n * 13u64; let a5 = n * 17u64;
+  let a6 = n * 19u64; let a7 = n * 23u64; let a8 = n * 29u64; let a9 = n * 31u64; let a10 = n * 37u64; let a11 = n * 41u64;
+  let a12 = n * 43u64; let a13 = n * 47u64; let a14 = n * 53u64; let a15 = n * 59u64; let a16 = n * 61u64; let a17 = n * 67u64;
+  let r = deep(n - 1u64, buf, found);
+  // (not a plain sum of the call's result: the compiler turns that into a loop)
+  (r * 6364136223846793005u64 + a0) ^ (a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17)
+}
+
+// What the thread of its own does: a run that traps, then recursion about 4 MB deep
+struct Job {
+  lc: usize;          // the LoadedCode, as a pointer
+  ctx: usize;         // the NativeCtx
+  area: usize;
+  depth: u64;
+  trap: u64;
+  answer: u64;
+  loAfter: usize;
+  hiAfter: usize;
+  loBefore: usize;
+  hiBefore: usize;
+  loDeep: usize;
+  hiDeep: usize;
+  buf: usize;         // 62 words for the back trace
+  found: u64;         // how many frames it found at the bottom of the recursion
+}
+
+fn @c jobMain(p: *u8) u32 {
+  let j = &mut *(p as *Job);
+  var lo = 0usize;
+  var hi = 0usize;
+  GetCurrentThreadStackLimits(&mut lo as *usize, &mut hi as *usize);
+  j.loBefore = lo; j.hiBefore = hi;
+  let lc = &*(j.lc as *LoadedCode);
+  let ctx = &mut *(j.ctx as *NativeCtx);
+  j.trap = lc.call(ctx, 1u32, mem.sliceFromPartsMut(j.area as *u64, 1usize));
+  GetCurrentThreadStackLimits(&mut lo as *usize, &mut hi as *usize);
+  j.loAfter = lo; j.hiAfter = hi;
+  j.answer = deep(j.depth, j.buf as *u64, &mut j.found as *u64);
+  GetCurrentThreadStackLimits(&mut lo as *usize, &mut hi as *usize);
+  j.loDeep = lo; j.hiDeep = hi;
+  0u32
+}
+
+fn suite(o: &Options, fails: &mut List[String], skipMain: bool) {
+  let fs = program();
+  let mc = match compileX64With(&fs, hostAbi(), o) { case let Ok(x) { x } case let Err(e) { print <- "compile: ", e, "\n"; fails.push(String.from("compile")); return; } };
+  let lc = match load(&mc) { case let Ok(x) { x } case let Err(e) { print <- "load: ", e, "\n"; fails.push(String.from("load")); return; } };
+  let st = match NativeStack.make(usize.from(nativeStackBytes(mc.stackNeed))) { case let Ok(x) { x } case let Err(e) { fails.push(String.from("stack")); return; } };
+  let own = limits();
+  var seen = Seen(0usize, 0usize, 0u32);
+
+  // a normal run, a trapping run and a run with an import, each from this thread (not under the mutant: its crash is to come
+  // from the deep recursion below, and nothing else)
+  if !skipMain {
+  var ctx = newCtx(&seeGate as usize, 100000u64, (&mut seen as *u8) as usize);
+  st.bind(&mut ctx);
+  var area = List[u64]();
+  area.push(41u64);
+  let t0 = lc.call(&mut ctx, 0u32, area.viewMut());
+  let after0 = limits();
+  if t0 != 0u64 || *area[0usize] != 42u64 { fails.push(String.from("the normal run runs")); }
+  if after0.lo != own.lo || after0.hi != own.hi { fails.push(String.from("after a normal run the thread's limits are its own")); }
+  let t1 = lc.call(&mut ctx, 1u32, area.viewMut());
+  let after1 = limits();
+  if t1 != TRAP_UNREACHABLE { fails.push(String.from("the trapping run traps")); }
+  if after1.lo != own.lo || after1.hi != own.hi { fails.push(String.from("after a run that traps the thread's limits are its own")); }
+  area.set(0usize, 7u64);
+  let t2 = lc.call(&mut ctx, 2u32, area.viewMut());
+  let after2 = limits();
+  if t2 != 0u64 || *area[0usize] != 8u64 || seen.calls != 1u32 { fails.push(String.from("the run with an import runs")); }
+  if after2.lo != own.lo || after2.hi != own.hi { fails.push(String.from("after a run with an import the thread's limits are its own")); }
+  if seen.lo != own.lo || seen.hi != own.hi { fails.push(String.from("inside an import the thread's limits are the host's")); }
+  }
+
+  // a run that traps and then deep recursion, on a thread of its own with 8 MB reserved and the image's small commit
+  var job = Job(lc.address(), 0usize, 0usize, 14000u64, 0u64, 0u64, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0u64);
+  var bt = List[u64]();
+  bt.resize(64usize, 0u64);
+  job.buf = (bt.viewMut() as *u64) as usize;
+  var area2 = List[u64]();
+  area2.push(1u64);
+  var seen2 = Seen(0usize, 0usize, 0u32);
+  var ctx2 = newCtx(&seeGate as usize, 100000u64, (&mut seen2 as *u8) as usize);
+  st.bind(&mut ctx2);
+  job.lc = (&lc as *u8) as usize;
+  job.ctx = (&mut ctx2 as *u8) as usize;
+  job.area = (area2.viewMut() as *u64) as usize;
+  var tid = 0u32;
+  if skipMain { print <- "the trap path's restore of the limits is left out: the recursion on the thread must fail\n"; print.flush(); }
+  let th = CreateThread(null, 8usize * 1024usize * 1024usize, &jobMain as usize, &mut job as *u8, 0x10000u32, &mut tid as *u32);
+  if th == 0usize { fails.push(String.from("a thread")); return; }
+  WaitForSingleObject(th, 0xFFFFFFFFu32);
+  CloseHandle(th);
+  if job.trap != TRAP_UNREACHABLE { fails.push(String.from("the trapping run traps on the thread")); }
+  if job.loAfter != job.loBefore || job.hiAfter != job.hiBefore { fails.push(String.from("on the thread, after a run that traps the limits are the thread's own")); }
+  if job.answer == 0u64 { fails.push(String.from("the host recurses 14000 frames deep after a run that traps")); }
+  if job.found != 62u64 { fails.push(String.from("from the bottom of the recursion the system's back trace finds all 62 frames asked for")); }
+  if job.loDeep != job.loBefore || job.hiDeep != job.hiBefore { fails.push(String.from("on the thread, after the recursion the limits are the thread's own")); }
+}
+
+fn main() i32 {
+  var o = defaultOptions();
+  let mv = libc.getenv("CODEGEN_MUTANT");
+  if (mv as usize) != 0usize { o.mutant = MUT_NO_TEB_TRAP_RESTORE; }
+  var fails = List[String]();
+  suite(&o, &mut fails, (mv as usize) != 0usize);
+  var i = 0usize;
+  while i < fails.len() { print <- "FAILED: ", fails[i], "\n"; i = i + 1usize; }
+  expectInt(i64.from(fails.len()), 0i64, "the TEB's stack limits are the native stack's while generated code runs and the thread's own everywhere else");
+  print.flush();
+  done()
+}
