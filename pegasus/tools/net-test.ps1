@@ -119,18 +119,24 @@ if ($Scenario -eq "light") {
     Write-Host "LIGHT-CHECK $n render: $($r.Groups[1].Value) | sim: $($s.Groups[1].Value): $(if (($lux -eq $rlux) -and ($lux -eq $slux)) { 'MATCH' } else { 'DIFFER' })"
   }
 }
-# lamp scenario (W145): the world's rule (lamp.ddd's derive of the glass's tint, run on the server) lights the lamp when client A is near;
-# the server, client A and client B must each end with the same lamp light in Sim and in Render
+# lamp scenario (W145, W152): lamp.ddd's `near` lives on the client (`lives: client`, derived from `me`), so each client runs the derive
+# of the glass's tint for its own visitor and the server runs none and sends none. Client A walks into the lantern's area and B stands
+# away: A's lamp is lit (400 cd) and B's is not (0 cd, the tint 0 its derive wrote at the start), while the server's lamp is as the
+# world defined it (400 cd, no tint change, no look change). The shared part hashes still match, as the tint is on no shared state.
 if ($Scenario -eq "lamp") {
   $srvLamp = (Get-Content "$out\server.log" | Select-String -Pattern "^sim: light: .*?(\d+) lamps \(first ([\d.]+) cd\)").Matches | Select-Object -First 1
   $cd = $srvLamp.Groups[2].Value
-  Write-Host "LAMP-CHECK server: lamp $cd cd, $((Get-Content "$out\server.log" | Select-String -Pattern 'tint set to').Count) tint changes"
-  foreach ($n in "clientA", "clientB") {
-    $r = (Get-Content "$out\$n.log" -ErrorAction SilentlyContinue | Select-String -Pattern "^render: light: .*?\(first ([\d.]+) cd\)").Matches | Select-Object -First 1
-    $s = (Get-Content "$out\$n.log" -ErrorAction SilentlyContinue | Select-String -Pattern "^sim: light: .*?\(first ([\d.]+) cd\)").Matches | Select-Object -First 1
-    $ch = [regex]::Match((Get-Content "$out\$n.log" | Select-String -Pattern "^sim: light: .* (\d+) look changes").Line, "(\d+) look changes").Groups[1].Value
-    $sch = [regex]::Match((Get-Content "$out\server.log" | Select-String -Pattern "^sim: light: .* (\d+) look changes").Line, "(\d+) look changes").Groups[1].Value
-    Write-Host "LAMP-CHECK $n render $($r.Groups[1].Value) cd | sim $($s.Groups[1].Value) cd, $ch look changes (server $sch): $(if (($cd -eq $r.Groups[1].Value) -and ($cd -eq $s.Groups[1].Value) -and ($ch -eq $sch) -and ([int]$ch -ge 2)) { 'MATCH' } else { 'DIFFER' })"
+  $sch = [regex]::Match((Get-Content "$out\server.log" | Select-String -Pattern "^sim: light: .* (\d+) look changes").Line, "(\d+) look changes").Groups[1].Value
+  $stints = (Get-Content "$out\server.log" | Select-String -Pattern 'tint set to').Count
+  Write-Host "LAMP-CHECK server: lamp $cd cd, $stints tint changes, $sch look changes: $(if (([double]$cd -eq 400) -and ($stints -eq 0) -and ($sch -eq '0')) { 'MATCH' } else { 'DIFFER' })"
+  foreach ($n in @(@("clientA", "400", 2), @("clientB", "0", 1))) {
+    $name = $n[0]; $want = $n[1]; $wantChanges = $n[2]
+    $r = (Get-Content "$out\$name.log" -ErrorAction SilentlyContinue | Select-String -Pattern "^render: light: .*?\(first ([\d.]+) cd\)").Matches | Select-Object -First 1
+    $s = (Get-Content "$out\$name.log" -ErrorAction SilentlyContinue | Select-String -Pattern "^sim: light: .*?\(first ([\d.]+) cd\)").Matches | Select-Object -First 1
+    $ch = [regex]::Match((Get-Content "$out\$name.log" | Select-String -Pattern "^sim: light: .* (\d+) look changes").Line, "(\d+) look changes").Groups[1].Value
+    $hash = (Get-Content "$out\$name.log" | Select-String -Pattern "^check part hashes: .*differed: ok").Count
+    $good = ([double]$r.Groups[1].Value -eq [double]$want) -and ([double]$s.Groups[1].Value -eq [double]$want) -and ($ch -eq "$wantChanges") -and ($hash -eq 1)
+    Write-Host "LAMP-CHECK $name render $($r.Groups[1].Value) cd | sim $($s.Groups[1].Value) cd, $ch look changes, part hashes $(if ($hash -eq 1) { 'match' } else { 'DIFFER' }) (wanted $want cd, $wantChanges changes): $(if ($good) { 'MATCH' } else { 'DIFFER' })"
   }
 }
 Remove-Item -Recurse -Force $cacheDir -ErrorAction SilentlyContinue
