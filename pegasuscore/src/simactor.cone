@@ -179,13 +179,29 @@ pub actor Sim {
   admittedMsg: bool;                // a prepared client: the server said S_ADMITTED
   failTold: bool;                   // a prepared client: the browser was told the zone failed (refused, or the server not reached)
   admitAskedNs: i64;                // a prepared client: when C_ADMIT was sent (the join's own round trip is measured from here)
+  ground: Ground;                   // the island's land, once the Loader has baked it (a world that has `islandLand()`): what the body stands on
+  landSum: u64;                     // the sum of that bake (0: none); part of the definition the join checks
+  wantsLand: bool;                  // the world has a land part: a client holds its join until its own bake is in
 
   pub fn init(self: &new, role: u32, render: RenderSink, audio: AudioSink, loader: Loader, start: SimStart, mutant: bool) {
     let prep = start.prepared;
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
       Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), String(), 0u64, false, 0u64, 0., 0u64, mutant, None[Published],
       NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
-      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64);
+      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false);
+  }
+
+  // Loader -> Sim (event): the world has the island's land: a client waits for its own bake before it compares definitions
+  pub async fn expectLand(self) { wantsLand = true; }
+
+  // Loader -> Sim (move): the land is baked. The person stands on it from now on (its feet at the ground's height), and the
+  // client's predicted body and the server's bodies, which use `ground` too, follow
+  pub async fn land(self, g: LandGround) {
+    landSum = g.sum;
+    net.predictor.ground = Ground.of(g.island.share());
+    ground = Ground.of(g.island);
+    person.feet.y = groundHeight(&ground.island, person.feet.x, person.feet.z);
+    net.predictor.person.feet.y = groundHeight(&ground.island, net.predictor.person.feet.x, net.predictor.person.feet.z);
   }
 
   // Loader -> Sim (move): the next parts of the world, declared before the whole world is in (the Loader read the files that have
@@ -623,7 +639,9 @@ pub actor Sim {
     let look = io.looks.newest();
     person.yaw = look.yaw;
     let d = walkDelta(look.yaw, m.forward, m.strafe);   // the body rule the server runs too (netplay.cone)
-    person.feet = person.feet + d;
+    var body = PersonState(person.feet, person.yaw);
+    applyBodyOn(&mut body, m.forward, m.strafe, look.yaw, &ground);
+    person.feet = body.feet;
     if m.forward > 0.5 {
       walkSteps = walkSteps + 1u64;
       walked = walked + d.length();
@@ -736,7 +754,7 @@ pub actor Sim {
     } else if says.tag == C_DEFINES {
       // the definition the client built its world from must be the one this server runs: the same parts, by count and by their keys
       if !net.clients[k].declared && !net.clients[k].staged { net.malformed = net.malformed + 1u64; return; }
-      let mine = definitionSum(&parts);
+      let mine = definitionSum(&parts, landSum);
       if says.parts != u32.from(parts.len()) || says.sum != mine {
         print <- "sim: person "; print <- net.clients[k].id; print <- "'s world differs from this server's: "; print <- u64.from(says.parts);
         print <- " parts there, "; print <- u64.from(parts.len()); print <- " here, definition sum "; print <- says.sum; print <- " against "; print <- mine; print <- "\n";
@@ -801,7 +819,7 @@ pub actor Sim {
   // slowly until C_ADMIT
   fn stagePerson(self: &mut, i: usize) {
     let r = &mut net.clients[i];
-    sendReliable(&mut r.conn, &encodeWelcome(r.id, worldName.view(), person.feet, parts.len(), definitionSum(&parts), heldShapes.len()));
+    sendReliable(&mut r.conn, &encodeWelcome(r.id, worldName.view(), person.feet, parts.len(), definitionSum(&parts, landSum), heldShapes.len()));
     var sh = encodeShapes(&heldShapes);
     each m in &sh { sendReliable(&mut r.conn, m); }
     sendReliable(&mut r.conn, &encodeJoined());
@@ -829,7 +847,7 @@ pub actor Sim {
   fn admitPerson(self: &mut, i: usize) {
     let r = &mut net.clients[i];
     r.person = PersonState(person.feet, 0.);
-    sendReliable(&mut r.conn, &encodeWelcome(r.id, worldName.view(), person.feet, parts.len(), definitionSum(&parts), heldShapes.len()));
+    sendReliable(&mut r.conn, &encodeWelcome(r.id, worldName.view(), person.feet, parts.len(), definitionSum(&parts, landSum), heldShapes.len()));
     var sh = encodeShapes(&heldShapes);
     each m in &sh { sendReliable(&mut r.conn, m); }
     sendReliable(&mut r.conn, &encodeJoined());
@@ -843,7 +861,7 @@ pub actor Sim {
   // Move, on the server: every client's body, from the samples it sent
   fn moveServer(self: &mut) {
     let now = Instant.now().nanos();
-    each r in &mut net.clients { if r.declared { r.applyAll(now); } }
+    each r in &mut net.clients { if r.declared { r.applyAll(now, &ground); } }
   }
 
   // The shared part, once, to everyone; each client's personal part (every
@@ -1061,17 +1079,19 @@ pub actor Sim {
       }
       return false;
     }
+    // a world with a land: the definition is compared once this machine's own bake is in (its sum is part of the definition)
+    if net.joinedMsg && haveImage && wantsLand && landSum == 0u64 { return false; }
     if net.joinedMsg && haveImage {
       // the server's definition must be the one this client built from: the same parts, by count and by their keys. The server is
       // told its own (W160), so it refuses a client whose differs, and says so
       if !definesSent {
         definesSent = true;
         match &mut net.link {
-          case var &mut Some(c) { sendReliable(c, &encodeDefines(parts.len(), definitionSum(&parts))); }
+          case var &mut Some(c) { sendReliable(c, &encodeDefines(parts.len(), definitionSum(&parts, landSum))); }
           else {}
         }
       }
-      if u32.from(parts.len()) != net.wantParts || definitionSum(&parts) != net.wantSum {
+      if u32.from(parts.len()) != net.wantParts || definitionSum(&parts, landSum) != net.wantSum {
         net.phase = PHASE_REFUSED;
         net.refusedWhy = String.from("the world's description differs from the server's");
         print <- "sim: the world's description differs from the server's ("; print <- u64.from(parts.len()); print <- " parts here, ";
