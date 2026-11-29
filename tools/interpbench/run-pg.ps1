@@ -7,7 +7,8 @@ $csv = "C:\src\native-bench\idle\pg-$Tag.csv"
 "round,mode,runsTotalUs,perRunUs,stepMedianUs,stepP95Us,stepMaxUs,dropped,loadBefore,loadAfter" | Set-Content $csv
 for ($r = 1; $r -le $Rounds; $r++) {
   foreach ($mode in 'interp', 'native') {
-    if ($mode -eq 'native') { $env:PEGASUS_NATIVE = "1" } else { Remove-Item Env:PEGASUS_NATIVE -ErrorAction SilentlyContinue }
+    # Both modes explicit: unset is native on Windows since native-default
+    if ($mode -eq 'native') { $env:PEGASUS_NATIVE = "1" } else { $env:PEGASUS_NATIVE = "0" }
     $o = & C:\src\native-bench\idle\pin.ps1 "pg-$Tag-$mode-$r" $pg --world $World --steps $Steps 2>&1 | Out-String
     $hdr = ($o -split "`n")[0]
     $lb = if ($hdr -match 'before ([\d.]+)%, after ([\d.]+)%') { "$($Matches[1]),$($Matches[2])" } else { "," }

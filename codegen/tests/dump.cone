@@ -1,0 +1,549 @@
+// A crash inside generated code, written as a minidump and read back (Windows, NB9). The generated code faults (a load from an
+// unmapped address, three Funcs deep, each holding two integers and eight floats in rbx, r12 and xmm6-13); a vectored
+// exception handler, running where the fault left the thread (on the native stack), takes a back trace, writes a minidump
+// with MiniDumpWriteDump (dbghelp; not MiniDumpWithFullMemory) and resumes the run at the trap unwind, so the host gets a trap.
+// Then the dump file is read:
+//   - the faulting thread's stack, as the dump holds it, is the native stack: it starts at or below the fault's rsp and ends
+//     at the native stack's top, and its bytes are the live ones (that needs the TEB's StackBase and StackLimit to be the
+//     native stack's: without them dbghelp finds rsp outside the thread's stack and keeps nothing of it);
+//   - the thread's saved context is the fault's;
+//   - with a memory callback that adds the host's stack from the entry stub's frame up (the context the generated code runs
+//     under, r15 in the fault's CONTEXT, says where: hostSp and hostBase), the dump holds that too, byte for byte;
+//   - the dump carries the dynamic function table (MiniDumpWithFunctionTable), the system's record that tells a debugger how
+//     to unwind generated code;
+//   - a walk by the system's unwinder (RtlVirtualUnwind, what a debugger does) from the context in the dump goes f2 f1 f0, the
+//     entry stub, the host's frames up to this test's main, with the registers the Funcs held given back in each frame;
+//   - RtlCaptureStackBackTrace from the handler (the thread's limits in the TEB are the native stack's there) finds the
+//     frames of f2, f1 and f0.
+// Neither cdb nor windbg is installed here, so the check of the dump is made with the dump file's own streams (read below) and
+// the system's unwinder over the dump's context; see the report. 'CODEGEN_MUTANT=no-teb-swap' (test.ps1) runs it with the stub
+// and thunk leaving the TEB alone, which must fail the checks (or the process, if the system cannot dispatch the fault).
+
+mod dump;
+
+import testing use *;
+import stdio use *;
+import collections use *;
+import codegen use *;
+import libc;
+
+extern {
+  fn @c(system) LoadLibraryA(name: *u8) usize;
+  fn @c(system) GetProcAddress(m: usize, name: *u8) usize;
+  fn @c(system) AddVectoredExceptionHandler(first: u32, h: usize) usize;
+  fn @c(system) RemoveVectoredExceptionHandler(h: usize) u32;
+  fn @c(system) CreateFileA(name: *u8, access: u32, share: u32, sec: *u8, disp: u32, flags: u32, tmpl: usize) usize;
+  fn @c(system) CloseHandle(h: usize) i32;
+  fn @c(system) DeleteFileA(name: *u8) i32;
+  fn @c(system) GetCurrentProcess() usize;
+  fn @c(system) GetCurrentProcessId() u32;
+  fn @c(system) GetCurrentThreadId() u32;
+  fn @c(system) GetCurrentThreadStackLimits(lo: *usize, hi: *usize);
+  fn @c(system) CreateFileMappingA(file: usize, sec: *u8, prot: u32, hi: u32, lo: u32, name: *u8) usize;
+  fn @c(system) MapViewOfFile(map: usize, access: u32, hi: u32, lo: u32, bytes: usize) *u8;
+  fn @c(system) UnmapViewOfFile(p: *u8) i32;
+  fn @c(system) GetFileSize(h: usize, hi: *u32) u32;
+  fn @c(system) RtlLookupFunctionEntry(pc: u64, base: *u64, history: *u8) *u8;
+  fn @c(system) RtlVirtualUnwind(kind: u32, base: u64, pc: u64, fe: *u8, ctx: *u8, handlerData: *u64, establisher: *u64, ptrs: *u8) *u8;
+  fn @c(system) RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *u64, hash: *u32) u16;
+}
+
+// ---- the CONTEXT record (x64), by offset ----
+const C_SIZE = 1232usize;
+const C_RBX = 0x90usize;
+const C_RSP = 0x98usize;
+const C_R12 = 0xD8usize;
+const C_R15 = 0xF0usize;
+const C_RIP = 0xF8usize;
+const C_RAX = 0x78usize;
+const C_XMM6 = 0x200usize;
+
+fn rd64(p: *u8, off: usize) u64 { *((p + off) as *u64) }
+fn wr64(p: *u8, off: usize, v: u64) { *((p + off) as *u64) = v; }
+fn rd32(p: *u8, off: usize) u32 { *((p + off) as *u32) }
+fn at64(a: u64) u64 { *(usize.from(a) as *u64) }
+
+struct Ctx {
+  raw: List[u8];
+  p: *u8;
+
+  fn make() Ctx {
+    var raw = List[u8]();
+    raw.resize(C_SIZE + 32usize, 0u8);
+    let base = raw.viewMut() as *u8;
+    let adj = (16usize - ((base as usize) % 16usize)) % 16usize;
+    Ctx(raw, base + adj)
+  }
+}
+
+fn step(c: *u8) bool {
+  let rip = rd64(c, C_RIP);
+  var base = 0u64;
+  let fe = RtlLookupFunctionEntry(rip, &mut base as *u64, null);
+  if (fe as usize) == 0usize {
+    let sp = rd64(c, C_RSP);
+    wr64(c, C_RIP, *(usize.from(sp) as *u64));
+    wr64(c, C_RSP, sp + 8u64);
+    return false;
+  }
+  var hd = 0u64;
+  var est = 0u64;
+  RtlVirtualUnwind(0u32, base, rip, fe, c, &mut hd as *u64, &mut est as *u64, null);
+  true
+}
+
+fn beginOf(rip: u64) u64 {
+  var base = 0u64;
+  let fe = RtlLookupFunctionEntry(rip, &mut base as *u64, null);
+  if (fe as usize) == 0usize { return 0u64; }
+  base + u64.from(*(fe as *u32))
+}
+
+// ---- the program: f0 calls f1 calls f2, which faults; each holds two integers and eight floats across the call ----
+fn heldInt(tag: u64, i: u64) u64 { 0x5A00000000000000u64 + tag * 0x10000000000u64 + (i + 1u64) * 0x101u64 }
+fn heldFloat(tag: u64, j: u64) f64 { f64.from((tag * 100u64 + j) as i64) + 0.5 }
+
+fn take(b: &mut FuncBuilder) Func {
+  var f = Func(String(), List[u8](), List[Block](), 0u32, 0u32, 0u64);
+  f <-> b.func;
+  f
+}
+
+// 'fault': the call is a load through the first argument (0) at offset 8
+fn holder(name: &str, callee: u64, fault: bool, site: u64, tag: u64) Func {
+  var b = FuncBuilder.make(name, 2u32, site);
+  b.needOut(2u32);
+  let n = b.vreg(CLASS_INT);
+  b.opImm(IR_ARG_GET, n, NO_REG, 0u64);
+  var hi = List[u32]();
+  var hf = List[u32]();
+  var k = 0u64;
+  while k < 2u64 { let v = b.vreg(CLASS_INT); b.opImm(IR_ICONST, v, NO_REG, heldInt(tag, k)); hi.push(v); k = k + 1u64; }
+  k = 0u64;
+  while k < 8u64 { let v = b.vreg(CLASS_F64); b.opImm(IR_FCONST, v, NO_REG, heldFloat(tag, k).bits()); hf.push(v); k = k + 1u64; }
+  let r = b.vreg(CLASS_INT);
+  if fault {
+    b.opImm(IR_LOAD, r, n, 8u64);                  // *(0 + 8): not mapped
+  } else {
+    b.opImm(IR_OUT_SET, NO_REG, n, 0u64);
+    b.opImm(IR_OUT_SET, NO_REG, n, 1u64);
+    b.sited(IR_CALL, callee, site + 1u64);
+    b.opImm(IR_OUT_GET, r, NO_REG, 0u64);
+  }
+  let z = b.vreg(CLASS_INT);
+  let fz = b.vreg(CLASS_F64);
+  b.opImm(IR_FCONST, fz, NO_REG, (0.0).bits());
+  var q = 0usize;
+  while q < 2usize { b.op3(IR_ISUB, z, *hi[q], *hi[q]); b.op3(IR_IADD, r, r, z); q = q + 1usize; }
+  q = 0usize;
+  let ft = b.vreg(CLASS_F64);
+  while q < 8usize { b.op3(IR_FSUB, ft, *hf[q], *hf[q]); b.op3(IR_FADD, fz, fz, ft); q = q + 1usize; }
+  b.opImm(IR_ARG_SET, NO_REG, r, 0u64);
+  b.opImm(IR_ARG_SET, NO_REG, fz, 1u64);
+  b.ret();
+  take(&mut b)
+}
+
+fn program() Funcs {
+  var fs = Funcs();
+  fs.push(holder("f0", 1u64, false, 0x100u64, 0u64));
+  fs.push(holder("f1", 2u64, false, 0x200u64, 1u64));
+  fs.push(holder("f2", 0u64, true, 0x300u64, 2u64));
+  fs
+}
+
+fn @c gate(ctx: *u8, k: u64, slots: *u64) u64 { 1u64 }
+
+// ---- the state the handler and the memory callback share ----
+struct St {
+  armed: bool;
+  codeLo: u64;
+  codeHi: u64;
+  recoverRip: u64;
+  mdwd: usize;            // MiniDumpWriteDump
+  written: i32;
+  gotFault: bool;
+  excRip: u64;
+  excRsp: u64;
+  hostSp: u64;
+  hostBase: u64;
+  stackTop: u64;
+  tebLo: usize;
+  tebHi: usize;
+  bt: List[u64];          // RtlCaptureStackBackTrace from the handler
+  cbCalls: u32;
+  cbHost: bool;           // the memory callback adds the host's stack
+  stubFrame: u64;         // the size of the entry stub's frame on the host stack, from hostSp
+  snap: List[u8];         // its bytes when the fault was handled (the host's stack there is reused once the run is over)
+}
+
+var @threadlocal gSt: usize = 0usize;
+
+fn put32(o: &mut List[u8], at: usize, v: u32) {
+  o.set(at, u8.from(v & 0xFFu32)); o.set(at + 1usize, u8.from((v >> 8u32) & 0xFFu32));
+  o.set(at + 2usize, u8.from((v >> 16u32) & 0xFFu32)); o.set(at + 3usize, u8.from((v >> 24u32) & 0xFFu32));
+}
+fn put64(o: &mut List[u8], at: usize, v: u64) { put32(o, at, u32.from(v & 0xFFFFFFFFu64)); put32(o, at + 4usize, u32.from(v >> 32u64)); }
+
+// The dump's callback (MINIDUMP_CALLBACK_ROUTINE): at MemoryCallback (5) the first call hands the host's stack, the next none.
+// Everything else the dump does as it would.
+fn @c dumpCb(param: *u8, input: *u8, output: *u8) i32 {
+  let st = &mut *(param as *St);
+  let kind = rd32(input, 12usize);          // (the structures are packed to 4: process id, handle at 4, type at 12)
+  if kind == 5u32 {
+    st.cbCalls = st.cbCalls + 1u32;
+    if st.cbHost && st.cbCalls == 1u32 {
+      wr64(output, 0usize, st.hostSp);
+      *((output + 8usize) as *u32) = u32.from(st.hostBase - st.hostSp);
+      return 1i32;
+    }
+    return 0i32;
+  }
+  1i32
+}
+
+fn @c veh(ptrs: *u8) i32 {
+  if gSt == 0usize { return 0i32; }
+  let st = &mut *(gSt as *St);
+  if !st.armed { return 0i32; }
+  let rec = (*(ptrs as *usize)) as *u8;
+  let cx = (*((ptrs + 8usize) as *usize)) as *u8;
+  if rd32(rec, 0usize) != 0xC0000005u32 { return 0i32; }
+  let rip = rd64(cx, C_RIP);
+  if rip < st.codeLo || rip >= st.codeHi { return 0i32; }
+  st.armed = false;
+  st.gotFault = true;
+  st.excRip = rip;
+  st.excRsp = rd64(cx, C_RSP);
+  // the context the generated code ran under is in r15
+  let nc = usize.from(rd64(cx, C_R15)) as *NativeCtx;
+  st.hostSp = u64.from((*nc).hostSp);
+  st.hostBase = u64.from((*nc).hostBase);
+  st.stackTop = u64.from((*nc).stackTop);
+  var sb = 0u64;
+  while sb < st.stubFrame { st.snap.push(*(usize.from(st.hostSp + sb) as *u8)); sb = sb + 1u64; }
+  var lo = 0usize;
+  var hi = 0usize;
+  GetCurrentThreadStackLimits(&mut lo as *usize, &mut hi as *usize);
+  st.tebLo = lo; st.tebHi = hi;
+  var frames = List[u64]();
+  frames.resize(64usize, 0u64);
+  let n = RtlCaptureStackBackTrace(0u32, 62u32, frames.viewMut() as *u64, null as *u32);
+  var i = 0usize;
+  while i < usize.from(n) { st.bt.push(*frames[i]); i = i + 1usize; }
+  // the dump
+  let f = st.mdwd as &fn @c (proc: usize, pid: u32, file: usize, kind: u32, exc: *u8, user: *u8, cb: *u8) i32;
+  let file = CreateFileA(&"nb9-dump-test.dmp" as *u8, 0xC0000000u32, 0u32, null, 2u32, 0x80u32, 0usize);
+  var ei = List[u8]();
+  ei.resize(16usize, 0u8);
+  put32(&mut ei, 0usize, GetCurrentThreadId());
+  put64(&mut ei, 4usize, u64.from(ptrs as usize));
+  put32(&mut ei, 12usize, 0u32);
+  var cb = List[u8]();
+  cb.resize(16usize, 0u8);
+  put64(&mut cb, 0usize, u64.from(&dumpCb as usize));
+  put64(&mut cb, 8usize, u64.from(gSt));
+  // not MiniDumpWithFullMemory: MiniDumpNormal, with the function tables (0x800) and thread info (0x1000)
+  st.written = f(GetCurrentProcess(), GetCurrentProcessId(), file, 0x1800u32, ei.viewMut() as *u8, null, cb.viewMut() as *u8);
+  CloseHandle(file);
+  // resume at the trap unwind: the run ends with a trap, as it would for any other
+  wr64(cx, C_RIP, st.recoverRip);
+  wr64(cx, C_RAX, 78u64);
+  -1i32
+}
+
+// ---- reading the dump ----
+struct Region { start: u64; size: u32; rva: u32; }
+
+struct Dump {
+  base: *u8;
+  size: usize;
+  threadStack: Region;      // the faulting thread's stack
+  threadCtxRva: u32;
+  excCtxRva: u32;           // the exception stream's context: what a debugger's .ecxr shows
+  excCtxSize: u32;
+  threadFound: bool;
+  mem: List[Region];        // the memory list's ranges
+  fnTables: u32;            // descriptors in the function table stream
+}
+
+fn analyse(path: *u8, tid: u32) Option[Dump] {
+  let h = CreateFileA(path, 0x80000000u32, 1u32, null, 3u32, 0x80u32, 0usize);
+  if h == 0usize || h == 0xFFFFFFFFFFFFFFFFusize { return None; }
+  var hi = 0u32;
+  let sz = usize.from(GetFileSize(h, &mut hi as *u32));
+  let map = CreateFileMappingA(h, null, 2u32, 0u32, 0u32, null);
+  let base = MapViewOfFile(map, 4u32, 0u32, 0u32, 0usize);
+  CloseHandle(map);
+  CloseHandle(h);                      // (the view stays)
+  if (base as usize) == 0usize { return None; }
+  var d = Dump(base, sz, Region(0u64, 0u32, 0u32), 0u32, 0u32, 0u32, false, List[Region](), 0u32);
+  if rd32(base, 0usize) != 0x504D444Du32 { return None; }
+  let ns = usize.from(rd32(base, 8usize));
+  let dir = usize.from(rd32(base, 12usize));
+  var s = 0usize;
+  while s < ns {
+    let e = base + dir + s * 12usize;
+    let kind = rd32(e, 0usize);
+    let rva = usize.from(rd32(e, 8usize));
+    if kind == 3u32 {                                     // the thread list
+      let nt = usize.from(rd32(base, rva));
+      var t = 0usize;
+      while t < nt {
+        let th = base + rva + 4usize + t * 48usize;
+        if rd32(th, 0usize) == tid {
+          d.threadStack = Region(rd64(th, 24usize), rd32(th, 32usize), rd32(th, 36usize));
+          d.threadCtxRva = rd32(th, 44usize);
+          d.threadFound = true;
+        }
+        t = t + 1usize;
+      }
+    } else if kind == 5u32 {                              // the memory list
+      let nm = usize.from(rd32(base, rva));
+      var m = 0usize;
+      while m < nm {
+        let me = base + rva + 4usize + m * 16usize;
+        d.mem.push(Region(rd64(me, 0usize), rd32(me, 8usize), rd32(me, 12usize)));
+        m = m + 1usize;
+      }
+    } else if kind == 6u32 {                              // the exception: thread id, pad, MINIDUMP_EXCEPTION (152 bytes), context
+      d.excCtxSize = rd32(base, rva + 160usize);
+      d.excCtxRva = rd32(base, rva + 164usize);
+    } else if kind == 13u32 {                             // the function tables
+      d.fnTables = rd32(base, rva + 16usize);
+    }
+    s = s + 1usize;
+  }
+  Some(d)
+}
+
+// Whether the dump holds [lo, hi) of memory in a range of its list or as the thread's stack, and (when 'bytes') with the bytes the
+// live process has
+fn holds(d: &Dump, lo: u64, hi: u64, bytes: bool) bool {
+  var found = false;
+  var i = 0usize;
+  // the thread's stack, then the memory list
+  var regs = List[Region]();
+  regs.push(Region(d.threadStack.start, d.threadStack.size, d.threadStack.rva));
+  while i < d.mem.len() { regs.push(Region(d.mem[i].start, d.mem[i].size, d.mem[i].rva)); i = i + 1usize; }
+  i = 0usize;
+  while i < regs.len() && !found {
+    let r = &regs[i];
+    if r.size > 0u32 && r.start <= lo && r.start + u64.from(r.size) >= hi {
+      var same = true;
+      var a = lo;
+      while bytes && a < hi {
+        let inDump = *(d.base + usize.from(r.rva) + usize.from(a - r.start));
+        let live = *(usize.from(a) as *u8);
+        if inDump != live { same = false; break; }
+        a = a + 1u64;
+      }
+      if same { found = true; }
+    }
+    i = i + 1usize;
+  }
+  found
+}
+
+// Whether the dump holds the bytes 'snap' at 'lo'
+fn holdsSnap(d: &Dump, lo: u64, snap: &List[u8]) bool {
+  var i = 0usize;
+  var regs = List[Region]();
+  regs.push(Region(d.threadStack.start, d.threadStack.size, d.threadStack.rva));
+  while i < d.mem.len() { regs.push(Region(d.mem[i].start, d.mem[i].size, d.mem[i].rva)); i = i + 1usize; }
+  i = 0usize;
+  while i < regs.len() {
+    let r = &regs[i];
+    if r.size > 0u32 && r.start <= lo && r.start + u64.from(r.size) >= lo + u64.from(snap.len()) {
+      var same = true;
+      var k = 0usize;
+      while k < snap.len() {
+        if *(d.base + usize.from(r.rva) + usize.from(lo - r.start) + k) != *snap[k] { same = false; break; }
+        k = k + 1usize;
+      }
+      if same { return true; }
+    }
+    i = i + 1usize;
+  }
+  false
+}
+
+fn classify(rip: u64, base: u64, mc: &MachineCode, mk: &StubMarks) u32 {
+  if rip < base || rip >= base + u64.from(mc.bytes.len()) { return 200u32; }
+  let off = u32.from(rip - base);
+  var i = 0usize;
+  while i < mc.funcOffsets.len() {
+    if off >= *mc.funcOffsets[i] && off < *mc.funcOffsets[i] + *mc.funcSizes[i] { return u32.from(i); }
+    i = i + 1usize;
+  }
+  if off >= mk.start && off < mk.stubEnd { return 100u32; }
+  200u32
+}
+
+fn sameSet(v: &List[u64], at: usize, n: usize, want: &List[u64]) bool {
+  var used = List[bool]();
+  var i = 0usize;
+  while i < n { used.push(false); i = i + 1usize; }
+  i = 0usize;
+  while i < n {
+    var found = false;
+    var j = 0usize;
+    while j < n && !found { if !*used[j] && *want[j] == *v[at + i] { found = true; used.set(j, true); } j = j + 1usize; }
+    if !found { return false; }
+    i = i + 1usize;
+  }
+  true
+}
+
+fn hex(x: u64) String { var s = String(); s.appendHex(x, 16usize); s }
+
+fn ck(fails: &mut List[String], ok: bool, name: &str) { if !ok { fails.push(String.from(name)); } }
+
+// One crash, one dump, all the checks. 'withHost': the memory callback adds the host's stack.
+fn suite(o: &Options, fails: &mut List[String], mainBegin: u64, loud: bool) {
+  let dbghelp = LoadLibraryA(&"dbghelp.dll" as *u8);
+  let mdwd = GetProcAddress(dbghelp, &"MiniDumpWriteDump" as *u8);
+  if mdwd == 0usize { fails.push(String.from("dbghelp's MiniDumpWriteDump")); return; }
+  var mk = StubMarks.make();
+  let fs = program();
+  let mc = match compileX64Marked(&fs, hostAbi(), o, &mut mk) { case let Ok(x) { x } case let Err(e) { print <- "compile: ", e, "\n"; fails.push(String.from("compile")); return; } };
+  let lc = match load(&mc) { case let Ok(x) { x } case let Err(e) { print <- "load: ", e, "\n"; fails.push(String.from("load")); return; } };
+  let st0 = match NativeStack.make(usize.from(nativeStackBytes(mc.stackNeed))) { case let Ok(x) { x } case let Err(e) { fails.push(String.from("stack")); return; } };
+  let base = u64.from(lc.address());
+  var s = St(true, base, base + u64.from(mc.bytes.len()), base + u64.from(mk.stubEnd), mdwd, 0i32, false, 0u64, 0u64, 0u64, 0u64, 0u64, 0usize, 0usize,
+             List[u64](), 0u32, true, u64.from(mk.alloc) + 72u64, List[u8]());
+  gSt = (&mut s as *u8) as usize;
+  var own0 = 0usize;
+  var own1 = 0usize;
+  GetCurrentThreadStackLimits(&mut own0 as *usize, &mut own1 as *usize);
+
+  let h = AddVectoredExceptionHandler(1u32, &veh as usize);
+  var ctx = newCtx(&gate as usize, 100000u64, 0usize);
+  st0.bind(&mut ctx);
+  var area = List[u64]();
+  area.push(0u64);
+  area.push(0u64);
+  let trap = lc.call(&mut ctx, 0u32, area.viewMut());
+  RemoveVectoredExceptionHandler(h);
+  gSt = 0usize;
+  var a0 = 0usize;
+  var a1 = 0usize;
+  GetCurrentThreadStackLimits(&mut a0 as *usize, &mut a1 as *usize);
+  ck(fails, s.gotFault, "the fault in generated code reached the handler");
+  ck(fails, trap == 78u64, "the run, resumed at the trap unwind, ends with the handler's trap");
+  ck(fails, a0 == own0 && a1 == own1, "after the crashed run the thread's limits are its own");
+  if !s.gotFault { return; }
+  // inside the handler the limits were the native stack's: its top as the base, and a low limit within its pages
+  ck(fails, u64.from(s.tebHi) == s.stackTop, "in the handler the TEB's StackBase is the native stack's top");
+  ck(fails, u64.from(s.tebLo) >= u64.from(st0.bottom()) - 4096u64 && u64.from(s.tebLo) < s.stackTop, "in the handler the TEB's low limit lies in the native stack");
+  ck(fails, s.written != 0i32, "MiniDumpWriteDump wrote the dump");
+
+  // the back trace from the handler
+  var nGen = 0u32;
+  var seq = String.from("");
+  var bi = 0usize;
+  var f2 = false;
+  var f1 = false;
+  var f0 = false;
+  while bi < s.bt.len() {
+    let c = classify(*s.bt[bi], base, &mc, &mk);
+    if c == 2u32 { f2 = true; } else if c == 1u32 { f1 = true; } else if c == 0u32 { f0 = true; }
+    if c != 200u32 { nGen = nGen + 1u32; }
+    bi = bi + 1usize;
+  }
+  if loud { print <- "RtlCaptureStackBackTrace from the handler (the native stack's limits in the TEB) reaches the faulting frame in f2: ", f2, "\n"; }
+  // (it reaches the faulting frame, f2, through the exception dispatcher, which needs the thread's limits to be the native
+  // stack's, and stops there: its quick walk does not follow a generated frame to its caller, the system's unwinder does, in
+  // the walk from the dump's context below)
+  ck(fails, f2, "RtlCaptureStackBackTrace from the handler reaches the faulting frame in f2");
+
+  // the dump file
+  let dd = analyse(&"nb9-dump-test.dmp" as *u8, GetCurrentThreadId());
+  if dd is None { fails.push(String.from("the dump file reads")); return; }
+  let d = dd.unwrap();
+  ck(fails, d.threadFound, "the dump has the faulting thread");
+  let sEnd = d.threadStack.start + u64.from(d.threadStack.size);
+  if loud {
+    print <- "the dump's thread stack ends at the native stack's top: ", sEnd == s.stackTop, "; starts at or below the fault's rsp: ", d.threadStack.start <= s.excRsp,
+          "; holds the dynamic function table: ", d.fnTables >= 1u32, "\n";
+  }
+  ck(fails, d.threadStack.start <= s.excRsp && sEnd == s.stackTop, "the dump's thread stack starts at or below the fault's rsp and ends at the native stack's top");
+  ck(fails, holds(&d, s.excRsp, s.stackTop, true),"the dump holds the native stack's memory from the fault's rsp up, byte for byte");
+  // the host's stack from the entry stub's frame to its base: all of it is in the dump; the stub's own frame (the frame S, the
+  // eight pushes and the return address) is compared with the live bytes (the host's frames above it go on changing)
+  ck(fails, holds(&d, s.hostSp, s.hostBase, false), "the dump holds the host's stack from the entry stub's frame up to its base (with the memory callback)");
+  ck(fails, holdsSnap(&d, s.hostSp, &s.snap), "the dump holds the entry stub's frame, byte for byte as it was when the fault was handled");
+  ck(fails, d.fnTables >= 1u32, "the dump carries the dynamic function table");
+  ck(fails, d.excCtxRva != 0u32 && d.excCtxSize >= 1232u32, "the dump has the exception's context");
+  let cxp = d.base + usize.from(d.excCtxRva);
+  ck(fails, rd64(cxp, C_RIP) == s.excRip && rd64(cxp, C_RSP) == s.excRsp, "the dump's exception context is the fault's");
+
+  // a walk from the dump's context, by the system's unwinder
+  var cc = Ctx.make();
+  var q = 0usize;
+  while q < C_SIZE { *(cc.p + q) = *(cxp + q); q = q + 1usize; }
+  var cls = List[u32]();
+  var reachedMain = false;
+  var snaps = List[u64]();
+  var n = 0u32;
+  while n < 64u32 {
+    let rip = rd64(cc.p, C_RIP);
+    if rip == 0u64 { break; }
+    cls.push(classify(rip, base, &mc, &mk));
+    if beginOf(rip) == mainBegin { reachedMain = true; }
+    step(cc.p);
+    snaps.push(rd64(cc.p, C_RBX));
+    snaps.push(rd64(cc.p, C_R12));
+    var xi = 0usize;
+    while xi < 8usize { snaps.push(rd64(cc.p, C_XMM6 + xi * 16usize)); xi = xi + 1usize; }
+    n = n + 1u32;
+  }
+  var line = String.from("walk from the dump's context:");
+  var j = 0usize;
+  while j < cls.len() && j < 4usize {
+    line <- " ";
+    if *cls[j] == 100u32 { line <- "stub"; } else if *cls[j] == 200u32 { line <- "host"; } else { line <- "f"; line.appendInt(i64.from(*cls[j])); }
+    j = j + 1usize;
+  }
+  line <- " ... main";
+  if loud { print <- line.view(), "\n"; }
+  ck(fails, cls.len() > 4usize && *cls[0usize] == 2u32 && *cls[1usize] == 1u32 && *cls[2usize] == 0u32 && *cls[3usize] == 100u32,
+     "the walk from the dump's context goes f2, f1, f0, the entry stub");
+  ck(fails, reachedMain, "the walk from the dump's context reaches the host's main");
+  // after the step past f2 the registers are f1's, after f1 they are f0's
+  var regsOk = snaps.len() >= 20usize;
+  var tag = 1u64;
+  var stp = 0usize;
+  while regsOk && stp < 2usize {
+    var wi = List[u64]();
+    var wf = List[u64]();
+    var k = 0u64;
+    while k < 2u64 { wi.push(heldInt(tag, k)); k = k + 1u64; }
+    k = 0u64;
+    while k < 8u64 { wf.push(heldFloat(tag, k).bits()); k = k + 1u64; }
+    if !sameSet(&snaps, stp * 10usize, 2usize, &wi) || !sameSet(&snaps, stp * 10usize + 2usize, 8usize, &wf) { regsOk = false; }
+    tag = tag - 1u64;
+    stp = stp + 1usize;
+  }
+  ck(fails, regsOk, "in the walk the registers the Funcs held are given back in each frame");
+  UnmapViewOfFile(d.base);
+  DeleteFileA(&"nb9-dump-test.dmp" as *u8);
+}
+
+fn main() i32 {
+  // main's own first byte, as the system knows it
+  let mainBegin = beginOf(u64.from(&main as usize));
+  expect(mainBegin != 0u64, "the system knows this test's main");
+  var o = defaultOptions();
+  let mv = libc.getenv("CODEGEN_MUTANT");
+  let mutant = (mv as usize) != 0usize;
+  if mutant { o.mutant = MUT_NO_TEB_SWAP; }
+  var fails = List[String]();
+  suite(&o, &mut fails, mainBegin, !mutant);
+  DeleteFileA(&"nb9-dump-test.dmp" as *u8);
+  var i = 0usize;
+  while i < fails.len() { print <- "FAILED: ", fails[i], "\n"; i = i + 1usize; }
+  expectInt(i64.from(fails.len()), 0i64, "a crash in generated code is a dump that holds the native stack and can be walked");
+  print.flush();
+  done()
+}
