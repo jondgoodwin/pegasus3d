@@ -66,7 +66,8 @@ A world may give a part a mesh made elsewhere, beside the shapes it describes as
 ### What resilience means
 
 - A part that fails does not exist, and the rest of the world arrives.
-- A tool that refuses leaves the part that uses it out, and the refusal is told; the rest of the world is built. A tool's warning keeps its result and is told. A part missing one of its steps would be a shape its author never wrote (a wall with no door cut), so the part goes, not the step; this is how the failing part is dropped. `[design choice]`
+- A tool that refuses leaves the part that uses it out, and the refusal is told; the rest of the world is built.
+- A tool's warning keeps its result and is told. `[design choice]`
 - A handler that fails is dropped, and the rest of the world runs.
 - The manual's rule that a tool's refusal stops the world loading changes to match.
 - The browser produces very few error messages; a failure it cannot survive is the exception, not the rule.
