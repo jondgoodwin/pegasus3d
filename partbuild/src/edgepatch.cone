@@ -1,0 +1,447 @@
+// W203: edgePatch, a curved sheet spanning edge curves (a bilinearly blended Coons patch). The vocabulary row is in vocab.list; the
+// sculpt package is Cone's own, so the patch is made here, as a PolyMesh.
+//
+// The sides. bottom and top run left to right, left and right run bottom to top; the corners meet: the bottom's first point is
+// the left's first, the bottom's last the right's first, the top's first the left's last, the top's last the right's last, each
+// within EDGE_PATCH_CORNER_TOL. One side may be left out (an empty list): it collapses to the point its two neighbours share, a
+// three-sided patch. Two or more left out, a side of under two points or no length, a cell of zero, a corner that misses, are
+// each refused with their own message.
+//
+// The grid. Each given side is resampled by arc length from its own first point at the step h = cell * 2^level: a point at
+// every h, the last at exactly the side's end (n = ceil(length / h) segments). A side's samples depend on that side alone, so
+// two patches that share a curve (traversed the same way) put identical vertices on it, and a patch cannot crack from a neighbour
+// built on the same points. When opposite sides have the same segment count the patch is the plain grid of quads (triangles at a
+// collapsed side); when they differ, the sides' own samples form the outer ring and a regular inner grid is joined to it by a
+// strip of triangles, merged by arc fraction. A corner shared by two sides is a vertex of the bottom or the top side.
+//
+// The interior is the Coons blend S(s,t) = (1-t)B(s) + tT(s) + (1-s)L(t) + sR(t) - bilinear(corners), s and t the arc fractions.
+// Faces turn with the right-hand rule about the way s runs and then t runs (bottom along +x, left along +y: the normal is +z).
+// Pure and deterministic: IEEE arithmetic only, no libc.
+
+pub const EDGE_PATCH_CORNER_TOL: f32 = 0.001;
+const EDGE_PATCH_MAX_VERTICES: usize = 4000000usize;
+
+// A side as a polyline with the length along it at each point
+struct EdgePoly {
+  pts: List[Vec3];
+  cum: List[f64];
+}
+
+fn edgePolyOf(points: &List[Vec3]) EdgePoly {
+  var pts = List[Vec3]();
+  var cum = List[f64]();
+  var acc: f64 = 0.0;
+  var i = 0usize;
+  while i < points.len() {
+    let p = *points[i];
+    if i > 0usize { acc = acc + f64.from((p - *points[i - 1usize]).length()); }
+    pts.push(p);
+    cum.push(acc);
+    i = i + 1usize;
+  }
+  EdgePoly(pts, cum)
+}
+
+// A collapsed side: one point, for two equal ends
+fn edgePolyPoint(p: Vec3) EdgePoly {
+  var pts = List[Vec3]();
+  var cum = List[f64]();
+  pts.push(p); pts.push(p);
+  cum.push(0.0); cum.push(0.0);
+  EdgePoly(pts, cum)
+}
+
+fn edgePolyLength(p: &EdgePoly) f64 { *p.cum[p.cum.len() - 1usize] }
+
+// The point a length 'a' along the side (the first point at or before 0, the last at or beyond its length)
+fn edgePolyAt(p: &EdgePoly, a: f64) Vec3 {
+  let n = p.pts.len();
+  if a <= 0.0 { return *p.pts[0usize]; }
+  if a >= *p.cum[n - 1usize] { return *p.pts[n - 1usize]; }
+  var lo = 0usize;
+  var hi = n - 1usize;
+  while hi - lo > 1usize {
+    let mid = (lo + hi) / 2usize;
+    if *p.cum[mid] <= a { lo = mid; } else { hi = mid; }
+  }
+  let seg = *p.cum[hi] - *p.cum[lo];
+  let a0 = *p.pts[lo];
+  if seg <= 0.0 { return a0; }
+  let t = f32.from((a - *p.cum[lo]) / seg);
+  a0 + (*p.pts[hi] - a0) * t
+}
+
+// The point at a fraction of the side's length
+fn edgePolyFrac(p: &EdgePoly, f: f64) Vec3 { edgePolyAt(p, f * edgePolyLength(p)) }
+
+// A side resampled: its points and each point's fraction of the side's length
+struct EdgeSamples {
+  pts: List[Vec3];
+  fr: List[f64];
+}
+
+fn edgeSegments(len: f64, h: f64) u32 {
+  var n = 1u32;
+  while f64.from(n) * h < len { n = n + 1u32; }
+  n
+}
+
+fn edgeSample(p: &EdgePoly, h: f64) EdgeSamples {
+  let len = edgePolyLength(p);
+  let n = edgeSegments(len, h);
+  var pts = List[Vec3]();
+  var fr = List[f64]();
+  var k = 0u32;
+  while k <= n {
+    let a = if k == n { len } else { f64.from(k) * h };
+    pts.push(edgePolyAt(p, a));
+    fr.push(a / len);
+    k = k + 1u32;
+  }
+  EdgeSamples(pts, fr)
+}
+
+// A collapsed side's samples: the apex 'count' + 1 times, at the fractions of the side opposite
+fn edgeCollapsed(apex: Vec3, fr: &List[f64]) EdgeSamples {
+  var pts = List[Vec3]();
+  var fr2 = List[f64]();
+  var k = 0usize;
+  while k < fr.len() { pts.push(apex); fr2.push(*fr[k]); k = k + 1usize; }
+  EdgeSamples(pts, fr2)
+}
+
+fn edgeProblem(problems: &mut List[String], what: &str) { problems.push(String.from(what)); }
+
+// A corner pair that misses, as a message
+fn edgeMeet(problems: &mut List[String], a: Vec3, an: &str, b: Vec3, bn: &str) {
+  if problems.len() > 0usize { return; }
+  if (a - b).length() > EDGE_PATCH_CORNER_TOL {
+    var m = String.from("edgePatch: the corners do not meet: ");
+    m.append(an); m.append(" and "); m.append(bn); m.append(" are more than 0.001 apart");
+    problems.push(m);
+  }
+}
+
+fn edgeSideProblem(problems: &mut List[String], name: &str, pts: &List[Vec3]) {
+  if problems.len() > 0usize || pts.len() == 0usize { return; }
+  if pts.len() < 2usize {
+    var m = String.from("edgePatch: the "); m.append(name); m.append(" side has fewer than two points");
+    problems.push(m);
+    return;
+  }
+  let p = edgePolyOf(pts);
+  if edgePolyLength(&p) <= 0.0 {
+    var m = String.from("edgePatch: the "); m.append(name);
+    m.append(" side has no length (to make a three-sided patch, leave a side out instead)");
+    problems.push(m);
+  }
+}
+
+// A vertex added: its place, the next number
+fn edgeAdd(pos: &mut List[Vec3], p: Vec3) u32 {
+  pos.push(p);
+  u32.from(pos.len() - 1usize)
+}
+
+// A face from corners, dropping a corner that repeats the one before it (a collapsed side makes triangles of its quads)
+fn edgeFace(counts: &mut List[u32], idx: &mut List[u32], a: u32, b: u32, c: u32, d: u32) {
+  var keep = List[u32]();
+  keep.push(a);
+  if b != *keep[keep.len() - 1usize] { keep.push(b); }
+  if c != *keep[keep.len() - 1usize] { keep.push(c); }
+  if d != *keep[keep.len() - 1usize] { keep.push(d); }
+  if keep.len() > 1usize && *keep[0usize] == *keep[keep.len() - 1usize] { keep.pop(); }
+  if keep.len() < 3usize { return; }
+  counts.push(u32.from(keep.len()));
+  var k = 0usize;
+  while k < keep.len() { idx.push(*keep[k]); k = k + 1usize; }
+}
+
+// The blend at (s, t)
+fn edgeCoons(b: &EdgePoly, r: &EdgePoly, t: &EdgePoly, l: &EdgePoly, p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3, s: f64, v: f64) Vec3 {
+  let fs = f32.from(s);
+  let ft = f32.from(v);
+  let bs = edgePolyFrac(b, s);
+  let ts = edgePolyFrac(t, s);
+  let lt = edgePolyFrac(l, v);
+  let rt = edgePolyFrac(r, v);
+  let sides = bs * (1. - ft) + ts * ft + lt * (1. - fs) + rt * fs;
+  let corners = p00 * ((1. - fs) * (1. - ft)) + p10 * (fs * (1. - ft)) + p01 * ((1. - fs) * ft) + p11 * (fs * ft);
+  sides - corners
+}
+
+fn edgeEmpty(problems: &mut List[String]) PolyMesh {
+  let pos = List[Vec3]();
+  let counts = List[u32]();
+  let idx = List[u32]();
+  PolyMesh.fromPolygons(pos.view(), counts.view(), idx.view(), problems)
+}
+
+// An entry of a ring: its vertex and where it is along the ring (0 to 4, a side to a unit)
+struct EdgeRingPoint {
+  id: u32;
+  u: f64;
+}
+
+fn edgeRingPush(ring: &mut List[EdgeRingPoint], id: u32, u: f64) {
+  if ring.len() > 0usize && (*ring[ring.len() - 1usize]).id == id { return; }
+  ring.push(EdgeRingPoint(id, u));
+}
+
+// The patch between the sides (see the top of this file). 'bottom', 'right', 'top', 'left' are the sides' points, an empty list for a
+// side left out; 'cell' the step at level 0. Problems are pushed on 'problems' and an empty mesh returned.
+pub fn edgePatchMesh(bottom: &List[Vec3], right: &List[Vec3], top: &List[Vec3], left: &List[Vec3], cell: f32, level: u32,
+                     problems: &mut List[String]) PolyMesh {
+  let hasB = bottom.len() > 0usize;
+  let hasR = right.len() > 0usize;
+  let hasT = top.len() > 0usize;
+  let hasL = left.len() > 0usize;
+  var absent = 0u32;
+  if !hasB { absent = absent + 1u32; }
+  if !hasR { absent = absent + 1u32; }
+  if !hasT { absent = absent + 1u32; }
+  if !hasL { absent = absent + 1u32; }
+  if absent > 1u32 {
+    edgeProblem(problems, "edgePatch: only one side may be left out (a three-sided patch); this call leaves out more");
+    return edgeEmpty(problems);
+  }
+  if !(cell > 0.) {
+    edgeProblem(problems, "edgePatch: cell must be above zero");
+    return edgeEmpty(problems);
+  }
+  edgeSideProblem(problems, "bottom", bottom);
+  edgeSideProblem(problems, "right", right);
+  edgeSideProblem(problems, "top", top);
+  edgeSideProblem(problems, "left", left);
+  if problems.len() > 0usize { return edgeEmpty(problems); }
+  if hasB && hasL { edgeMeet(problems, *bottom[0usize], "the bottom's first point", *left[0usize], "the left's first point"); }
+  if hasB && hasR { edgeMeet(problems, *bottom[bottom.len() - 1usize], "the bottom's last point", *right[0usize], "the right's first point"); }
+  if hasT && hasL { edgeMeet(problems, *top[0usize], "the top's first point", *left[left.len() - 1usize], "the left's last point"); }
+  if hasT && hasR {
+    edgeMeet(problems, *top[top.len() - 1usize], "the top's last point", *right[right.len() - 1usize], "the right's last point");
+  }
+  if !hasT {
+    edgeMeet(problems, *right[right.len() - 1usize], "the right's last point", *left[left.len() - 1usize], "the left's last point");
+  }
+  if !hasB { edgeMeet(problems, *left[0usize], "the left's first point", *right[0usize], "the right's first point"); }
+  if !hasL { edgeMeet(problems, *bottom[0usize], "the bottom's first point", *top[0usize], "the top's first point"); }
+  if !hasR {
+    edgeMeet(problems, *bottom[bottom.len() - 1usize], "the bottom's last point", *top[top.len() - 1usize], "the top's last point");
+  }
+  if problems.len() > 0usize { return edgeEmpty(problems); }
+
+  // the step, and a collapsed side's point
+  var h = f64.from(cell);
+  var lv = 0u32;
+  while lv < level { h = h * 2.0; lv = lv + 1u32; }
+  var apex = Vec3(0., 0., 0.);
+  if !hasT { apex = *left[left.len() - 1usize]; }
+  if !hasB { apex = *left[0usize]; }
+  if !hasL { apex = *bottom[0usize]; }
+  if !hasR { apex = *bottom[bottom.len() - 1usize]; }
+  let none = List[Vec3]();
+  var pB = if hasB { edgePolyOf(bottom) } else { edgePolyPoint(apex) };
+  var pR = if hasR { edgePolyOf(right) } else { edgePolyPoint(apex) };
+  var pT = if hasT { edgePolyOf(top) } else { edgePolyPoint(apex) };
+  var pL = if hasL { edgePolyOf(left) } else { edgePolyPoint(apex) };
+  let p00 = *pB.pts[0usize];
+  let p10 = *pB.pts[pB.pts.len() - 1usize];
+  let p01 = *pT.pts[0usize];
+  let p11 = *pT.pts[pT.pts.len() - 1usize];
+
+  // each given side's samples; a collapsed side takes the segment count of the one opposite
+  var sB = if hasB { edgeSample(&pB, h) } else { EdgeSamples(List[Vec3](), List[f64]()) };
+  var sT = if hasT { edgeSample(&pT, h) } else { EdgeSamples(List[Vec3](), List[f64]()) };
+  var sL = if hasL { edgeSample(&pL, h) } else { EdgeSamples(List[Vec3](), List[f64]()) };
+  var sR = if hasR { edgeSample(&pR, h) } else { EdgeSamples(List[Vec3](), List[f64]()) };
+  if !hasB { sB = edgeCollapsed(apex, &sT.fr); }
+  if !hasT { sT = edgeCollapsed(apex, &sB.fr); }
+  if !hasL { sL = edgeCollapsed(apex, &sR.fr); }
+  if !hasR { sR = edgeCollapsed(apex, &sL.fr); }
+  let cB = sB.pts.len() - 1usize;
+  let cT = sT.pts.len() - 1usize;
+  let cL = sL.pts.len() - 1usize;
+  let cR = sR.pts.len() - 1usize;
+  var nx = if cB > cT { cB } else { cT };
+  var ny = if cL > cR { cL } else { cR };
+  let plain = cB == cT && cL == cR;
+  if !plain {
+    if nx < 3usize { nx = 3usize; }
+    if ny < 3usize { ny = 3usize; }
+  }
+  if (nx + 1usize) * (ny + 1usize) > EDGE_PATCH_MAX_VERTICES {
+    edgeProblem(problems, "edgePatch: cell is too small for the sides (the patch would have over four million vertices)");
+    return edgeEmpty(problems);
+  }
+
+  var pos = List[Vec3]();
+  var counts = List[u32]();
+  var idx = List[u32]();
+
+  if plain {
+    // the grid of quads: boundary vertices are the sides' own samples, the interior the blend at the columns' and rows' fractions
+    var sc = List[f64]();
+    var i = 0usize;
+    while i <= nx { sc.push((*sB.fr[i] + *sT.fr[i]) * 0.5); i = i + 1usize; }
+    var tc = List[f64]();
+    var j = 0usize;
+    while j <= ny { tc.push((*sL.fr[j] + *sR.fr[j]) * 0.5); j = j + 1usize; }
+    var ids = List[u32]();
+    j = 0usize;
+    while j <= ny {
+      i = 0usize;
+      while i <= nx {
+        var id = 0xFFFFFFFFu32;
+        if !hasB && j == 0usize && i > 0usize { id = *ids[0usize]; }
+        else if !hasT && j == ny && i > 0usize { id = *ids[ny * (nx + 1usize)]; }
+        else if !hasL && i == 0usize && j > 0usize { id = *ids[0usize]; }
+        else if !hasR && i == nx && j > 0usize { id = *ids[nx]; }
+        else {
+          var at = Vec3(0., 0., 0.);
+          if j == 0usize { at = *sB.pts[i]; }
+          else if j == ny { at = *sT.pts[i]; }
+          else if i == 0usize { at = *sL.pts[j]; }
+          else if i == nx { at = *sR.pts[j]; }
+          else { at = edgeCoons(&pB, &pR, &pT, &pL, p00, p10, p01, p11, *sc[i], *tc[j]); }
+          id = edgeAdd(&mut pos, at);
+        }
+        ids.push(id);
+        i = i + 1usize;
+      }
+      j = j + 1usize;
+    }
+    j = 0usize;
+    while j < ny {
+      i = 0usize;
+      while i < nx {
+        edgeFace(&mut counts, &mut idx, *ids[j * (nx + 1usize) + i], *ids[j * (nx + 1usize) + i + 1usize],
+                 *ids[(j + 1usize) * (nx + 1usize) + i + 1usize], *ids[(j + 1usize) * (nx + 1usize) + i]);
+        i = i + 1usize;
+      }
+      j = j + 1usize;
+    }
+    return PolyMesh.fromPolygons(pos.view(), counts.view(), idx.view(), problems);
+  }
+
+  // the outer ring: the sides' own samples (corners belong to the bottom or the top side)
+  var vB = List[u32]();
+  var vT = List[u32]();
+  var vL = List[u32]();
+  var vR = List[u32]();
+  var apexId = 0xFFFFFFFFu32;
+  if !hasB || !hasT || !hasL || !hasR { apexId = edgeAdd(&mut pos, apex); }
+  var k = 0usize;
+  if hasB { while k <= cB { vB.push(edgeAdd(&mut pos, *sB.pts[k])); k = k + 1usize; } }
+  k = 0usize;
+  if hasT {
+    while k <= cT {
+      if !hasL && k == 0usize { vT.push(*vB[0usize]); }
+      else if !hasR && k == cT { vT.push(*vB[cB]); }
+      else { vT.push(edgeAdd(&mut pos, *sT.pts[k])); }
+      k = k + 1usize;
+    }
+  }
+  k = 0usize;
+  while k <= cL {
+    if k == 0usize || k == cL || !hasL { vL.push(0xFFFFFFFFu32); } else { vL.push(edgeAdd(&mut pos, *sL.pts[k])); }
+    k = k + 1usize;
+  }
+  k = 0usize;
+  while k <= cR {
+    if k == 0usize || k == cR || !hasR { vR.push(0xFFFFFFFFu32); } else { vR.push(edgeAdd(&mut pos, *sR.pts[k])); }
+    k = k + 1usize;
+  }
+  let c00 = if hasB { *vB[0usize] } else { apexId };
+  let c10 = if hasB { *vB[cB] } else { apexId };
+  let c01 = if hasT { *vT[0usize] } else { apexId };
+  let c11 = if hasT { *vT[cT] } else { apexId };
+  var outer = List[EdgeRingPoint]();
+  if hasB {
+    k = 0usize;
+    while k < cB { edgeRingPush(&mut outer, *vB[k], *sB.fr[k]); k = k + 1usize; }
+  } else { edgeRingPush(&mut outer, apexId, 0.0); }
+  edgeRingPush(&mut outer, c10, 1.0);
+  if hasR {
+    k = 1usize;
+    while k < cR { edgeRingPush(&mut outer, *vR[k], 1.0 + *sR.fr[k]); k = k + 1usize; }
+  }
+  edgeRingPush(&mut outer, c11, 2.0);
+  if hasT {
+    k = cT - 1usize;
+    while k >= 1usize { edgeRingPush(&mut outer, *vT[k], 2.0 + (1.0 - *sT.fr[k])); k = k - 1usize; }
+  }
+  edgeRingPush(&mut outer, c01, 3.0);
+  if hasL {
+    k = cL - 1usize;
+    while k >= 1usize { edgeRingPush(&mut outer, *vL[k], 3.0 + (1.0 - *sL.fr[k])); k = k - 1usize; }
+  }
+  if outer.len() > 1usize && (*outer[0usize]).id == (*outer[outer.len() - 1usize]).id { outer.pop(); }
+
+  // the inner grid, regular in the arc fractions
+  let fx = f64.from(u32.from(nx));
+  let fy = f64.from(u32.from(ny));
+  var inner = List[u32]();
+  var j = 1usize;
+  while j < ny {
+    var i = 1usize;
+    while i < nx {
+      inner.push(edgeAdd(&mut pos, edgeCoons(&pB, &pR, &pT, &pL, p00, p10, p01, p11, f64.from(u32.from(i)) / fx, f64.from(u32.from(j)) / fy)));
+      i = i + 1usize;
+    }
+    j = j + 1usize;
+  }
+  let w = nx - 1usize;
+  j = 1usize;
+  while j + 1usize < ny {
+    var i = 1usize;
+    while i + 1usize < nx {
+      edgeFace(&mut counts, &mut idx, *inner[(j - 1usize) * w + i - 1usize], *inner[(j - 1usize) * w + i],
+               *inner[j * w + i], *inner[j * w + i - 1usize]);
+      i = i + 1usize;
+    }
+    j = j + 1usize;
+  }
+  var ring = List[EdgeRingPoint]();
+  ring.push(EdgeRingPoint(*inner[0usize], 0.0));
+  var i2 = 2usize;
+  while i2 + 1usize < nx { ring.push(EdgeRingPoint(*inner[i2 - 1usize], f64.from(u32.from(i2)) / fx)); i2 = i2 + 1usize; }
+  ring.push(EdgeRingPoint(*inner[nx - 2usize], 1.0));
+  var j2 = 2usize;
+  while j2 + 1usize < ny { ring.push(EdgeRingPoint(*inner[(j2 - 1usize) * w + nx - 2usize], 1.0 + f64.from(u32.from(j2)) / fy)); j2 = j2 + 1usize; }
+  ring.push(EdgeRingPoint(*inner[(ny - 2usize) * w + nx - 2usize], 2.0));
+  i2 = nx - 2usize;
+  while i2 >= 2usize { ring.push(EdgeRingPoint(*inner[(ny - 2usize) * w + i2 - 1usize], 3.0 - f64.from(u32.from(i2)) / fx)); i2 = i2 - 1usize; }
+  ring.push(EdgeRingPoint(*inner[(ny - 2usize) * w], 3.0));
+  j2 = ny - 2usize;
+  while j2 >= 2usize { ring.push(EdgeRingPoint(*inner[(j2 - 1usize) * w], 4.0 - f64.from(u32.from(j2)) / fy)); j2 = j2 - 1usize; }
+
+  // the strip between the rings: advance whichever ring's next point comes first along the way round
+  let m = outer.len();
+  let q = ring.len();
+  var a = 0usize;
+  var b = 0usize;
+  while a < m || b < q {
+    let ua = if a + 1usize < m { (*outer[a + 1usize]).u } else { 4.0 };
+    let ub = if b + 1usize < q { (*ring[b + 1usize]).u } else { 4.0 };
+    let oa = (*outer[a % m]).id;
+    let ob = (*ring[b % q]).id;
+    if a < m && (b >= q || ua <= ub) {
+      let na = (*outer[(a + 1usize) % m]).id;
+      edgeFace(&mut counts, &mut idx, oa, na, ob, ob);
+      a = a + 1usize;
+    } else {
+      let nb = (*ring[(b + 1usize) % q]).id;
+      edgeFace(&mut counts, &mut idx, oa, nb, ob, ob);
+      b = b + 1usize;
+    }
+  }
+  PolyMesh.fromPolygons(pos.view(), counts.view(), idx.view(), problems)
+}
+
+// The row's glue: the patch at level 0; a refusal declines the call with its message
+fn toolEdgePatch(handles: &mut ToolHandles, bottom: List[Vec3], right: List[Vec3], top: List[Vec3], left: List[Vec3], cell: f32) List[PolyMesh] {
+  var problems = List[String]();
+  let m = edgePatchMesh(&bottom, &right, &top, &left, cell, 0u32, &mut problems);
+  if problems.len() > 0usize { refuse(handles, problems[0usize].view()); }
+  pieceOf(m)
+}
