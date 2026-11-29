@@ -37,6 +37,18 @@ Inherits: [Strangers' worlds](strangers-worlds.md) (the world is the unit of iso
 - State that spans zones, or must outlive them, is world-wide state, distinct from zone state. The person's possessions in a world travel from zone to zone and are world-wide state.
 - A world has an owner beside its zone Sims. What it holds, where it runs and who starts it are open (see Open). Until worlds have more than one zone, Player starts a zone's Sim and asks the Loader to open the world for it; that job moves to the world's owner after ([Sim](../actors/sim.md)).
 
+### A world's state and its rendering
+
+- A world that has a server comes as two files: its rendering and its state. The client fetches only the rendering file, from the world's URL; the rendering file points to the world's server, and the server holds and runs the state. A world with no server is run whole on the client, which loads both.
+- The calculation of state lives in the state; the use of state lives in the rendering. The client needs the state, and some of the state's calculation is repeated on the client to predict it; the rendering has state of its own (the manual's `client` fields).
+
+#### Design choices: the cut
+
+- **The cut is by who may see it.** The state file holds what only the server may know or decide: the world's rules, the fields they change, and any secret (a riddle's liar). It is never served at a public URL for a world with a server. The rendering file is public: the parts, their shapes, materials, lights and arrivals, what physics and prediction need on the client (what is solid, the areas a client rule reads), the fields that live on the client and the rules that derive them, and the pointer to the state. Rendering reads state and never the reverse. Anything rules or physics depend on is state; what the client must also know of it (a solid door's shape) is declared in the rendering and changed by the state's rules, reaching the client in the snapshot. `[design choice]`
+- **The server reads both files; a shared client reads only the rendering.** The server loads the rendering file (it needs the parts, their collision and their places) and then the state file, from the folder deployed beside it ([Server](../actors/server.md)). A client of a shared world learns the shared state it has no file for from the server: the declarations at joining and the snapshots after. At joining, the client's sum of the rendering file must equal the server's; the state file's sum is the server's alone. `[design choice]`
+- **The rendering file's pointer.** On the world's root part, it names either a server or a state file, never both: a server, as a host and port (a list later); or, for a world with no server, the state file's address, relative to the rendering file. A client that finds a server joins it; one that finds a state file fetches it and runs the world whole. A world that names neither has no state of its own beyond its rendering. The spelling is not chosen; it is the content language's, as `worldAvatars` is. `[design choice]`
+- **How the state file adds to the world.** The state file declares no parts with shapes. Its top level is in the scope of the world's root part: it adds fields and rules to the root and to any part by its path, as a rule may name any part by its path. This is the one case of a file adding to parts another file made; the general rule for that stays Open in [Arrival](arrival.md). `[design choice]`
+
 ### Regions
 
 A region is reserved for a later idea: part of a world too big for one server, drawn across its borders with porous rendering. A region is not a zone.
