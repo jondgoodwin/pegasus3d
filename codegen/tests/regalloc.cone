@@ -88,6 +88,23 @@ fn callFn(gate: bool) Func {
   take(&mut b)
 }
 
+// k integers defined, a call, then all of them summed: all k live across the call
+fn crossMany(k: u32) Func {
+  var b = FuncBuilder.make("crossmany", 1u32, 0u64);
+  b.needOut(1u32);
+  var vs = List[u32]();
+  var i = 0u32;
+  while i < k { let v = b.vreg(CLASS_INT); b.opImm(IR_ICONST, v, NO_REG, u64.from(i)); vs.push(v); i = i + 1u32; }
+  b.sited(IR_CALL, 0u64, 0u64);
+  let acc = b.vreg(CLASS_INT);
+  b.opImm(IR_ICONST, acc, NO_REG, 0u64);
+  var j = 0usize;
+  while j < vs.len() { b.op3(IR_IADD, acc, acc, *vs[j]); j = j + 1usize; }
+  b.opImm(IR_ARG_SET, NO_REG, acc, 0u64);
+  b.ret();
+  take(&mut b)
+}
+
 // k values defined one after another, then all summed, so all k are live at once
 fn together(k: u32) Func {
   var b = FuncBuilder.make("together", 1u32, 0u64);
@@ -175,12 +192,74 @@ fn generated(seed: u64) Func {
 
 fn files(nInts: usize, nFloats: usize) RegFile {
   let full = x64RegFile();
-  var rf = RegFile(List[u8](), List[u8]());
+  var rf = plainRegFile(List[u8](), List[u8]());
   var i = 0usize;
-  while i < nInts && i < full.ints.len() { rf.ints.push(*full.ints[i]); i = i + 1usize; }
+  while i < nInts && i < full.ints.len() {
+    let r = *full.ints[i];
+    rf.ints.push(r);
+    var s = 0usize;
+    while s < full.savedInts.len() { if *full.savedInts[s] == r { rf.savedInts.push(r); } s = s + 1usize; }
+    i = i + 1usize;
+  }
   i = 0usize;
-  while i < nFloats && i < full.floats.len() { rf.floats.push(*full.floats[i]); i = i + 1usize; }
+  while i < nFloats && i < full.floats.len() {
+    let r = *full.floats[i];
+    rf.floats.push(r);
+    var s = 0usize;
+    while s < full.savedFloats.len() { if *full.savedFloats[s] == r { rf.savedFloats.push(r); } s = s + 1usize; }
+    i = i + 1usize;
+  }
+  rf.gateKeepsFloats = full.gateKeepsFloats;
   rf
+}
+
+fn isSaved(rf: &RegFile, cls: u8, r: u32) bool {
+  var i = 0usize;
+  let n = if cls == CLASS_INT { rf.savedInts.len() } else { rf.savedFloats.len() };
+  while i < n {
+    let x = if cls == CLASS_INT { *rf.savedInts[i] } else { *rf.savedFloats[i] };
+    if u32.from(x) == r { return true; }
+    i = i + 1usize;
+  }
+  false
+}
+
+// The rule for what lives across a call: a register of a value whose interval holds a call (or, for a float, a gate the host
+// does not keep floats across) must be one the callees keep. Counts the values that break it.
+fn crossViolations(f: &Func, a: &Allocation, rf: &RegFile) u32 {
+  var bad = 0u32;
+  var n = 0u32;
+  var callAt = List[u32]();
+  var gateAt = List[bool]();
+  var b = 0usize;
+  while b < f.blocks.len() {
+    var k = 0usize;
+    while k < f.blocks[b].insts.len() {
+      let op = f.blocks[b].insts[k].op;
+      if op == IR_CALL || op == IR_GATE { callAt.push(n); gateAt.push(op == IR_GATE); }
+      n = n + 1u32;
+      k = k + 1usize;
+    }
+    b = b + 1usize;
+  }
+  var v = 1usize;
+  while v < f.classes.len() {
+    if a.locs[v].kind == LOC_REG && *a.lo[v] <= *a.hi[v] && *a.hi[v] >= 1u32 {
+      let first = (*a.lo[v] + 1u32) / 2u32;
+      let last = (*a.hi[v] - 1u32) / 2u32;
+      var c = 0usize;
+      while c < callAt.len() {
+        if *callAt[c] >= first && *callAt[c] <= last {
+          let cls = *f.classes[v];
+          let okReg = isSaved(rf, cls, a.locs[v].n) && (cls == CLASS_INT || !*gateAt[c] || rf.gateKeepsFloats);
+          if !okReg { bad = bad + 1u32; }
+        }
+        c = c + 1usize;
+      }
+    }
+    v = v + 1usize;
+  }
+  bad
 }
 
 fn inFile(rf: &RegFile, cls: u8, r: u32) bool {
@@ -196,7 +275,7 @@ fn inFile(rf: &RegFile, cls: u8, r: u32) bool {
 
 // The safety properties of one allocation; the number of violations
 fn violations(f: &Func, a: &Allocation, rf: &RegFile) u32 {
-  var bad = 0u32;
+  var bad = crossViolations(f, a, rf);
   let nv = f.classes.len();
   var v = 1usize;
   while v < nv {
@@ -242,24 +321,42 @@ fn main() i32 {
   expectUInt(u64.from(la.nSpill), 0u64, "the loop spills nothing");
   expectInt(i64.from(violations(&l, &la, &full)), 0i64, "the loop's allocation is safe");
 
-  // a call, and a gate: whatever lives across one is in memory
+  // a call, and a gate: whatever lives across one sits in a callee-saved register, or in memory (a float across a gate only
+  // where the host keeps floats), and where the file has no callee-saved register it is in memory
   var callIsGate = 0u32;
   while callIsGate < 2u32 {
     let cf = callFn(callIsGate == 1u32);
     let ca = allocate(&cf, &full);
     expect(!isSpill(&ca, 1u32), "a value last read before the call keeps a register");
-    expect(isSpill(&ca, 2u32), "an integer live across the call is in memory");
-    expect(isSpill(&ca, 3u32), "a float live across the call is in memory");
+    expect(!isSpill(&ca, 2u32) && isSaved(&full, CLASS_INT, ca.locs[2usize].n), "an integer live across the call is in a callee-saved register");
+    let floatInReg = callIsGate == 0u32 || full.gateKeepsFloats;
+    expect(isSpill(&ca, 3u32) != floatInReg, "a float live across a call is in a callee-saved register, across a gate only if the host keeps floats");
+    if floatInReg { expect(isSaved(&full, CLASS_F64, ca.locs[3usize].n), "and then in one of xmm6-13"); }
     expect(!isSpill(&ca, 4u32), "a value made after the call keeps a register");
-    expectUInt(u64.from(ca.nSpill), 2u64, "two spill slots");
+    expectUInt(u64.from(ca.nSpill), if floatInReg { 0u64 } else { 1u64 }, "no spill slot but a float across a gate on SysV");
     expectInt(i64.from(violations(&cf, &ca, &full)), 0i64, "the call's allocation is safe");
+    expect(ca.usedSavedInts.len() == 1usize, "the integer's callee-saved register is the one the prologue saves");
+    expectUInt(u64.from(ca.usedSavedFloats.len()), if floatInReg { 1u64 } else { 0u64 }, "and the float's");
+    let nf = files(7usize, 6usize);       // no callee-saved register at all: both are in memory, as before NB8
+    let na = allocate(&cf, &nf);
+    expect(isSpill(&na, 2u32) && isSpill(&na, 3u32), "with no callee-saved register, what lives across a call is in memory");
+    expectUInt(u64.from(na.nSpill), 2u64, "two spill slots");
+    expectInt(i64.from(violations(&cf, &na, &nf)), 0i64, "and that allocation is safe");
     callIsGate = callIsGate + 1u32;
   }
+  // a value that crosses a call and a value that does not, with the three callee-saved registers all wanted: four crossing, one in memory
+  let kf = crossMany(4u32);
+  let ka = allocate(&kf, &full);
+  var kSpilled = 0u32;
+  var kv = 1u32;
+  while kv <= 4u32 { if isSpill(&ka, kv) { kSpilled = kSpilled + 1u32; } kv = kv + 1u32; }
+  expectUInt(u64.from(kSpilled), 2u64, "four integers live across a call: two callee-saved registers (r13 is the depth), two in memory");
+  expectInt(i64.from(violations(&kf, &ka, &full)), 0i64, "the allocation is safe");
 
   // more values live together than registers: the ones that end last go to memory
   let t = together(14u32);
   let ta = allocate(&t, &full);
-  expectUInt(u64.from(ta.nSpill), 5u64, "14 values and an accumulator want 15 of 10 registers: five spill");
+  expectUInt(u64.from(ta.nSpill), 6u64, "14 values and an accumulator want 15 of 9 registers: six spill");
   expectInt(i64.from(violations(&t, &ta, &full)), 0i64, "the crowded allocation is safe");
   expect(isSpill(&ta, 14u32), "the value that is read last is the one spilled");
   let t3 = files(3usize, 3usize);
