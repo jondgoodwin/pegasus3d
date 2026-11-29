@@ -41,6 +41,7 @@ def main() -> int:
     args = ap.parse_args()
     exe = Path(args.exe)
     worlds = sorted(WORLDS.glob("*.ddd")) + sorted(PEGASUS_WORLDS.glob("*.ddd"))
+    worlds = [w for w in worlds if not w.name.endswith(".state.ddd")]    # a state file is no world: it is read against its rendering (D3)
     bad = 0
     if args.update:
         EXPECTED.mkdir(exist_ok=True)
