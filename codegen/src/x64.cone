@@ -8,8 +8,11 @@
 // [rbp - 8(n+1)]. A function's own incoming area starts at rbp + 16 (saved rbp, return address) + 32 (the caller's shadow).
 //
 // THE REGISTERS. r15 is the context and r14 the fuel left, pinned through the whole run; rbp is the frame. r10, r11,
-// xmm14 and xmm15 are the emitter's scratch and never allocated. Every other register is clobbered by any call, which is
-// why regalloc keeps nothing in one across a call.
+// xmm14 and xmm15 are the emitter's scratch and never allocated. rbx, r12, r13 and xmm6-13 are callee-saved in the internal
+// convention (NB8): a function that gives one of them to a vreg saves it in its prologue (in a slot after the spills) and
+// restores it before every ret, and regalloc puts a vreg live across a call only there. Every other allocatable register
+// is clobbered by any call. A trap's unwind restores none of them: the entry stub saved the host's and gives them back.
+// (A gate, the host's function, keeps rbx, r12 and r13 in both host conventions, and xmm6-15 on Win64 only.)
 //
 // THE STACKS (NB4). Generated code runs on a stack of its own, which the host reserves (execmem.cone, NativeStack) and
 // puts in the context. The entry stub keeps its own frame on the host stack, saves the host rsp in the context, switches
@@ -33,6 +36,7 @@ pub const MUT_NO_TRAP_SWITCH = 6u32;  // a trap's unwind does not switch back to
 pub const MUT_GATE_ON_NATIVE = 7u32;  // the gate is called on the native stack, with no thunk (to see what the system does)
 pub const MUT_NO_SLOT_REUSE = 8u32;   // the allocator never frees a spill slot (frames grow)
 pub const MUT_ALL_ACYCLIC = 9u32;     // the stack bound treats a call graph with a cycle as if it had none (the stack comes out too small)
+pub const MUT_NO_CALLEE_SAVE = 10u32; // a function uses callee-saved registers without saving or restoring them
 
 const XMM_SCRATCH = 14u8;
 const XMM_SCRATCH2 = 15u8;
@@ -461,6 +465,27 @@ fn fusedBranch(g: &mut Gen, c: &Inst, br: &Inst) {
   }
 }
 
+// The callee-saved registers the function uses are kept in slots after its spill slots: the integers first, then the floats
+fn savedSlot(g: &Gen, j: usize) Mem { mbase(RBP, 0i32 - (i32.from(g.al.nSpill) + i32.from(j) + 1i32) * 8i32) }
+
+fn saveSaved(g: &mut Gen) {
+  if g.mutant == MUT_NO_CALLEE_SAVE { return; }
+  var j = 0usize;
+  var k = 0usize;
+  while k < g.al.usedSavedInts.len() { let m = savedSlot(g, j); let r = *g.al.usedSavedInts[k]; g.a.movMR(m, r); j = j + 1usize; k = k + 1usize; }
+  k = 0usize;
+  while k < g.al.usedSavedFloats.len() { let m = savedSlot(g, j); let r = *g.al.usedSavedFloats[k]; g.a.movsdMR(m, r); j = j + 1usize; k = k + 1usize; }
+}
+
+fn restoreSaved(g: &mut Gen) {
+  if g.mutant == MUT_NO_CALLEE_SAVE { return; }
+  var j = 0usize;
+  var k = 0usize;
+  while k < g.al.usedSavedInts.len() { let m = savedSlot(g, j); let r = *g.al.usedSavedInts[k]; g.a.movRM(r, m); j = j + 1usize; k = k + 1usize; }
+  k = 0usize;
+  while k < g.al.usedSavedFloats.len() { let m = savedSlot(g, j); let r = *g.al.usedSavedFloats[k]; g.a.movsdRM(r, m); j = j + 1usize; k = k + 1usize; }
+}
+
 fn fitsI32(k: u64) bool { let s = k as i64; s >= -2147483648i64 && s <= 2147483647i64 }
 
 fn emitInst(g: &mut Gen, f: &Func, insts: &List[Inst], n: usize) {
@@ -599,7 +624,11 @@ fn emitInst(g: &mut Gen, f: &Func, insts: &List[Inst], n: usize) {
         jumpIf(g, XC_NE, i.t, i.f);
       }
     }
-    case IR_RET { g.a.leave(); g.a.ret(); }
+    case IR_RET {
+      restoreSaved(g);
+      g.a.leave();
+      g.a.ret();
+    }
     case IR_TRAP { trapBody(g, i.k, i.site); }
     else { }
   }
@@ -643,7 +672,8 @@ fn emitFunc(g: &mut Gen, funcs: &Funcs, idx: usize, rf: &RegFile) {
   g.stubs = List[Stub]();
 
   // the frame: shadow space, the outgoing area, the spill slots, rounded to 16
-  let frame = (32u32 + 8u32 * f.outSlots + 8u32 * g.al.nSpill + 15u32) & 0xFFFFFFF0u32;
+  let nSaved = u32.from(g.al.usedSavedInts.len() + g.al.usedSavedFloats.len());
+  let frame = (32u32 + 8u32 * f.outSlots + 8u32 * (g.al.nSpill + nSaved) + 15u32) & 0xFFFFFFF0u32;
   g.frames.push(frame + 16u32);        // and the saved rbp and the return address
   let entry = *g.funcLabels[idx];
   g.a.bind(entry);
@@ -658,6 +688,7 @@ fn emitFunc(g: &mut Gen, funcs: &Funcs, idx: usize, rf: &RegFile) {
   var off = 4096u32;
   while off < frame { g.a.aluMR(ALU_CMP, mbase(RSP, 0i32 - i32.from(off)), RAX); off = off + 4096u32; }
   g.a.movRR(RSP, R10);
+  saveSaved(g);
 
   b = 0usize;
   while b < f.blocks.len() {
@@ -918,7 +949,7 @@ pub fn compileX64With(funcs: &Funcs, abi: Abi, opts: &Options) Result[MachineCod
     i = i + 1usize;
   }
   var g = Gen(Asm.make(), abi == Abi.Win64, opts.mutant,
-              Allocation(List[Loc](), List[u32](), List[u32](), 0u32), List[u8](), List[u32](), List[u32](), List[u32](),
+              Allocation(List[Loc](), List[u32](), List[u32](), 0u32, List[u8](), List[u8]()), List[u8](),List[u32](), List[u32](), List[u32](),
               List[Stub](), List[u32](), 0u32, 0u32, List[u32](), List[TrapSite](), NO_BLOCK);
   let base = g.a.newLabel();
   g.a.bind(base);
@@ -928,12 +959,15 @@ pub fn compileX64With(funcs: &Funcs, abi: Abi, opts: &Options) Result[MachineCod
   while i < funcs.len() { let l = g.a.newLabel(); g.funcLabels.push(l); i = i + 1usize; }
   let table = g.a.newLabel();
 
+  // the file the allocator gets: a target that is not Win64 cannot have its gates keep floats
+  let rf = RegFile(opts.regs.ints.clone(), opts.regs.floats.clone(), opts.regs.savedInts.clone(), opts.regs.savedFloats.clone(),
+                   opts.regs.gateKeepsFloats && abi == Abi.Win64);
   var mc = MachineCode.make(abi);
   i = 0usize;
   while i < funcs.len() {
     alignTo(&mut g, 16u32);
     let start = g.a.here();
-    emitFunc(&mut g, funcs, i, &opts.regs);
+    emitFunc(&mut g, funcs, i, &rf);
     mc.funcOffsets.push(start);
     mc.funcSizes.push(g.a.here() - start);
     mc.nAreas.push(funcs[i].nArea);
