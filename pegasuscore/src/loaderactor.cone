@@ -106,9 +106,26 @@ actor Worker {
     }
   }
 
+  // Loader -> Worker: bake the island's land (once for a world): the island Sim stands on and the grids Render draws it from
+  pub async fn bakeIsland(self) LandBake { bakeLand() }
+
   // Loader -> Worker: build 'job'. Pure, so the worker that runs it never changes the bits. A real world's part
   // (shape "cs.") is made by the interpreter from its slot; the mock worlds' content by `buildContent`
   pub async fn build(self, job: BuildJob) Built {
+    // the island's land and sea (landbake.cone): made by the browser, not by the world's code, and never from the cache (a mesh of
+    // a million vertices is quicker made than read); their two materials are no record, the shader is named by the recipe
+    let isle = islandKindOf(job.recipe.shape.view());
+    if isle != ISLAND_NONE {
+      var p = plainProducts(islandMeshOf(isle), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.));
+      p.island = isle;
+      let b = p.mesh.bounds();
+      p.low = b.min;
+      p.high = b.max;
+      return Built(p, 0u32);
+    }
+    if shaderOfMaterial(job.recipe.shape.view()) != SHADER_PLAIN {
+      return Built(plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.)), 0u32);
+    }
     if job.recipe.shape.view() == MATERIAL_SHAPE {
       // a material key: the world's material, run alone from its slot (no mesh is built). The cache is asked first
       var cached = plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.));
@@ -151,7 +168,14 @@ actor Worker {
           each note in &p.notes { print <- "build: part "; print <- job.recipe.slot; print <- " left out: "; printStr(note.view()); print <- "\n"; }
           if hashes && p.made {
             printStr(meshHashLine(leaf[usize.from(job.recipe.slot)].view(), meshHash(&p.mesh)).view());
+            // with the hashes on and the builder native: how many units this worker's builder has run as machine code so far (a
+            // line that cannot be mistaken for one from a build that fell back to the interpreter)
+            if b.isNative() {
+              print <- "meshnative "; printStr(leaf[usize.from(job.recipe.slot)].view()); print <- " native runs "; print <- b.nativeRuns();
+              print <- " interpreter runs "; print <- b.fellBackRuns(); print <- "\n";
+            }
           }
+          if p.made { dumpStl(leaf[usize.from(job.recipe.slot)].view(), &p.mesh); }
           mark(" mesh entry bytes begin (the file's content, for the Writer)\n", u64.from(job.recipe.slot));
           let entry = if outcome != 0u32 { entryToKeep(job.key, CACHE_MESH, stamp, &p) } else { List[u8]() };
           mark(" mesh entry bytes ready\n", u64.from(entry.len()));
@@ -295,6 +319,14 @@ pub actor Loader {
     printStr(line.view());
   }
 
+  // A world that will not open, told to the browser that watches it (a crossing into it is cancelled at once, with the reason)
+  fn refuseToBrowser(self: &, why: &str) {
+    match &browser {
+      case let Some(b) { b.refused(zone, String.from(why)); }
+      case is None[BrowserSink] {}
+    }
+  }
+
   // The world is ready when the builds within READY_RADIUS metres of its arrival are delivered
   fn checkReady(self: &mut) {
     if readySent || !core.nearReady(READY_RADIUS) { return; }
@@ -361,7 +393,7 @@ pub actor Loader {
         selfactor.piece(i, siblingOf(world.view(), n.name.view()), n.name.clone(), n.size, n.hash.clone(), n.path.clone(), n.ok);
         i = i + 1usize;
       }
-      if names.len() == 0usize { self.begin(String()); }
+      if names.len() == 0usize { self.begin(String(), String(), String()); }
     } else {
       mark(" world file fetch begins\n", 0u64);
       var one = await fetcher.text(world.clone());
@@ -373,13 +405,36 @@ pub actor Loader {
       }
       var text = String();
       text <-> one.text;
+      // the designs the world uses (W165, FOR REVIEW): every role adds them, as a client builds the parts too
+      let designFiles = designFilesOf(text.view());
+      var di = 0usize;
+      while di < designFiles.len() {
+        let designLoc = resolveUrl(world.view(), designFiles[di].view());
+        let ds = await fetcher.text(designLoc.clone());
+        if !ds.ok {
+          printStr("loader: the world "); printStr(world.view()); printStr(" uses "); printStr(designLoc.view()); printStr(", which could not be fetched. The world does not open.\n");
+          return;
+        }
+        var stem = String.from(designFiles[di].view());
+        stem.truncate(stem.len() - 4usize);
+        text = withDesign(text.view(), ds.text.view(), stem.view());
+        di = di + 1usize;
+      }
+      let pointer = statePointerOf(text.view());
+      if pointer.bad.len() > 0usize && !mutantIs("run-bad-pointer") {
+        // a pointer that cannot be read is said; the world is not run whole in its place (the mutant runs it whole, as W161 did)
+        printStr("loader: the world "); printStr(world.view()); printStr(": "); printStr(pointer.bad.view()); printStr(". The world does not open.\n");
+        self.refuseToBrowser(pointer.bad.view());
+        return;
+      }
+      var stateText = String();
+      var stateLabel = String();
       if role != SIM_CLIENT {
-        let pointer = statePointerOf(text.view());
         var stateName = String();
         if pointer.file.len() > 0usize { stateName = pointer.file.clone(); }
         else if role == SIM_SERVER && pointer.server.len() > 0usize { stateName = stateFileOf(world.view()); }
         if stateName.len() > 0usize {
-          let stateLoc = siblingOf(world.view(), stateName.view());
+          let stateLoc = resolveUrl(world.view(), stateName.view());
           mark(" state file fetch begins\n", 0u64);
           let st = await fetcher.text(stateLoc.clone());
           mark(" state file fetch ends\n", 0u64);
@@ -387,10 +442,11 @@ pub actor Loader {
             printStr("loader: the world "); printStr(world.view()); printStr(" has its state in "); printStr(stateLoc.view()); printStr(", which could not be fetched. The world does not open.\n");
             return;
           }
-          text = withState(text.view(), st.text.view());
+          stateText = st.text.clone();       // the state is read against the rendering, never joined to its text (D3)
+          stateLabel = stateLoc.clone();
         }
       }
-      self.begin(text);
+      self.begin(text, stateText, stateLabel);
     }
   }
 
@@ -402,6 +458,10 @@ pub actor Loader {
     let one = await fetcher.text(world.clone());
     if !one.ok { return String(); }
     let pointer = statePointerOf(one.text.view());
+    if pointer.bad.len() > 0usize {
+      printStr("loader: the world "); printStr(world.view()); printStr(": "); printStr(pointer.bad.view()); printStr("\n");
+      return String();
+    }
     pointer.server.clone()
   }
 
@@ -531,6 +591,7 @@ pub actor Loader {
       let p = &img.parts[j];
       core.learn(p.key, p.recipe.copy());
       core.learn(p.material, p.materialRecipe.copy());
+      self.noteLand(&p.recipe);
       decls.push(PartDecl(p.path.clone(), p.key, p.material, noLook(), p.placement, p.slot));
       earlySlots.push(p.slot);
       earlyKeys.push(p.key);
@@ -563,7 +624,7 @@ pub actor Loader {
     }
     let partCount = img.parts.len();
     let worldName = pendingWorld.clone();          // a copy: self changes while it reads the name
-    let image = self.imageOf(worldName.view(), img, earlySlots.len());
+    let image = self.imageOf(worldName.view(), img, earlySlots.len(), "");
     if !simOnly { render.partsAwaited(partCount); }
     match &sim {
       case let Some(s) { s.world(image); }
@@ -577,7 +638,7 @@ pub actor Loader {
 
   // A world of one file is in (phase 1): the reader understands it, the workers are given it to build from, and the world image
   // moves to Sim, which declares every part. Phase 2, the content, follows as Sim asks for it, nearest first
-  fn begin(self: &mut, text: String) {
+  fn begin(self: &mut, text: String, state: String, stateFile: String) {
     mark(" world text whole, begin\n", u64.from(text.len()));
     printStr(numberLine("arrival: ", u64.from(text.len()), numberLine(" bytes of world in at +", self.sinceOpenedMs(), " ms\n").view()).view());
     var w = 0usize;
@@ -588,7 +649,7 @@ pub actor Loader {
     }
     let worldName = pendingWorld.clone();          // a copy: self changes while it reads the name
     mark(" world image read begins\n", 0u64);
-    let image = self.imageOfText(worldName.view(), text.view());
+    let image = self.imageOfText(worldName.view(), text.view(), state.view(), stateFile.view());
     mark(" world image read ends, sent to Sim\n", 0u64);
     match &sim {
       case let Some(s) { s.world(image); }
@@ -597,21 +658,22 @@ pub actor Loader {
     printStr(numberLine("arrival: parts declared at +", self.sinceOpenedMs(), " ms\n").view());
   }
 
-  fn imageOfText(self: &mut, file: &str, text: &str) WorldImage {
-    var image = readImage(file, text);
-    self.imageOf(file, &mut image, 0usize)
+  fn imageOfText(self: &mut, file: &str, text: &str, state: &str, stateFile: &str) WorldImage {
+    var image = readImageWith(file, text, state);
+    self.imageOf(file, &mut image, 0usize, stateFile)
   }
 
   // A world read, as the message Sim takes: every part the reader kept from the first 'skip' on (the ones before were declared
   // early), each key taught its recipe
-  fn imageOf(self: &mut, file: &str, image: &mut ImageWorld, skip: usize) WorldImage {
-    showProblems(file, &image.problems);
+  fn imageOf(self: &mut, file: &str, image: &mut ImageWorld, skip: usize, stateFile: &str) WorldImage {
+    showProblemsIn(file, if stateFile.len() > 0usize { stateFile } else { file }, &image.problems);   // each told in the file it is in
     var parts = PartDecls();
     var pi = skip;
     while pi < image.parts.len() {
       let p = &image.parts[pi];
       core.learn(p.key, p.recipe.copy());
       core.learn(p.material, p.materialRecipe.copy());
+      self.noteLand(&p.recipe);
       parts.push(PartDecl(p.path.clone(), p.key, p.material, noLook(), p.placement, p.slot));
       pi = pi + 1usize;
     }
@@ -681,17 +743,36 @@ pub actor Loader {
     }
   }
 
+  // A part with this recipe was learnt: when it is the island's land, Sim is told to wait for the bake (a client's join)
+  fn noteLand(self: &, r: &Recipe) {
+    if islandKindOf(r.shape.view()) != ISLAND_LAND { return; }
+    match &sim {
+      case let Some(s) { s.expectLand(); }
+      case is None[Sim] {}
+    }
+  }
+
   // One job on worker 'w': the products come back moved, and go on to Render and Sim
   pub async fn run(self, w: usize, job: BuildJob) {
     let key = job.key;
     let isMaterial = isMaterialRecipe(&job.recipe);
     let worker = workers[w].clone();
+    let shader = shaderOfMaterial(job.recipe.shape.view());
+    let isLand = islandKindOf(job.recipe.shape.view()) == ISLAND_LAND;
     var built = await worker.build(job);
     var products = plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.));
     products <-> built.products;
     var entry = List[u8]();
     entry <-> built.entry;
-    self.landed(w, key, isMaterial, built.outcome, products);
+    if isLand {
+      // the land's key: the island is baked, once, by this worker, and goes to Sim as the ground and to Render as its grids
+      var land = await worker.bakeIsland();
+      var grids = TerrainContent(List[f32](), List[f32](), List[u8]());
+      grids <-> land.terrain;
+      self.landed(w, key, isMaterial, built.outcome, products, shader, true, land.island.share(), land.sum, grids);
+    } else {
+      self.landed(w, key, isMaterial, built.outcome, products, shader, false, Island.empty(), 0u64, TerrainContent(List[f32](), List[f32](), List[u8]()));
+    }
     // the product is with Render; only now is the file written (by the Writer), and the key kept once the file is whole
     if entry.len() > 0usize {
       let ok = await writer.write(String.from(cache.dir.view()), key, entry);
@@ -724,7 +805,8 @@ pub actor Loader {
     }
   }
 
-  fn landed(self: &mut, w: usize, key: ContentKey, isMaterial: bool, outcome: u32, p: PartProducts) {
+  fn landed(self: &mut, w: usize, key: ContentKey, isMaterial: bool, outcome: u32, p: PartProducts, shader: u32, isLand: bool,
+      island: Island, landSumOf: u64, terrain: TerrainContent) {
     busy.set(w, false);
     mark(" job landed in the Loader\n", u64.from(outcome));
     mark(" cache bookkeeping (touch or store) begins\n", u64.from(outcome));
@@ -733,9 +815,18 @@ pub actor Loader {
     if core.done(key) == DONE_DELIVER {
       if isMaterial {
         // a material key gives Render the material; Sim has no use for it
-        if !simOnly { render.material(materialContentOf(key, &p)); }
+        if !simOnly { render.material(materialContentOf(key, &p, shader)); }
       } else {
         let shapes = shapesOf(key, &p);
+        if isLand {
+          // the grids go to Render first (the shaded materials wait for them), the ground to Sim, a client's too: the body rule is
+          // one on both, and each side holds its own bake (its sum is part of the join's definition check)
+          if !simOnly { render.terrain(terrain); }
+          match &sim {
+            case let Some(s) { s.land(LandGround(island, landSumOf)); }
+            case is None[Sim] {}
+          }
+        }
         mark(" mesh sent to Render for upload\n", 0u64);
         if !simOnly { render.content(meshContentOf(key, p)); }
         match &sim {

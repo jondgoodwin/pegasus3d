@@ -43,6 +43,8 @@ pub struct ImageWorld {
   pub looks: LookParts;             // its sun, lamps, first arrival's camera and sky, each a part with no mesh (what Render needs to light and take the picture as the guide does)
   pub firstDropped: u32;            // the slot of the first part the reader left out (NO_SLOT if none): a part before it is the same in any longer text
   pub slots: u32;                   // how many parts (slots) the text has: a part builder made from this text can build any slot below it
+  pub renderingBytes: List[u8];     // the rendering program as bytes: its fixed code, then its Sim units (D3): a function of the rendering's text alone
+  pub renderingKey: u64;            // the rendering's content key: its text and those bytes (D3); the state file never enters it
 }
 
 pub const NO_SLOT = 0xFFFFFFFFu32;
@@ -81,7 +83,7 @@ pub fn readPrefix(file: &str, text: &Array[u8]) ImageWorld {
   var arrivals = List[u32]();
   let w = &reading.understood;
   fillImage(w, &mut parts, &mut dropped, &mut feet, &mut lights, &mut arrivals);
-  ImageWorld(String.from(file), parts, dropped, problems, feet, Behaviour.none(), LookParts(), firstDroppedSlot(w), u32.from(w.nodes.len()))
+  ImageWorld(String.from(file), parts, dropped, problems, feet, Behaviour.none(), LookParts(), firstDroppedSlot(w), u32.from(w.nodes.len()), List[u8](), 0u64)
 }
 
 // The slot of the first part the reader left out, or NO_SLOT
@@ -94,14 +96,31 @@ fn firstDroppedSlot(w: &Understood) u32 {
   NO_SLOT
 }
 
-// The text of a world read into its image
-pub fn readImage(file: &str, text: &Array[u8]) ImageWorld {
+// The text of a world read into its image (a one-file world, or a rendering alone)
+pub fn readImage(file: &str, text: &Array[u8]) ImageWorld { readImageWith(file, text, "") }
+
+// The text of a world's rendering and its state file (empty: none), read into its image. The rendering is read alone and every
+// product the world's clients and its content keys depend on (the parts, the looks, the rendering program, its key) comes from that
+// reading: nothing in 'state' reaches them. The state is read against the rendering (conescript's `readState`) and gives the
+// behaviour's state program, its fields and its rules. The check's mutant `with-state` joins the two as text first, as W161 did
+pub fn readImageWith(file: &str, text: &Array[u8], state: &Array[u8]) ImageWorld {
   var names = Names.standard();
   var vocab = vocabulary(&mut names);
   vocab.meAnywhere = mutantIs("me-on-server");   // the check's mutant: no derive is refused for reading me
-  var reading = read(text, names, vocab);
+  vocab.noS5 = mutantIs("no-s5");
+  var joined = String();
+  var rtext = text;
+  if mutantIs("with-state") && state.len > 0usize { joined = spliced(text, state); rtext = joined.view(); }
+  var reading = read(rtext, names, vocab);
+  let hasState = state.len > 0usize && !mutantIs("with-state");
+  var names2 = Names.standard();
+  var vocab2 = vocabulary(&mut names2);
+  vocab2.meAnywhere = mutantIs("me-on-server");
+  vocab2.noS5 = mutantIs("no-s5");                // the check's mutants (D3): S5's check left out; the state's fields numbered first
+  vocab2.stateFieldsFirst = mutantIs("state-fields-first");
+  var both = if hasState { readState(state, &reading, names2, vocab2) } else { read("", names2, vocab2) };   // (no state: an empty reading, not used)
   var problems = List[Problem]();
-  problems <-> reading.problems;
+  if hasState { problems <-> both.problems; } else { problems <-> reading.problems; }
   var parts = ImageParts();
   var dropped = List[String]();
   var feet = Vec3(0., 0., 0.);
@@ -111,31 +130,90 @@ pub fn readImage(file: &str, text: &Array[u8]) ImageWorld {
   // the keys rules' animators: a PartBuilder runs the units that give each key's value
   var keys = KeysDecls();
   var looks = LookParts();
+  var renderingBytes = List[u8]();
   let w = &reading.understood;
   match PartBuilder.make(w, toolImports(&w.vocab, &w.names)) {
-    case let Ok(made) { var bld = made; keys = keysOf(w, &mut bld); looks = lookPartsOf(w, &mut bld, &lights, &arrivals); }
+    case let Ok(made) {
+      var bld = made;
+      if !hasState { keys = keysOf(w, &mut bld); }
+      looks = lookPartsOf(w, &mut bld, &lights, &arrivals);
+      renderingBytes = codeBytes(bld.lowered());
+    }
     case let Err(why) {
       print <- "build: "; printStr(file); print <- ": the keys rules were left out, the world's code was refused ("; print <- u64.from(why.len()); print <- " problems)\n";
     }
   }
-  ImageWorld(String.from(file), parts, dropped, problems, feet, behaviourOf(w, keys), looks, firstDroppedSlot(w), u32.from(w.nodes.len()))
+  let clientUnits = lowerProgram(w, Program.Rendering);
+  let clientBytes = codeBytes(&clientUnits);
+  var cb = 0usize;
+  while cb < clientBytes.len() { renderingBytes.push(*clientBytes[cb]); cb = cb + 1usize; }
+  let key = fnv64(rtext, fnv64Bytes(&renderingBytes));
+  // the state program: from the two files read together, so its units number the fields and the parts as the rendering does
+  let sim = if hasState { &both.understood } else { w };
+  if hasState {
+    match PartBuilder.make(sim, toolImports(&sim.vocab, &sim.names)) {
+      case let Ok(made) { var bld = made; keys = keysOf(sim, &mut bld); }
+      case let Err(why) {}
+    }
+  }
+  ImageWorld(String.from(file), parts, dropped, problems, feet, behaviourOf(sim, keys), looks, firstDroppedSlot(w), u32.from(w.nodes.len()),
+    renderingBytes, key)
 }
+
+// The rendering's text with the state's lines indented under its root part, as W161 joined them (the check's mutant `with-state` only)
+fn spliced(rendering: &Array[u8], state: &Array[u8]) String {
+  var out = String();
+  var i = 0usize;
+  while i < rendering.len { out.appendByte(rendering[i]); i = i + 1usize; }
+  if rendering.len > 0usize && rendering[rendering.len - 1usize] != '\n' { out.appendByte('\n'); }
+  var lineStart = true;
+  i = 0usize;
+  while i < state.len {
+    if lineStart && state[i] != '\n' { out.append("  "); }
+    out.appendByte(state[i]);
+    lineStart = state[i] == '\n';
+    i = i + 1usize;
+  }
+  out
+}
+
+// FNV-1a over the bytes, from 'seed' (the key of the rendering is its text and its code, nothing else)
+fn fnv64(b: &Array[u8], seed: u64) u64 {
+  var h = seed;
+  var i = 0usize;
+  while i < b.len { h = (h ^ u64.from(b[i])) * 1099511628211u64; i = i + 1usize; }
+  h
+}
+
+fn fnv64Bytes(b: &List[u8]) u64 { fnv64(b.view(), 14695981039346656037u64) }
 
 // Where a world's rendering file says its state is (W161: its root part's `worldState`)
 pub struct StatePointer {
   pub server: String;               // the live server's HOST:PORT ("" if none)
-  pub file: String;                 // the state file's name beside the rendering file, with ".ddd" ("" if none)
+  pub file: String;                 // the state file's name beside the rendering file ("" if none)
+  pub bad: String;                  // why the pointer could not be read ("" if it can): such a world is not run, whole or otherwise
 }
 
-fn dotted(w: &Understood, names: &List[u32]) String {
-  var out = String();
+// Does the text mention worldState( anywhere (a pointer the reader may have lost with its line)?
+fn mentionsPointer(text: &Array[u8]) bool {
+  let key = "worldState(";
+  let k: &Array[u8] = key;
   var i = 0usize;
-  while i < names.len() {
-    if i > 0usize { out.append("."); }
-    out.append(w.names.text(*names[i]));
+  while i + k.len <= text.len {
+    var j = 0usize;
+    while j < k.len && text[i + j] == k[j] { j = j + 1usize; }
+    if j == k.len {
+      // (not in a comment: no "//" earlier on its line)
+      var s = i;
+      while s > 0usize && text[s - 1usize] != '\n' { s = s - 1usize; }
+      var inComment = false;
+      var q = s;
+      while q + 1usize < i { if text[q] == '/' && text[q + 1usize] == '/' { inComment = true; } q = q + 1usize; }
+      if !inComment { return true; }
+    }
     i = i + 1usize;
   }
-  out
+  false
 }
 
 // The pointer in a rendering file's text: read, not built (a lookup that tells Player the role before any Sim is made)
@@ -144,30 +222,52 @@ pub fn statePointerOf(text: &Array[u8]) StatePointer {
   let vocab = vocabulary(&mut names);
   let reading = read(text, names, vocab);
   let w = &reading.understood;
-  var out = StatePointer(String(), String());
-  if w.pointers.len() == 0usize { return out; }
-  let p = &w.pointers[0usize];
-  if p.host.len() > 0usize {
-    out.server = dotted(w, &p.host);
-    out.server.append(":");
-    out.server.append(numberLine("", u64.from(p.port), "").view());
-  } else {
-    out.file = dotted(w, &p.file);
-    out.file.append(".ddd");
+  var out = StatePointer(String(), String(), String());
+  var first = 0usize;
+  while first < w.pointers.len() && w.pointers[first].uses { first = first + 1usize; }
+  if first == w.pointers.len() {
+    // a world that writes a pointer and has none read has lost it to a mistake: it is not run whole in its place
+    if mentionsPointer(text) { out.bad = String.from("worldState could not be read (see the problems the world reports)"); }
+    return out;
+  }
+  let p = &w.pointers[first];
+  out.server = p.server.clone();
+  out.file = p.file.clone();
+  out.bad = p.bad.clone();
+  out
+}
+
+// The files of designs a rendering file's root part uses (W165, FOR REVIEW: `worldUses(file: name)`), each with ".ddd"
+pub fn designFilesOf(text: &Array[u8]) List[String] {
+  var names = Names.standard();
+  let vocab = vocabulary(&mut names);
+  let reading = read(text, names, vocab);
+  let w = &reading.understood;
+  var out = List[String]();
+  var i = 0usize;
+  while i < w.pointers.len() {
+    if w.pointers[i].uses {
+      out.push(w.pointers[i].file.clone());
+    }
+    i = i + 1usize;
   }
   out
 }
 
-// A state file read in as part of the world it adds to: its top level is in the scope of the root part, so the rendering's
-// text followed by the state's, each line indented one level, is the single-file world (W161, the one cross-file adding)
-pub fn withState(rendering: &str, state: &str) String {
+// A file of designs read in under a part of its own name (W165, FOR REVIEW): the world's text followed by a part named for the
+// file, kept 500 m below the world where nobody looks, holding the file's text with each line indented twice. The designs are
+// reached by that name: `knight.knightWorld.knight` for a file knight.ddd whose top part is knightWorld
+pub fn withDesign(rendering: &str, design: &str, partName: &str) String {
   var out = String.from(rendering);
   out.append(joinAfter(rendering).view());
+  out.append("  part ");
+  out.append(partName);
+  out.append(", at: (0, -500, 0)\n");
   var lineStart = true;
-  let b: &Array[u8] = state;
+  let b: &Array[u8] = design;
   var i = 0usize;
   while i < b.len {
-    if lineStart && b[i] != '\n' { out.append("  "); }
+    if lineStart && b[i] != '\n' { out.append("    "); }
     out.appendByte(b[i]);
     lineStart = b[i] == '\n';
     i = i + 1usize;
@@ -283,7 +383,11 @@ fn fillImage(w: &Understood, parts: &mut ImageParts, dropped: &mut List[String],
       appendTopName(w, &w.units[slot].make, &mut shape);
       let recipe = Recipe(shape, args, 0u32, u32.from(slot));
       let key = keyOf(&recipe);
-      let materialRecipe = Recipe(String.from(MATERIAL_SHAPE), matArgs, 0u32, u32.from(slot));
+      var materialRecipe = Recipe(String.from(MATERIAL_SHAPE), matArgs, 0u32, u32.from(slot));
+      // the island's land and sea are drawn by the browser's terrain and water shaders: their materials say so by name
+      let isle = islandKindOf(recipe.shape.view());
+      if isle == ISLAND_LAND { materialRecipe = Recipe(String.from(TERRAIN_MATERIAL_SHAPE), List[f32](), 0u32, u32.from(slot)); }
+      if isle == ISLAND_SEA { materialRecipe = Recipe(String.from(WATER_MATERIAL_SHAPE), List[f32](), 0u32, u32.from(slot)); }
       let material = materialKeyOf(&materialRecipe);
       parts.push(ImagePart(u32.from(slot), pathOf(w, slot), u32.from(parent), at, turn, *places[slot], recipe, key, materialRecipe, material));
     }
@@ -353,7 +457,7 @@ fn behaviourOf(w: &Understood, keys: KeysDecls) Behaviour {
     }
     i = i + 1usize;
   }
-  Behaviour(lowerSim(w), frames, fields, derives, moves, keys, areas, avatar, portals)
+  Behaviour(lowerProgram(w, Program.State), lowerProgram(w, Program.Rendering), frames, fields, derives, moves, keys, areas, avatar, portals)
 }
 
 // "board.pieces.whiteRook1.body"

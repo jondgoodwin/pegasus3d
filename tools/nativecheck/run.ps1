@@ -11,7 +11,7 @@ else {
     $w = "$root\guidebrowser\worlds\$($f.BaseName).ddd"
     if (Test-Path $w) { $files += $w }
   }
-  foreach ($f in Get-ChildItem "$root\pegasus\worlds\*.ddd" | Sort-Object Name) { $files += $f.FullName }
+  foreach ($f in Get-ChildItem "$root\pegasus\worlds\*.ddd" | Where-Object { $_.Name -notlike '*.state.ddd' } | Sort-Object Name) { $files += $f.FullName }   # (a state file is no world)
 }
 & $exe @files
 exit $LASTEXITCODE

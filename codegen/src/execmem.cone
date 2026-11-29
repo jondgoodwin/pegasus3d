@@ -13,6 +13,8 @@ extern {
   fn @c(system) VirtualFree(addr: *u8, size: usize, kind: u32) i32;
   fn @c(system) FlushInstructionCache(process: usize, addr: *u8, size: usize) i32;
   fn @c(system) GetCurrentProcess() usize;
+  fn @c(system) RtlAddFunctionTable(table: *u8, count: u32, base: usize) u8;
+  fn @c(system) RtlDeleteFunctionTable(table: *u8) u8;
   fn @c mmap(addr: *u8, size: usize, protect: i32, flags: i32, fd: i32, offset: i64) *u8;
   fn @c mprotect(addr: *u8, size: usize, protect: i32) i32;
   fn @c munmap(addr: *u8, size: usize) i32;
@@ -28,6 +30,20 @@ pub fn hostAbi() Abi {
 fn releasePages(mem: *u8, size: usize) {
   if mem as usize == 0usize { return; }
   #if #os == .windows { VirtualFree(mem, 0usize, 0x8000u32); } #else { munmap(mem, size); }
+}
+
+// TEST SWITCH (NB7): the environment variable PEGASUS_NATIVE_TESTFAIL makes an allocation fail as if the system had refused
+// it, so that a test can show that a run then falls back to the interpreter and gives its result. "stack" fails the native
+// stack (NativeStack.make), "load" the executable memory ('load'), "all" both. Unset (the real case), nothing happens.
+fn testFails(which: u8) bool {
+  let p = libc.getenv("PEGASUS_NATIVE_TESTFAIL");
+  if (p as usize) == 0usize { return false; }
+  let c = *p;
+  c == 'a' || c == which
+}
+
+fn unregisterTable(table: usize) {
+  #if #os == .windows { if table != 0usize { RtlDeleteFunctionTable(table as *u8); } }
 }
 
 // ---- the stack native code runs on (NB4) ----
@@ -52,6 +68,7 @@ pub struct NativeStack {
   // Reserves and commits 'size' bytes (whole pages) read-write, with a no-access page below
   pub fn make(size: usize) Result[NativeStack, String] {
     if size == 0usize || size % 4096usize != 0usize { return Err(String.from("a native stack is a whole number of pages")); }
+    if testFails('s') { return Err(String.from("the system gave no memory for the native stack (PEGASUS_NATIVE_TESTFAIL)")); }
     let total = size + 4096usize;
     var mem = null as *u8;
     var guarded = false;
@@ -90,6 +107,7 @@ pub struct LoadedCode {
   nAreas: List[u32];
   frameMax: u32;
   need: u64;
+  table: usize;       // the registered unwind table (Windows), or 0
 
   // Runs function 'func' of the container through the entry stub, with the argument slots in 'area' (results come back in
   // the same slots) and the host's context 'ctx' (its gate, fuel and depth set by the caller). Gives 0 for success, or the
@@ -114,13 +132,22 @@ pub struct LoadedCode {
   // The most stack the code can take (MachineCode.stackNeed); the runner makes its stack from it
   pub fn stackNeed(self: &) u64 { self.need }
 
-  // Gives the pages back now (a second call, and the finalizer after it, do nothing)
+  // Where the code is loaded (its offsets, and a RUNTIME_FUNCTION's, are from here)
+  pub fn address(self: &) usize { self.mem as usize }
+
+  // Whether the unwind table is registered with the system (Windows)
+  pub fn hasUnwind(self: &) bool { self.table != 0usize }
+
+  // Gives the pages back now (a second call, and the finalizer after it, do nothing). The unwind table goes first.
   pub fn free(self: &mut) {
+    unregisterTable(self.table);
+    self.table = 0usize;
     releasePages(self.mem, self.size);
     self.mem = null;
   }
 
   fn final(self: &uni) {
+    unregisterTable(self.table);
     releasePages(self.mem, self.size);
   }
 }
@@ -130,6 +157,7 @@ pub struct LoadedCode {
 pub fn load(mc: &MachineCode) Result[LoadedCode, String] {
   if mc.abi != hostAbi() { return Err(String.from("the code is for another calling convention than this machine's")); }
   if mc.bytes.len() == 0usize { return Err(String.from("there is no code to load")); }
+  if testFails('l') { return Err(String.from("the system gave no memory for the code (PEGASUS_NATIVE_TESTFAIL)")); }
   let size = (mc.bytes.len() + 4095usize) / 4096usize * 4096usize;
   var mem = null as *u8;
   #if #os == .windows {
@@ -153,8 +181,21 @@ pub fn load(mc: &MachineCode) Result[LoadedCode, String] {
     releasePages(mem, size);
     return Err(String.from("the system refused to make the code executable"));
   }
+  // Unwind information (Windows): the system learns the code's functions, so that a debugger or a crash dump can walk the stack
+  // through it. If it will not, the code is not used (the host keeps the interpreter): an unreadable dump is the worse outcome.
+  var table = 0usize;
+  #if #os == .windows {
+    if mc.unwindCount > 0u32 {
+      let t = mem + usize.from(mc.unwindOffset);
+      if RtlAddFunctionTable(t, mc.unwindCount, mem as usize) == 0u8 {
+        releasePages(mem, size);
+        return Err(String.from("the system refused the unwind table for the code"));
+      }
+      table = t as usize;
+    }
+  }
   var areas = List[u32]();
   i = 0usize;
   while i < mc.nAreas.len() { areas.push(*mc.nAreas[i]); i = i + 1usize; }
-  Ok(LoadedCode(mem, size, usize.from(mc.entryOffset), areas, mc.maxFrame, mc.stackNeed))
+  Ok(LoadedCode(mem, size, usize.from(mc.entryOffset), areas, mc.maxFrame, mc.stackNeed, table))
 }

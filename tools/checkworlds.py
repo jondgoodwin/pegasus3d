@@ -19,6 +19,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import timedrun
+
 REPO = Path(__file__).resolve().parent.parent
 WORLDS = REPO / "guidebrowser" / "worlds"
 PEGASUS_WORLDS = REPO / "pegasus" / "worlds"      # the new browser's worlds, checked the same way
@@ -30,8 +33,9 @@ CEF = os.environ.get("CEF_RELEASE", r"C:\src\cef\cef_binary_156.0.28+g57389f0+ch
 def run(exe: Path, folder: Path, name: str):
     """(exit code, stdout lines) of `guidebrowser --check-world name`, run in folder so the file names print alike."""
     env = dict(os.environ, PATH=os.pathsep.join([os.environ.get("PATH", ""), SDL3, CEF]))
-    done = subprocess.run([str(exe), "--check-world", name], cwd=folder, env=env, capture_output=True, timeout=120)
-    return done.returncode, done.stdout.decode("utf-8", "replace").splitlines()
+    code, out, why = timedrun.run([str(exe), "--check-world", name], 120, cwd=folder, env=env)
+    lines = out.decode("utf-8", "replace").splitlines()
+    return code, lines + ([why] if why else [])          # a killed run is a problem line, so it fails with its reason
 
 
 def main() -> int:
@@ -41,6 +45,7 @@ def main() -> int:
     args = ap.parse_args()
     exe = Path(args.exe)
     worlds = sorted(WORLDS.glob("*.ddd")) + sorted(PEGASUS_WORLDS.glob("*.ddd"))
+    worlds = [w for w in worlds if not w.name.endswith(".state.ddd")]    # a state file is no world: it is read against its rendering (D3)
     bad = 0
     if args.update:
         EXPECTED.mkdir(exist_ok=True)

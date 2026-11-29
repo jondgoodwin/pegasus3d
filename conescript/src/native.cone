@@ -539,10 +539,22 @@ pub fn stackHeadroom() usize {
   0usize
 }
 
-// Is the native executor asked for? (the environment variable PEGASUS_NATIVE set to 1; unset, nothing changes)
-pub fn nativeRequested() bool {
+// THE DEFAULT lives here, and only here: whether native code runs when PEGASUS_NATIVE is not set. Making native the default on
+// x64 Windows is changing this one line to true (design section 15). Linux stays false until SysV has run.
+pub const NATIVE_DEFAULT = false;
+
+// Is the native executor asked for? PEGASUS_NATIVE=0 forces the interpreter (the kill switch, whatever the default),
+// PEGASUS_NATIVE=1 forces native, and unset it is NATIVE_DEFAULT. Any other value is read as unset.
+pub fn nativeRequested() bool { nativeRequestedWith(NATIVE_DEFAULT) }
+
+// As nativeRequested, for a given default (tests show the kill switch beats a default of true)
+pub fn nativeRequestedWith(dflt: bool) bool {
   let p = libc.getenv("PEGASUS_NATIVE");
-  (p as usize) != 0usize && *p == '1' && *(p + 1usize) == 0u8
+  if (p as usize) != 0usize {
+    let c = *p;
+    if (c == '0' || c == '1') && *(p + 1usize) == 0u8 { return c == '1'; }
+  }
+  dflt
 }
 
 // What a browser calls once it has verified its code: none when native is not asked for; the compiled code when it is;
@@ -593,18 +605,24 @@ fn dispatch[V](hp: *u8, tp: *u8, cp: *u8, wp: *u8, k: u64, slots: *u64) u64 {
   let r = usize.from(ri.resultSlots);
   let w = if n > r { n } else { r };
   let f = (*tables).entries[usize.from(ri.table)].call;
-  (*handles).fail = String();
-  // the runner's window buffer, taken out for the call (a local nobody else reaches) and put back after
-  let kept = &mut *(wp as *List[u64]);
-  var win = List[u64]();
-  win <-> *kept;
-  win.clear();
-  var q = 0usize;
-  while q < w { win.push(*(slots + q)); q = q + 1usize; }
-  let ok = f(&mut *handles, win.viewMut());
-  q = 0usize;
-  while q < w { *(slots + q) = *win[q]; q = q + 1usize; }
-  win <-> *kept;
+  // (a failure message is cleared only when there is one: assigning a fresh String runs the old one's drop every import)
+  if (*handles).fail.len() != 0usize { (*handles).fail = String(); }
+  // NB8: the import works on the native slots themselves, as a view of 'w' of them (the generated code's outgoing area,
+  // which holds at least that many), so nothing is copied in or out. The interpreter gives it a window of the same length,
+  // and nothing else reads the slots while it runs.
+  if (wp as usize) != 0usize {
+    // test fault (NativeRunner.importMutant = 1): the window path before NB8 but with the copy-back of the results left out
+    let kept = &mut *(wp as *List[u64]);
+    var win = List[u64]();
+    win <-> *kept;
+    win.clear();
+    var q = 0usize;
+    while q < w { win.push(*(slots + q)); q = q + 1usize; }
+    let okm = f(&mut *handles, win.viewMut());
+    win <-> *kept;
+    return if okm { 1u64 } else { 0u64 };
+  }
+  let ok = f(&mut *handles, mem.sliceFromPartsMut(slots, w));
   if ok { 1u64 } else { 0u64 }
 }
 
@@ -632,9 +650,44 @@ pub struct NativeRunner {
   stack: List[NativeStack];
   // Test fault, never set otherwise: 1 sizes the stack for half the depth (nativediff's mutant)
   pub stackMutant: u32;
+  // The interpreter this runner falls back to (NB7): when the native stack or the code's pages cannot be had at the start of a
+  // run, that run and every later one of this runner is the interpreter's, with one line said. Nothing has run natively by
+  // then, so the handles and the fuel are as the caller left them and the interpreter's answer is the answer.
+  interp: Interpreter;
+  fellBack: bool;
+  // Test fault, never set otherwise: a failed stack gives a BadCall trap, as before NB7, instead of falling back
+  pub fallbackMutant: bool;
+  // Test switch: say nothing when giving up (a test that gives up thousands of runners shows the line once)
+  pub quiet: bool;
+  // Test fault, never set otherwise: 1 has an import work on a copy of its slots whose results are never copied back (NB8)
+  pub importMutant: u32;
+  // How many runs went to machine code and how many to the interpreter (after a fall back): a host or a test reads these to see
+  // that the native executor really ran (a log line cannot tell a build that ran native from one that fell back)
+  pub runsNative: u64;
+  pub runsInterp: u64;
 
   pub fn make() NativeRunner {
-    NativeRunner(0u64, false, Profile(0u64, 0i64, 0u64, 0i64, 0i64), List[u64](), List[u64](), List[NativeStack](), 0u32)
+    NativeRunner(0u64, false, Profile(0u64, 0i64, 0u64, 0i64, 0i64), List[u64](), List[u64](), List[NativeStack](), 0u32,
+                 Interpreter.make(), false, false, false, 0u32, 0u64, 0u64)
+  }
+
+  // Has this runner given up on native code (and so runs the interpreter)?
+  pub fn fellBackToInterpreter(self: &) bool { self.fellBack }
+
+  fn runInterpreted[V](self: &mut, v: &VerifiedCode, tables: &ImportTables[V], handles: &mut HandleTable[V],
+                       unit: u32, args: &Array[u64], out: &mut List[u64]) Option[Trap] {
+    self.runsInterp = self.runsInterp + 1u64;
+    self.interp.setFuel(self.fuel);
+    let r = self.interp.run(v, tables, handles, unit, args, out);
+    self.fuel = self.interp.fuelLeft();
+    r
+  }
+
+  // The one line, and the decision for good
+  fn giveUp(self: &mut, why: &str) {
+    self.fellBack = true;
+    if self.quiet { return; }
+    print <- "pegasus: PEGASUS_NATIVE: native code cannot run ("; print <- why; print <- "); this runner uses the interpreter from now on\n";
   }
   pub fn setFuel(self: &mut, fuel: u64) { self.fuel = fuel; }
   pub fn fuelLeft(self: &) u64 { self.fuel }
@@ -651,6 +704,7 @@ pub struct NativeRunner {
 
   fn exec[V](self: &mut, n: &NativeCode, v: &VerifiedCode, tables: &ImportTables[V], handles: &mut HandleTable[V],
              unit: u32, args: &Array[u64], out: &mut List[u64]) Option[Trap] {
+    if self.fellBack { return self.runInterpreted(v, tables, handles, unit, args, out); }
     out.clear();
     let cur = usize.from(unit);
     if cur >= v.units.len() || cur >= n.funcs.len() || args.len != usize.from(v.units[cur].paramSlots) {
@@ -661,7 +715,7 @@ pub struct NativeRunner {
     self.area.resize(usize.from(n.funcs[cur].nArea), 0u64);
     var i = 0usize;
     while i < args.len { self.area.set(i, args[i]); i = i + 1usize; }
-    var g = GateCtx(handles as *u8, tables as *u8, v as *u8, (&mut self.win) as *u8, &dispatch[V]);
+    var g = GateCtx(handles as *u8, tables as *u8, v as *u8, if self.importMutant == 1u32 { (&mut self.win) as *u8 } else { 0usize as *u8 }, &dispatch[V]);
     var ctx = newCtx(&nativeGate as usize, self.fuel, (&mut g as *u8) as usize);
     var t = 0u64;
     if n.native {
@@ -671,13 +725,23 @@ pub struct NativeRunner {
       if self.stack.len() == 0usize || self.stack[0usize].bytes() < want {
         match NativeStack.make(want) {
           case let Ok(s) { self.stack.clear(); self.stack.push(s); }
-          case let Err(e) { return nativeTrap(TrapKind.BadCall, u64.from(unit) << 32u64, e); }
+          case let Err(e) {
+            if self.fallbackMutant { return nativeTrap(TrapKind.BadCall, u64.from(unit) << 32u64, e); }
+            self.giveUp(e.view());
+            return self.runInterpreted(v, tables, handles, unit, args, out);
+          }
         }
       }
       self.stack[0usize].bind(&mut ctx);
       t = lc.call(&mut ctx, unit, self.area.viewMut());
+      // the code's pages are gone (freed), or the stack was not bound: nothing ran (the call refuses before it starts)
+      if t == TRAP_BADFUNC && !self.fallbackMutant {
+        self.giveUp("the code's pages are not there");
+        return self.runInterpreted(v, tables, handles, unit, args, out);
+      }
     }
     else { t = evalFuncs(&n.funcs, &mut ctx, unit, self.area.viewMut(), &nativeGate); }
+    if n.native { self.runsNative = self.runsNative + 1u64; }
     self.fuel = ctx.fuel;
     if t == TRAP_NONE {
       var j = 0usize;

@@ -6,8 +6,12 @@ lines the World actor prints ('world: step ...'), the behaviour baseline of step
 
 The exe must sit in guidebrowser\build\release (it finds worlds beside it). SDL3 and the CEF runtime come from
 SDL3_LIB and CEF_RELEASE (this machine's folders by default)."""
-import argparse, os, re, subprocess, sys
+import argparse, os, re, sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import timedrun
+TIMEOUT = 300       # seconds a run may take: a run still going then is killed and logged as FAIL
 
 REPO = Path(__file__).resolve().parent.parent
 SDL3 = os.environ.get("SDL3_LIB", r"C:\libs\SDL3-3.4.16\lib\x64")
@@ -27,9 +31,10 @@ def run(exe, world, extra):
                             str(REPO / "guidebrowser" / "shim" / "out")])
     env = dict(os.environ, PATH=path)
     cmd = [str(exe), "--world", world, "--exit-at", FRAMES] + extra
-    done = subprocess.run(cmd, cwd=exe.parent, env=env, capture_output=True, timeout=300)
-    lines = done.stdout.decode("utf-8", "replace").splitlines()
-    return [l for l in lines if l.startswith("world:") or l.startswith("build:") or ("behaviors arrived" in l)]
+    code, out, why = timedrun.run(cmd, TIMEOUT, cwd=exe.parent, env=env)
+    lines = out.decode("utf-8", "replace").splitlines()
+    kept = [l for l in lines if l.startswith("world:") or l.startswith("build:") or ("behaviors arrived" in l)]
+    return kept + (["FAIL: " + why] if why else [])      # a hung run is a log with the reason, so it differs from the baseline
 
 
 def main():

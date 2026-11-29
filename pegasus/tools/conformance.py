@@ -27,6 +27,8 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(REPO / "tools"))
+import timedrun
 WORLDS = REPO / "guidebrowser" / "worlds"
 TOOLS = REPO / "tools"
 SDL3 = os.environ.get("SDL3_LIB", r"C:\libs\SDL3-3.4.16\lib\x64")
@@ -59,8 +61,9 @@ def env(extra=None):
 
 
 def guide_problems(exe: Path, world: str):
-    done = subprocess.run([str(exe), "--check-world", world + ".ddd"], cwd=WORLDS, env=env(), capture_output=True, timeout=120)
-    return done.returncode, done.stdout.decode("utf-8", "replace").splitlines()
+    code, out, why = timedrun.run([str(exe), "--check-world", world + ".ddd"], 120, cwd=WORLDS, env=env())
+    lines = out.decode("utf-8", "replace").splitlines()
+    return code, lines + ([why] if why else [])      # a killed run is a problem line, so the loads column shows the difference
 
 
 def pegasus_run(exe: Path, world: str, steps: int, clicks=()):
@@ -68,15 +71,16 @@ def pegasus_run(exe: Path, world: str, steps: int, clicks=()):
     The Loader's workers print a hash line in several writes, so two workers' lines can tear into each other; a run with a
     torn line is repeated (up to 5 times)."""
     for _ in range(5):
-        cmd = [str(exe), "--world", world + ".ddd", "--steps", str(steps)]
+        cmd = [str(exe), "--no-audio", "--world", world + ".ddd", "--steps", str(steps)]
         for step, path in clicks:
             cmd += ["--press-part", f"{step},{path}"]
-        done = subprocess.run(cmd, cwd=WORLDS,
-                              env=env({"PEGASUS_MESH_HASHES": "1"}), capture_output=True, timeout=300)
-        lines = done.stdout.decode("utf-8", "replace").splitlines()
+        code, out, why = timedrun.run(cmd, 300, cwd=WORLDS, env=env({"PEGASUS_MESH_HASHES": "1"}))
+        lines = out.decode("utf-8", "replace").splitlines()
+        if why:
+            return code, lines + ["KILLED: " + why]      # a hang is not repeated: it is a failure with its reason
         if all(re.match(r"^meshhash \S+ \d+$", l) for l in lines if "meshhash" in l):
             break
-    return done.returncode, lines
+    return code, lines
 
 
 def hashes(lines, prefix=""):
@@ -161,10 +165,10 @@ def look_compare(name: str, guide: Path, pegasus: Path):
         proc.wait()
     if not gbmp.exists():
         return "no guide picture", True
-    subprocess.run([str(pegasus), "--world", name + ".ddd", "--shot", str(pbmp), "--shot-view", LOOK_VIEWS[name]],
-                   cwd=WORLDS, env=env(), capture_output=True, timeout=180)
+    _, _, why = timedrun.run([str(pegasus), "--world", name + ".ddd", "--shot", str(pbmp), "--shot-view", LOOK_VIEWS[name]],
+                             180, cwd=WORLDS, env=env())
     if not pbmp.exists():
-        return "no pegasus picture", True
+        return "no pegasus picture" + (f" ({why})" if why else ""), True
     ga, gc = bmp_cells(gbmp)
     pa, pc = bmp_cells(pbmp)
     per_pixel = float(np.abs(ga - pa).mean())
@@ -225,7 +229,8 @@ def main() -> int:
             behav += f"; pegasus only {[e for e in pe if e not in ge]}"
         checks = [l for l in plines if l.startswith("check ") and "FAILED" in l]
         okline = any(l == "pegasus: ok" for l in plines)
-        chk = "ok" if okline and not checks else f"FAILED exit {pcode}: {checks}"
+        killed = [l for l in plines if l.startswith("KILLED: ")]
+        chk = "ok" if okline and not checks and not killed else f"FAILED exit {pcode}: {checks + killed}"
         if loads != "ok" or (differ or onlyg or onlyp) or chk != "ok":
             bad += 1
         rows.append((name, counts, loads, meshes, behav, chk))

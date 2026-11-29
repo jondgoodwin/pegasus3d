@@ -66,7 +66,7 @@ try {
       $s = (Figure $o 'first frame that is not the zone left: [a-z ]+, (\d+) us') / 1000
       $g = (Figure $o 'longest gap between frames from the mouth to \d+ frames after the first of the zone crossed into: (\d+) us') / 1000
       $rel = Figure $o 'world retired: (\d+) keys released'
-      $prep = if ($o -match 'crossing to portalb \(prepared, ready\)') { 'prepared+ready' } elseif ($o -match 'crossing to portalb \(prepared, not ready\)') { 'prepared, not ready' } else { 'not prepared' }
+      $prep = if ($o -match 'crossing to portalb(\.ddd)? \(prepared, ready\)') { 'prepared+ready' } elseif ($o -match 'crossing to portalb(\.ddd)? \(prepared, not ready\)') { 'prepared, not ready' } else { 'not prepared' }
       if ([double]::IsNaN($f) -or $LASTEXITCODE -ne 0) { $bad++ }
       Write-Output ("  {0,-9} run {1}: first non-A frame {2,7:N1} ms, first frame of B {3,7:N1} ms, longest frame gap {4,6:N1} ms, A's keys released {5}, {6}, exit {7}" -f $mode, $r, $s, $f, $g, $rel, $prep, $LASTEXITCODE)
       $first += $f; $space += $s; $gap += $g; $released += $rel
