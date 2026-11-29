@@ -19,7 +19,8 @@ $name = Split-Path -Leaf $Url
 $tmp = Join-Path $env:TEMP "w160-folder-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $failed = 0
-function Check($what, $ok) { if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
+$ran = 0
+function Check($what, $ok) { $script:ran++; if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
 function Wait-Text($file, $pattern, $secs) {
   $end = (Get-Date).AddSeconds($secs)
   while ((Get-Date) -lt $end) { if ((Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet)) { return $true }; Start-Sleep -Milliseconds 150 }
@@ -28,14 +29,19 @@ function Wait-Text($file, $pattern, $secs) {
 $procs = @()
 try {
   # 1
-  $port1 = Get-Random -Minimum 47300 -Maximum 47800
+  $port1 = 0                                          # the system chooses (a port picked at random can be another run's), read from the log
   $s1 = Start-Process $srvExe -ArgumentList @('--port', "$port1", '--world-dir', $worlds, '--world-url', $Url, '--loopback', '--until-empty', '--steps', '1800') `
     -RedirectStandardOutput "$tmp\s1.out" -RedirectStandardError "$tmp\s1.err" -PassThru -WindowStyle Hidden
   $procs += $s1
-  Check 'folder server: serving' (Wait-Text "$tmp\s1.out" 'Serving on UDP port' 30)
-  $c = & $exe --join "127.0.0.1:$port1" --world-from-server --steps 400 2>&1 | Out-String
+  Check 'folder server: serving' (Wait-Text "$tmp\s1.out" 'Serving on UDP port \d+' 30)   # (the whole line: the log is read while it is written)
+  $port1 = [int](Select-String -Path "$tmp\s1.out" -Pattern 'Serving on UDP port (\d+)' | Select-Object -First 1).Matches[0].Groups[1].Value
+  $c =& $exe --join "127.0.0.1:$port1" --world-from-server --steps 400 2>&1 | Out-String
   Check 'folder server: the client was told the address, fetched from there, and joined' (($c -match [regex]::Escape("the server runs the world at $Url")) -and ($c -match 'answered over') -and ($c -match 'sim: joined as person 1'))
   Check 'folder server: client checks pass, 0 part-hash differences' (($c -match 'check join: .*: ok') -and ($c -match 'check part hashes: .*0 (differ|different)' -or $c -match 'check part hashes[^\r\n]*: ok'))
+  if ($c -notmatch 'sim: joined as person 1') {
+    Write-Output '   --- client output (not joined) ---'; ($c -split "`n") | Where-Object { $_ -notmatch '^step ' } | Select-Object -Last 25 | ForEach-Object { Write-Output "   $_" }
+    Write-Output '   --- server output ---'; Get-Content "$tmp\s1.out" | Where-Object { $_ -notmatch '^step ' } | Select-Object -Last 15 | ForEach-Object { Write-Output "   $_" }
+  }
   if ($c -notmatch 'check part hashes') { Write-Output '   (no "check part hashes" line in the client output)' }
   else { ($c -split "`n") | Where-Object { $_ -match 'check part hashes|check join' } | ForEach-Object { Write-Output "   $_" } }
   $null = $s1.WaitForExit(60000)
@@ -43,16 +49,23 @@ try {
   # 2 and 3: a copy of the folder whose world gains a part while the server runs
   $copy = Join-Path $tmp 'worlds'
   Copy-Item -Recurse $worlds $copy
-  $port2 = Get-Random -Minimum 47800 -Maximum 48300
+  $port2 = 0
   $s2 = Start-Process $srvExe -ArgumentList @('--port', "$port2", '--world-dir', $copy, '--world-url', $Url, '--loopback') `
     -RedirectStandardOutput "$tmp\s2.out" -RedirectStandardError "$tmp\s2.err" -PassThru -WindowStyle Hidden
   $procs += $s2
-  Check 'changing folder: instance 0 serving' (Wait-Text "$tmp\s2.out" 'Serving on UDP port' 30)
+  $up2 = Wait-Text "$tmp\s2.out" 'Serving on UDP port \d+' 30
+  Check 'changing folder: instance 0 serving' $up2
+  if (-not $up2) {
+    Write-Output "   --- server 2 output (exited: $($s2.HasExited)) ---"; Get-Content "$tmp\s2.out" | Select-Object -Last 12 | ForEach-Object { Write-Output "   $_" }
+    Write-Output '   --- server 2 errors ---'; Get-Content "$tmp\s2.err" | Select-Object -Last 8 | ForEach-Object { Write-Output "   $_" }
+  }
+  $port2 = [int](Select-String -Path "$tmp\s2.out" -Pattern 'Serving on UDP port (\d+)' | Select-Object -First 1).Matches[0].Groups[1].Value
   $before = (Select-String -Path "$tmp\s2.out" -Pattern 'sim: world .*, (\d+) parts' | Select-Object -First 1)
   Add-Content -Path (Join-Path $copy $name) -Value "  part extraLamp: pointLight(reach: 4 m, color: color(1, 0.8, 0.5), intensity: 100 candela, source: 0.03 m), at: (0, 1, 0)"
   Check 'changing folder: a new instance starts from the changed file' (Wait-Text "$tmp\s2.out" 'instance 1 starts from it' 20)
-  $second = Wait-Text "$tmp\s2.out" "sim: world .*, \d+ parts" 20
-  Start-Sleep -Seconds 4
+  # instance 1 is up when its own world line and its own "Serving" line are in the log (a machine under load takes its time)
+  $end = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $end -and (@(Select-String -Path "$tmp\s2.out" -Pattern 'sim: world .*, \d+ parts').Count -lt 2 -or @(Select-String -Path "$tmp\s2.out" -Pattern 'Serving on UDP port \d+').Count -lt 2)) { Start-Sleep -Milliseconds 200 }
   $worldLines = @(Select-String -Path "$tmp\s2.out" -Pattern 'sim: world .*, (\d+) parts')
   $n0 = if ($worldLines.Count -ge 1) { [int]$worldLines[0].Matches[0].Groups[1].Value } else { -1 }
   $n1 = if ($worldLines.Count -ge 2) { [int]$worldLines[1].Matches[0].Groups[1].Value } else { -1 }
@@ -71,8 +84,10 @@ try {
   ($c1 -split "`n") | Where-Object { $_ -match 'differs|REFUSED' } | Select-Object -First 2 | ForEach-Object { Write-Output "   client: $_" }
   Select-String -Path "$tmp\s2.out" -Pattern "differs" | Select-Object -First 2 | ForEach-Object { Write-Output "   server: $($_.Line)" }
 }
+catch { Write-Output "FAIL: the test stopped early: $_"; $failed++ }
 finally {
   foreach ($p in $procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
+if ($ran -lt 10) { Write-Output "FAIL: only $ran of 10 checks ran"; $failed++ }
 if ($failed -eq 0) { Write-Output 'all passed'; exit 0 } else { Write-Output "$failed FAILED"; exit 1 }
