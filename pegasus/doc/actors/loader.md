@@ -24,6 +24,8 @@ The browser ships and compiles a world's source itself, and never runs native co
 
 **Reload.** Changing a world's code reloads the world; nothing is swapped under a running instance ([Live editing](../design/live-editing.md)).
 
+**What it fetches of a world.** The Loader fetches a world's rendering file from its URL and reads its pointer: for a server, it opens the rendering for Sim, which joins; for a state file, it fetches that too and opens both, rendering first, for a whole Sim. On a server it reads both from the deployed folder. It never fetches a state file for a world that names a server ([Worlds and zones](../design/worlds-and-zones.md), a world's state and its rendering). `[design choice]`
+
 **Deferred.** Safety against hostile code beyond the rules above, persistence, and author tooling are later. The compiler's output is chosen so that safety stays possible.
 
 ### Who it works with
