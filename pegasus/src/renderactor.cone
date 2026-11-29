@@ -21,6 +21,14 @@
 // whichever worker runs them, as the island's RenderActor does.
 
 pub const UPLOAD_BUDGET_BYTES = 4194304usize;  // a frame's uploads (the island's 4 MB)
+const FRAME_STRIDE = 9usize;                   // W182: a zone's counts in `frameOver`
+fn frameLimitNs(k: usize) u64 {                // 8.3, 11.1, 13.9 and 16.7 ms
+  if k == 0usize { return 8333333u64; }
+  if k == 1usize { return 11111111u64; }
+  if k == 2usize { return 13888889u64; }
+  16666667u64
+}
+const NEAR_METRES: f32 = 10.;                  // W182: "near the arrival" for the arrival mark of the near parts
 pub const HEADLESS_HZ = 72u64;                 // a headless Render's frame rate (a Quest's display)
 const CROSS_TAIL = 60u64;                      // a crossing's longest frame gap is read to this many frames after the first of the far zone
 const XR_TRIGGER_DOWN: f32 = 0.75;             // the right trigger counts as pulled past this, and as let go below the next
@@ -213,6 +221,10 @@ pub struct RenderCore {
   haveLand: bool;
   shadedWaiting: MaterialArrivals;  // shaded materials that arrived before the land's grids
   island: Option[IslandPipelines];  // the terrain and water pipelines, made when the first shaded material is uploaded
+  frameOver: List[u64];             // W182, each zone's frame-time histogram, FRAME_STRIDE counts a zone: frames, then the frames that came over 8.3, 11.1, 13.9 and 16.7 ms after the one before, then the same four counted only up to every part drawn
+  nearDrawnNs: u64;                 // W182, arrival: when every part within NEAR_METRES of the eye as the first snapshot had it was drawn (0: not yet)
+  nearEye: Vec3;                    // that eye
+  nearSet: bool;
 
   pub fn make(looks: StateReader[LookIntent], drawnOut: StateWriter[DrawnFrame], stalePose: bool) RenderCore {
     RenderCore(None[Gfx], looks, drawnOut, None[Published], None[Published], Arrivals(), Residents(), MaterialArrivals(),
@@ -222,7 +234,8 @@ pub struct RenderCore {
       (libc.getenv("PEGASUS_TRACE_DRAWN") as usize) != 0usize,
       List[f32](), List[f32](), List[PartLook](), mutantIs("light-stale"),
       0u32, None[Published], 0u32, false, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false,
-      TerrainContent(List[f32](), List[f32](), List[u8]()), false, MaterialArrivals(), None[IslandPipelines])
+      TerrainContent(List[f32](), List[f32](), List[u8]()), false, MaterialArrivals(), None[IslandPipelines],
+      List[u64](), 0u64, Vec3(0., 0., 0.), false)
   }
 
   // A snapshot from zone 'z': drawn if the person is in that zone; else the newest of them waits for the person to cross into it
@@ -523,6 +536,21 @@ pub struct RenderCore {
     }
   }
 
+  // W182: this frame's time since the one before, in the histogram of the zone drawn (always on: four compares a frame)
+  fn countFrame(self: &mut, gapNs: u64) {
+    let at = usize.from(zone) * FRAME_STRIDE;
+    while frameOver.len() < at + FRAME_STRIDE { frameOver.push(0u64); }
+    frameOver[at] = frameOver[at] + 1u64;
+    var k = 0usize;
+    while k < 4usize {
+      if gapNs > frameLimitNs(k) {
+        frameOver[at + 1usize + k] = frameOver[at + 1usize + k] + 1u64;
+        if allDrawnNs == 0u64 { frameOver[at + 5usize + k] = frameOver[at + 5usize + k] + 1u64; }
+      }
+      k = k + 1usize;
+    }
+  }
+
   // Steps 1 and 2
   pub fn prepare(self: &mut) FramePlan {
     self.awaitHeadsetFrame();     // (in the headset only: the runtime's wait is the frame's clock, so it comes first)
@@ -530,6 +558,7 @@ pub struct RenderCore {
     frame = frame + 1u64;
     if lastFrameNs != 0u64 && now - lastFrameNs > longestGapNs { longestGapNs = now - lastFrameNs; }
     if allDrawnNs == 0u64 && lastFrameNs != 0u64 && now - lastFrameNs > arrivalGapNs { arrivalGapNs = now - lastFrameNs; }
+    if lastFrameNs != 0u64 { self.countFrame(now - lastFrameNs); }
     lastFrameNs = now;
     self.upload();
     var plan = FramePlan(now, Vec3(0., 0., 0.), 0u64, LookIntent(0., 0., 0.), 0u64);
@@ -557,7 +586,7 @@ pub struct RenderCore {
     let look = head.look;
     let eye = plan.feet + head.offset;
     xrBase = plan.feet + Vec3(0., xrStand, 0.) + xrHands.shift;
-    self.noteArrival();
+    self.noteArrival(eye);
     self.noteCrossing(plan.nowNs);
     self.draw(eye, look, "");
     var inHeadset = false;
@@ -782,19 +811,27 @@ pub struct RenderCore {
 
   // Arrival's marks: the first frame that drew a part, ten parts, and every part of the snapshot, each printed once as
   // an absolute time on the clock the Loader's "arrival: opened" line uses (the difference is the time from the opening)
-  fn noteArrival(self: &mut) {
+  fn noteArrival(self: &mut, eye: Vec3) {
     if allDrawnNs != 0u64 { return; }
     // the parts `chooseDrawn` would draw: a mesh and a material resident (counted here, so a headless run, which draws nothing, has marks too)
     var drawn = 0usize;
     var total = 0usize;
+    var nearTotal = 0usize;
+    var nearDrawn = 0usize;
     let snap = newer;
     match &snap {
       case let Some(s) {
+        if !nearSet && s.parts.len() > 0usize { nearSet = true; nearEye = eye; }
         each p in &s.parts {
           if p.key == NO_CONTENT { continue; }
           total = total + 1usize;
+          let dx = p.placement.m[12] - nearEye.x;
+          let dy = p.placement.m[13] - nearEye.y;
+          let dz = p.placement.m[14] - nearEye.z;
+          let isNear = nearSet && dx * dx + dy * dy + dz * dz <= NEAR_METRES * NEAR_METRES;
+          if isNear { nearTotal = nearTotal + 1usize; }
           match self.materialToDraw(p) {
-            case is Some { if self.meshResident(p.key) { drawn = drawn + 1usize; } }
+            case is Some { if self.meshResident(p.key) { drawn = drawn + 1usize; if isNear { nearDrawn = nearDrawn + 1usize; } } }
             case is None[MaterialResident] {}
           }
         }
@@ -804,6 +841,10 @@ pub struct RenderCore {
     if drawn == 0usize { return; }
     let now = u64.from(Instant.now().nanos());
     if firstDrawnNs == 0u64 { firstDrawnNs = now; printStr(numberLine("arrival: first part drawn at ", now, " ns\n").view()); }
+    if nearDrawnNs == 0u64 && nearTotal > 0usize && nearDrawn >= nearTotal {
+      nearDrawnNs = now;
+      printStr(numberLine("arrival: the ", u64.from(nearTotal), numberLine(" parts within 10 m of the arrival drawn at ", now, " ns\n").view()).view());
+    }
     if tenDrawnNs == 0u64 && drawn >= 10usize { tenDrawnNs = now; printStr(numberLine("arrival: ten parts drawn at ", now, " ns\n").view()); }
     if drawn >= total && partsAwaited != PARTS_NOT_KNOWN && total >= partsAwaited {
       allDrawnNs = now;
@@ -968,6 +1009,17 @@ pub struct RenderCore {
     print <- " frames); "; print <- u64.from(self.residentCount()); print <- " keys resident (meshes and materials), "; print <- u64.from(uploadedBytes);
     print <- " bytes uploaded over "; print <- uploadFrames; print <- " frames; snapshots changed after publishing: ";
     print <- sumMismatches; print <- "\n";
+    var z = 0usize;
+    while z * FRAME_STRIDE < frameOver.len() {     // W182: one line a zone drawn
+      let at = z * FRAME_STRIDE;
+      if frameOver[at] > 0u64 {
+        print <- "render: frame times, zone "; print <- u64.from(z); print <- ": "; print <- frameOver[at]; print <- " frames; later than the one before by more than 8.3 ms: ";
+        print <- frameOver[at + 1usize]; print <- ", 11.1 ms: "; print <- frameOver[at + 2usize]; print <- ", 13.9 ms: "; print <- frameOver[at + 3usize];
+        print <- ", 16.7 ms: "; print <- frameOver[at + 4usize]; print <- "; up to every part drawn: 8.3 ms "; print <- frameOver[at + 5usize];
+        print <- ", 11.1 ms "; print <- frameOver[at + 6usize]; print <- ", 13.9 ms "; print <- frameOver[at + 7usize]; print <- ", 16.7 ms "; print <- frameOver[at + 8usize]; print <- "\n";
+      }
+      z = z + 1usize;
+    }
   }
 }
 
