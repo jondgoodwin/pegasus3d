@@ -1,0 +1,173 @@
+// Unwind information for Windows x64 (NB7): what lets a debugger, a crash dump or the system's own unwinder walk the stack
+// through generated code. The tables are made when the code is compiled, stored inside the code bytes after the code (the
+// stored form says where), and registered by 'load' with RtlAddFunctionTable (execmem.cone), which 'free' undoes.
+//
+// WHAT IS DESCRIBED. A RUNTIME_FUNCTION (begin, end, unwind info: three u32, all offsets from the start of the code) for
+//   every Func:         push rbp, mov rbp,rsp; one UNWIND_INFO shape serves them all (a frame register, so the size of the frame
+//                       does not matter: the unwinder finds rsp from rbp, and the guard and page probes after the two
+//                       instructions are not described);
+//   the entry stub:     eight (Win64) pushes, sub rsp,S, the saves of xmm6-xmm15, and then mov rbp,rsp LAST, so the frame register
+//                       points at the stub's own frame on the host stack: that is how the unwinder, which meets the stub after
+//                       it has come down the native stack's frames, gets back to the host stack (the saved rbp of the first Func
+//                       is the stub's rbp);
+//   the trap unwind:    its first instruction (still on the native stack, in a Func's frame) is described as a Func body, and the
+//                       rest (rbp has been made the host frame) as the stub's body;
+//   the gate thunk:     runs the gate on the host stack, so it builds a machine frame (UWOP_PUSH_MACHFRAME: the unwinder takes rip
+//                       and rsp from it) holding the native caller's return address and rsp. That is how a walk from inside an
+//                       import goes back to the native stack.
+// The epilogue of the stub (add rsp,S; pops; ret) is recognised by the system by its form.
+//
+// 'Body' shapes have SizeOfProlog 0 and every code at offset 0: for a region that begins after the prologue it belongs to.
+
+pub const UW_PUSH_NONVOL = 0u8;
+pub const UW_ALLOC_LARGE = 1u8;
+pub const UW_ALLOC_SMALL = 2u8;
+pub const UW_SET_FPREG = 3u8;
+pub const UW_SAVE_XMM128 = 8u8;
+pub const UW_PUSH_MACHFRAME = 10u8;
+
+// Where the pieces of the entry stub, the trap unwind and the gate thunk lie, filled in by x64.cone as it emits them. Offsets
+// of the stub's prologue are from its first byte, and each is the offset just after its instruction.
+pub struct StubMarks {
+  pub start: u32;               // the entry stub's first byte
+  pub pushEnd: List[u32];       // after each push, in order
+  pub pushReg: List[u8];        // and the register it pushed
+  pub allocEnd: u32;            // after sub rsp,S
+  pub alloc: u32;               // S
+  pub xmmEnd: List[u32];        // after each save of an xmm register
+  pub xmmReg: List[u8];
+  pub xmmDisp: List[u32];       // and where it was saved, from rsp (a multiple of 16)
+  pub fpEnd: u32;               // after mov rbp,rsp
+  pub stubEnd: u32;             // the end of the stub proper: where the trap unwind begins
+  pub unwindSplit: u32;         // the second instruction of the trap unwind
+  pub thunkStart: u32;
+  pub thunkMachEnd: u32;        // from the thunk's first byte: after the last push of the machine frame
+  pub thunkAllocEnd: u32;       // after its sub rsp
+  pub thunkAlloc: u32;
+  pub thunkEnd: u32;            // the end of the code that has unwind information
+  pub funcPrologue: u32;        // the bytes of push rbp, mov rbp,rsp as emitted (must be 4)
+  // test faults: the prologue sizes and offsets of every shape made one too big
+  pub offByOne: bool;
+
+  pub fn make() StubMarks {
+    StubMarks(0u32, List[u32](), List[u8](), 0u32, 0u32, List[u32](), List[u8](), List[u32](), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, false)
+  }
+}
+
+struct Codes {
+  b: List[u8];
+  slots: u32;
+}
+
+fn newCodes() Codes { Codes(List[u8](), 0u32) }
+
+fn cPush(c: &mut Codes, off: u32, reg: u8) { c.b.push(u8.from(off)); c.b.push(reg << 4u8); c.slots = c.slots + 1u32; }
+fn cAllocSmall(c: &mut Codes, off: u32, size: u32) {
+  c.b.push(u8.from(off)); c.b.push((u8.from((size - 8u32) / 8u32) << 4u8) | UW_ALLOC_SMALL); c.slots = c.slots + 1u32;
+}
+fn cAllocLarge(c: &mut Codes, off: u32, size: u32) {
+  let q = size / 8u32;
+  c.b.push(u8.from(off)); c.b.push(UW_ALLOC_LARGE);
+  c.b.push(u8.from(q & 0xFFu32)); c.b.push(u8.from((q >> 8u32) & 0xFFu32));
+  c.slots = c.slots + 2u32;
+}
+fn cFp(c: &mut Codes, off: u32) { c.b.push(u8.from(off)); c.b.push(UW_SET_FPREG); c.slots = c.slots + 1u32; }
+fn cXmm(c: &mut Codes, off: u32, reg: u8, disp: u32) {
+  let q = disp / 16u32;
+  c.b.push(u8.from(off)); c.b.push((reg << 4u8) | UW_SAVE_XMM128);
+  c.b.push(u8.from(q & 0xFFu32)); c.b.push(u8.from((q >> 8u32) & 0xFFu32));
+  c.slots = c.slots + 2u32;
+}
+fn cMach(c: &mut Codes, off: u32) { c.b.push(u8.from(off)); c.b.push(UW_PUSH_MACHFRAME); c.slots = c.slots + 1u32; }
+
+// One UNWIND_INFO: version 1, no flags, the size of the prologue, the codes (their count in two-byte slots, padded to an even
+// number), and the frame register rbp at offset 0 when 'frame'
+fn putInfo(o: &mut List[u8], prolog: u32, frame: bool, c: &Codes) {
+  o.push(1u8);
+  o.push(u8.from(prolog));
+  o.push(u8.from(c.slots));
+  o.push(if frame { 5u8 } else { 0u8 });
+  var i = 0usize;
+  while i < c.b.len() { o.push(*c.b[i]); i = i + 1usize; }
+  if c.slots % 2u32 == 1u32 { o.push(0u8); o.push(0u8); }
+}
+
+fn bump(m: &StubMarks, x: u32) u32 { if m.offByOne { x + 1u32 } else { x } }
+
+// The tables for a container whose code is in 'mc.bytes', appended to them (4-byte aligned), with 'mc.unwindOffset' and
+// 'mc.unwindCount' set. The Func table must be in 'mc' already.
+pub fn appendWinUnwind(mc: &mut MachineCode, m: &StubMarks) {
+  while mc.bytes.len() % 4usize != 0usize { mc.bytes.push(0u8); }
+  let nf = mc.funcOffsets.len();
+  let count = nf + 4usize;
+  let tableAt = u32.from(mc.bytes.len());
+  let infoAt = tableAt + 12u32 * u32.from(count);
+
+  // the UNWIND_INFOs, in the order they are laid out after the table
+  var infos = List[u8]();
+  // 0: a Func: push rbp (after 1 byte), mov rbp,rsp (after 4)
+  let iFunc = infoAt + u32.from(infos.len());
+  {
+    var c = newCodes();
+    cFp(&mut c, bump(m, m.funcPrologue));
+    cPush(&mut c, bump(m, 1u32), RBP);
+    putInfo(&mut infos, bump(m, m.funcPrologue), true, &c);
+  }
+  // 1: the entry stub
+  let iStub = infoAt + u32.from(infos.len());
+  {
+    var c = newCodes();
+    cFp(&mut c, bump(m, m.fpEnd));
+    var x = m.xmmEnd.len();
+    while x > 0usize { x = x - 1usize; cXmm(&mut c, bump(m, *m.xmmEnd[x]), *m.xmmReg[x], *m.xmmDisp[x]); }
+    cAllocLarge(&mut c, bump(m, m.allocEnd), m.alloc);
+    var p = m.pushEnd.len();
+    while p > 0usize { p = p - 1usize; cPush(&mut c, bump(m, *m.pushEnd[p]), *m.pushReg[p]); }
+    putInfo(&mut infos, bump(m, m.fpEnd), true, &c);
+  }
+  // 2: a Func's body from its first byte on (the trap unwind's first instruction)
+  let iFuncBody = infoAt + u32.from(infos.len());
+  {
+    var c = newCodes();
+    cFp(&mut c, 0u32);
+    cPush(&mut c, 0u32, RBP);
+    putInfo(&mut infos, 0u32, true, &c);
+  }
+  // 3: the stub's body from its first byte on (the rest of the trap unwind)
+  let iStubBody = infoAt + u32.from(infos.len());
+  {
+    var c = newCodes();
+    cFp(&mut c, 0u32);
+    var x = m.xmmEnd.len();
+    while x > 0usize { x = x - 1usize; cXmm(&mut c, 0u32, *m.xmmReg[x], *m.xmmDisp[x]); }
+    cAllocLarge(&mut c, 0u32, m.alloc);
+    var p = m.pushEnd.len();
+    while p > 0usize { p = p - 1usize; cPush(&mut c, 0u32, *m.pushReg[p]); }
+    putInfo(&mut infos, 0u32, true, &c);
+  }
+  // 4: the gate thunk: a machine frame, then the sub rsp
+  let iThunk = infoAt + u32.from(infos.len());
+  {
+    var c = newCodes();
+    cAllocSmall(&mut c, bump(m, m.thunkAllocEnd), m.thunkAlloc);
+    cMach(&mut c, bump(m, m.thunkMachEnd));
+    putInfo(&mut infos, bump(m, m.thunkAllocEnd), false, &c);
+  }
+
+  // the table, in order of address: every Func, the stub, the trap unwind's two parts, the thunk
+  var i = 0usize;
+  while i < nf {
+    put32(&mut mc.bytes, *mc.funcOffsets[i]);
+    put32(&mut mc.bytes, *mc.funcOffsets[i] + *mc.funcSizes[i]);
+    put32(&mut mc.bytes, iFunc);
+    i = i + 1usize;
+  }
+  put32(&mut mc.bytes, m.start); put32(&mut mc.bytes, m.stubEnd); put32(&mut mc.bytes, iStub);
+  put32(&mut mc.bytes, m.stubEnd); put32(&mut mc.bytes, m.unwindSplit); put32(&mut mc.bytes, iFuncBody);
+  put32(&mut mc.bytes, m.unwindSplit); put32(&mut mc.bytes, m.thunkStart); put32(&mut mc.bytes, iStubBody);
+  put32(&mut mc.bytes, m.thunkStart); put32(&mut mc.bytes, m.thunkEnd); put32(&mut mc.bytes, iThunk);
+  i = 0usize;
+  while i < infos.len() { mc.bytes.push(*infos[i]); i = i + 1usize; }
+  mc.unwindOffset = tableAt;
+  mc.unwindCount = u32.from(count);
+}
