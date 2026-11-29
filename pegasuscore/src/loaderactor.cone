@@ -37,6 +37,7 @@ const SETTLE_US = 1000i64;        // the burst of requests that follows a world 
 pub struct Built {
   pub products: PartProducts;
   pub outcome: u32;                 // 0, LOAD_HIT, LOAD_MISS, LOAD_CORRUPT or LOAD_OLD
+  pub entry: List[u8];              // what was built and is worth keeping: the cache file's bytes, made here so the Loader need not (empty: nothing to keep)
 }
 
 actor Worker {
@@ -120,10 +121,10 @@ actor Worker {
       let b = p.mesh.bounds();
       p.low = b.min;
       p.high = b.max;
-      return Built(p, 0u32);
+      return Built(p, 0u32, List[u8]());
     }
     if shaderOfMaterial(job.recipe.shape.view()) != SHADER_PLAIN {
-      return Built(plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.)), 0u32);
+      return Built(plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.)), 0u32, List[u8]());
     }
     if job.recipe.shape.view() == MATERIAL_SHAPE {
       // a material key: the world's material, run alone from its slot (no mesh is built). The cache is asked first
@@ -131,19 +132,20 @@ actor Worker {
       var outcome = 0u32;
       if !cacheDir.isEmpty() {
         outcome = loadEntry(&cacheDir, job.key, CACHE_MATERIAL, stamp, lax, &mut cached);
-        if outcome == LOAD_HIT { return Built(cached, outcome); }
+        if outcome == LOAD_HIT { return Built(cached, outcome, List[u8]()); }
       }
       match &mut builder {
         case var &mut Some(b) {
           var p = b.buildMaterial(usize.from(job.recipe.slot));
           each note in &p.notes { print <- "build: material of part "; print <- job.recipe.slot; print <- " left grey: "; printStr(note.view()); print <- "\n"; }
-          return Built(p, outcome);
+          let entry = if outcome != 0u32 { entryToKeep(job.key, CACHE_MATERIAL, stamp, &p) } else { List[u8]() };
+          return Built(p, outcome, entry);
         }
         else {}
       }
-      return Built(plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.)), 0u32);
+      return Built(plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.)), 0u32, List[u8]());
     }
-    if job.recipe.shape.view() == MOCK_MATERIAL_SHAPE { return Built(buildMockMaterial(&job), 0u32); }
+    if job.recipe.shape.view() == MOCK_MATERIAL_SHAPE { return Built(buildMockMaterial(&job), 0u32, List[u8]()); }
     if job.recipe.shape.view().startsWith("cs.") {
       var outcome = 0u32;
       var cached = plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.));
@@ -155,7 +157,7 @@ actor Worker {
           if hashes {
             printStr(meshHashLine(leaf[usize.from(job.recipe.slot)].view(), meshHash(&cached.mesh)).view());
           }
-          return Built(cached, outcome);
+          return Built(cached, outcome, List[u8]());
         }
       }
       match &mut builder {
@@ -174,13 +176,16 @@ actor Worker {
             }
           }
           if p.made { dumpStl(leaf[usize.from(job.recipe.slot)].view(), &p.mesh); }
-          return Built(p, outcome);
+          mark(" mesh entry bytes begin (the file's content, for the Writer)\n", u64.from(job.recipe.slot));
+          let entry = if outcome != 0u32 { entryToKeep(job.key, CACHE_MESH, stamp, &p) } else { List[u8]() };
+          mark(" mesh entry bytes ready\n", u64.from(entry.len()));
+          return Built(p, outcome, entry);
         }
         else {}
       }
-      return Built(plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.)), 0u32);
+      return Built(plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.)), 0u32, List[u8]());
     }
-    Built(buildContent(&job), 0u32)
+    Built(buildContent(&job), 0u32, List[u8]())
   }
 }
 
@@ -208,6 +213,27 @@ actor Reader {
     if readTimesOn() { printStr(numberLine("reader: whole read of ", u64.from(text.len()), numberLine(" bytes took ", u64.from((Instant.now() - t0).micros()), " us\n").view()).view()); }
     img
   }
+}
+
+// The Loader's writer: puts the cache files a build made on the disk, off the path that delivers the product to Render. The Loader
+// hands it the file's bytes (made by the worker that built, so no product is copied) and goes on; the key counts as kept only when
+// the Loader hears back that the file is whole (`writeEntry`: temporary name, then rename). It is asked in the order builds landed
+actor Writer {
+  written: u64;
+
+  fn init(self: &new) { *self = Self(0u64); }
+
+  // Loader -> Writer: write the entry of 'key' into 'dir'; whether the file is whole
+  pub async fn write(self, dir: String, key: ContentKey, bytes: List[u8]) bool {
+    mark(" cache store begins (the Writer)\n", u64.from(bytes.len()));
+    let ok = writeEntry(&Path.from(dir.view()), key, bytes.view());
+    mark(" cache store ends (the Writer)\n", if ok { 1u64 } else { 0u64 });
+    if ok { written = written + 1u64; }
+    ok
+  }
+
+  // Loader -> Writer: every write asked before this one is done (the reply is the count written)
+  pub async fn flush(self) u64 { written }
 }
 
 pub actor Loader {
@@ -247,6 +273,7 @@ pub actor Loader {
   browser: Option[BrowserSink];     // whom to tell when the keys near the arrival are delivered (`watch`)
   zone: u32;                        // this world's zone, in what it tells the browser
   readySent: bool;
+  writer: Writer;                   // writes the cache files off the delivery path
 
   pub fn init(self: &new, render: RenderSink, report: Sender[bool], expectBuilds: u64, retire: bool, offByOne: bool, simOnly: bool, web: WebFetch) {
     var ws = List[Worker]();
@@ -266,7 +293,7 @@ pub actor Loader {
     *self = Self(render, None[Sim], catalog, ws, b, false, report, expectBuilds, retire, false, simOnly,
       MeshCache.make(Path.from(cacheFolder().view()), buildStamp(), CACHE_CAP_BYTES), 0u64, 0u64, 0u64, Instant.now(), false,
       Fetcher(web), String(), List[String](), Reader(), FileArrival.make(0usize, false), List[u32](), List[ContentKey](), false, String(), 0usize,
-      cov, 0u64, 0u64, 0u64, List[ManifestEntry](), List[bool](), None[BrowserSink], 0u32, false);
+      cov, 0u64, 0u64, 0u64, List[ManifestEntry](), List[bool](), None[BrowserSink], 0u32, false, Writer());
   }
 
   // Player -> Loader (event): tell 'browser' (as zone 'zone') when every build within READY_RADIUS metres of the arrival is delivered
@@ -735,6 +762,8 @@ pub actor Loader {
     var built = await worker.build(job);
     var products = plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.));
     products <-> built.products;
+    var entry = List[u8]();
+    entry <-> built.entry;
     if isLand {
       // the land's key: the island is baked, once, by this worker, and goes to Sim as the ground and to Render as its grids
       var land = await worker.bakeIsland();
@@ -744,10 +773,23 @@ pub actor Loader {
     } else {
       self.landed(w, key, isMaterial, built.outcome, products, shader, false, Island.empty(), 0u64, TerrainContent(List[f32](), List[f32](), List[u8]()));
     }
+    // the product is with Render; only now is the file written (by the Writer), and the key kept once the file is whole
+    if entry.len() > 0usize {
+      let ok = await writer.write(String.from(cache.dir.view()), key, entry);
+      if ok { self.kept(key); }
+    }
   }
 
-  // The cache's side of a landed job: a hit is the newest entry; anything else the cache was asked about, that was built,
-  // is written (the Loader is the only writer), and the folder is kept under its cap
+  // The Writer said the entry of 'key' is whole on the disk: now it is kept, the running world holds it, and the folder is kept
+  // under its cap
+  fn kept(self: &mut, key: ContentKey) {
+    cache.kept(key);
+    cache.hold(key);
+    if cache.stored % CACHE_EVICT_EVERY == 0u64 { _ = cache.evict(); }
+  }
+
+  // The cache's side of a landed job: a hit is the newest entry; anything else the cache was asked about was built, and is counted.
+  // Its file is written after the product is delivered (`run`)
   fn cached(self: &mut, key: ContentKey, isMaterial: bool, outcome: u32, p: &PartProducts) {
     if outcome == 0u32 || !cache.on() { return; }
     if outcome == LOAD_HIT {
@@ -760,10 +802,6 @@ pub actor Loader {
     if outcome == LOAD_CORRUPT {
       damaged = damaged + 1u64;
       print <- "loader: mesh cache entry "; printStr(cacheHex(key).view()); print <- " was damaged or unreadable: rebuilt\n";
-    }
-    if cache.store(key, if isMaterial { CACHE_MATERIAL } else { CACHE_MESH }, p) {
-      cache.hold(key);
-      if cache.stored % CACHE_EVICT_EVERY == 0u64 { _ = cache.evict(); }
     }
   }
 
@@ -850,6 +888,7 @@ pub actor Loader {
 
   pub async fn stop(self) {
     self.sim = None[Sim];
+    _ = await writer.flush();
     _ = cache.evict();
     let ordered =core.startedNearestFirst();
     var wantFreed = 0u64;
