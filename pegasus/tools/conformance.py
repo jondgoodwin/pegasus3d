@@ -68,7 +68,7 @@ def pegasus_run(exe: Path, world: str, steps: int, clicks=()):
     The Loader's workers print a hash line in several writes, so two workers' lines can tear into each other; a run with a
     torn line is repeated (up to 5 times)."""
     for _ in range(5):
-        cmd = [str(exe), "--world", world + ".ddd", "--steps", str(steps)]
+        cmd = [str(exe), "--no-audio", "--world", world + ".ddd", "--steps", str(steps)]
         for step, path in clicks:
             cmd += ["--press-part", f"{step},{path}"]
         done = subprocess.run(cmd, cwd=WORLDS,
