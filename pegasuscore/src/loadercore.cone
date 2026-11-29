@@ -14,6 +14,7 @@
 pub const STATE_QUEUED = 1u32;
 pub const STATE_BUILDING = 2u32;
 pub const STATE_BUILT = 3u32;
+pub const NO_WORKER = 0xFFFFFFFFusize;    // a catalog entry no worker has taken
 
 // What `ask` found
 pub const ASK_UNKNOWN = 0u32;       // no recipe for this key: nothing can be built
@@ -37,6 +38,8 @@ struct CatalogEntry {
   state: u32;
   users: List[PartId];
   nearness: f32;                    // the nearest user's, in metres
+  startedAt: i64;                   // the clock (microseconds) when its job was handed out
+  worker: usize;                    // the worker running it (NO_WORKER: none yet)
 }
 alias Catalog = List[CatalogEntry];
 
@@ -60,9 +63,67 @@ pub struct LoaderCore {
   pub freed: u64;                   // keys whose last user left
   pub discarded: u64;               // builds that finished with no user
   pub unknown: u64;                 // asks for a key with no recipe
+  pub failed: u64;                  // builds that did not answer in time (or had no worker): finished as failures, their parts empty
+  clock: i64;                       // the time the caller last said, in microseconds (kept here so a check can drive it)
+  late: List[ContentKey];           // keys finished as failed whose worker has not answered yet: its answer is dropped
 
   pub fn make(offByOne: bool) LoaderCore {
-    LoaderCore(KnownRecipes(), Catalog(), 0., true, false, offByOne, 0u64, 0u64, 0u64, 0u64, 0u64)
+    LoaderCore(KnownRecipes(), Catalog(), 0., true, false, offByOne, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0i64, List[ContentKey]())
+  }
+
+  // The caller says what time it is (microseconds on any clock that only goes forward)
+  pub fn setClock(self: &mut, micros: i64) { clock = micros; }
+
+  // The job of 'key' runs on worker 'w'
+  pub fn assign(self: &mut, key: ContentKey, w: usize) {
+    let at = self.find(key);
+    if at < catalog.len() { catalog[at].worker = w; }
+  }
+
+  // The keys whose job has run longer than 'bound' microseconds by the clock
+  pub fn overdue(self: &, bound: i64) List[ContentKey] {
+    var out = List[ContentKey]();
+    each e in &catalog { if e.state == STATE_BUILDING && clock - e.startedAt > bound { out.push(e.key); } }
+    out
+  }
+
+  // The worker running 'key' (NO_WORKER if it is not being built)
+  pub fn workerOf(self: &, key: ContentKey) usize {
+    let at = self.find(key);
+    if at == catalog.len() || catalog[at].state != STATE_BUILDING { return NO_WORKER; }
+    catalog[at].worker
+  }
+
+  // The job of 'key' did not answer: finish it as failed. True: the key has users, so the caller delivers an empty product in its
+  // place, and the world goes on without the part's content. The worker's answer, if it comes later, is dropped by `done`
+  pub fn fail(self: &mut, key: ContentKey) bool {
+    let at = self.find(key);
+    if at == catalog.len() || catalog[at].state != STATE_BUILDING { return false; }
+    late.push(key);
+    if catalog[at].users.len() == 0usize {
+      catalog.remove(at);
+      discarded = discarded + 1u64;
+      return false;
+    }
+    catalog[at].state = STATE_BUILT;
+    failed = failed + 1u64;
+    true
+  }
+
+  // Every key still queued is finished as failed (no worker is left to build it): the keys, each counted as started
+  pub fn failQueued(self: &mut) List[ContentKey] {
+    var out = List[ContentKey]();
+    var i = 0usize;
+    while i < catalog.len() {
+      if catalog[i].state == STATE_QUEUED {
+        catalog[i].state = STATE_BUILT;
+        started = started + 1u64;
+        failed = failed + 1u64;
+        out.push(catalog[i].key);
+      }
+      i = i + 1usize;
+    }
+    out
   }
 
   // The world image says what 'key' is made from
@@ -84,7 +145,7 @@ pub struct LoaderCore {
     catalog.len()
   }
 
-  fn recipeFor(self: &, key: ContentKey) Option[Recipe] {
+  pub fn recipeFor(self: &, key: ContentKey) Option[Recipe] {
     var i = 0usize;
     while i < known.len() {
       if known[i].key == key {
@@ -110,7 +171,7 @@ pub struct LoaderCore {
       case let Some(r) {
         var users = List[PartId]();
         users.push(req.part);
-        catalog.push(CatalogEntry(req.key, r, STATE_QUEUED, users, req.nearness));
+        catalog.push(CatalogEntry(req.key, r, STATE_QUEUED, users, req.nearness, 0i64, NO_WORKER));
         fresh = true;
         ASK_QUEUED
       }
@@ -135,6 +196,7 @@ pub struct LoaderCore {
     if best == catalog.len() { return None[BuildJob]; }
     let e = &mut catalog[best];
     e.state = STATE_BUILDING;
+    e.startedAt = clock;
     started = started + 1u64;
     if !fresh && started > 1u64 && e.nearness < lastNearness { outOfOrder = true; }
     lastNearness = e.nearness;
@@ -144,6 +206,10 @@ pub struct LoaderCore {
 
   // The build of 'key' finished: deliver it, unless nobody wants it now
   pub fn done(self: &mut, key: ContentKey) u32 {
+    match late.indexOf(&key) {
+      case let Some(k) { late.remove(k); return DONE_DISCARD; }    // answered after it was finished as failed: already counted
+      case is None[usize] {}
+    }
     let at = self.find(key);
     if at == catalog.len() { discarded = discarded + 1u64; return DONE_DISCARD; }
     if catalog[at].users.len() == 0usize {
@@ -156,7 +222,11 @@ pub struct LoaderCore {
   }
 
   // Sim -> Loader: 'part' no longer uses 'key'
-  pub fn unused(self: &mut, key: ContentKey, part: PartId) u32 {
+  pub fn unused(self: &mut, key: ContentKey, part: PartId) u32 { self.unusedBy(key, part, true) }
+
+  // As `unused`; 'counted' false is a part whose key was corrected (a build made for the wrong key, now dropped): when that frees a built
+  // key it counts as a discarded build, not as one the world let go of
+  pub fn unusedBy(self: &mut, key: ContentKey, part: PartId, counted: bool) u32 {
     let at = self.find(key);
     if at == catalog.len() { return UNUSED_NOT_USER; }
     let e = &mut catalog[at];
@@ -169,7 +239,7 @@ pub struct LoaderCore {
     if e.users.len() > limit { return UNUSED_STILL; }
     if e.state == STATE_BUILT {
       catalog.remove(at);
-      freed = freed + 1u64;
+      if counted { freed = freed + 1u64; } else { discarded = discarded + 1u64; }
       return UNUSED_FREED;
     }
     if e.state == STATE_QUEUED {
