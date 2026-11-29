@@ -50,7 +50,7 @@ try {
   Expect 'another origin: a 60 ms click does not cross' ($o -notmatch 'completes: crossing to') ''
   $o = Run 'far' @('--card-press', '120,900,2')
   Expect 'a card 4.5 m away cannot be pressed' (($o -notmatch 'is pointed at') -and ($o -notmatch 'completes: crossing to')) ''
-  $o = Run 'back' @('--no-proximity', '--card-press', '120,50,0', '--card-press', '200,50,0') '' '4000'
+  $o = Run 'back' @('--no-proximity', '--card-press', '120,50,0', '--card-press', '1,50,0') '' '4000'   # (the second press is made as soon as the far zone's cards are in)
   Expect 'the home card takes the person back, placed where they left' (($o -match 'the way back: placed where the person left') -and ($o -match 'placed where they left \(-0\.28') -and (([regex]::Matches($o, 'completes: crossing to')).Count -eq 2)) ''
   Expect 'the runs exit cleanly' ($o -notmatch 'FAILED') ''
 }
