@@ -1,0 +1,760 @@
+// detmath: exp, ln, sin, cos, atan2 and pow in f64, the same bits on every machine.
+//
+// STOPGAP: replaced by core's methods when Cone row 1008 merges (its f64 half comes from musl as this does).
+//
+// Source: musl libc, commit 7813e91 (src/math: exp.c, log.c, pow.c, sin.c, cos.c, __sin.c, __cos.c, __rem_pio2.c,
+// __rem_pio2_large.c, atan.c, atan2.c, scalbn.c and their *_data.c tables). Licence: MIT (musl's COPYRIGHT); the
+// exp, log and pow routines are ARM's optimized-routines (MIT), the sin, cos and atan routines are Sun's fdlibm
+// (permissive). The algorithms, constants and argument reduction are musl's; the data tables are generated from
+// musl's own files by gen_tables.py, as exact bits.
+//
+// What makes the bits the same everywhere:
+//  - Every operation is IEEE's own (+ - * / and bit manipulation); there is no libm call and no platform instruction.
+//  - Nothing is fused: Cone's compiler emits each multiply and add as written, and tests/detmath.cone proves it with
+//    a case where a fused multiply-add gives a different number. musl's fast-fma branches (__FP_FAST_FMA) are not
+//    ported; the plain branches are, as musl compiles them on x86-64.
+//  - Overflow, underflow and invalid results are the IEEE values (inf, 0, a quiet NaN of fixed bits), never
+//    a platform's NaN sign. A caller that must refuse them (the interpreter's Domain trap) tests before calling.
+//
+// Each function's published error: exp, ln and pow under 1 ulp (about 0.51, 0.52 and 0.52 ulp from ARM's analysis);
+// sin and cos under 1 ulp; atan2 under 1 ulp. tests/detmath.cone measures them against a reference.
+
+mod detmath;
+
+// The quiet NaN every invalid result returns (fixed bits)
+const NAN_BITS = 0x7ff8000000000000u64;
+const INF_BITS = 0x7ff0000000000000u64;
+
+fn dbl(b: u64) f64 inline {f64.fromBits(b)}
+fn nan() f64 inline {f64.fromBits(NAN_BITS)}
+fn hiWord(x: f64) u64 inline {x.bits() >> 32u64}
+
+// ---- scalbn, floor ------------------------------------------------------------------------------------------------
+
+// x * 2^n, exactly as musl's scalbn
+fn scalbn(x: f64, n0: i64) f64 {
+  var y = x;
+  var n = n0;
+  if n > 1023i64 {
+    y = y * dbl(0x7fe0000000000000u64);
+    n = n - 1023i64;
+    if n > 1023i64 {
+      y = y * dbl(0x7fe0000000000000u64);
+      n = n - 1023i64;
+      if n > 1023i64 { n = 1023i64; }
+    }
+  } else if n < -1022i64 {
+    y = y * (dbl(0x0010000000000000u64) * dbl(0x4340000000000000u64));
+    n = n + 969i64;
+    if n < -1022i64 {
+      y = y * (dbl(0x0010000000000000u64) * dbl(0x4340000000000000u64));
+      n = n + 969i64;
+      if n < -1022i64 { n = -1022i64; }
+    }
+  }
+  y * dbl((u64.from(1023i64 + n)) << 52u64)
+}
+
+// The largest whole number not above x, for |x| below 2^52 (larger numbers are whole already)
+fn floor(x: f64) f64 {
+  if x >= 4503599627370496.0 || x <= -4503599627370496.0 { return x; }
+  let t = f64.from(i64.from(x));
+  if t > x { t - 1.0 } else { t }
+}
+
+// ---- sin and cos --------------------------------------------------------------------------------------------------
+
+// The reduced argument: x = n * pi/2 + (y0 + y1)
+struct Reduced {
+  pub n: i64;
+  pub y0: f64;
+  pub y1: f64;
+}
+
+fn kSin(x: f64, y: f64, tail: bool) f64 {
+  let s1 = dbl(KSIN[0usize]); let s2 = dbl(KSIN[1usize]); let s3 = dbl(KSIN[2usize]);
+  let s4 = dbl(KSIN[3usize]); let s5 = dbl(KSIN[4usize]); let s6 = dbl(KSIN[5usize]);
+  let z = x * x;
+  let w = z * z;
+  let r = s2 + z * (s3 + z * s4) + z * w * (s5 + z * s6);
+  let v = z * x;
+  if !tail {
+    x + v * (s1 + z * r)
+  } else {
+    x - ((z * (0.5 * y - v * r) - y) - v * s1)
+  }
+}
+
+fn kCos(x: f64, y: f64) f64 {
+  let c1 = dbl(KCOS[0usize]); let c2 = dbl(KCOS[1usize]); let c3 = dbl(KCOS[2usize]);
+  let c4 = dbl(KCOS[3usize]); let c5 = dbl(KCOS[4usize]); let c6 = dbl(KCOS[5usize]);
+  let z = x * x;
+  var w = z * z;
+  let r = z * (c1 + z * (c2 + z * c3)) + w * w * (c4 + z * (c5 + z * c6));
+  let hz = 0.5 * z;
+  w = 1.0 - hz;
+  w + (((1.0 - w) - hz) + (z * r - x * y))
+}
+
+// musl's __rem_pio2_large for precision 1 (a double result in two parts); tx holds the 24-bit chunks of the argument
+fn remPio2Large(tx: &Array[f64, 3], e0: i64, nx: i64) Reduced {
+  let jk = 4i64;
+  let jp = jk;
+  let jx = nx - 1i64;
+  var jv = (e0 - 3i64) / 24i64;
+  if jv < 0i64 { jv = 0i64; }
+  var q0 = e0 - 24i64 * (jv + 1i64);
+  var j = jv - jx;
+  let m = jx + jk;
+  var f = Array[f64, 20]() <- fill 0.0;
+  var q = Array[f64, 20]() <- fill 0.0;
+  var fq = Array[f64, 20]() <- fill 0.0;
+  var iq = Array[i64, 20]() <- fill 0i64;
+  var i = 0i64;
+  while i <= m {
+    f[usize.from(i)] = if j < 0i64 { 0.0 } else { f64.from(IPIO2[usize.from(j)]) };
+    i = i + 1i64; j = j + 1i64;
+  }
+  i = 0i64;
+  while i <= jk {
+    var fw = 0.0;
+    j = 0i64;
+    while j <= jx {
+      fw = fw + tx[usize.from(j)] * f[usize.from(jx + i - j)];
+      j = j + 1i64;
+    }
+    q[usize.from(i)] = fw;
+    i = i + 1i64;
+  }
+  var jz = jk;
+  var z = 0.0;
+  var n = 0i64;
+  var ih = 0i64;
+  var again = true;
+  while again {
+    again = false;
+    i = 0i64; j = jz; z = q[usize.from(jz)];
+    while j > 0i64 {
+      let fw = f64.from(i64.from(dbl(0x3e70000000000000u64) * z));
+      iq[usize.from(i)] = i64.from(z - dbl(0x4170000000000000u64) * fw);
+      z = q[usize.from(j - 1i64)] + fw;
+      i = i + 1i64; j = j - 1i64;
+    }
+    z = scalbn(z, q0);
+    z = z - 8.0 * floor(z * 0.125);
+    n = i64.from(z);
+    z = z - f64.from(n);
+    ih = 0i64;
+    if q0 > 0i64 {
+      let ii = iq[usize.from(jz - 1i64)] >> (24i64 - q0);
+      n = n + ii;
+      iq[usize.from(jz - 1i64)] = iq[usize.from(jz - 1i64)] - (ii << (24i64 - q0));
+      ih = iq[usize.from(jz - 1i64)] >> (23i64 - q0);
+    } else if q0 == 0i64 {
+      ih = iq[usize.from(jz - 1i64)] >> 23i64;
+    } else if z >= 0.5 {
+      ih = 2i64;
+    }
+    if ih > 0i64 {
+      n = n + 1i64;
+      var carry = 0i64;
+      i = 0i64;
+      while i < jz {
+        let jj = iq[usize.from(i)];
+        if carry == 0i64 {
+          if jj != 0i64 { carry = 1i64; iq[usize.from(i)] = 0x1000000i64 - jj; }
+        } else {
+          iq[usize.from(i)] = 0xffffffi64 - jj;
+        }
+        i = i + 1i64;
+      }
+      if q0 > 0i64 {
+        if q0 == 1i64 { iq[usize.from(jz - 1i64)] = iq[usize.from(jz - 1i64)] & 0x7fffffi64; }
+        else if q0 == 2i64 { iq[usize.from(jz - 1i64)] = iq[usize.from(jz - 1i64)] & 0x3fffffi64; }
+      }
+      if ih == 2i64 {
+        z = 1.0 - z;
+        if carry != 0i64 { z = z - scalbn(1.0, q0); }
+      }
+    }
+    if z == 0.0 {
+      var jj = 0i64;
+      i = jz - 1i64;
+      while i >= jk { jj = jj | iq[usize.from(i)]; i = i - 1i64; }
+      if jj == 0i64 {
+        var k = 1i64;
+        while iq[usize.from(jk - k)] == 0i64 { k = k + 1i64; }
+        i = jz + 1i64;
+        while i <= jz + k {
+          let ip = jv + i;
+          f[usize.from(jx + i)] = if ip < 66i64 { f64.from(IPIO2[usize.from(ip)]) } else { 0.0 };
+          var fw = 0.0;
+          j = 0i64;
+          while j <= jx {
+            fw = fw + tx[usize.from(j)] * f[usize.from(jx + i - j)];
+            j = j + 1i64;
+          }
+          q[usize.from(i)] = fw;
+          i = i + 1i64;
+        }
+        jz = jz + k;
+        again = true;
+      }
+    }
+  }
+  if z == 0.0 {
+    jz = jz - 1i64;
+    q0 = q0 - 24i64;
+    while iq[usize.from(jz)] == 0i64 { jz = jz - 1i64; q0 = q0 - 24i64; }
+  } else {
+    z = scalbn(z, -q0);
+    if z >= dbl(0x4170000000000000u64) {
+      let fw = f64.from(i64.from(dbl(0x3e70000000000000u64) * z));
+      iq[usize.from(jz)] = i64.from(z - dbl(0x4170000000000000u64) * fw);
+      jz = jz + 1i64;
+      q0 = q0 + 24i64;
+      iq[usize.from(jz)] = i64.from(fw);
+    } else {
+      iq[usize.from(jz)] = i64.from(z);
+    }
+  }
+  var fw = scalbn(1.0, q0);
+  i = jz;
+  while i >= 0i64 {
+    q[usize.from(i)] = fw * f64.from(iq[usize.from(i)]);
+    fw = fw * dbl(0x3e70000000000000u64);
+    i = i - 1i64;
+  }
+  i = jz;
+  while i >= 0i64 {
+    var s = 0.0;
+    var k = 0i64;
+    while k <= jp && k <= jz - i {
+      s = s + dbl(PIO2[usize.from(k)]) * q[usize.from(i + k)];
+      k = k + 1i64;
+    }
+    fq[usize.from(jz - i)] = s;
+    i = i - 1i64;
+  }
+  var s = 0.0;
+  i = jz;
+  while i >= 0i64 { s = s + fq[usize.from(i)]; i = i - 1i64; }
+  let y0 = if ih == 0i64 { s } else { -s };
+  var t = fq[0usize] - s;
+  i = 1i64;
+  while i <= jz { t = t + fq[usize.from(i)]; i = i + 1i64; }
+  let y1 = if ih == 0i64 { t } else { -t };
+  Reduced(n & 7i64, y0, y1)
+}
+
+// musl's __rem_pio2: x = n * pi/2 + (y0 + y1) with the pair small
+fn remPio2(x: f64) Reduced {
+  let invpio2 = dbl(PIO2_PARTS[0usize]);
+  let pio2_1 = dbl(PIO2_PARTS[1usize]);
+  let pio2_1t = dbl(PIO2_PARTS[2usize]);
+  let pio2_2 = dbl(PIO2_PARTS[3usize]);
+  let pio2_2t = dbl(PIO2_PARTS[4usize]);
+  let pio2_3 = dbl(PIO2_PARTS[5usize]);
+  let pio2_3t = dbl(PIO2_PARTS[6usize]);
+  let toint = dbl(0x4338000000000000u64);   // 1.5 / epsilon
+  let pio4 = dbl(0x3fe921fb54442d18u64);
+  let bitsx = x.bits();
+  let sign = (bitsx >> 63u64) != 0u64;
+  let ix = (bitsx >> 32u64) & 0x7fffffffu64;
+  var medium = false;
+  if ix <= 0x400f6a7au64 {
+    if (ix & 0xfffffu64) == 0x921fbu64 {
+      medium = true;
+    } else if ix <= 0x4002d97cu64 {
+      if !sign {
+        let z = x - pio2_1;
+        let y0 = z - pio2_1t;
+        return Reduced(1i64, y0, (z - y0) - pio2_1t);
+      } else {
+        let z = x + pio2_1;
+        let y0 = z + pio2_1t;
+        return Reduced(-1i64, y0, (z - y0) + pio2_1t);
+      }
+    } else {
+      if !sign {
+        let z = x - 2.0 * pio2_1;
+        let y0 = z - 2.0 * pio2_1t;
+        return Reduced(2i64, y0, (z - y0) - 2.0 * pio2_1t);
+      } else {
+        let z = x + 2.0 * pio2_1;
+        let y0 = z + 2.0 * pio2_1t;
+        return Reduced(-2i64, y0, (z - y0) + 2.0 * pio2_1t);
+      }
+    }
+  }
+  if !medium && ix <= 0x401c463bu64 {
+    if ix <= 0x4015fdbcu64 {
+      if ix == 0x4012d97cu64 {
+        medium = true;
+      } else if !sign {
+        let z = x - 3.0 * pio2_1;
+        let y0 = z - 3.0 * pio2_1t;
+        return Reduced(3i64, y0, (z - y0) - 3.0 * pio2_1t);
+      } else {
+        let z = x + 3.0 * pio2_1;
+        let y0 = z + 3.0 * pio2_1t;
+        return Reduced(-3i64, y0, (z - y0) + 3.0 * pio2_1t);
+      }
+    } else {
+      if ix == 0x401921fbu64 {
+        medium = true;
+      } else if !sign {
+        let z = x - 4.0 * pio2_1;
+        let y0 = z - 4.0 * pio2_1t;
+        return Reduced(4i64, y0, (z - y0) - 4.0 * pio2_1t);
+      } else {
+        let z = x + 4.0 * pio2_1;
+        let y0 = z + 4.0 * pio2_1t;
+        return Reduced(-4i64, y0, (z - y0) + 4.0 * pio2_1t);
+      }
+    }
+  }
+  if medium || ix < 0x413921fbu64 {
+    var fnn = x * invpio2 + toint - toint;
+    var n = i64.from(fnn);
+    var r = x - fnn * pio2_1;
+    var w = fnn * pio2_1t;
+    if r - w < -pio4 {
+      n = n - 1i64; fnn = fnn - 1.0;
+      r = x - fnn * pio2_1; w = fnn * pio2_1t;
+    } else if r - w > pio4 {
+      n = n + 1i64; fnn = fnn + 1.0;
+      r = x - fnn * pio2_1; w = fnn * pio2_1t;
+    }
+    var y0 = r - w;
+    var ey = i64.from((y0.bits() >> 52u64) & 0x7ffu64);
+    let ex = i64.from(ix >> 20u64);
+    if ex - ey > 16i64 {
+      let t = r;
+      w = fnn * pio2_2;
+      r = t - w;
+      w = fnn * pio2_2t - ((t - r) - w);
+      y0 = r - w;
+      ey = i64.from((y0.bits() >> 52u64) & 0x7ffu64);
+      if ex - ey > 49i64 {
+        let t2 = r;
+        w = fnn * pio2_3;
+        r = t2 - w;
+        w = fnn * pio2_3t - ((t2 - r) - w);
+        y0 = r - w;
+      }
+    }
+    return Reduced(n, y0, (r - y0) - w);
+  }
+  if ix >= 0x7ff00000u64 { return Reduced(0i64, nan(), nan()); }
+  // all other (large) arguments: z = scalbn(|x|, -ilogb(x) + 23)
+  var z = dbl((bitsx & 0x000fffffffffffffu64) | (u64.from(0x3ffi64 + 23i64) << 52u64));
+  var tx = Array[f64, 3]() <- fill 0.0;
+  var i = 0usize;
+  while i < 2usize {
+    tx[i] = f64.from(i64.from(z));
+    z = (z - tx[i]) * dbl(0x4170000000000000u64);
+    i = i + 1usize;
+  }
+  tx[i] = z;
+  while tx[i] == 0.0 { i = i - 1usize; }
+  let r = remPio2Large(&tx, i64.from(ix >> 20u64) - (0x3ffi64 + 23i64), i64.from(i) + 1i64);
+  if sign { Reduced(-r.n, -r.y0, -r.y1) } else { r }
+}
+
+pub fn sin(x: f64) f64 {
+  let ix = hiWord(x) & 0x7fffffffu64;
+  if ix <= 0x3fe921fbu64 {
+    if ix < 0x3e500000u64 { return x; }
+    return kSin(x, 0.0, false);
+  }
+  if ix >= 0x7ff00000u64 { return nan(); }
+  let r = remPio2(x);
+  let q = r.n & 3i64;
+  if q == 0i64 { kSin(r.y0, r.y1, true) }
+  else if q == 1i64 { kCos(r.y0, r.y1) }
+  else if q == 2i64 { -kSin(r.y0, r.y1, true) }
+  else { -kCos(r.y0, r.y1) }
+}
+
+pub fn cos(x: f64) f64 {
+  let ix = hiWord(x) & 0x7fffffffu64;
+  if ix <= 0x3fe921fbu64 {
+    if ix < 0x3e46a09eu64 { return 1.0; }
+    return kCos(x, 0.0);
+  }
+  if ix >= 0x7ff00000u64 { return nan(); }
+  let r = remPio2(x);
+  let q = r.n & 3i64;
+  if q == 0i64 { kCos(r.y0, r.y1) }
+  else if q == 1i64 { -kSin(r.y0, r.y1, true) }
+  else if q == 2i64 { -kCos(r.y0, r.y1) }
+  else { kSin(r.y0, r.y1, true) }
+}
+
+// ---- atan2 --------------------------------------------------------------------------------------------------------
+
+fn isNan(x: f64) bool inline {x != x}
+
+fn atan(x0: f64) f64 {
+  var x = x0;
+  let bx = x.bits();
+  let ix = (bx >> 32u64) & 0x7fffffffu64;
+  let sign = (bx >> 63u64) != 0u64;
+  var id = -1i64;
+  if ix >= 0x44100000u64 {
+    if isNan(x) { return x; }
+    let z = dbl(ATAN_HI[3usize]) + dbl(0x3870000000000000u64);
+    return if sign { -z } else { z };
+  }
+  if ix < 0x3fdc0000u64 {
+    if ix < 0x3e400000u64 { return x; }
+  } else {
+    x = if x < 0.0 { -x } else { x };
+    if ix < 0x3ff30000u64 {
+      if ix < 0x3fe60000u64 { id = 0i64; x = (2.0 * x - 1.0) / (2.0 + x); }
+      else { id = 1i64; x = (x - 1.0) / (x + 1.0); }
+    } else {
+      if ix < 0x40038000u64 { id = 2i64; x = (x - 1.5) / (1.0 + 1.5 * x); }
+      else { id = 3i64; x = -1.0 / x; }
+    }
+  }
+  let z = x * x;
+  let w = z * z;
+  let s1 = z * (dbl(ATAN_T[0usize]) + w * (dbl(ATAN_T[2usize]) + w * (dbl(ATAN_T[4usize]) + w * (dbl(ATAN_T[6usize]) + w * (dbl(ATAN_T[8usize]) + w * dbl(ATAN_T[10usize]))))));
+  let s2 = w * (dbl(ATAN_T[1usize]) + w * (dbl(ATAN_T[3usize]) + w * (dbl(ATAN_T[5usize]) + w * (dbl(ATAN_T[7usize]) + w * dbl(ATAN_T[9usize])))));
+  if id < 0i64 { return x - x * (s1 + s2); }
+  let u = usize.from(id);
+  let r = dbl(ATAN_HI[u]) - (x * (s1 + s2) - dbl(ATAN_LO[u]) - x);
+  if sign { -r } else { r }
+}
+
+pub fn atan2(y: f64, x: f64) f64 {
+  let pi = dbl(ATAN2_PI[0usize]);
+  let piLo = dbl(ATAN2_PI[1usize]);
+  if isNan(x) || isNan(y) { return nan(); }
+  let bxx = x.bits();
+  let byy = y.bits();
+  let lx = bxx & 0xffffffffu64;
+  let ly = byy & 0xffffffffu64;
+  var ix = bxx >> 32u64;
+  var iy = byy >> 32u64;
+  if ix == 0x3ff00000u64 && lx == 0u64 { return atan(y); }
+  let m = ((iy >> 31u64) & 1u64) | ((ix >> 30u64) & 2u64);
+  ix = ix & 0x7fffffffu64;
+  iy = iy & 0x7fffffffu64;
+  if (iy | ly) == 0u64 {
+    if m == 0u64 || m == 1u64 { return y; }
+    if m == 2u64 { return pi; }
+    return -pi;
+  }
+  if (ix | lx) == 0u64 { return if (m & 1u64) != 0u64 { -pi / 2.0 } else { pi / 2.0 }; }
+  if ix == 0x7ff00000u64 {
+    if iy == 0x7ff00000u64 {
+      if m == 0u64 { return pi / 4.0; }
+      if m == 1u64 { return -pi / 4.0; }
+      if m == 2u64 { return 3.0 * pi / 4.0; }
+      return -3.0 * pi / 4.0;
+    } else {
+      if m == 0u64 { return 0.0; }
+      if m == 1u64 { return -0.0; }
+      if m == 2u64 { return pi; }
+      return -pi;
+    }
+  }
+  if ix + 0x4000000u64 < iy || iy == 0x7ff00000u64 {
+    return if (m & 1u64) != 0u64 { -pi / 2.0 } else { pi / 2.0 };
+  }
+  var z = 0.0;
+  if (m & 2u64) != 0u64 && iy + 0x4000000u64 < ix {
+    z = 0.0;
+  } else {
+    let q = y / x;
+    z = atan(if q < 0.0 { -q } else { q });
+  }
+  if m == 0u64 { z }
+  else if m == 1u64 { -z }
+  else if m == 2u64 { pi - (z - piLo) }
+  else { (z - piLo) - pi }
+}
+
+// ---- exp ----------------------------------------------------------------------------------------------------------
+
+// The result when exp's table step would go out of the normal range (musl's specialcase)
+fn expSpecial(tmp: f64, sbits0: u64, ki: u64) f64 {
+  var sbits = sbits0;
+  if (ki & 0x80000000u64) == 0u64 {
+    sbits = sbits - (1009u64 << 52u64);
+    let scale = dbl(sbits);
+    return dbl(0x7f00000000000000u64) * (scale + scale * tmp);
+  }
+  sbits = sbits + (1022u64 << 52u64);
+  let scale = dbl(sbits);
+  var y = scale + scale * tmp;
+  if y < 1.0 {
+    var lo = scale - y + scale * tmp;
+    let hi = 1.0 + y;
+    lo = 1.0 - hi + y + lo;
+    y = (hi + lo) - 1.0;
+    if y == 0.0 { y = 0.0; }
+  }
+  dbl(0x0010000000000000u64) * y
+}
+
+pub fn exp(x: f64) f64 {
+  let ix = x.bits();
+  var abstop = (ix >> 52u64) & 0x7ffu64;
+  if abstop < 0x3c9u64 { return 1.0 + x; }
+  if abstop >= 0x408u64 {
+    if abstop >= 0x409u64 {
+      if ix == 0xfff0000000000000u64 { return 0.0; }
+      if abstop >= 0x7ffu64 { return 1.0 + x; }
+      if (ix >> 63u64) != 0u64 { return 0.0; }
+      return dbl(INF_BITS);
+    }
+    abstop = 0u64;
+  }
+  let invln2N = dbl(EXP_SC[0usize]);
+  let negln2hiN = dbl(EXP_SC[1usize]);
+  let negln2loN = dbl(EXP_SC[2usize]);
+  let shift = dbl(EXP_SC[3usize]);
+  let z = invln2N * x;
+  var kd = z + shift;
+  let ki = kd.bits();
+  kd = kd - shift;
+  let r = x + kd * negln2hiN + kd * negln2loN;
+  let idx = usize.from((ki & 127u64) * 2u64);
+  let top = ki << 45u64;
+  let tail = dbl(EXP_TAB[idx]);
+  let sbits = EXP_TAB[idx + 1usize] + top;
+  let r2 = r * r;
+  let tmp = tail + r + r2 * (dbl(EXP_SC[4usize]) + r * dbl(EXP_SC[5usize]))
+    + r2 * r2 * (dbl(EXP_SC[6usize]) + r * dbl(EXP_SC[7usize]));
+  if abstop == 0u64 { return expSpecial(tmp, sbits, ki); }
+  let scale = dbl(sbits);
+  scale + scale * tmp
+}
+
+// ---- ln -----------------------------------------------------------------------------------------------------------
+
+pub fn ln(x: f64) f64 {
+  let ln2hi = dbl(LOG_SC[0usize]);
+  let ln2lo = dbl(LOG_SC[1usize]);
+  var ix = x.bits();
+  let top = ix >> 48u64;
+  if ix - 0x3fee000000000000u64 < 0x3ff1090000000000u64 - 0x3fee000000000000u64 {
+    if ix == 0x3ff0000000000000u64 { return 0.0; }
+    let r = x - 1.0;
+    let r2 = r * r;
+    let r3 = r * r2;
+    let b0 = dbl(LOG_SC[2usize]);
+    var y = r3 * (dbl(LOG_SC[3usize]) + r * dbl(LOG_SC[4usize]) + r2 * dbl(LOG_SC[5usize])
+      + r3 * (dbl(LOG_SC[6usize]) + r * dbl(LOG_SC[7usize]) + r2 * dbl(LOG_SC[8usize])
+        + r3 * (dbl(LOG_SC[9usize]) + r * dbl(LOG_SC[10usize]) + r2 * dbl(LOG_SC[11usize]) + r3 * dbl(LOG_SC[12usize]))));
+    var w = r * dbl(0x41a0000000000000u64);
+    let rhi = r + w - w;
+    let rlo = r - rhi;
+    w = rhi * rhi * b0;
+    let hi = r + w;
+    var lo = r - hi + w;
+    lo = lo + b0 * rlo * (rhi + r);
+    y = y + lo;
+    y = y + hi;
+    return y;
+  }
+  if top < 0x0010u64 || top >= 0x7ff0u64 {
+    if (ix << 1u64) == 0u64 { return dbl(0xfff0000000000000u64); }
+    if ix == INF_BITS { return x; }
+    if (top & 0x8000u64) != 0u64 || (top & 0x7ff0u64) == 0x7ff0u64 { return nan(); }
+    ix = (x * dbl(0x4330000000000000u64)).bits();
+    ix = ix - (52u64 << 52u64);
+  }
+  let tmp = ix - 0x3fe6000000000000u64;
+  let i = usize.from((tmp >> 45u64) & 127u64);
+  let k = (tmp as i64) >> 52i64;
+  let iz = ix - (tmp & (0xfffu64 << 52u64));
+  let invc = dbl(LOG_TAB[2usize * i]);
+  let logc = dbl(LOG_TAB[2usize * i + 1usize]);
+  let z = dbl(iz);
+  let r = (z - dbl(LOG_TAB2[2usize * i]) - dbl(LOG_TAB2[2usize * i + 1usize])) * invc;
+  let kd = f64.from(k);
+  let w = kd * ln2hi + logc;
+  let hi = w + r;
+  let lo = w - hi + r + kd * ln2lo;
+  let r2 = r * r;
+  let a0 = dbl(LOG_SC[13usize]); let a1 = dbl(LOG_SC[14usize]); let a2 = dbl(LOG_SC[15usize]);
+  let a3 = dbl(LOG_SC[16usize]); let a4 = dbl(LOG_SC[17usize]);
+  lo + r2 * a0 + r * r2 * (a1 + r * a2 + r2 * (a3 + r * a4)) + hi
+}
+
+// ---- pow ----------------------------------------------------------------------------------------------------------
+
+// 0 when y is not a whole number, 1 when odd, 2 when even (y given as bits)
+fn checkint(iy: u64) i64 {
+  let e = i64.from((iy >> 52u64) & 0x7ffu64);
+  if e < 0x3ffi64 { return 0i64; }
+  if e > 0x3ffi64 + 52i64 { return 2i64; }
+  let sh = u64.from(0x3ffi64 + 52i64 - e);
+  if (iy & ((1u64 << sh) - 1u64)) != 0u64 { return 0i64; }
+  if (iy & (1u64 << sh)) != 0u64 { return 1i64; }
+  2i64
+}
+
+// True when pow(x, y) is outside the real numbers: a negative base with an exponent that is not whole
+pub fn powDomain(x: f64, y: f64) bool {
+  x < 0.0 && x != dbl(0xfff0000000000000u64) && checkint(y.bits()) == 0i64 && y == y
+    && !(y == dbl(INF_BITS) || y == dbl(0xfff0000000000000u64))
+}
+
+fn zeroInfNan(i: u64) bool inline {(i << 1u64) - 1u64 >= (INF_BITS << 1u64) - 1u64}
+
+// musl's pow_log_inline: log(x) as a head and a tail, for the bits of a positive normal x
+struct LogPair { hi: f64; lo: f64; }
+
+fn logInline(ix: u64) LogPair {
+  let ln2hi = dbl(POW_SC[0usize]);
+  let ln2lo = dbl(POW_SC[1usize]);
+  let tmp = ix - 0x3fe6955500000000u64;
+  let i = usize.from((tmp >> 45u64) & 127u64);
+  let k = (tmp as i64) >> 52i64;
+  let iz = ix - (tmp & (0xfffu64 << 52u64));
+  let z = dbl(iz);
+  let kd = f64.from(k);
+  let invc = dbl(POW_TAB[3usize * i]);
+  let logc = dbl(POW_TAB[3usize * i + 1usize]);
+  let logctail = dbl(POW_TAB[3usize * i + 2usize]);
+  let zhi = dbl((iz + (1u64 << 31u64)) & 0xffffffff00000000u64);
+  let zlo = z - zhi;
+  let rhi = zhi * invc - 1.0;
+  let rlo = zlo * invc;
+  let r = rhi + rlo;
+  let t1 = kd * ln2hi + logc;
+  let t2 = t1 + r;
+  let lo1 = kd * ln2lo + logctail;
+  let lo2 = t1 - t2 + r;
+  let a0 = dbl(POW_SC[2usize]);
+  let ar = a0 * r;
+  let ar2 = r * ar;
+  let ar3 = r * ar2;
+  let arhi = a0 * rhi;
+  let arhi2 = rhi * arhi;
+  let hi = t2 + arhi2;
+  let lo3 = rlo * (ar + arhi);
+  let lo4 = t2 - hi + arhi2;
+  let p = ar3 * (dbl(POW_SC[3usize]) + r * dbl(POW_SC[4usize])
+    + ar2 * (dbl(POW_SC[5usize]) + r * dbl(POW_SC[6usize]) + ar2 * (dbl(POW_SC[7usize]) + r * dbl(POW_SC[8usize]))));
+  let lo = lo1 + lo2 + lo3 + lo4 + p;
+  let y = hi + lo;
+  LogPair(y, hi - y + lo)
+}
+
+// musl's pow specialcase: the result when the table step leaves the normal range
+fn powSpecial(tmp: f64, sbits0: u64, ki: u64) f64 {
+  var sbits = sbits0;
+  if (ki & 0x80000000u64) == 0u64 {
+    sbits = sbits - (1009u64 << 52u64);
+    let scale = dbl(sbits);
+    return dbl(0x7f00000000000000u64) * (scale + scale * tmp);
+  }
+  sbits = sbits + (1022u64 << 52u64);
+  let scale = dbl(sbits);
+  var y = scale + scale * tmp;
+  let ay = if y < 0.0 { -y } else { y };
+  if ay < 1.0 {
+    var one = 1.0;
+    if y < 0.0 { one = -1.0; }
+    var lo = scale - y + scale * tmp;
+    let hi = one + y;
+    lo = one - hi + y + lo;
+    y = (hi + lo) - one;
+    if y == 0.0 { y = dbl(sbits & 0x8000000000000000u64); }
+  }
+  dbl(0x0010000000000000u64) * y
+}
+
+// musl's exp_inline: exp(x + xtail), with the sign flipped when signBias is set
+fn expInline(x: f64, xtail: f64, signBias: u64) f64 {
+  var abstop = (x.bits() >> 52u64) & 0x7ffu64;
+  if abstop < 0x3c9u64 {
+    let one = 1.0 + x;
+    return if signBias != 0u64 { -one } else { one };
+  }
+  if abstop >= 0x408u64 {
+    if abstop >= 0x409u64 {
+      if (x.bits() >> 63u64) != 0u64 { return if signBias != 0u64 { -0.0 } else { 0.0 }; }
+      return if signBias != 0u64 { dbl(0xfff0000000000000u64) } else { dbl(INF_BITS) };
+    }
+    abstop = 0u64;
+  }
+  let invln2N = dbl(EXP_SC[0usize]);
+  let negln2hiN = dbl(EXP_SC[1usize]);
+  let negln2loN = dbl(EXP_SC[2usize]);
+  let shift = dbl(EXP_SC[3usize]);
+  let z = invln2N * x;
+  var kd = z + shift;
+  let ki = kd.bits();
+  kd = kd - shift;
+  var r = x + kd * negln2hiN + kd * negln2loN;
+  r = r + xtail;
+  let idx = usize.from((ki & 127u64) * 2u64);
+  let top = (ki + signBias) << 45u64;
+  let tail = dbl(EXP_TAB[idx]);
+  let sbits = EXP_TAB[idx + 1usize] + top;
+  let r2 = r * r;
+  let tmp = tail + r + r2 * (dbl(EXP_SC[4usize]) + r * dbl(EXP_SC[5usize]))
+    + r2 * r2 * (dbl(EXP_SC[6usize]) + r * dbl(EXP_SC[7usize]));
+  if abstop == 0u64 { return powSpecial(tmp, sbits, ki); }
+  let scale = dbl(sbits);
+  scale + scale * tmp
+}
+
+pub fn pow(x: f64, y: f64) f64 {
+  var signBias = 0u64;
+  var ix = x.bits();
+  let iy = y.bits();
+  var topx = ix >> 52u64;
+  let topy = iy >> 52u64;
+  let one = 0x3ff0000000000000u64;
+  if topx - 0x001u64 >= 0x7ffu64 - 0x001u64 || ((topy & 0x7ffu64) - 0x3beu64) >= 0x43eu64 - 0x3beu64 {
+    if zeroInfNan(iy) {
+      if (iy << 1u64) == 0u64 { return 1.0; }
+      if ix == one { return 1.0; }
+      if (ix << 1u64) > (INF_BITS << 1u64) || (iy << 1u64) > (INF_BITS << 1u64) { return nan(); }
+      if (ix << 1u64) == (one << 1u64) { return 1.0; }
+      if ((ix << 1u64) < (one << 1u64)) == ((iy >> 63u64) == 0u64) { return 0.0; }
+      return y * y;
+    }
+    if zeroInfNan(ix) {
+      var x2 = x * x;
+      if (ix >> 63u64) != 0u64 && checkint(iy) == 1i64 { x2 = -x2; }
+      return if (iy >> 63u64) != 0u64 { 1.0 / x2 } else { x2 };
+    }
+    if (ix >> 63u64) != 0u64 {
+      let yint = checkint(iy);
+      if yint == 0i64 { return nan(); }
+      if yint == 1i64 { signBias = 0x800u64 << 7u64; }
+      ix = ix & 0x7fffffffffffffffu64;
+      topx = topx & 0x7ffu64;
+    }
+    if ((topy & 0x7ffu64) - 0x3beu64) >= 0x43eu64 - 0x3beu64 {
+      if ix == one { return 1.0; }
+      if (topy & 0x7ffu64) < 0x3beu64 {
+        return if ix > one { 1.0 + y } else { 1.0 - y };
+      }
+      return if (ix > one) == (topy < 0x800u64) { dbl(INF_BITS) } else { 0.0 };
+    }
+    if topx == 0u64 {
+      ix = (x * dbl(0x4330000000000000u64)).bits();
+      ix = ix & 0x7fffffffffffffffu64;
+      ix = ix - (52u64 << 52u64);
+    }
+  }
+  let l = logInline(ix);
+  let yhi = dbl(iy & 0xfffffffff8000000u64);
+  let ylo = y - yhi;
+  let lhi = dbl(l.hi.bits() & 0xfffffffff8000000u64);
+  let llo = l.hi - lhi + l.lo;
+  let ehi = yhi * lhi;
+  let elo = ylo * lhi + y * llo;
+  expInline(ehi, elo, signBias)
+}
