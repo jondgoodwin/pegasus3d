@@ -16,7 +16,8 @@ Remove-Item "$out\*" -Force -ErrorAction SilentlyContinue
 $procs = @()
 function Start-P($name, $argv) {
   $which = if ($name -eq "server") { $ServerExe } else { $exe }
-  $p = Start-Process -FilePath $which -ArgumentList $argv -WorkingDirectory $pg -RedirectStandardOutput "$out\$name.log" -RedirectStandardError "$out\$name.err" -PassThru -WindowStyle Hidden
+  if ($name -ne "server") { $argv = @("--no-audio") + $argv }   # silent: the clients never open an audio device
+  $p = Start-Process -FilePath $which -ArgumentList $argv-WorkingDirectory $pg -RedirectStandardOutput "$out\$name.log" -RedirectStandardError "$out\$name.err" -PassThru -WindowStyle Hidden
   $script:procs += $p
   $p
 }

@@ -71,10 +71,10 @@ try {
   # --- 1 and 2: the crossing, with a second client already in B
   $s = Start-Server $dir $udp 'one'
   Check 'the server is up on the pointer''s port' (Wait-Text $s.out "Serving on UDP port $udp" 30)
-  $second = Start-Process $exe -ArgumentList @('--join', "127.0.0.1:$udp", '--world-from-server', '--steps', '900') -RedirectStandardOutput (Join-Path $tmp 'c2.out') -RedirectStandardError (Join-Path $tmp 'c2.err') -PassThru -WindowStyle Hidden
+  $second = Start-Process $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$udp", '--world-from-server', '--steps', '900') -RedirectStandardOutput (Join-Path $tmp 'c2.out') -RedirectStandardError (Join-Path $tmp 'c2.err') -PassThru -WindowStyle Hidden
   $procs += $second
   Check 'the second client is in B' (Wait-Text (Join-Path $tmp 'c2.out') 'sim: joined as person' 40)
-  $o = & $exe --world "$base/portalsa.ddd" --steps 900 --no-proximity --cross-at 60 2>&1 | Out-String
+  $o = & $exe --no-audio --world "$base/portalsa.ddd" --steps 900 --no-proximity --cross-at 60 2>&1 | Out-String
   Set-Content -Path (Join-Path $tmp 'c1.out') -Value $o
   Check 'the far world was started as a client of the pointer''s server' ($o -match "as a client of localhost:$udp")
   Check 'the crossing completed: the server admitted the person, Player inhabits zone 1, zone 0 retired' (($o -match 'admitted a person in zone 1') -and ($o -match 'the person inhabits zone 1') -and ($o -match 'zone 0 retired'))
@@ -96,7 +96,7 @@ try {
   # the client fetches $dir's portalsb (with port $udp): the server listens there, reading the changed copy
   $s2 = Start-Server $dir2 $udp 'two'
   Check 'the second server is up' (Wait-Text $s2.out "Serving on UDP port $udp" 30)
-  $o3 = & $exe --world "$base/portalsa.ddd" --steps 900 --no-proximity --cross-at 60 2>&1 | Out-String
+  $o3 = & $exe --no-audio --world "$base/portalsa.ddd" --steps 900 --no-proximity --cross-at 60 2>&1 | Out-String
   Check 'a refused join cancels back into A' (($o3 -match 'player: the crossing is cancelled; the person is in zone 0 again') -and ($o3 -notmatch 'the person inhabits zone 1'))
   Check 'the reason is said once' ((@($o3 -split "`n" | Where-Object { $_ -match 'player: the world could not be joined' }).Count) -eq 1)
   ($o3 -split "`n") | Where-Object { $_ -match 'could not be joined|cancelled|REFUSED|differs' } | Select-Object -First 4 | ForEach-Object { Write-Output "   $_" }
@@ -104,7 +104,7 @@ try {
 
   # --- 4: no server there at all
   $env:PEGASUS_CROSS_LIMIT_MS = '20000'
-  $o4 = & $exe --world "$base/portalsa.ddd" --steps 1500 --no-proximity --cross-at 60 2>&1 | Out-String
+  $o4 = & $exe --no-audio --world "$base/portalsa.ddd" --steps 1500 --no-proximity --cross-at 60 2>&1 | Out-String
   Remove-Item Env:\PEGASUS_CROSS_LIMIT_MS
   Check 'an unreachable server cancels back into A' (($o4 -match 'the crossing is cancelled; the person is in zone 0 again') -and ($o4 -notmatch 'the person inhabits zone 1'))
   ($o4 -split "`n") | Where-Object { $_ -match 'could not be joined|cancelled|not joined' } | Select-Object -First 3 | ForEach-Object { Write-Output "   $_" }
@@ -112,7 +112,7 @@ try {
   # --- 4b: the return trip: A to B (server), then through B's door back into A; the server then holds no person
   $s5 = Start-Server $dir $udp 'back'
   $null = Wait-Text $s5.out "Serving on UDP port $udp" 30
-  $o5 = & $exe --world "$base/portalsa.ddd" --steps 1500 --no-proximity --cross-at 60 --cross-back-at 120 2>&1 | Out-String
+  $o5 = & $exe --no-audio --world "$base/portalsa.ddd" --steps 1500 --no-proximity --cross-at 60 --cross-back-at 120 2>&1 | Out-String
   Check 'the person crossed into the server''s world and back: Player inhabits zone 2 (a new zone of portalsa) and zone 1 is retired' (($o5 -match 'the person inhabits zone 1') -and ($o5 -match 'the person inhabits zone 2') -and ($o5 -match 'zone 1 retired'))
   Start-Sleep -Milliseconds 800
   $srv5 = Get-Content $s5.out -Raw
@@ -130,7 +130,7 @@ try {
         Remove-Item -Recurse -Force $env:PEGASUS_MESH_CACHE -ErrorAction SilentlyContinue
         $s3 = Start-Server $dir $udp "lat-$mode-$r"
         $null = Wait-Text $s3.out "Serving on UDP port $udp" 30
-        $oo = & $exe --world "$base/portalsa.ddd" --steps 1500 @flags 2>&1 | Out-String
+        $oo = & $exe --no-audio --world "$base/portalsa.ddd" --steps 1500 @flags 2>&1 | Out-String
         $first += (Figure $oo 'first frame drawn from zone 1: (\d+) us') / 1000
         $ctl += (Figure $oo 'first frame that is not the zone left: [a-z ]+, (\d+) us') / 1000
         $join += (Figure $oo 'the join answered in (\d+) us') / 1000

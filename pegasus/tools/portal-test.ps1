@@ -56,11 +56,11 @@ try {
       'warmb'     { @('--no-proximity', '--cross-at', '60') }
     }
     $first = @(); $space = @(); $gap = @(); $released = @(); $bad = 0
-    if ($mode -eq 'warm') { Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue; $null = & $exe --world "$base/portala.ddd" --steps 900 @flags 2>&1 }   # fills the cache
-    if ($mode -eq 'warmb') { Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue; $null = & $exe --world "$base/portala.ddd" --steps 1500 @flags 2>&1 }   # fills it, portalb's too
+    if ($mode -eq 'warm') { Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue; $null = & $exe --no-audio --world "$base/portala.ddd" --steps 900 @flags 2>&1 }   # fills the cache
+    if ($mode -eq 'warmb') { Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue; $null = & $exe --no-audio --world "$base/portala.ddd" --steps 1500 @flags 2>&1 }   # fills it, portalb's too
     for ($r = 1; $r -le $Runs; $r++) {
       if ($mode -ne 'warm' -and $mode -ne 'warmb') { Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue }
-      $o = & $exe --world "$base/portala.ddd" --steps 1500 @flags 2>&1 | Out-String
+      $o = & $exe --no-audio --world "$base/portala.ddd" --steps 1500 @flags 2>&1 | Out-String
       if ($Marks) { New-Item -ItemType Directory -Force $Marks | Out-Null; Set-Content -Path (Join-Path $Marks "$mode-$r.txt") -Value $o }
       $f = (Figure $o 'first frame drawn from zone 1: (\d+) us') / 1000
       $s = (Figure $o 'first frame that is not the zone left: [a-z ]+, (\d+) us') / 1000
