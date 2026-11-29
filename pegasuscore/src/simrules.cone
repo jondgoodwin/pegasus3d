@@ -166,13 +166,28 @@ fn facingTurn(v: Vec3) Option[Quat] {
   Some[Quat](Quat.angleAxis(yaw, Vec3(0., 1., 0.)) * Quat.angleAxis(pitch, Vec3(1., 0., 0.)))
 }
 
-// The imports Sim offers (the code's, lowerSim's, are checked against these)
+// The imports Sim offers the rendering program, which runs on a visitor's machine (D3): reading only. It reads fields and
+// what the visitor at this machine is inside (me); nothing it offers acts, so a rendering unit that sets a field, starts an
+// animator, glides or moves a part is refused by the verifier, whatever the checker let through
+fn clientImports() ImportTables[u8] {
+  var t = ImportTables[u8].make();
+  let f = fieldSignature(&mut t.types);
+  t.add(NS_HOST, HOST_FIELD, f, false, 1u32, &hostField);
+  let o = occupiedSignature(&mut t.types);
+  t.add(NS_HOST, HOST_OCCUPIED, o, false, 1u32, &hostOccupied);
+  t.add(NS_HOST, HOST_OCCUPIED_ME, o, false, 1u32, &hostOccupied);
+  t
+}
+
+// The imports Sim offers the state program (D3): everything but `me`, which a server has no machine to have. The check's
+// mutant `me-on-server-table` offers it too
 fn ruleImports() ImportTables[u8] {
   var t = ImportTables[u8].make();
   let f = fieldSignature(&mut t.types);
   t.add(NS_HOST, HOST_FIELD, f, false, 1u32, &hostField);
   let o = occupiedSignature(&mut t.types);
   t.add(NS_HOST, HOST_OCCUPIED, o, false, 1u32, &hostOccupied);
+  if mutantIs("me-on-server-table") { t.add(NS_HOST, HOST_OCCUPIED_ME, o, false, 1u32, &hostOccupied); }
   let s = setFieldSignature(&mut t.types);
   t.add(NS_HOST, HOST_SET_FIELD, s, true, 1u32, &hostSetField);
   let a = startAnimSignature(&mut t.types);
@@ -205,12 +220,21 @@ pub struct RuleHost {
   nrun: NativeRunner;
   stackSaid: bool;                  // PEGASUS_NATIVE_STACKINFO has had its one line
   applyOnTrap: bool;                // the check's mutant: a trapped handler's writes are handed back anyway
+  rcode: VerifiedCode;              // the rendering program, verified on its own against the client's table (D3)
+  rtables: ImportTables[u8];
+  natR: List[NativeCode];           // PEGASUS_NATIVE=1: the rendering program compiled natively (one element), else empty
 
-  // The host for code, with 'fields' fields (each starting at 0) and 'slots' slots; or what the verifier refused
-  pub fn make(code: &Code, fields: usize, slots: usize, applyOnTrap: bool) Result[RuleHost, List[CodeProblem]] {
+  // The host for the state program 'code' and the rendering program 'rendering' (each verified on its own, against its own table;
+  // both read and write the one set of field values), with 'fields' fields (each starting at 0) and 'slots' slots; or what the
+  // verifier refused
+  pub fn make(code: &Code, rendering: &Code, fields: usize, slots: usize, applyOnTrap: bool) Result[RuleHost, List[CodeProblem]] {
     let tables = ruleImports();
+    let rtables = clientImports();
     // verifyEach: a rule that does not verify is refused alone (its handler or derive is left out), so one bad rule
     // does not drop the rest. Only a fault in the code's shared tables is an Err
+    match verifyEach(rendering, &rtables) {
+      case let Err(ps) { return Err[RuleHost, List[CodeProblem]](ps); }
+      case let Ok(rv) {
     match verifyEach(code, &tables) {
       case let Ok(v) {
         var hs = RuleHandles.make();
@@ -232,9 +256,12 @@ pub struct RuleHost {
         let nat = nativeIfAsked(&v, "sim");
         var nr = NativeRunner.make();
         nr.profiling = it.profiling;
-        Ok[RuleHost, List[CodeProblem]](RuleHost(v, tables, hs, it, nat, nr, false, applyOnTrap))
+        let natR = nativeIfAsked(&rv, "sim");
+        Ok[RuleHost, List[CodeProblem]](RuleHost(v, tables, hs, it, nat, nr, false, applyOnTrap, rv, rtables, natR))
       }
       case let Err(ps) { Err[RuleHost, List[CodeProblem]](ps) }
+    }
+      }
     }
   }
 
@@ -275,8 +302,17 @@ pub struct RuleHost {
     }
   }
 
-  // The units the verifier refused, one problem each
+  // The same in the rendering program
+  pub fn unitForRendering(self: &, kind: u8, a: u32, b: u32) Option[u32] {
+    match entryUnit(self.rcode.source(), kind, a, b) {
+      case let Some(u) { if self.rcode.isRefused(usize.from(u)) { None[u32] } else { Some[u32](u) } }
+      case is None { None[u32] }
+    }
+  }
+
+  // The units the verifier refused, one problem each: the state program's, and the rendering's
   pub fn refusals(self: &) &List[CodeProblem] { self.code.problems() }
+  pub fn refusalsRendering(self: &) &List[CodeProblem] { self.rcode.problems() }
 
   // W148: what step functions read, made from the frames: each slot's parts and the place fields' starting values (the
   // code's ENTRY_FIXED units: a = the part, b = the field's number). The steppers' units and parts are put in 'units'
@@ -405,10 +441,28 @@ pub struct RuleHost {
   }
 
   // Runs a unit, leaving its result slots in 'out' and its staged writes in the write list; the trap's message if it stopped
-  fn run(self: &mut, unit: u32, out: &mut List[u64]) Option[String] {
+  fn run(self: &mut, unit: u32, out: &mut List[u64]) Option[String] { self.runIn(false, unit, out) }
+
+  // The same in one of the two programs: the rendering's (verified against the client's table, its own code) or the state's.
+  // Both read and write the one set of field values (`hs`), so a rendering unit reads the state as the state units left it
+  fn runIn(self: &mut, client: bool, unit: u32, out: &mut List[u64]) Option[String] {
     self.hs.fail = String();
     (&mut self.hs.data[RULE_WRITES]).clear();
     let none = List[u64]();
+    if client {
+      if self.natR.len() > 0usize {
+        self.nrun.setFuel(RULE_FUEL);
+        match self.nrun.run(&self.natR[0usize], &self.rcode, &self.rtables, &mut self.hs, unit, none.view(), out) {
+          case let Some(t) { return Some[String](t.message.clone()); }
+          case is None { return None; }
+        }
+      }
+      self.interp.setFuel(RULE_FUEL);
+      match self.interp.run(&self.rcode, &self.rtables, &mut self.hs, unit, none.view(), out) {
+        case let Some(t) { return Some[String](t.message.clone()); }
+        case is None { return None; }
+      }
+    }
     if self.nat.len() > 0usize {
       if !self.stackSaid {
         self.stackSaid = true;
@@ -430,9 +484,9 @@ pub struct RuleHost {
   }
 
   // A derive's value now; the trap's message if it stopped
-  pub fn derive(self: &mut, unit: u32) Result[f64, String] {
+  pub fn derive(self: &mut, client: bool, unit: u32) Result[f64, String] {
     var out = List[u64]();
-    match self.run(unit, &mut out) {
+    match self.runIn(client, unit, &mut out) {
       case let Some(why) { Err[f64, String](why) }
       case is None { Ok[f64, String](f64.fromBits(*out[0usize])) }
     }
@@ -501,9 +555,16 @@ pub struct SimRules {
   }
 
   // The rules of a behaviour: its code verified now. 'applyOnTrap' is the check's mutant
-  pub fn make(b: Behaviour, applyOnTrap: bool) SimRules {
+  pub fn make(b: Behaviour, applyOnTrap: bool) SimRules { SimRules.makeFor(b, applyOnTrap, true, true) }
+
+  // The same for a Sim that runs only some of a world's two programs (D3): a server runs the state program (and never loads the
+  // rendering's client units); a client of a shared world runs the rendering program only, and so never has the state program's
+  // code to run; a whole zone runs both, the state's units first
+  pub fn makeFor(b: Behaviour, applyOnTrap: bool, runState: bool, runRendering: bool) SimRules {
     var r = SimRules.none();
     var behaviour = b;
+    if !runState { behaviour.state = Code.empty(); }
+    if !runRendering { behaviour.rendering = Code.empty(); }
     var frames = SlotFrames();
     frames <-> behaviour.frames;
     r.slots = Slots.make(frames);
@@ -512,9 +573,9 @@ pub struct SimRules {
     r.keys <-> behaviour.keys;
     r.areas <-> behaviour.areas;
     var anySteps = false;
-    each e in &behaviour.code.entries { if e.kind == ENTRY_STEP { anySteps = true; } }
+    each e in &behaviour.state.entries { if e.kind == ENTRY_STEP { anySteps = true; } }
     if r.moves.len() == 0usize && r.derives.len() == 0usize && r.keys.len() == 0usize && !anySteps { return r; }
-    match RuleHost.make(&behaviour.code, behaviour.fields.len(), r.slots.count(), applyOnTrap) {
+    match RuleHost.make(&behaviour.state, &behaviour.rendering, behaviour.fields.len(), r.slots.count(), applyOnTrap) {
       case let Ok(host) {
         var h = host;
         var i = 0usize;
@@ -530,7 +591,8 @@ pub struct SimRules {
         }
         i = 0usize;
         while i < r.derives.len() {
-          r.deriveUnits.push(unitOrNone(h.unitFor(ENTRY_DERIVE, r.derives[i].number, 0u32)));
+          r.deriveUnits.push(unitOrNone(if r.derives[i].client { h.unitForRendering(ENTRY_DERIVE, r.derives[i].number, 0u32) }
+            else { h.unitFor(ENTRY_DERIVE, r.derives[i].number, 0u32) }));
           i = i + 1usize;
         }
         i = 0usize;
@@ -545,6 +607,12 @@ pub struct SimRules {
         while k < h.refusals().len() {
           print <- "sim: a rule of the world was refused and left out: "; printStr(h.refusals()[k].what.view());
           print <- " (unit "; print <- h.refusals()[k].unit; print <- ")\n";
+          k = k + 1usize;
+        }
+        k = 0usize;
+        while k < h.refusalsRendering().len() {
+          print <- "sim: a rendering unit of the world was refused and left out: "; printStr(h.refusalsRendering()[k].what.view());
+          print <- " (unit "; print <- h.refusalsRendering()[k].unit; print <- ")\n";
           k = k + 1usize;
         }
         r.host = Some[RuleHost](h);
@@ -570,7 +638,7 @@ pub struct SimRules {
   }
   // How many of the world's rules the verifier refused (each left out; the rest run)
   pub fn refusedCount(self: &) usize {
-    match &host { case let Some(h) { h.refusals().len() } else { 0usize } }
+    match &host { case let Some(h) { h.refusals().len() + h.refusalsRendering().len() } else { 0usize } }
   }
   pub fn keysRuleCount(self: &) usize { keys.len() }
   pub fn moveCount(self: &) usize { moves.len() }
@@ -873,16 +941,30 @@ pub struct SimRules {
 
   // The same, for a Sim that runs only some of them: a derive that reads me (`DeriveDecl.client`) runs where a visitor is at
   // the machine (a whole Sim and a client Sim), never on a server; the others run on a whole Sim and a server
+  //
+  // D3: the state program's derives run first and the rendering program's after them, so a rendering derive reads the state as it
+  // stands after the step (the order a client of a shared world sees with a snapshot). The check's mutant `client-before-state`
+  // runs the rendering's first
   pub fn deriveFor(self: &mut, step: u64, clients: bool, servers: bool) {
+    let renderingFirst = mutantIs("client-before-state");
+    var pass = 0usize;
+    while pass < 2usize {
+      self.derivePass(step, clients, servers, if renderingFirst { pass == 0usize } else { pass == 1usize });
+      pass = pass + 1usize;
+    }
+  }
+
+  // The derives of one program, in their order
+  fn derivePass(self: &mut, step: u64, clients: bool, servers: bool, rendering: bool) {
     var d = 0usize;
     while d < derives.len() {
       let unit = *deriveUnits[d];
       let mine = if derives[d].client { clients || clientEverywhere } else { servers };
-      if mine && unit != NO_UNIT && (derives[d].prop == P_FIELD || derives[d].prop == P_TINT) {
+      if mine && derives[d].client == rendering && unit != NO_UNIT && (derives[d].prop == P_FIELD || derives[d].prop == P_TINT) {
         var got = None[f64];
         match &mut host {
           case var &mut Some(h) {
-            match h.derive(unit) {
+            match h.derive(derives[d].client, unit) {
               case let Ok(x) { got = Some[f64](x); }
               case let Err(why) {
                 stopped = stopped + 1u64;

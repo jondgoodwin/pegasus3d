@@ -38,6 +38,25 @@ function Wait-Text($file, $pattern, $secs) {
   $false
 }
 function Free-Udp { $u = New-Object System.Net.Sockets.UdpClient 0; $p = $u.Client.LocalEndPoint.Port; $u.Close(); $p }
+# every bad-pointer case's output goes to a file (case-NAME.out) in $tmp, and in $env:PST_LOGS too when that names a folder, so a failing case shows what pegasus printed
+function Log-Case($name, $text) {
+  Set-Content -Path (Join-Path $tmp "case-$name.out") -Value $text
+  if ($env:PST_LOGS) { New-Item -ItemType Directory -Force $env:PST_LOGS | Out-Null; Set-Content -Path (Join-Path $env:PST_LOGS "case-$PID-$name.out") -Value $text }
+}
+# Runs pegasus on a world until the loader has said what became of it (refused: "The world does not open"; opened: its "loader: world ... parts" line), then a second more, and stops it.
+# A fixed short --steps ends the run before a slow fetch answers (under load, 20 steps, a third of a second, end before the https answer comes): this waits on the outcome instead.
+# No outcome in $limit seconds is said loudly in the output ("NO OUTCOME"), which fails the case's checks.
+function Run-Outcome($url, $limit = 40) {
+  $so = Join-Path $tmp "ro-$([guid]::NewGuid().ToString('N')).out"
+  $p = Start-Process $exe -ArgumentList @('--no-audio', '--world', $url, '--steps', '3600') -RedirectStandardOutput $so -RedirectStandardError "$so.err" -PassThru -WindowStyle Hidden
+  $got = Wait-Text $so 'The world does not open|loader: world \S+: \d+ parts' $limit
+  if ($got) { Start-Sleep -Milliseconds 1000 }
+  Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+  $null = $p.WaitForExit(5000)
+  $t = (Get-Content $so -Raw -ErrorAction SilentlyContinue) + (Get-Content "$so.err" -Raw -ErrorAction SilentlyContinue)
+  if (-not $got) { $t += "NO OUTCOME: the loader said nothing of the world in $limit s`n" }
+  $t
+}
 function Median($v) { $s = @($v | Sort-Object); if ($s.Count -eq 0) { return [double]::NaN }; $s[[int][math]::Floor(($s.Count - 1) / 2)] }
 function Figure($text, $pat) { $m = [regex]::Match($text, $pat); if ($m.Success) { [double]$m.Groups[1].Value } else { [double]::NaN } }
 
@@ -143,7 +162,8 @@ try {
     $n++
     $text = (Get-Content (Join-Path $dir 'portalsb.ddd') -Raw) -replace 'worldState\(server: "[^"]*"\)', ('worldState(server: "' + $b[0] + '")')
     Set-Content -Path (Join-Path $dir "bad$n.ddd") -Value $text -NoNewline
-    $o7 = & $exe --no-audio --world "$base/bad$n.ddd" --steps 20 2>&1 | Out-String
+    $o7 = Run-Outcome "$base/bad$n.ddd"
+    Log-Case "bad$n" $o7
     Check "the pointer ""$($b[0])"" is refused (reason: $($b[1]))" (($o7 -match [regex]::Escape($b[1])) -and ($o7 -match 'The world does not open') -and ($o7 -notmatch 'sim: step'))
   }
   # a pointer written the old way, or with something that is not text, is refused too
@@ -151,14 +171,16 @@ try {
     $n++
     $text = (Get-Content (Join-Path $dir 'portalsb.ddd') -Raw) -replace 'worldState\(server: "[^"]*"\)', $old
     Set-Content -Path (Join-Path $dir "bad$n.ddd") -Value $text -NoNewline
-    $o7 = & $exe --no-audio --world "$base/bad$n.ddd" --steps 20 2>&1 | Out-String
+    $o7 = Run-Outcome "$base/bad$n.ddd"
+    Log-Case "bad$n" $o7
     Check "the pointer $old is not run whole" (($o7 -match 'The world does not open') -and ($o7 -notmatch 'sim: step'))
   }
   # a crossing into a world whose pointer is bad is cancelled with the reason, not run whole
   # the mutant that runs a world with a bad pointer whole must be caught by the checks above (the world opens: no refusal)
   $env:PEGASUS_MUTANT = 'run-bad-pointer'
-  $om = & $exe --no-audio --world "$base/bad1.ddd" --steps 20 2>&1 | Out-String
+  $om = Run-Outcome "$base/bad1.ddd"
   Remove-Item Env:\PEGASUS_MUTANT
+  Log-Case 'mutant' $om
   Check 'the mutant run-bad-pointer is caught (the world opens when it should not)' (($om -notmatch 'The world does not open') -and ($om -match 'loader: world'))
   Set-Content -Path (Join-Path $dir 'portalsa-bad.ddd') -Value ($aText -replace 'to: portalsb\b', 'to: "bad1.ddd"') -NoNewline
   $env:PEGASUS_CROSS_LIMIT_MS = '4000'

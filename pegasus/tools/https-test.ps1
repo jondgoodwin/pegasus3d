@@ -49,7 +49,7 @@ try {
   $cache = Join-Path $tmp 'cache'
   $env:PEGASUS_MESH_CACHE = $cache
   function Open($path, $local, $extra = @()) {
-    (& $exe --world "$base/$path" --keys-from (Join-Path $worlds $local) --steps 300 @extra 2>&1 | Out-String)
+    (& $exe --no-audio --world "$base/$path" --keys-from (Join-Path $worlds $local) --steps 300 @extra 2>&1 | Out-String)
   }
   $env:PEGASUS_TEST_TRUST_CA = Join-Path $certs 'cert.pem'
 
@@ -69,7 +69,7 @@ try {
 
   # --world takes the address on its own (no local copy named for a key count): the run exits ok
   Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue
-  $null = & $exe --world "$base/split/first.world" --steps 300 2>&1
+  $null = & $exe --no-audio --world "$base/split/first.world" --steps 300 2>&1
   Check '--world with an https address and nothing else: exit 0' ($LASTEXITCODE -eq 0)
 
   # 2
@@ -93,7 +93,7 @@ try {
     -RedirectStandardOutput $srvOut -RedirectStandardError (Join-Path $tmp 'srv.err') -PassThru -WindowStyle Hidden
   Start-Sleep -Seconds 4
   $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache-client'
-  $c = & $exe --join 127.0.0.1:47713 --world-from-server --steps 400 2>&1 | Out-String
+  $c = & $exe --no-audio --join 127.0.0.1:47713 --world-from-server --steps 400 2>&1 | Out-String
   Check 'connected: the client (no copy of the world) was told the address, fetched from there, and joined' (($c -match "the server runs the world at $([regex]::Escape($base))/split/first.world") -and ($c -match 'answered over') -and ($c -match 'sim: joined as person 1') -and ($c -match 'check join: .*: ok'))
   Check 'connected: the client opened no file on its disk (no --world was given)' (-not ($c -match 'cannot be read'))
 }
