@@ -150,9 +150,9 @@ judged. Its summary, with its "world" read as "zone":
   log.
 
 ### Its ten open questions, with its recommendation
-1. Does a handler see its own writes? Recommended: no.
+1. Does a handler see its own writes? Decided: no; every block reads the world as its phase began and its sets apply when the phase ends ([Sim](../actors/sim.md), when a block's writes take effect).
 2. Are reactions answered after physics, so an animator a click starts writes its first value a step later?
-   Recommended: after physics.
+   Decided: after physics (the same place in Sim).
 3. Are the browser and the person two domains with one actor behind them? Recommended: two domains, one actor for now.
 4. What cap on a name table, and what happens at the cap? Recommended: refuse the load, loudly.
 5. May an AI character's actions carry the person flag? Recommended: no.

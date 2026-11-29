@@ -67,7 +67,7 @@ Taking over another being, spectating and riding are each a change of what the p
 
 ### Designs not yet settled
 
-- **Where a world's rules run.** The manual's distribution page says a world is one program and each of its rules says where it lives: on the server, on the client or on both; the client runs what it needs to predict what the person controls; a world that wants a secret keeps it in a rule that runs only on the server, so the secret is never in the description anyone can download. Recommended: as the page says.
+- **Where a world's rules run** is settled by the file they are in, not by a `lives:` on each rule ([Worlds and zones](worlds-and-zones.md), a world's state and its rendering): the state file's rules run on the server (or whole on the client of a world with no server), the rendering's on every machine. The manual's distribution page, which gives each rule a place of its own, changes to match. What stays open here is client prediction of the world's code, which comes later and writes to predicted copies.
 - **The takeover sequence when connected.** Proposed: Player asks the client Sim to inhabit the being, the server Sim checks the person's privilege and replies, Player tells Render and Audio, and the client Sim starts predicting the new body from Sim's state.
 - **Crossing between frames.** Recommended, from the ship model: show the ship predicted to the present near an exit, and have the server accept the pose the person drew within 1 m.
 - **Declared motion.** Whether a world may declare a motion as data (a balloon's path) as an optional smoothing. Recommended: yes, as an option only.
