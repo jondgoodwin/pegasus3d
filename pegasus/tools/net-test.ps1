@@ -1,5 +1,7 @@
 # Two-client loopback tests (W117, W125): a server and headless clients, as processes. Build first (build.ps1); output goes to build\run-<scenario>. Usage: net-test.ps1 loop|loss|glide|glideloss|avatar|rejoin|refuse [world]
-param([string]$Scenario = "loop", [string]$World = "worlds\first.ddd", [string]$Tag = "", [string]$AfterSteps = "60", [string]$ServerExe = "")
+param([string]$Scenario = "loop", [string]$World = "worlds\first.ddd", [string]$Tag = "", [string]$AfterSteps = "60", [string]$ServerExe = "", [switch]$NoCache)
+# -NoCache (NB7): no mesh cache, so each client builds every part itself (with PEGASUS_NATIVE=1, as native code) instead of reading what
+# the server's or another client's build left. PEGASUS_NATIVE and PEGASUS_MESH_HASHES in the environment reach every process.
 # The server is pegasus-server (W149; ..\..\pegasusserver\build.ps1 builds it); -ServerExe names another (a pegasus.exe is run as `--serve`, the old way)
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $pg = Split-Path -Parent $here
@@ -9,7 +11,7 @@ $oldServe = $ServerExe -like "*\pegasus.exe"
 $env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64"
 # Its own mesh cache for this run, removed after (a cache shared with another lane's run changes what a run does; W156)
 $cacheDir = Join-Path $env:TEMP "net-test-cache-$PID"
-$env:PEGASUS_MESH_CACHE = $cacheDir
+$env:PEGASUS_MESH_CACHE = if ($NoCache) { "off" } else { $cacheDir }
 $out = Join-Path $pg "build\run-$Scenario$Tag"
 New-Item -ItemType Directory -Force $out | Out-Null
 Remove-Item "$out\*" -Force -ErrorAction SilentlyContinue
