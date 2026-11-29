@@ -19,6 +19,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import timedrun
+
 REPO = Path(__file__).resolve().parent.parent
 WORLDS = REPO / "guidebrowser" / "worlds"
 BASELINES = Path(__file__).resolve().parent / "mesh-hashes"
@@ -33,9 +36,11 @@ TIMING = re.compile(r"^(build|loader): ")
 
 def run(exe: Path, name: str):
     env = dict(os.environ, PATH=os.pathsep.join([os.environ.get("PATH", ""), SDL3, CEF]))
-    done = subprocess.run([str(exe), "--mesh-hashes", name], cwd=WORLDS, env=env, capture_output=True, timeout=300)
-    text = done.stdout.decode("utf-8", "replace").splitlines()
-    return done.returncode, [l for l in text if LINE.match(l) and not TIMING.match(l)]
+    code, out, why = timedrun.run([str(exe), "--mesh-hashes", name], 300, cwd=WORLDS, env=env)
+    text = out.decode("utf-8", "replace").splitlines()
+    if why:
+        print(f"     {name}: {why}")
+    return code, [l for l in text if LINE.match(l) and not TIMING.match(l)]
 
 
 def main() -> int:
