@@ -1,0 +1,151 @@
+# A portal from a local world into a world run by pegasus-server (W161), end to end on loopback. Run from anywhere:
+#   pwsh tools\portal-server-test.ps1 [-Runs 3] [-Latency]
+# The worlds are made in a temp folder from portala.ddd and portalb.ddd: portalsa (local, a door to portalsb) and portalsb (whose
+# rendering file points to a server, `worldState(server: localhost, port: N)`, with its state in portalsb.state.ddd), served over https
+# on loopback (a self-signed certificate) while pegasus-server runs portalsb from that folder (--world-dir, --world-url).
+# 1. a second client already in portalsb; the person crosses from portalsa: the crossing completes, the person is admitted by the
+#    server, the second client sees them arrive, and `check part hashes` reports 0 differences;
+# 2. the server's state file is read by the server and not fetched by the client (no request for it in the file server's log);
+# 3. a refused join (the server's definition differs from the rendering the client fetched) cancels the crossing back into A, with the
+#    reason said once;
+# 4. a server that is not there cancels the crossing the same way;
+# 5. -Latency: the time from the mouth to B's first frame and to the first frame the person controls, cold and prepared, with the join's
+#    own round trip (the client's C_ADMIT to the server's S_ADMITTED) shown apart. -Runs each; medians.
+# Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
+param([int]$Runs = 3, [switch]$Latency)
+$here = Split-Path -Parent $PSCommandPath
+$exe = Join-Path $here '..\build\release\pegasus.exe'
+$srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'
+$worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
+$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
+$others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
+if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }
+
+$tmp = Join-Path $env:TEMP "portal-server-test-$PID"
+$dir = Join-Path $tmp 'w'
+New-Item -ItemType Directory -Force $dir | Out-Null
+$certs = Join-Path $tmp 'certs'
+$null = & (Join-Path $here 'selfsigned.ps1') $certs
+$env:PEGASUS_TEST_TRUST_CA = Join-Path $certs 'cert.pem'
+$env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
+$failed = 0
+function Check($what, $ok) { if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
+function Wait-Text($file, $pattern, $secs) {
+  $end = (Get-Date).AddSeconds($secs)
+  while ((Get-Date) -lt $end) { if ((Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet)) { return $true }; Start-Sleep -Milliseconds 150 }
+  $false
+}
+function Free-Udp { $u = New-Object System.Net.Sockets.UdpClient 0; $p = $u.Client.LocalEndPoint.Port; $u.Close(); $p }
+function Median($v) { $s = @($v | Sort-Object); if ($s.Count -eq 0) { return [double]::NaN }; $s[[int][math]::Floor(($s.Count - 1) / 2)] }
+function Figure($text, $pat) { $m = [regex]::Match($text, $pat); if ($m.Success) { [double]$m.Groups[1].Value } else { [double]::NaN } }
+
+# The worlds: A's door leads to portalsb; B's rendering file names its server
+function Make-Worlds($serverPort, $dirOut) {
+  $a = (Get-Content (Join-Path $worlds 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: portalsb' -replace '(?m)^part portala\b', 'part portalsa'
+  Set-Content -Path (Join-Path $dirOut 'portalsa.ddd') -Value $a -NoNewline
+  $b = (Get-Content (Join-Path $worlds 'portalb.ddd') -Raw) -replace '(?m)^part portalb\b', 'part portalsb' -replace 'to: portala\b', 'to: portalsa'
+  $b = $b -replace '(?m)^(part portalsb[^\r\n]*)', "`$1`n  worldState(server: localhost, port: $serverPort)"
+  Set-Content -Path (Join-Path $dirOut 'portalsb.ddd') -Value $b -NoNewline
+  Set-Content -Path (Join-Path $dirOut 'portalsb.state.ddd') -Value "// portalsb's state (W161): what only its server may know`nfield held: part = None, mutable: true`neach p in pillars.parts {`n  on(clicked(p), set(held, p))`n}`n"
+}
+$procs = @()
+try {
+  $udp = Free-Udp
+  Make-Worlds $udp $dir
+  $out = Join-Path $tmp 'f.out'; $err = Join-Path $tmp 'f.err'
+  $file = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), $dir, '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
+    -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -WindowStyle Hidden
+  $procs += $file
+  $fport = 0
+  for ($i = 0; $i -lt 50 -and $fport -eq 0; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'on (\d+)')) { $fport = [int]$Matches[1] } }
+  if ($fport -eq 0) { Write-Output 'FAIL: the file server did not start'; exit 3 }
+  $base = "https://127.0.0.1:$fport"
+
+  function Start-Server($folder, $port, $tag) {
+    $so = Join-Path $tmp "s-$tag.out"
+    $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $folder, '--world-url', "$base/portalsb.ddd", '--loopback', '--steps', '3600') `
+      -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$tag.err") -PassThru -WindowStyle Hidden
+    $script:procs += $p
+    [pscustomobject]@{ proc = $p; out = $so }
+  }
+  # --- 1 and 2: the crossing, with a second client already in B
+  $s = Start-Server $dir $udp 'one'
+  Check 'the server is up on the pointer''s port' (Wait-Text $s.out "Serving on UDP port $udp" 30)
+  $second = Start-Process $exe -ArgumentList @('--join', "127.0.0.1:$udp", '--world-from-server', '--steps', '900') -RedirectStandardOutput (Join-Path $tmp 'c2.out') -RedirectStandardError (Join-Path $tmp 'c2.err') -PassThru -WindowStyle Hidden
+  $procs += $second
+  Check 'the second client is in B' (Wait-Text (Join-Path $tmp 'c2.out') 'sim: joined as person' 40)
+  $o = & $exe --world "$base/portalsa.ddd" --steps 900 --no-proximity --cross-at 60 2>&1 | Out-String
+  Set-Content -Path (Join-Path $tmp 'c1.out') -Value $o
+  Check 'the far world was started as a client of the pointer''s server' ($o -match "as a client of localhost:$udp")
+  Check 'the crossing completed: the server admitted the person, Player inhabits zone 1, zone 0 retired' (($o -match 'admitted a person in zone 1') -and ($o -match 'the person inhabits zone 1') -and ($o -match 'zone 0 retired'))
+  Check 'the first client''s checks pass' (($o -match 'check part hashes[^\r\n]*: ok') -or ($o -match 'check part hashes: .*0 (differ|different)'))
+  ($o -split "`n") | Where-Object { $_ -match 'check part hashes|player: crossing|admitted|first frame drawn from zone 1' } | Select-Object -First 8 | ForEach-Object { Write-Output "   $_" }
+  $null = $second.WaitForExit(40000)
+  $c2 = Get-Content (Join-Path $tmp 'c2.out') -Raw
+  Check 'the second client saw the person arrive' ($c2 -match 'saw up to [1-9]\d* others')
+  Check 'the server admitted two people (the second client and the crossing person)' ((@(Select-String -Path $s.out -Pattern 'sim: person \d+ admitted|sim: person \d+ joined').Count -ge 2))
+  Check 'the client never fetched the state file' (-not (Select-String -Path $err -Pattern 'portalsb.state' -Quiet))
+  Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue
+
+  # --- 3: a refused join: the server runs a folder whose portalsb has one more part than the rendering the client fetched
+  $dir2 = Join-Path $tmp 'w2'
+  Copy-Item -Recurse $dir $dir2
+  $port2 = Free-Udp
+  Make-Worlds $port2 $dir2
+  Add-Content -Path (Join-Path $dir2 'portalsb.ddd') -Value "  part extraLamp: pointLight(reach: 4 m, color: color(1, 0.8, 0.5), intensity: 100 candela, source: 0.03 m), at: (0, 1, 0)"
+  # the client fetches $dir's portalsb (with port $udp): the server listens there, reading the changed copy
+  $s2 = Start-Server $dir2 $udp 'two'
+  Check 'the second server is up' (Wait-Text $s2.out "Serving on UDP port $udp" 30)
+  $o3 = & $exe --world "$base/portalsa.ddd" --steps 900 --no-proximity --cross-at 60 2>&1 | Out-String
+  Check 'a refused join cancels back into A' (($o3 -match 'player: the crossing is cancelled; the person is in zone 0 again') -and ($o3 -notmatch 'the person inhabits zone 1'))
+  Check 'the reason is said once' ((@($o3 -split "`n" | Where-Object { $_ -match 'player: the world could not be joined' }).Count) -eq 1)
+  ($o3 -split "`n") | Where-Object { $_ -match 'could not be joined|cancelled|REFUSED|differs' } | Select-Object -First 4 | ForEach-Object { Write-Output "   $_" }
+  Stop-Process -Id $s2.proc.Id -Force -ErrorAction SilentlyContinue
+
+  # --- 4: no server there at all
+  $env:PEGASUS_CROSS_LIMIT_MS = '20000'
+  $o4 = & $exe --world "$base/portalsa.ddd" --steps 1500 --no-proximity --cross-at 60 2>&1 | Out-String
+  Remove-Item Env:\PEGASUS_CROSS_LIMIT_MS
+  Check 'an unreachable server cancels back into A' (($o4 -match 'the crossing is cancelled; the person is in zone 0 again') -and ($o4 -notmatch 'the person inhabits zone 1'))
+  ($o4 -split "`n") | Where-Object { $_ -match 'could not be joined|cancelled|not joined' } | Select-Object -First 3 | ForEach-Object { Write-Output "   $_" }
+
+  # --- 4b: the return trip: A to B (server), then through B's door back into A; the server then holds no person
+  $s5 = Start-Server $dir $udp 'back'
+  $null = Wait-Text $s5.out "Serving on UDP port $udp" 30
+  $o5 = & $exe --world "$base/portalsa.ddd" --steps 1500 --no-proximity --cross-at 60 --cross-back-at 120 2>&1 | Out-String
+  Check 'the person crossed into the server''s world and back: Player inhabits zone 2 (a new zone of portalsa) and zone 1 is retired' (($o5 -match 'the person inhabits zone 1') -and ($o5 -match 'the person inhabits zone 2') -and ($o5 -match 'zone 1 retired'))
+  Start-Sleep -Milliseconds 800
+  $srv5 = Get-Content $s5.out -Raw
+  Check 'the server saw the person leave, and holds none' (($srv5 -match 'net server: person \d+ left') -and ($srv5 -match 'sim: person \d+ admitted'))
+  ($o5 -split "`n") | Where-Object { $_ -match 'player: crossing|inhabits|retired' } | Select-Object -First 8 | ForEach-Object { Write-Output "   $_" }
+  Stop-Process -Id $s5.proc.Id -Force -ErrorAction SilentlyContinue
+
+  # --- 5: latency
+  if ($Latency) {
+    $table = @()
+    foreach ($mode in @('cold', 'ask')) {
+      $flags = if ($mode -eq 'cold') { @('--no-proximity', '--cross-at', '60') } else { @('--no-proximity', '--prepare-at', '60', '--cross-at', '660') }
+      $first = @(); $ctl = @(); $join = @()
+      for ($r = 1; $r -le $Runs; $r++) {
+        Remove-Item -Recurse -Force $env:PEGASUS_MESH_CACHE -ErrorAction SilentlyContinue
+        $s3 = Start-Server $dir $udp "lat-$mode-$r"
+        $null = Wait-Text $s3.out "Serving on UDP port $udp" 30
+        $oo = & $exe --world "$base/portalsa.ddd" --steps 1500 @flags 2>&1 | Out-String
+        $first += (Figure $oo 'first frame drawn from zone 1: (\d+) us') / 1000
+        $ctl += (Figure $oo 'first frame that is not the zone left: [a-z ]+, (\d+) us') / 1000
+        $join += (Figure $oo 'the join answered in (\d+) us') / 1000
+        Write-Output ("  {0,-5} run {1}: first frame of B {2,7:N1} ms, first non-A frame {3,7:N1} ms, join {4,6:N1} ms" -f $mode, $r, $first[-1], $ctl[-1], $join[-1])
+        Stop-Process -Id $s3.proc.Id -Force -ErrorAction SilentlyContinue
+      }
+      $table += [pscustomobject]@{ mode = $mode; runs = $Runs; firstB = ('{0:N1}' -f (Median $first)); nonA = ('{0:N1}' -f (Median $ctl)); join = ('{0:N1}' -f (Median $join)) }
+    }
+    Write-Output 'ms from the step that sensed the mouth (the join: its own round trip): medians'
+    $table | Format-Table -AutoSize | Out-String | Write-Output
+  }
+}
+catch { Write-Output "FAIL: the test stopped early: $_"; $failed++ }
+finally {
+  foreach ($p in $procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+  Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+}
+if ($failed -eq 0) { Write-Output 'all passed'; exit 0 } else { Write-Output "$failed FAILED"; exit 1 }
