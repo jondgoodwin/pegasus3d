@@ -29,9 +29,11 @@ HANDLES = {
     "Shape": "readPieces", "Shapes": "readShapes", "Outline": "readOutline", "Outlines": "readOutlines", "Spine": "readSpine",
     "Stroke": "readStroke", "Strokes": "readStrokes", "Material": "readMaterial", "Modifier": "readModifier",
     "Modifiers": "readModifiers", "Points": "readPoints", "Points2": "readFlatPoints", "Numbers": "readNumbers",
+    "Curves": "readCurves", "SweepTrack": "readSweepTrack", "SweepTracks": "readSweepTracks", "FaceSet": "readFaceSet",
+    "HeightPatch": "readHeightPatch",
 }
 RESULTS = {"Shape", "Material", "Color", "Rotation", "Light", "Volume", "SimTime", "Outline", "Spine", "Modifier",
-           "Camera", "Stroke"}
+           "Camera", "Stroke", "SweepTrack", "FaceSet", "HeightPatch", "Pure"}
 
 
 def slots_of(ty):
@@ -147,7 +149,7 @@ def result_code(makes):
     if makes == "Rotation":
         return ["slots[0usize] = f64.from(result.x).bits();", "slots[1usize] = f64.from(result.y).bits();",
                 "slots[2usize] = f64.from(result.z).bits();", "slots[3usize] = f64.from(result.w).bits();"]
-    if makes == "SimTime":
+    if makes in ("SimTime", "Pure"):
         return ["slots[0usize] = result.bits();"]
     return ["slots[0usize] = handles.allocValue(result);"]
 
