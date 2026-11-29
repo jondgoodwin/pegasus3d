@@ -57,6 +57,7 @@ try {
   $so1 = Get-Content (Join-Path $tmp 's-one.out') -Raw
   Expect 'the server admitted the person' ($so1 -match 'sim: person \d+ admitted')
   Expect 'the Home card released them: the server saw the person leave' ($so1 -match 'net server: person \d+ left')
+  Expect 'the way back placed the person in front of the card they took, facing out of it' (($o -match 'the way back: placed where the person left') -and ($o -match 'placed where they left \(-0\.28, -0\.3\), facing yaw 3\.14'))
   Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue
   # 2. the server drops a prepared zone nobody entered (after 300 steps, 5 s); hovering again prepares it again; the click crosses
   $s = Start-Server 'two' '300'
