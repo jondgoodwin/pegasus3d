@@ -11,8 +11,13 @@
 //   interpbench sim STEPS FILE      a world's derives run each step (Sim's steady state): interpreter against native code
 //   interpbench compile REPS FILE...  per world: make (lower and verify) against compile (lift, compileX64, load), both Codes
 //
-// Times are the steady clock's nanoseconds, medians of 7 in a release build; run it with nothing else heavy going and say
-// what else was.
+//   interpbench fixed FILE           a world's `at:` units (fixed code with no sculpt calls): interpreter against native, interleaved
+//   interpbench cache FILE CONTAINER the world's fixed Code compiled, written as a container, then read + decoded (checksum) + loaded
+//
+// NB6: micro, import, procgen, sim, fixed and cache run 15 interleaved rounds (interpreter, native code, plain Cone in turn, after
+// one warm-up round) and print min, median and max, and the ratios of the minima and of the medians; build runs both executors
+// interleaved. Times are the steady clock's nanoseconds in a release build. tools\interpbench\pin.ps1 pins a run to one P-core
+// and records the machine's load before and after; say what else was running.
 
 mod interpbench;
 
@@ -70,15 +75,16 @@ fn us(ns: i64) f64 { f64.from(ns) / 1000. }
 // and verifying) is returned apart from the parts'.
 struct Built { makeNs: i64; partsNs: i64; parts: u64; prof: Profile; ok: bool; }
 
-fn buildOnce(text: &Array[u8], profile: bool) Built {
+fn buildOnce(text: &Array[u8], profile: bool, mode: u8) Built {
   let reading = readWorld(text);
   let w = &reading.understood;
   let none = Profile(0u64, 0i64, 0u64, 0i64, 0i64);
   let t0 = Instant.now().nanos();
-  match PartBuilder.make(w, toolImports(&w.vocab, &w.names)) {
+  match PartBuilder.makeWith(w, toolImports(&w.vocab, &w.names), mode, liftOptsNone()) {
     case let Ok(b) {
       var bld = b;
-      (&mut bld.interpreter()).profiling = profile;
+      (&mut bld.interpreter()).profiling = profile && mode == 0u8;
+      (&mut bld.nativeRunner()).profiling = profile && mode == 1u8;
       let t1 = Instant.now().nanos();
       var parts = 0u64;
       var i = 0usize;
@@ -89,7 +95,7 @@ fn buildOnce(text: &Array[u8], profile: bool) Built {
         i = i + 1usize;
       }
       let t2 = Instant.now().nanos();
-      let pr = (&mut bld.interpreter()).profile;
+      let pr = if mode == 1u8 { (&mut bld.nativeRunner()).profile } else { (&mut bld.interpreter()).profile };
       Built(t1 - t0, t2 - t1, parts, pr, true)
     }
     case let Err(ps) { Built(0i64, 0i64, 0u64, none, false) }
@@ -108,46 +114,195 @@ fn world(file: &str) {
 fn buildWorld(file: &str, reps: u64) {
   match fs.readFile(&Path.from(file)) {
     case let Ok(text) {
-      var makes = List[i64]();
-      var totals = List[i64]();
+      // both executors, interleaved: round k builds the world with the interpreter, then natively
+      var makes0 = List[i64](); var makes1 = List[i64]();
+      var totals0 = List[i64](); var totals1 = List[i64]();
       var k = 0u64;
       var parts = 0u64;
       var ok = true;
-      _ = buildOnce(text.view(), false);      // warm up: pages, caches
+      _ = buildOnce(text.view(), false, 0u8);      // warm up: pages, caches
+      _ = buildOnce(text.view(), false, 1u8);
       while k < reps {
-        let b = buildOnce(text.view(), false);
-        ok = b.ok;
-        parts = b.parts;
-        makes.push(b.makeNs);
-        totals.push(b.partsNs);
+        let b0 = buildOnce(text.view(), false, 0u8);
+        let b1 = buildOnce(text.view(), false, 1u8);
+        ok = b0.ok && b1.ok;
+        parts = b0.parts;
+        makes0.push(b0.makeNs); totals0.push(b0.partsNs);
+        makes1.push(b1.makeNs); totals1.push(b1.partsNs);
         k = k + 1u64;
       }
-      // the profiled pass: the same builds, with the clock read around each import
-      var runNs = 0i64; var callNs = 0i64; var copyNs = 0i64; var imports = 0u64; var runs = 0u64; var profTotal = 0i64;
+      // the profiled pass: the same builds, with the clock read around each run (the interpreter also around each import)
+      var runNs0 = 0i64; var callNs0 = 0i64; var copyNs0 = 0i64; var imports0 = 0u64; var runs0 = 0u64; var profTotal0 = 0i64;
+      var runNs1 = 0i64; var runs1 = 0u64; var profTotal1 = 0i64;
       k = 0u64;
       while k < reps {
-        let b = buildOnce(text.view(), true);
-        runNs = runNs + b.prof.runNs; callNs = callNs + b.prof.callNs; copyNs = copyNs + b.prof.copyNs;
-        imports = imports + b.prof.imports; runs = runs + b.prof.runs; profTotal = profTotal + b.partsNs;
+        let b = buildOnce(text.view(), true, 0u8);
+        runNs0 = runNs0 + b.prof.runNs; callNs0 = callNs0 + b.prof.callNs; copyNs0 = copyNs0 + b.prof.copyNs;
+        imports0 = imports0 + b.prof.imports; runs0 = runs0 + b.prof.runs; profTotal0 = profTotal0 + b.partsNs;
+        let c = buildOnce(text.view(), true, 1u8);
+        runNs1 = runNs1 + c.prof.runNs; runs1 = runs1 + c.prof.runs; profTotal1 = profTotal1 + c.partsNs;
         k = k + 1u64;
       }
-      let st = sorted(&totals);
-      let sm = sorted(&makes);
-      let n = st.len();
       printStr(file); print <- ": ";
       if !ok { print <- "refused\n"; return; }
-      print <- parts; print <- " parts; make (lower+verify) median "; print <- us(*sm[n / 2usize]); print <- " us; build min/median/max ";
-      print <- us(*st[0usize]); print <- " / "; print <- us(*st[n / 2usize]); print <- " / "; print <- us(*st[n - 1usize]); print <- " us\n";
+      print <- parts; print <- " parts, "; print <- reps; print <- " interleaved rounds\n";
+      var m = 0;
+      while m < 2 {
+        let st = sorted(if m == 0 { &totals0 } else { &totals1 });
+        let sm = sorted(if m == 0 { &makes0 } else { &makes1 });
+        let n = st.len();
+        print <- (if m == 0 { "  interpreter: " } else { "  native:      " });
+        print <- "make ("; print <- (if m == 0 { "lower+verify" } else { "lower+verify+compile" }); print <- ") min/median "; print <- us(*sm[0usize]); print <- " / "; print <- us(*sm[n / 2usize]);
+        print <- " us; build (the parts) min/median/max "; print <- us(*st[0usize]); print <- " / "; print <- us(*st[n / 2usize]); print <- " / "; print <- us(*st[n - 1usize]);
+        print <- " us; whole (make + build) of medians "; print <- us(*sm[n / 2usize] + *st[n / 2usize]); print <- " us\n";
+        m = m + 1;
+      }
       let r = f64.from(reps);
-      let ru = f64.from(runNs) / r;
-      let ca = f64.from(callNs) / r;
-      let co = f64.from(copyNs) / r;
-      print <- "    per build, profiled: runs "; print <- runs / reps; print <- ", imports "; print <- imports / reps;
-      print <- "; inside runs "; print <- ru / 1000.; print <- " us = host calls "; print <- ca / 1000.;
+      let ru = f64.from(runNs0) / r;
+      let ca = f64.from(callNs0) / r;
+      let co = f64.from(copyNs0) / r;
+      print <- "  interpreter per build, profiled: runs "; print <- runs0 / reps; print <- ", imports "; print <- imports0 / reps;
+      print <- "; inside runs "; print <- ru / 1000.; print <- " us = host calls (sculpt) "; print <- ca / 1000.;
       print <- " + window copies "; print <- co / 1000.; print <- " + interpreter and clock reads "; print <- (ru - ca - co) / 1000.;
-      print <- " us; outside runs (part products, mapping) "; print <- (f64.from(profTotal) / r - ru) / 1000.; print <- " us\n";
+      print <- " us; outside runs (part products, mapping) "; print <- (f64.from(profTotal0) / r - ru) / 1000.; print <- " us\n";
+      let rn1 = f64.from(runNs1) / r;
+      print <- "  native per build, profiled: runs "; print <- runs1 / reps; print <- "; inside runs "; print <- rn1 / 1000.;
+      print <- " us (host calls are not timed natively; taking the same sculpt calls and copies as the interpreter's "; print <- (ca + co) / 1000.;
+      print <- " us, native's own share is about "; print <- (rn1 - ca - co) / 1000.; print <- " us); outside runs "; print <- (f64.from(profTotal1) / r - rn1) / 1000.; print <- " us\n";
     }
     case let Err(e) { printStr(file); print <- ": cannot be read\n"; }
+  }
+}
+
+// ---- fixed code of a world, run by both executors (the `at:` unit of each part: no sculpt calls) ----
+
+fn makeBuilder(w: &Understood, mode: u8) Option[PartBuilder] {
+  match PartBuilder.makeWith(w, toolImports(&w.vocab, &w.names), mode, liftOptsNone()) {
+    case let Ok(b) { Some[PartBuilder](b) }
+    case let Err(ps) { None }
+  }
+}
+
+fn fixedBench(file: &str) {
+  match fs.readFile(&Path.from(file)) {
+    case let Err(e) { printStr(file); print <- ": cannot be read\n"; }
+    case let Ok(text) {
+      let reading = readWorld(text.view());
+      let w = &reading.understood;
+      var o0 = makeBuilder(w, 0u8);
+      var o1 = makeBuilder(w, 1u8);
+      if o0 is None || o1 is None { print <- "refused\n"; return; }
+      var b0 = o0.unwrap();
+      var b1 = o1.unwrap();
+      if !b1.isNative() { print <- "native compile failed\n"; return; }
+      let nParts = w.order.len();
+      var t0s = List[i64]();
+      var t1s = List[i64]();
+      var same = true;
+      var r = 0;
+      while r < rounds() + 1 {
+        var k = 0usize;
+        while k < nParts {
+          let slot = *w.order[k];
+          let kind = w.nodes[slot].kind;
+          let a = Instant.now().nanos();
+          let p0 = b0.placeOf(slot, kind);
+          let b = Instant.now().nanos();
+          let p1 = b1.placeOf(slot, kind);
+          let c = Instant.now().nanos();
+          if p0.at.x != p1.at.x || p0.at.y != p1.at.y || p0.at.z != p1.at.z { same = false; }
+          if r > 0 { t0s.push(b - a); t1s.push(c - b); }
+          k = k + 1usize;
+        }
+        r = r + 1;
+      }
+      printStr(file); print <- ": fixed `at:` units of each part, "; print <- rounds(); print <- " interleaved rounds; parts over 20 us only; placements ";
+      print <- (if same { "identical" } else { "DIFFERENT" }); print <- "\n";
+      var k = 0usize;
+      while k < nParts {
+        var a = List[i64]();
+        var b = List[i64]();
+        var r2 = 0usize;
+        while r2 < usize.from(rounds()) { a.push(*t0s[r2 * nParts + k]); b.push(*t1s[r2 * nParts + k]); r2 = r2 + 1usize; }
+        let sa = sorted(&a);
+        let sb = sorted(&b);
+        if *sa[0usize] > 20000i64 {
+          let slot = *w.order[k];
+          let p = b0.placeOf(slot, w.nodes[slot].kind);
+          let q = b1.placeOf(slot, w.nodes[slot].kind);
+          print <- "  part slot "; print <- slot; print <- ": interpreter min "; print <- us(*sa[0usize]); print <- " us, median "; print <- us(*sa[sa.len() / 2usize]);
+          print <- " us; native min "; print <- us(*sb[0usize]); print <- " us, median "; print <- us(*sb[sb.len() / 2usize]);
+          print <- " us; interpreter / native: minima "; print <- f64.from(*sa[0usize]) / f64.from(*sb[0usize]); print <- "x, medians ";
+          print <- f64.from(*sa[sa.len() / 2usize]) / f64.from(*sb[sb.len() / 2usize]); print <- "x; at = ("; print <- p.at.x; print <- ", "; print <- p.at.y; print <- ", "; print <- p.at.z;
+          print <- ") against ("; print <- q.at.x; print <- ", "; print <- q.at.y; print <- ", "; print <- q.at.z; print <- ")\n";
+        }
+        k = k + 1usize;
+      }
+    }
+  }
+}
+
+// ---- the cache decision: a Code's machine code, written out as a container, then read, checked and loaded ----
+
+fn cacheBench(file: &str, out: &str) {
+  match fs.readFile(&Path.from(file)) {
+    case let Err(e) { printStr(file); print <- ": cannot be read\n"; }
+    case let Ok(text) {
+      let reading = readWorld(text.view());
+      let w = &reading.understood;
+      let tfixed = toolImports(&w.vocab, &w.names);
+      let code = lower(w);
+      match verifyEach(&code, &tfixed) {
+        case let Err(ps) { print <- "refused\n"; }
+        case let Ok(v) {
+          let funcs = lift(&v);
+          match codegen.compileX64(&funcs, codegen.hostAbi()) {
+            case let Err(e) { print <- "compile failed\n"; }
+            case let Ok(mc) {
+              let bytes = codegen.encode(&mc);
+              match fs.writeFile(&Path.from(out), bytes.view()) {
+                case let Err(e) { print <- "cannot write the container\n"; return; }
+                case let Ok(u) {}
+              }
+              var reads = List[i64]();
+              var decodes = List[i64]();
+              var loads = List[i64]();
+              var alls = List[i64]();
+              var r = 0;
+              var ok = true;
+              while r < rounds() + 1 {
+                let t0 = Instant.now().nanos();
+                match fs.readFile(&Path.from(out)) {
+                  case let Err(e) { ok = false; }
+                  case let Ok(data) {
+                    let t1 = Instant.now().nanos();
+                    match codegen.decode(data.view()) {       // decode checks the container's checksum
+                      case let Err(e) { ok = false; print <- "decode: "; print <- e.view(); print <- "\n"; }
+                      case let Ok(m2) {
+                        let t2 = Instant.now().nanos();
+                        match codegen.load(&m2) {
+                          case let Err(e) { ok = false; }
+                          case let Ok(lc) {
+                            let t3 = Instant.now().nanos();
+                            if r > 0 { reads.push(t1 - t0); decodes.push(t2 - t1); loads.push(t3 - t2); alls.push(t3 - t0); }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                r = r + 1;
+              }
+              if !ok { print <- "a cache-hit step failed\n"; return; }
+              let sr = sorted(&reads); let sd = sorted(&decodes); let sl = sorted(&loads); let sa = sorted(&alls);
+              let n = sa.len() / 2usize;
+              printStr(file); print <- ": container "; print <- bytes.len(); print <- " B ("; print <- mc.bytes.len(); print <- " B of machine code), "; print <- rounds(); print <- " rounds; cache hit = read file + decode (checksum) + load: min ";
+              print <- us(*sa[0usize]); print <- " us, median "; print <- us(*sa[n]); print <- " us (read "; print <- us(*sr[n]); print <- " + decode "; print <- us(*sd[n]); print <- " + load "; print <- us(*sl[n]); print <- " us, medians)\n";
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -192,74 +347,122 @@ fn impInc(h: &mut HandleTable[u8], s: &mut Array[u64]) bool {
   true
 }
 
-// A run's timing over 7 repetitions
+// How many interleaved rounds each timing table runs (NB6: the machine is loaded, so the ratios come from many rounds in which
+// the interpreter, native code and plain Cone each run once, in turn)
+fn rounds() i32 { 15 }
+
+// A run's timing over the rounds
 struct Timed { med: i64; min: i64; max: i64; answer: u64; ok: bool; }
 
 fn timed(times: &List[i64], answer: u64) Timed {
   let s = sorted(times);
-  Timed(*s[3usize], *s[0usize], *s[6usize], answer, true)
+  Timed(*s[s.len() / 2usize], *s[0usize], *s[s.len() - 1usize], answer, true)
 }
 
 fn noTime() Timed { Timed(0i64, 0i64, 0i64, 0u64, false) }
 
-// The unit run 7 times by the interpreter (the first result slot is the answer)
-fn timeInterp(v: &VerifiedCode, tb: &ImportTables[u8], h: &mut HandleTable[u8], unit: u32, args: &Array[u64], fuel: u64) Timed {
-  var it = Interpreter.make();
-  var out = List[u64]();
-  var times = List[i64]();
-  var answer = 0u64;
-  var r = 0;
-  while r < 7 {
-    it.setFuel(fuel);
-    let t0 = Instant.now().nanos();
-    let t = it.run(v, tb, h, unit, args, &mut out);
-    let t1 = Instant.now().nanos();
-    if t is Some { return noTime(); }
-    answer = *out[0usize];
-    times.push(t1 - t0);
-    r = r + 1;
-  }
-  timed(&times, answer)
+// The unit run once by the interpreter: its time is pushed on 'times', the first result slot is left in out[0]; false if it trapped
+fn onceInterp(it: &mut Interpreter, v: &VerifiedCode, tb: &ImportTables[u8], h: &mut HandleTable[u8], unit: u32, args: &Array[u64], fuel: u64, times: &mut List[i64], out: &mut List[u64]) bool {
+  it.setFuel(fuel);
+  let t0 = Instant.now().nanos();
+  let t = it.run(v, tb, h, unit, args, out);
+  let t1 = Instant.now().nanos();
+  if t is Some { return false; }
+  times.push(t1 - t0);
+  true
 }
 
 // The same, as machine code
-fn timeNative(nc: &NativeCode, v: &VerifiedCode, tb: &ImportTables[u8], h: &mut HandleTable[u8], unit: u32, args: &Array[u64], fuel: u64) Timed {
-  var rn = NativeRunner.make();
-  var out = List[u64]();
-  var times = List[i64]();
-  var answer = 0u64;
-  var r = 0;
-  while r < 7 {
-    rn.setFuel(fuel);
-    let t0 = Instant.now().nanos();
-    let t = rn.run(nc, v, tb, h, unit, args, &mut out);
-    let t1 = Instant.now().nanos();
-    if t is Some { return noTime(); }
-    answer = *out[0usize];
-    times.push(t1 - t0);
-    r = r + 1;
-  }
-  timed(&times, answer)
+fn onceNative(rn: &mut NativeRunner, nc: &NativeCode, v: &VerifiedCode, tb: &ImportTables[u8], h: &mut HandleTable[u8], unit: u32, args: &Array[u64], fuel: u64, times: &mut List[i64], out: &mut List[u64]) bool {
+  rn.setFuel(fuel);
+  let t0 = Instant.now().nanos();
+  let t = rn.run(nc, v, tb, h, unit, args, out);
+  let t1 = Instant.now().nanos();
+  if t is Some { return false; }
+  times.push(t1 - t0);
+  true
 }
 
 fn ms(ns: i64) f64 { f64.from(ns) / 1e6 }
 
 // One line of a timing table: 'work' units of the thing counted (turns, vertices, calls) in one run
 fn row(label: &str, t: &Timed, work: i64) {
-  print <- "  "; printStr(label); print <- " median "; print <- ms(t.med); print <- " ms (min "; print <- ms(t.min); print <- ", max "; print <- ms(t.max);
-  print <- "); per unit of work "; print <- f64.from(t.med) / f64.from(work); print <- " ns; answer bits "; print <- t.answer; print <- "\n";
+  print <- "  "; printStr(label); print <- " min "; print <- ms(t.min); print <- " ms, median "; print <- ms(t.med); print <- " ms, max "; print <- ms(t.max);
+  print <- "; per unit of work min "; print <- f64.from(t.min) / f64.from(work); print <- " ns, median "; print <- f64.from(t.med) / f64.from(work);
+  print <- " ns; answer bits "; print <- t.answer; print <- "\n";
 }
 
-// The three rows and the ratios, for a unit run by the interpreter and by native code, and the plain Cone's time
+// The three rows and the ratios (of the minima and of the medians), for a unit run by the interpreter and by native code, and the plain Cone's time
 fn compare3(work: i64, ti: &Timed, tn: &Timed, tc: &Timed, workC: i64) {
   if !ti.ok || !tn.ok { print <- "  a run trapped\n"; return; }
   row("interpreter ", ti, work);
   row("native code ", tn, work);
-  print <- "  plain Cone   median "; print <- ms(tc.med); print <- " ms (min "; print <- ms(tc.min); print <- ", max "; print <- ms(tc.max);
-  print <- "); per unit of work "; print <- f64.from(tc.med) / f64.from(workC); print <- " ns; answer bits "; print <- tc.answer; print <- "\n";
+  row("plain Cone  ", tc, workC);
   print <- "  the interpreter and native code gave "; print <- (if ti.answer == tn.answer { "the same bits" } else { "DIFFERENT BITS" });
-  print <- "; per unit of work, interpreter / native "; print <- (f64.from(ti.med) / f64.from(work)) / (f64.from(tn.med) / f64.from(work));
-  print <- "x; native / plain Cone "; print <- (f64.from(tn.med) / f64.from(work)) / (f64.from(tc.med) / f64.from(workC)); print <- "x\n";
+  let wi = f64.from(work);
+  let wc = f64.from(workC);
+  print <- "\n  interpreter / native: of minima "; print <- (f64.from(ti.min) / wi) / (f64.from(tn.min) / wi);
+  print <- "x, of medians "; print <- (f64.from(ti.med) / wi) / (f64.from(tn.med) / wi);
+  print <- "x; native / plain Cone: of minima "; print <- (f64.from(tn.min) / wi) / (f64.from(tc.min) / wc);
+  print <- "x, of medians "; print <- (f64.from(tn.med) / wi) / (f64.from(tc.med) / wc); print <- "x\n";
+}
+
+fn impInc2(h: &mut HandleTable[u8], s: &mut Array[u64]) bool {
+  let x = f64.fromBits(s[0usize]);
+  s[0usize] = (x + 1.0).bits();
+  true
+}
+
+// The plain Cone side of a table: 0 the micro loop (n * 40 turns), 1 the displacement, 2 the tree, 3 the import's host function in a loop
+fn runCone(which: i32, r: i64, h: &mut HandleTable[u8]) u64 {
+  if which == 0 { return nativeLoop(5000000i64 * 40i64 + r, 0.).bits(); }
+  if which == 1 { return displaceCone(100000i64).bits(); }
+  if which == 2 { return treeCone(12i64, 1.0, 0.0).bits(); }
+  var slots = List[u64]();
+  slots.push((0.0).bits());
+  var i = 0i64;
+  while i < 2000000i64 { _ = impInc2(h, slots.viewMut()); i = i + 1i64; }
+  *slots[0usize]
+}
+
+// One table: 'rounds()' rounds, each running the interpreter, native code and plain Cone once, in turn, so that drifting
+// machine load falls on all three alike; then min, median, max of each and the ratios
+fn interleave(v: &VerifiedCode, tb: &ImportTables[u8], h: &mut HandleTable[u8], unit: u32, which: i32, who: &str, work: i64, workC: i64) {
+  let none = List[u64]();
+  let nat = nativeAlways(v, who, liftOptsNone());
+  var it = Interpreter.make();
+  var rn = NativeRunner.make();
+  var out = List[u64]();
+  var ti = List[i64]();
+  var tn = List[i64]();
+  var tc = List[i64]();
+  var ai = 0u64;
+  var an = 0u64;
+  var ac = 0u64;
+  var r = 0;
+  while r < rounds() + 1 {                        // round 0 warms up and is not counted
+    var li = List[i64]();
+    var ln = List[i64]();
+    if !onceInterp(&mut it, v, tb, h, unit, none.view(), 1000000000u64, &mut li, &mut out) { print <- "  the interpreter trapped\n"; return; }
+    ai = *out[0usize];
+    if nat.len() > 0usize {
+      if !onceNative(&mut rn, &nat[0usize], v, tb, h, unit, none.view(), 1000000000u64, &mut ln, &mut out) { print <- "  native code trapped\n"; return; }
+      an = *out[0usize];
+    }
+    let t0 = Instant.now().nanos();
+    ac = runCone(which, i64.from(r), h);
+    let t1 = Instant.now().nanos();
+    if r > 0 {
+      ti.push(*li[0usize]);
+      if ln.len() > 0usize { tn.push(*ln[0usize]); }
+      tc.push(t1 - t0);
+    }
+    r = r + 1;
+  }
+  if tn.len() == 0usize { print <- "  native code did not compile\n"; return; }
+  print <- "  "; print <- rounds(); print <- " interleaved rounds (a warm-up round first, not counted)\n";
+  compare3(work, &timed(&ti, ai), &timed(&tn, an), &timed(&tc, ac), workC);
+  print <- "  the plain Cone answer is "; print <- (if ac == ai { "the same bits" } else { "different bits" }); print <- "\n";
 }
 
 fn micro() {
@@ -269,24 +472,8 @@ fn micro() {
   let w = loopCode(n);
   match verify(&w.code, &tables) {
     case let Ok(v) {
-      let none = List[u64]();
-      let ti = timeInterp(&v, &tables, &mut h, 0u32, none.view(), 1000000000u64);
-      var tn = noTime();
-      let nat = nativeAlways(&v, "micro", liftOptsNone());
-      if nat.len() > 0usize { tn = timeNative(&nat[0usize], &v, &tables, &mut h, 0u32, none.view(), 1000000000u64); }
-      var ntimes = List[i64]();
-      var nanswer = 0.;
-      var r = 0;
-      while r < 7 {
-        let t0 = Instant.now().nanos();
-        nanswer = nativeLoop(n * 40i64 + i64.from(r), nanswer);
-        let t1 = Instant.now().nanos();
-        ntimes.push(t1 - t0);
-        r = r + 1;
-      }
-      let tc = timed(&ntimes, nanswer.bits());
       print <- "micro: a form loop of "; print <- n; print <- " turns, 13 ops and one fuel a turn (the plain Cone loop runs "; print <- n * 40i64; print <- " turns)\n";
-      compare3(n, &ti, &tn, &tc, n * 40i64);
+      interleave(&v, &tables, &mut h, 0u32, 0, "micro", n, n * 40i64);
       print <- "  (the plain Cone loop's answer differs by design: it runs a different number of turns)\n";
     }
     case let Err(ps) { print <- "the loop code was refused\n"; }
@@ -410,24 +597,8 @@ fn procgen() {
   let wa = displaceCode(n);
   match verify(&wa.code, &tables) {
     case let Ok(v) {
-      let ti = timeInterp(&v, &tables, &mut h, 0u32, none.view(), 1000000000u64);
-      var tn = noTime();
-      let nat = nativeAlways(&v, "procgen", liftOptsNone());
-      if nat.len() > 0usize { tn = timeNative(&nat[0usize], &v, &tables, &mut h, 0u32, none.view(), 1000000000u64); }
-      var ctimes = List[i64]();
-      var canswer = 0.;
-      var r = 0;
-      while r < 7 {
-        let t0 = Instant.now().nanos();
-        canswer = displaceCone(n);
-        let t1 = Instant.now().nanos();
-        ctimes.push(t1 - t0);
-        r = r + 1;
-      }
-      let tc = timed(&ctimes, canswer.bits());
       print <- "procgen (a): per-vertex displacement, "; print <- n; print <- " vertices, 20 float ops each (work unit: one vertex)\n";
-      compare3(n, &ti, &tn, &tc, n);
-      print <- "  the plain Cone answer is "; print <- (if tc.answer == ti.answer { "the same bits" } else { "different bits (LLVM may fuse or reorder: only the two executors must agree)" }); print <- "\n";
+      interleave(&v, &tables, &mut h, 0u32, 1, "procgen", n, n);
     }
     case let Err(ps) { print <- "procgen (a): the code was refused: "; print <- ps[0usize].what.view(); print <- "\n"; }
   }
@@ -437,28 +608,12 @@ fn procgen() {
   let wb = treeCode(depth);
   match verify(&wb.code, &tables) {
     case let Ok(v) {
-      let ti = timeInterp(&v, &tables, &mut h, 1u32, none.view(), 1000000000u64);
-      var tn = noTime();
-      let nat = nativeAlways(&v, "procgen", liftOptsNone());
-      if nat.len() > 0usize { tn = timeNative(&nat[0usize], &v, &tables, &mut h, 1u32, none.view(), 1000000000u64); }
-      var ctimes = List[i64]();
-      var canswer = 0.;
-      var r = 0;
-      while r < 7 {
-        let t0 = Instant.now().nanos();
-        canswer = treeCone(depth, 1.0, 0.0);
-        let t1 = Instant.now().nanos();
-        ctimes.push(t1 - t0);
-        r = r + 1;
-      }
-      let tc = timed(&ctimes, canswer.bits());
       var calls = 1i64;
       var dd = 0i64;
       while dd <= depth { calls = calls * 2i64; dd = dd + 1i64; }
       calls = calls - 1i64;
       print <- "procgen (b): branching tree, depth "; print <- depth; print <- ", two children each, "; print <- calls; print <- " calls (work unit: one call)\n";
-      compare3(calls, &ti, &tn, &tc, calls);
-      print <- "  the plain Cone answer is "; print <- (if tc.answer == ti.answer { "the same bits" } else { "different bits" }); print <- "\n";
+      interleave(&v, &tables, &mut h, 1u32, 2, "procgen", calls, calls);
     }
     case let Err(ps) { print <- "procgen (b): the code was refused: "; print <- ps[0usize].what.view(); print <- "\n"; }
   }
@@ -496,28 +651,8 @@ fn importMicro() {
   let w = importLoopCode(n, &impInc, &mut tables);
   match verify(&w.code, &tables) {
     case let Ok(v) {
-      let none = List[u64]();
-      let ti = timeInterp(&v, &tables, &mut h, 0u32, none.view(), 1000000000u64);
-      var tn = noTime();
-      let nat = nativeAlways(&v, "import", liftOptsNone());
-      if nat.len() > 0usize { tn = timeNative(&nat[0usize], &v, &tables, &mut h, 0u32, none.view(), 1000000000u64); }
-      // the same call made directly: the host function itself, in a Cone loop
-      var ctimes = List[i64]();
-      var slots = List[u64]();
-      slots.push(0u64);
-      var r = 0;
-      while r < 7 {
-        slots.set(0usize, (0.0).bits());
-        let t0 = Instant.now().nanos();
-        var i = 0i64;
-        while i < n { _ = impInc(&mut h, slots.viewMut()); i = i + 1i64; }
-        let t1 = Instant.now().nanos();
-        ctimes.push(t1 - t0);
-        r = r + 1;
-      }
-      let tc = timed(&ctimes, *slots[0usize]);
       print <- "import loop: "; print <- n; print <- " turns (8 ops and one import each; work unit: one turn)\n";
-      compare3(n, &ti, &tn, &tc, n);
+      interleave(&v, &tables, &mut h, 0u32, 3, "import", n, n);
       print <- "  (plain Cone here is the host function called directly in a loop: no executor, no window)\n";
     }
     case let Err(ps) { print <- "the import loop's code was refused: "; print <- ps[0usize].what.view(); print <- "\n"; }
@@ -685,7 +820,7 @@ fn simBench(file: &str, steps: u64) {
           var sumI = 0u64;
           var sumN = 0u64;
           var rep = 0;
-          while rep < 8 {                       // the first of the 8 passes warms up and is not counted
+          while rep < rounds() + 1 {            // interleaved passes (interpreter, then native code, each round); the first warms up and is not counted
             let t0 = Instant.now().nanos();
             var s = 0u64;
             while s < steps {
@@ -724,14 +859,18 @@ fn simBench(file: &str, steps: u64) {
             }
             rep = rep + 1;
           }
-          let mi = med(&ti);
-          let mn = med(&tn);
-          let perStepI = f64.from(mi) / f64.from(steps);
-          let perStepN = f64.from(mn) / f64.from(steps);
-          print <- "sim derives: "; printStr(file); print <- ": "; print <- units.len(); print <- " units a step, "; print <- steps; print <- " steps, medians of 7 passes\n";
-          print <- "  interpreter  "; print <- perStepI / 1000.; print <- " us a step ("; print <- perStepI / f64.from(units.len()); print <- " ns a derive)\n";
-          print <- "  native code  "; print <- perStepN / 1000.; print <- " us a step ("; print <- perStepN / f64.from(units.len()); print <- " ns a derive)\n";
-          print <- "  interpreter / native "; print <- perStepI / perStepN; print <- "x; the two executors' result checksums "; print <- (if sumI == sumN { "agree" } else { "DIFFER" }); print <- "\n";
+          let si = sorted(&ti);
+          let sn = sorted(&tn);
+          let st = f64.from(steps);
+          let nu = f64.from(units.len());
+          let miI = f64.from(*si[0usize]) / st;
+          let miN = f64.from(*sn[0usize]) / st;
+          let mdI = f64.from(*si[si.len() / 2usize]) / st;
+          let mdN = f64.from(*sn[sn.len() / 2usize]) / st;
+          print <- "sim derives: "; printStr(file); print <- ": "; print <- units.len(); print <- " units a step, "; print <- steps; print <- " steps a pass, "; print <- ti.len(); print <- " interleaved passes\n";
+          print <- "  interpreter  min "; print <- miI / 1000.; print <- " us a step, median "; print <- mdI / 1000.; print <- " us ("; print <- miI / nu; print <- " / "; print <- mdI / nu; print <- " ns a unit)\n";
+          print <- "  native code  min "; print <- miN / 1000.; print <- " us a step, median "; print <- mdN / 1000.; print <- " us ("; print <- miN / nu; print <- " / "; print <- mdN / nu; print <- " ns a unit)\n";
+          print <- "  interpreter / native: of minima "; print <- miI / miN; print <- "x, of medians "; print <- mdI / mdN; print <- "x; the two executors' result checksums "; print <- (if sumI == sumN { "agree" } else { "DIFFER" }); print <- "\n";
         }
       }
     }
@@ -828,10 +967,48 @@ fn compileWorld(file: &str, reps: u64) {
   }
 }
 
+// NB8: the machine code of one of the bench programs, written to PREFIX.bin with its function offsets and sizes printed, for
+// llvm-mc to disassemble (which: tree, import, displace, micro)
+fn dumpCode(which: &str, prefix: &str) {
+  var tables = ImportTables[u8].make();
+  var w = if which == "tree" { treeCode(12i64) } else if which == "displace" { displaceCode(100000i64) }
+          else if which == "micro" { loopCode(5000000i64) } else { importLoopCode(2000000i64, &impInc, &mut tables) };
+  match verify(&w.code, &tables) {
+    case let Err(ps) { print <- "refused\n"; }
+    case let Ok(v) {
+      let funcs = lift(&v);
+      match codegen.compileX64(&funcs, codegen.hostAbi()) {
+        case let Err(e) { print <- "compile failed: "; print <- e.view(); print <- "\n"; }
+        case let Ok(mc) {
+          var out = String.from(prefix);
+          out <- ".bin";
+          match fs.writeFile(&Path.from(out.view()), mc.bytes.view()) {
+            case let Err(e) { print <- "cannot write\n"; return; }
+            case let Ok(u) {}
+          }
+          var i = 0usize;
+          while i < mc.funcOffsets.len() {
+            print <- "func "; print <- i; print <- " offset "; print <- u64.from(*mc.funcOffsets[i]);
+            print <- " size "; print <- u64.from(*mc.funcSizes[i]); print <- " frame "; print <- u64.from(*mc.frameSizes[i]); print <- "\n";
+            i = i + 1usize;
+          }
+          print <- "entry offset "; print <- u64.from(mc.entryOffset); print <- " total "; print <- mc.bytes.len(); print <- "\n";
+        }
+      }
+    }
+  }
+}
+
 fn main(argc: i32, argv: **u8) i32 {
+  if argc > 3i32 && argIs(*(argv + 1usize), "dump") { dumpCode(cstr.fromPtr(*(argv + 2usize)).view(), cstr.fromPtr(*(argv + 3usize)).view()); return 0i32; }
   if argc > 1i32 && argIs(*(argv + 1usize), "micro") { micro(); return 0i32; }
   if argc > 1i32 && argIs(*(argv + 1usize), "import") { importMicro(); return 0i32; }
   if argc > 1i32 && argIs(*(argv + 1usize), "procgen") { procgen(); return 0i32; }
+  if argc > 2i32 && argIs(*(argv + 1usize), "fixed") { fixedBench(cstr.fromPtr(*(argv + 2usize)).view()); return 0i32; }
+  if argc > 3i32 && argIs(*(argv + 1usize), "cache") {
+    cacheBench(cstr.fromPtr(*(argv + 2usize)).view(), cstr.fromPtr(*(argv + 3usize)).view());
+    return 0i32;
+  }
   if argc > 3i32 && argIs(*(argv + 1usize), "sim") {
     simBench(cstr.fromPtr(*(argv + 3usize)).view(), argNumber(*(argv + 2usize)));
     return 0i32;
@@ -854,6 +1031,6 @@ fn main(argc: i32, argv: **u8) i32 {
     }
     return 0i32;
   }
-  print <- "usage: interpbench build REPS FILE... | micro | import | procgen | compile REPS FILE...\n";
+  print <- "usage: interpbench build REPS FILE... | micro | import | procgen | fixed FILE | cache FILE CONTAINER | sim STEPS FILE | compile REPS FILE...\n";
   2i32
 }
