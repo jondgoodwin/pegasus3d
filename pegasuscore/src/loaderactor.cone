@@ -31,7 +31,21 @@ const READ_CHUNK = 65536usize;     // a world file is read this much at a time
 const WORKERS = 3usize;            // jobs in flight at once
 const CACHE_EVICT_EVERY = 32u64;   // the mesh cache is trimmed to its cap after this many writes (and at stop)
 pub const PARTS_NOT_KNOWN = 0xFFFFFFFFusize;   // Render.partsAwaited: the world's files are not all in
-const SETTLE_US = 1000i64;        // the burst of requests that follows a world image is gathered for this long
+// W186: THE BOUND ON A BUILD. A job that has run this long without answering is finished as a failure: said on the console, its part
+// left empty (the world's other parts as they are), and the world goes on to completion. It must be longer than any build that is
+// merely slow: the stress world's longest part took about 2 s and all its 42 keys 4.5 s on a 3-worker pool; the island's land bake is
+// seconds. So 60 s, over ten times either on a machine under load; PEGASUS_BUILD_BOUND_MS sets another (the check run uses a short one).
+const BUILD_BOUND_US = 60000000i64;
+const TICK_US = 250000i64;         // the look for builds past the bound happens this often while any is queued or running
+pub const HANG_SHAPE = "mock.hang";   // a mock recipe whose job never answers (the check of the bound)
+const SETTLE_US = 1000i64;       // the burst of requests that follows a world image is gathered for this long
+
+// How long a build may run before it is finished as failed, in microseconds: BUILD_BOUND_US, or PEGASUS_BUILD_BOUND_MS
+fn buildBound() i64 {
+  let e = libc.getenv("PEGASUS_BUILD_BOUND_MS");
+  if (e as usize) != 0usize { return i64.from(argNumber(e)) * 1000i64; }
+  BUILD_BOUND_US
+}
 
 // What a worker's job came back with: the products, and what the cache said (0: the cache was not asked: mock content, or off)
 pub struct Built {
@@ -204,6 +218,10 @@ actor Worker {
       }
       return Built(plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.)), 0u32, List[u8]());
     }
+    if job.recipe.shape.view() == HANG_SHAPE {
+      // a build that never answers (the check of the bound): the worker waits an hour, and other messages go on
+      _ = await aio.sleep(Duration.fromMicros(3600000000i64));
+    }
     Built(buildContent(&job), 0u32, List[u8]())
   }
 }
@@ -293,16 +311,22 @@ pub actor Loader {
   zone: u32;                        // this world's zone, in what it tells the browser
   readySent: bool;
   writer: Writer;                   // writes the cache files off the delivery path
+  lost: List[bool];                 // worker i has a job that did not answer in time (it takes no more until it answers)
+  ticking: bool;                    // a `tick` is waiting to look for builds that have not answered
+  boundUs: i64;                     // how long a build may run before it is finished as failed (`buildBound`)
+  noBound: bool;                    // the check's mutant: no bound, as before W186
 
   pub fn init(self: &new, render: RenderSink, report: Sender[bool], expectBuilds: u64, retire: bool, offByOne: bool, simOnly: bool, web: WebFetch) {
     var ws = List[Worker]();
     var b = List[bool]();
     var cov = List[usize]();
+    var lost = List[bool]();
     let oneAtATime = (libc.getenv("PEGASUS_MESH_HASHES") as usize) != 0usize;
     var i = 0usize;
     while i < WORKERS {
       ws.push(Worker());
       cov.push(0usize);
+      lost.push(false);
       b.push(oneAtATime && i > 0usize);   // PEGASUS_MESH_HASHES: only worker 0 takes jobs, so the hash lines of two workers cannot tear into each other
       i = i + 1usize;
     }
@@ -312,7 +336,8 @@ pub actor Loader {
     *self = Self(render, None[Sim], catalog, ws, b, false, report, expectBuilds, retire, false, simOnly,
       MeshCache.make(Path.from(cacheFolder().view()), buildStamp(), CACHE_CAP_BYTES), 0u64, 0u64, 0u64, Instant.now(), false,
       Fetcher(web), String(), List[String](), Reader(), FileArrival.make(0usize, false), List[u32](), List[ContentKey](), false, String(), 0usize,
-      cov, 0u64, 0u64, 0u64, List[ManifestEntry](), List[bool](), None[BrowserSink], 0u32, false, Writer());
+      cov, 0u64, 0u64, 0u64, List[ManifestEntry](), List[bool](), None[BrowserSink], 0u32, false, Writer(), lost, false, buildBound(),
+      mutantIs("no-build-bound"));
   }
 
   // Player -> Loader (event): tell 'browser' (as zone 'zone') when every build within READY_RADIUS metres of the arrival is delivered
@@ -371,7 +396,7 @@ pub actor Loader {
     self.opened = Instant.now();
     mark(" the world is opened\n", 0u64);
     self.sim = Some[Sim](sim.clone());
-    if world.view() == "mock" || world.view() == "parts40" {
+    if world.view() == "mock" || world.view() == "parts40" || world.view() == "stall" {
       sim.world(mockWorld(world, &mut core));
       return;
     }
@@ -640,10 +665,18 @@ pub actor Loader {
     }
     if !same {
       printStr(numberLine("loader: the whole world's parts differ from the ", u64.from(earlySlots.len()), " declared early\n").view());
+      var d = 0usize;
+      var wrong = 0u64;
+      while d < earlySlots.len() {
+        if d >= img.parts.len() || img.parts[d].slot != *earlySlots[d] || img.parts[d].key != *earlyKeys[d] { wrong = wrong + 1u64; }
+        d = d + 1usize;
+      }
+      printStr(numberLine("loader: ", wrong, " of them differ: Sim is given the whole world's version of each, and the keys built for the early ones are dropped\n").view());
     }
     let partCount = img.parts.len();
     let worldName = pendingWorld.clone();          // a copy: self changes while it reads the name
-    let image = self.imageOf(worldName.view(), img, earlySlots.len(), "");
+    // when the whole world reads an early part differently, Sim is given every part again, the early ones first, and swaps them in
+    let image = self.imageOf(worldName.view(), img, if same { earlySlots.len() } else { 0usize }, if same { 0usize } else { earlySlots.len() }, "");
     if !simOnly { render.partsAwaited(partCount); }
     match &sim {
       case let Some(s) { s.world(image); }
@@ -679,12 +712,14 @@ pub actor Loader {
 
   fn imageOfText(self: &mut, file: &str, text: &str, state: &str, stateFile: &str) WorldImage {
     var image = readImageWith(file, text, state);
-    self.imageOf(file, &mut image, 0usize, stateFile)
+    self.imageOf(file, &mut image, 0usize, 0usize, stateFile)
   }
 
   // A world read, as the message Sim takes: every part the reader kept from the first 'skip' on (the ones before were declared
   // early), each key taught its recipe
-  fn imageOf(self: &mut, file: &str, image: &mut ImageWorld, skip: usize, stateFile: &str) WorldImage {
+  // 'redo' is how many early parts the image's first parts replace (then 'skip' is 0); a world that has fewer shape parts than that
+  // fills the rest with parts that have no content
+  fn imageOf(self: &mut, file: &str, image: &mut ImageWorld, skip: usize, redo: usize, stateFile: &str) WorldImage {
     showProblemsIn(file, if stateFile.len() > 0usize { stateFile } else { file }, &image.problems);   // each told in the file it is in
     var parts = PartDecls();
     var pi = skip;
@@ -696,6 +731,7 @@ pub actor Loader {
       parts.push(PartDecl(p.path.clone(), p.key, p.material, noLook(), p.placement, p.slot));
       pi = pi + 1usize;
     }
+    while parts.len() < redo { parts.push(PartDecl(String.from("(left out)"), NO_CONTENT, NO_CONTENT, noLook(), Mat4.identity(), 0u32)); }
     // the world's lights, camera and sky: parts with no mesh or material, after the shape parts (their ids are the shape
     // parts' before them), a look each
     each lp in &image.looks {
@@ -717,7 +753,7 @@ pub actor Loader {
     units.push(String.from(file));
     var behaviour = Behaviour.none();
     behaviour <-> image.behaviour;
-    WorldImage(image.name.clone(), parts, units, image.startFeet, image.startFacing, image.startEye, behaviour)
+    WorldImage(image.name.clone(), parts, units, image.startFeet, image.startFacing, image.startEye, behaviour, redo)
   }
 
   // Sim -> Loader (event): part 'req.part' uses key 'req.key', a mesh key or a material key. A key already
@@ -740,12 +776,15 @@ pub actor Loader {
 
   // Hand the nearest jobs to the idle workers
   fn pump(self: &mut) {
+    core.setClock((Instant.now() - opened).micros());
     var w = 0usize;
     while w < WORKERS {
       if !busy[w] {
         match core.next() {
           case let Some(job) {
             busy.set(w, true);
+            core.assign(job.key, w);
+            if !ticking && !noBound { ticking = true; selfactor.tick(); }
             // a part of a world still arriving: this worker's text may lack it, so it is opened with the newest first (the
             // worker takes its messages in order, so the job finds the builder made)
             let shape = job.recipe.shape.view();
@@ -760,6 +799,46 @@ pub actor Loader {
       }
       w = w + 1usize;
     }
+  }
+
+  // The bound on a build (W186): while any job is queued or running, look every TICK_US for one that has run past the bound, and
+  // finish it as a failure. When no worker is left to take what is queued, that is finished as failed too
+  pub async fn tick(self) {
+    _ = await aio.sleep(Duration.fromMicros(TICK_US));
+    core.setClock((Instant.now() - opened).micros());
+    let late = core.overdue(boundUs);
+    each k in &late { self.giveUp(*k, "its build did not answer within the bound"); }
+    var workersLeft = 0usize;
+    var w = 0usize;
+    while w < WORKERS { if !*lost[w] { workersLeft = workersLeft + 1usize; } w = w + 1usize; }
+    if workersLeft == 0usize {
+      let waiting = core.failQueued();
+      each k in &waiting { self.giveUp(*k, "no worker is left to build it"); }
+    }
+    if core.inFlight() > 0usize || core.queued() > 0usize { selfactor.tick(); } else { ticking = false; }
+  }
+
+  // The job of 'key' is finished as failed: said, and the key's part left empty (an empty mesh, or a grey material, is delivered
+  // in its place: the world goes on without it, as with a part whose code fails). A job that was only handed to no worker has not
+  // run: `why` says which. The worker that did not answer takes no more jobs until it does
+  fn giveUp(self: &mut, key: ContentKey, why: &str) {
+    let recipe = core.recipeFor(key);
+    var isMaterial = false;
+    var shader = SHADER_PLAIN;
+    var shape = String();
+    match &recipe {
+      case let Some(r) { isMaterial = isMaterialRecipe(r); shader = shaderOfMaterial(r.shape.view()); shape = r.shape.clone(); }
+      case is None[Recipe] {}
+    }
+    let w = core.workerOf(key);
+    if w != NO_WORKER { lost.set(w, true); }
+    if w != NO_WORKER && !core.fail(key) { return; }       // (no user wants it: nothing to deliver)
+    var line = String();
+    line <- "loader: "; line <- (if isMaterial { "material" } else { "mesh" }); line <- " key "; line <- key; line <- " ("; line.append(shape.view());
+    line <- "): "; line.append(why); line <- ". Dropped: its parts are left without it and the world goes on\n";
+    printStr(line.view());
+    self.deliver(DONE_DELIVER, key, isMaterial, plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.)), shader, false, Island.empty(),
+      0u64, TerrainContent(List[f32](), List[f32](), List[u8]()));
   }
 
   // A part with this recipe was learnt: when it is the island's land, Sim is told to wait for the bake (a client's join)
@@ -827,11 +906,20 @@ pub actor Loader {
   fn landed(self: &mut, w: usize, key: ContentKey, isMaterial: bool, outcome: u32, p: PartProducts, shader: u32, isLand: bool,
       island: Island, landSumOf: u64, terrain: TerrainContent) {
     busy.set(w, false);
+    lost.set(w, false);               // it answered, late or not: it takes jobs again
     mark(" job landed in the Loader\n", u64.from(outcome));
     mark(" cache bookkeeping (touch or store) begins\n", u64.from(outcome));
     self.cached(key, isMaterial, outcome, &p);
     mark(" cache bookkeeping ends\n", u64.from(outcome));
-    if core.done(key) == DONE_DELIVER {
+    let verdict = core.done(key);
+    self.deliver(verdict, key, isMaterial, p, shader, isLand, island, landSumOf, terrain);
+  }
+
+  // What a finished build comes to: its products go to Render and Sim if `verdict` says deliver (a build every user let go of, or one
+  // that answered after it was given up on, is dropped), then the next jobs start and the world's arrival is looked at
+  fn deliver(self: &mut, verdict: u32, key: ContentKey, isMaterial: bool, p: PartProducts, shader: u32, isLand: bool,
+      island: Island, landSumOf: u64, terrain: TerrainContent) {
+    if verdict == DONE_DELIVER {
       if isMaterial {
         // a material key gives Render the material; Sim has no use for it
         if !simOnly { render.material(materialContentOf(key, &p, shader)); }
@@ -860,14 +948,15 @@ pub actor Loader {
     }
     self.pump();
     self.checkReady();
-    if !arrived && core.started == expectBuilds && core.inFlight() == 0usize && core.queued() == 0usize {
+    // (a key built for a part's wrong early key, and dropped, was started and discarded: it is no key of the world)
+    if !arrived && core.started - core.discarded == expectBuilds && core.inFlight() == 0usize && core.queued() == 0usize {
       // every key the world makes has landed: how long it took from the world's opening, and what the cache did
       arrived = true;
       print <- "loader: all "; print <- core.started; print <- " keys landed "; print <- (Instant.now() - opened).micros() / 1000i64;
       print <- " ms after the world was opened; mesh cache: "; print <- hits; print <- " hits, "; print <- built; print <- " built, ";
       print <- damaged; print <- " damaged\n";
     }
-    if retire && !retired && core.started == expectBuilds && core.inFlight() == 0usize && core.queued() == 0usize {
+    if retire && !retired && core.started - core.discarded == expectBuilds && core.inFlight() == 0usize && core.queued() == 0usize {
       retired = true;
       self.letGoOfFirst();
     }
@@ -884,6 +973,12 @@ pub actor Loader {
   // mesh may go from Render (and the entry from the catalog)
   pub async fn unused(self, key: ContentKey, part: PartId) {
     if core.unused(key, part) == UNUSED_FREED { render.release(key); }
+  }
+
+  // Sim -> Loader (event): part 'part' was given a different key than 'key', which it asked for early (the whole world read the part
+  // differently). As `unused`, but a build of 'key' made for nothing is a discarded build, not a key the world let go of
+  pub async fn replaced(self, key: ContentKey, part: PartId) {
+    if core.unusedBy(key, part, false) == UNUSED_FREED { render.release(key); }
   }
 
   // Player -> Loader (event): the sounds of the local world 'world' (FOR REVIEW, `glideSoundName`): the file beside the world file,
@@ -917,7 +1012,7 @@ pub actor Loader {
     var wantFreed = 0u64;
     if retire { wantFreed = 1u64; }
     // expectBuilds 0: the count is not known (a client that took its world's address from the server and has no copy to count from)
-    let ok = (expectBuilds == 0u64 || core.started == expectBuilds) && core.freed == wantFreed && ordered && core.unknown == 0u64;
+    let ok = (expectBuilds == 0u64 || core.started - core.discarded == expectBuilds) && core.freed == wantFreed && ordered && core.unknown == 0u64;
     print <- "loader: "; print <- core.started; print <- " keys built (want "; print <- expectBuilds; print <- "), ";
     print <- core.shared; print <- " asks shared a built key, "; print <- core.freed; print <- " freed, ";
     print <- core.discarded; print <- " discarded; jobs started nearest first: ";
@@ -994,8 +1089,10 @@ pub fn mockWorld(name: String, core: &mut LoaderCore) WorldImage {
     declare(core, &mut parts, "box-a", forty(0usize), fortyPaint(0usize), Vec3(0., 0.5, -8.));
     declare(core, &mut parts, "box-b", forty(1usize), fortyPaint(1usize), Vec3(-3., 1.5, -10.));
     declare(core, &mut parts, "box-c", recipe("rounded", args1(0.7)), plainMaterialRecipe(0.85, 0.75, 0.3), Vec3(3., 0.7, -9.));
+    // "stall": one more part, whose build never answers (it shares box-a's material), for the Loader's bound
+    if name.view() == "stall" { declare(core, &mut parts, "hang", recipe(HANG_SHAPE, args1(1.)), fortyPaint(0usize), Vec3(0., 0.5, -12.)); }
   }
   var units = SimUnits();
   units.push(String.from("mock.zone"));
-  WorldImage(name, parts, units, Vec3(0., 0., 0.), Vec3(0., 0., 0.), 0., Behaviour.none())
+  WorldImage(name, parts, units, Vec3(0., 0., 0.), Vec3(0., 0., 0.), 0., Behaviour.none(), 0usize)
 }
