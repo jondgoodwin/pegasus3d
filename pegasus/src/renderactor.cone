@@ -25,7 +25,15 @@ pub const HEADLESS_HZ = 72u64;                 // a headless Render's frame rate
 const CROSS_TAIL = 60u64;                      // a crossing's longest frame gap is read to this many frames after the first of the far zone
 const XR_TRIGGER_DOWN: f32 = 0.75;             // the right trigger counts as pulled past this, and as let go below the next
 const XR_TRIGGER_UP: f32 = 0.5;
-const XR_FLOOR_MIN: f32 = 0.8;                 // a first head height above this means the room's floor is the space's origin
+// How far the camera sees, for the desktop and both eyes alike. It was 500, which cut the island's summit off (700 m from the knight
+// world's start) at a distance that changed with every turn of the head (W185).
+const SCENE_FAR: f32 = 4000.;
+
+// The view range of a camera of the scene: the desktop's, and each eye's (the same call, so the eyes agree)
+fn setSceneRange(c: &mut Camera) {
+  c.far = SCENE_FAR;
+}
+const XR_FLOOR_MIN: f32 = 0.8;                // a first head height above this means the room's floor is the space's origin
 
 // The GPU side. Made first, ended last: fields end in order, so what was
 // made on the device comes before it.
@@ -98,16 +106,17 @@ struct Resident {
   key: ContentKey;
   mesh: MeshHandle;
   bounds: BoxShape;                 // the mesh's bounds in its own frame: what a controller's beam meets (--xr)
+  extra: bool;                      // a tile of a key sent in tiles, after its first: the key is counted once
 }
 
 // A resident mesh, with its bounds
-fn residentOf(key: ContentKey, mesh: MeshHandle, cpu: &Mesh) Resident {
+fn residentOf(key: ContentKey, mesh: MeshHandle, cpu: &Mesh, extra: bool) Resident {
   if cpu.positions.len() == 0usize { return noResident(key); }
   let b = cpu.bounds();
-  Resident(key, mesh, BoxShape((b.max - b.min) * 0.5, (b.max + b.min) * 0.5))
+  Resident(key, mesh, BoxShape((b.max - b.min) * 0.5, (b.max + b.min) * 0.5), extra)
 }
 
-fn noResident(key: ContentKey) Resident { Resident(key, MeshHandle.none(), BoxShape(Vec3(0., 0., 0.), Vec3(0., 0., 0.))) }
+fn noResident(key: ContentKey) Resident { Resident(key, MeshHandle.none(), BoxShape(Vec3(0., 0., 0.), Vec3(0., 0., 0.)), false) }
 alias Residents = List[Resident];
 alias Arrivals = List[MeshContent];
 
@@ -211,8 +220,15 @@ pub struct RenderCore {
   crossPrepared: bool;              // the far zone was ready when the person crossed
   land: TerrainContent;             // the island's land as the Loader baked it: what the terrain and water shaders read (`haveLand`)
   haveLand: bool;
+  shadedQueue: MaterialArrivals;    // shaded materials, the land's grids in, waiting for `stepShaded` (the first is under way)
+  stagedTextures: List[TextureHandle];   // the textures the first of them has so far
   shadedWaiting: MaterialArrivals;  // shaded materials that arrived before the land's grids
   island: Option[IslandPipelines];  // the terrain and water pipelines, made when the first shaded material is uploaded
+  pub shotGapNs: u64;               // the longest gap between frames up to the shot's frame (0: no shot)
+  pub tilesAwaited: usize;         // meshes of keys sent in tiles that have arrived (or are told of) and are not yet uploaded: a shot waits for 0
+  pub largestUploadBytes: usize;   // the most one frame uploaded
+  pub overBudgetFrames: u64;        // frames that uploaded more than UPLOAD_BUDGET_BYTES (a single item larger than it is taken alone)
+  traceUploads: bool;               // PEGASUS_TRACE_UPLOADS is set: each frame that uploads prints its bytes
 
   pub fn make(looks: StateReader[LookIntent], drawnOut: StateWriter[DrawnFrame], stalePose: bool) RenderCore {
     RenderCore(None[Gfx], looks, drawnOut, None[Published], None[Published], Arrivals(), Residents(), MaterialArrivals(),
@@ -222,7 +238,8 @@ pub struct RenderCore {
       (libc.getenv("PEGASUS_TRACE_DRAWN") as usize) != 0usize,
       List[f32](), List[f32](), List[PartLook](), mutantIs("light-stale"),
       0u32, None[Published], 0u32, false, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false,
-      TerrainContent(List[f32](), List[f32](), List[u8]()), false, MaterialArrivals(), None[IslandPipelines])
+      TerrainContent(List[f32](), List[f32](), List[u8]()), false, MaterialArrivals(), List[TextureHandle](), MaterialArrivals(), None[IslandPipelines],
+      0u64, 0usize, 0usize, 0u64, (libc.getenv("PEGASUS_TRACE_UPLOADS") as usize) != 0usize)
   }
 
   // A snapshot from zone 'z': drawn if the person is in that zone; else the newest of them waits for the person to cross into it
@@ -416,7 +433,10 @@ pub struct RenderCore {
     newer = Some[Published](s);
   }
 
-  pub fn takeContent(self: &mut, c: MeshContent) { arrivals.push(c); }
+  pub fn takeContent(self: &mut, c: MeshContent) {
+    if c.tile == TILE_FIRST { tilesAwaited = tilesAwaited + c.pieces; }
+    arrivals.push(c);
+  }
 
   // Player's word: the person inhabits 'avatar', seen from the camera part 'cam' (NO_PART: the first camera part)
   pub fn inhabited(self: &mut, av: PartId, cam: PartId) {
@@ -427,18 +447,75 @@ pub struct RenderCore {
   // A material: one the browser's own shader draws (the island's land and sea) waits for the land's grids, which it reads
   pub fn takeMaterial(self: &mut, c: MaterialContent) {
     if c.shader != SHADER_PLAIN && !haveLand { shadedWaiting.push(c); return; }
+    if c.shader != SHADER_PLAIN { shadedQueue.push(c); return; }
     materialArrivals.push(c);
+  }
+
+  // One step of the shaded materials' upload, a frame's worth, so none is one large stall (the terrain's pipelines and its
+  // three grids, 12 MB, were made in one frame: 300 ms and more). In order: the pipelines (the first time), then a texture
+  // a call, then the material from them. Returns true when it did a step
+  fn stepShaded(self: &mut) bool {
+    if shadedQueue.len() == 0usize { return false; }
+    match &mut gfx {
+      case var &mut Some(g) {
+        if island is None[IslandPipelines] {
+          island = Some[IslandPipelines](IslandPipelines.make(&mut g.renderer, &mut g.device));
+          return true;
+        }
+        let c = shadedQueue[0usize];
+        let terrainShader = c.shader == SHADER_TERRAIN;
+        if stagedTextures.len() < shadedTextureCount(terrainShader) {
+          match &island {
+            case let Some(p) {
+              stagedTextures.push(p.terrainTexture(stagedTextures.len(), &mut g.renderer, &mut g.device, &land.heights, &land.path, &land.mask));
+            }
+            case is None[IslandPipelines] {}
+          }
+          return true;
+        }
+        var handle = MaterialHandle.none();
+        match &island {
+          case let Some(p) {
+            if terrainShader { handle = p.terrainFrom(&mut g.renderer, &mut g.device, &stagedTextures); }
+            else { handle = p.waterFrom(&mut g.renderer, &mut g.device, &stagedTextures, Color(500., 28000., 72000., 1.)); }
+          }
+          case is None[IslandPipelines] {}
+        }
+        stagedTextures = List[TextureHandle]();
+        _ = shadedQueue.remove(0usize);
+        match deferred.indexOf(&c.key) {
+          case let Some(d) { _ = deferred.remove(d); }
+          case is None[usize] {}
+        }
+        var gone = 0usize;
+        while gone < materials.len() {
+          if materials[gone].key == c.key { self.dropMaterial(c.key); gone = 0usize; } else { gone = gone + 1usize; }
+        }
+        materials.push(MaterialResident(c.key, handle));
+        return true;
+      }
+      else {
+        let c = shadedQueue.remove(0usize);
+        materials.push(MaterialResident(c.key, MaterialHandle.none()));
+        return true;
+      }
+    }
+    false
   }
 
   // The land's grids, which the Loader baked (once, with the land's key): the shaded materials that waited are taken up
   pub fn takeTerrain(self: &mut, c: TerrainContent) {
     land = c;
     haveLand = true;
-    each w in shadedWaiting.drain(0usize, shadedWaiting.len()) { materialArrivals.push(w); }
+    each w in shadedWaiting.drain(0usize, shadedWaiting.len()) { shadedQueue.push(w); }
   }
 
   // How many entries are resident: meshes and materials
-  pub fn residentCount(self: &) usize { residents.len() + materials.len() }
+  pub fn residentCount(self: &) usize {
+    var n = materials.len();
+    each r in &residents { if !r.extra { n = n + 1usize; } }
+    n
+  }
 
   pub fn meshResident(self: &, key: ContentKey) bool {
     each r in &residents { if r.key == key { return true; } }
@@ -469,11 +546,21 @@ pub struct RenderCore {
   pub fn releaseContent(self: &mut, key: ContentKey) {
     var i = 0usize;
     while i < arrivals.len() {
-      if arrivals[i].key == key { _ = arrivals.remove(i); } else { i = i + 1usize; }
+      if arrivals[i].key == key {
+        if arrivals[i].tile != TILE_NONE && tilesAwaited > 0usize { tilesAwaited = tilesAwaited - 1usize; }
+        _ = arrivals.remove(i);
+      } else { i = i + 1usize; }
     }
     i = 0usize;
     while i < materialArrivals.len() {
       if materialArrivals[i].key == key { _ = materialArrivals.remove(i); } else { i = i + 1usize; }
+    }
+    i = 0usize;
+    while i < shadedQueue.len() {
+      if shadedQueue[i].key == key {
+        if i == 0usize { stagedTextures = List[TextureHandle](); }     // (the textures made so far are left on the GPU)
+        _ = shadedQueue.remove(i);
+      } else { i = i + 1usize; }
     }
     if self.materialResident(key) && self.drawsWith(key) {
       if !deferred.contains(&key) { deferred.push(key); }
@@ -489,8 +576,8 @@ pub struct RenderCore {
           }
           else {}
         }
+        if !residents[i].extra { released = released + 1u64; }
         _ = residents.remove(i);
-        released = released + 1u64;
       } else {
         i = i + 1usize;
       }
@@ -529,9 +616,16 @@ pub struct RenderCore {
     let now = u64.from(Instant.now().nanos());
     frame = frame + 1u64;
     if lastFrameNs != 0u64 && now - lastFrameNs > longestGapNs { longestGapNs = now - lastFrameNs; }
+    if traceUploads && lastFrameNs != 0u64 && now - lastFrameNs > 30000000u64 {
+      print <- "render: frame "; print <- frame; print <- " came "; printF(msOf(now - lastFrameNs)); print <- " ms after the last\n";
+    }
     if allDrawnNs == 0u64 && lastFrameNs != 0u64 && now - lastFrameNs > arrivalGapNs { arrivalGapNs = now - lastFrameNs; }
     lastFrameNs = now;
     self.upload();
+    if traceUploads {
+      let took = u64.from(Instant.now().nanos()) - now;
+      if took > 2000000u64 { print <- "render: frame "; print <- frame; print <- " spent "; printF(msOf(took)); print <- " ms in its upload step\n"; }
+    }
     var plan = FramePlan(now, Vec3(0., 0., 0.), 0u64, LookIntent(0., 0., 0.), 0u64);
     self.blend(&mut plan);
     if plan.step != sameStep || sameSince == 0u64 {
@@ -601,7 +695,7 @@ pub struct RenderCore {
           // snap turn turns the headset's space about the head before the head is placed
           // (with no controller held, the tracked hands are the pointers and a pinch is the trigger: takeHands)
           var joints = [openxr.HandJoints.none(), openxr.HandJoints.none()];
-          match &gfx { case let Some(g) { joints = readHandJoints(&g.headset, f); } else {} }
+          match &gfx { case let Some(g) { joints = readHandJoints(&g.headset, f); xrHands.simple = simpleProfiles(&g.headset); } else {} }
           let pressed = xrHands.takeHands(&f.hands, &joints);
           xrHands.steer(mid);
           let q = xrHands.turned();
@@ -627,9 +721,38 @@ pub struct RenderCore {
     head
   }
 
+  // A key sent in tiles is uploaded nearest the person first: of the tiles waiting from 'at' on, the one whose middle is
+  // nearest the person's feet (the newer snapshot's; none yet: the order they were sent in) is moved to 'at'. The stand-in
+  // (TILE_FIRST) is sent first and stays first. The part is taken to stand at the key's own origin (the land does)
+  fn nearestTileTo(self: &mut, at: usize) {
+    if arrivals[at].tile != TILE_NEAR { return; }
+    var feet = Vec3(0., 0., 0.);
+    match &newer {
+      case let Some(b) { feet = b.person.feet; }
+      case is None[Published] { return; }
+    }
+    var best = at;
+    var bestD = (arrivals[at].centre - feet).length();
+    var k = at + 1usize;
+    while k < arrivals.len() {
+      if arrivals[k].tile == TILE_NEAR {
+        let d = (arrivals[k].centre - feet).length();
+        if d < bestD { best = k; bestD = d; }
+      }
+      k = k + 1usize;
+    }
+    if best != at {
+      let t = arrivals.remove(best);
+      arrivals.insert(at, t);
+    }
+  }
+
   // Step 1: what the Loader moved, under the budget (at least one item a
   // frame, so a large one is never starved). Each is uploaded, then dropped
   fn upload(self: &mut) {
+    if shadedQueue.len() > 0usize && mutantIs("land-whole") {
+      while self.stepShaded() {}      // the mutant land-whole: the old way, the whole of a shaded material in one frame (as well as the land in one mesh)
+    } else { _ = self.stepShaded(); }
     var spent = 0usize;
     // the materials first: a record each, and a part waits for its material as for its mesh
     var takenMats = 0usize;
@@ -650,20 +773,30 @@ pub struct RenderCore {
       }
       match &mut gfx {
         case var &mut Some(g) {
-          if c.shader == SHADER_PLAIN { materials.push(MaterialResident(c.key, uploadLook(g, &c.look))); }
-          else { materials.push(MaterialResident(c.key, uploadShaded(g, &mut island, &land, c.shader))); }
+          materials.push(MaterialResident(c.key, uploadLook(g, &c.look)));
         }
         else { materials.push(MaterialResident(c.key, MaterialHandle.none())); }
       }
     }
     var taken = 0usize;
-    while taken < arrivals.len() && ((taken == 0usize && takenMats == 0usize) || spent + arrivals[taken].bytes <= UPLOAD_BUDGET_BYTES) {
-      spent = spent + arrivals[taken].bytes;
-      taken = taken + 1usize;
+    var more = true;
+    while more && taken < arrivals.len() {
+      self.nearestTileTo(taken);
+      if (taken == 0usize && takenMats == 0usize) || spent + arrivals[taken].bytes <= UPLOAD_BUDGET_BYTES {
+        spent = spent + arrivals[taken].bytes;
+        taken = taken + 1usize;
+      } else { more = false; }
     }
     if taken == 0usize && takenMats == 0usize { return; }
+    if spent > largestUploadBytes { largestUploadBytes = spent; }
+    if spent > UPLOAD_BUDGET_BYTES { overBudgetFrames = overBudgetFrames + 1u64; }
+    if traceUploads {
+      print <- "render: frame "; print <- frame; print <- " uploads "; print <- u64.from(spent); print <- " bytes ("; print <- u64.from(taken);
+      print <- " meshes, "; print <- u64.from(takenMats); print <- " materials)\n";
+    }
     each arrived in arrivals.drain(0usize, taken) {
       var c = arrived;
+      if c.tile != TILE_NONE && tilesAwaited > 0usize { tilesAwaited = tilesAwaited - 1usize; }
       match &mut gfx {
         case var &mut Some(g) {
           // a part whose build left it out has no mesh: resident (so it is not asked for again), never drawn
@@ -676,9 +809,13 @@ pub struct RenderCore {
           mesh <-> c.mesh;
           if mesh.normals.len() != mesh.positions.len() { mesh.computeFlatNormals(); }
           let m = g.renderer.addMesh(&mut g.device, &mesh);
-          residents.push(residentOf(c.key, m, &mesh));
+          residents.push(residentOf(c.key, m, &mesh, c.tile == TILE_NEAR));
         }
-        else { residents.push(noResident(c.key)); }
+        else {
+          var r = noResident(c.key);
+          r.extra = c.tile == TILE_NEAR;
+          residents.push(r);
+        }
       }
     }
     uploadedBytes = uploadedBytes + spent;
@@ -833,7 +970,7 @@ pub struct RenderCore {
     var camera = Camera.make();
     camera.fov = radians(60.);
     camera.near = 0.1;
-    camera.far = 500.;
+    setSceneRange(&mut camera);
     camera.background = Color(0.5, 0.7, 0.9, 1.);
     let ahead = Vec3(0. - sin(look.yaw) * cos(look.pitch), sin(look.pitch), 0. - cos(look.yaw) * cos(look.pitch));
     if shot.len() > 0usize && self.view.set {     // --shot-view: the shot's camera named, to be set beside another browser's
@@ -918,7 +1055,7 @@ pub struct RenderCore {
           while eye < 2usize {
             if g.headset.acquireEye(f, eye) {
               var camera = g.headset.eyeCamera(f, eye);
-              camera.far = 500.;
+              setSceneRange(&mut camera);
               camera.background = Color(0.5, 0.7, 0.9, 1.);
               let q = self.xrHands.turned();       // (the headset's space, snap turned, on the feet)
               camera.origin = self.xrBase + q * camera.origin;
@@ -948,6 +1085,7 @@ pub struct RenderCore {
   // --shot: one frame off screen, from where the person stands
   pub fn shoot(self: &mut, file: &str) {
     let plan = self.prepare();
+    shotGapNs = longestGapNs;       // up to this frame: the shot's own read-back, after it, is not a frame a person sees
     let head = self.readHeadPose();
     self.draw(plan.feet + head.offset, head.look, file);
   }
@@ -966,7 +1104,9 @@ pub struct RenderCore {
     print <- "render: "; print <- frame; print <- " frames; longest gap between frames "; printF(msOf(longestGapNs));
     print <- " ms; longest drawing with no new snapshot "; printF(msOf(longestSameNs)); print <- " ms ("; print <- framesDuringSame;
     print <- " frames); "; print <- u64.from(self.residentCount()); print <- " keys resident (meshes and materials), "; print <- u64.from(uploadedBytes);
-    print <- " bytes uploaded over "; print <- uploadFrames; print <- " frames; snapshots changed after publishing: ";
+    print <- " bytes uploaded over "; print <- uploadFrames; print <- " frames (largest "; print <- u64.from(largestUploadBytes);
+    print <- " bytes in one frame, "; print <- overBudgetFrames; print <- " frames over the budget); longest gap before the shot "; printF(msOf(shotGapNs));
+    print <- " ms; snapshots changed after publishing: ";
     print <- sumMismatches; print <- "\n";
   }
 }
@@ -1203,7 +1343,7 @@ fn makeGfxXr(window: usize, w: u32, h: u32) Option[Gfx] {
   // (declared in this order: the headset ends before the GPU it draws on)
   var gpu = HeadsetGpu.none();
   var options = HeadsetOptions();
-  options.far = 500.;
+  options.far = SCENE_FAR;
   options.mirrorWindow = window;
   options.mirrorWidth = w;
   options.mirrorHeight = h;
@@ -1360,7 +1500,7 @@ actor Render {
       if shot.len() > 0usize {
         let plan = core.prepare();
         _ = core.finish(&plan);     // a frame as any other (nothing is drawn: no shot is asked of it), so Player's script sees the steps
-        if core.residentCount() >= wantKeys && plan.step > shotAfter {
+        if core.residentCount() >= wantKeys && core.tilesAwaited == 0usize && plan.step > shotAfter {
           core.shoot(shot.view());
           var f = finished.clone();
           f <- 0;
