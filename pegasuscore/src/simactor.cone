@@ -29,7 +29,9 @@ pub const SIM_WHOLE = 0u32;         // local play: the truth, every rule
 pub const SIM_SERVER = 1u32;        // a shared zone's truth
 pub const SIM_CLIENT = 2u32;        // predicts its person, follows a server
 
-const JOIN_WAIT_STEPS = 900u64;     // a client not in this many steps (15 s) after it started gives up
+const PREPARED_EVERY = 30u64;      // a prepared connection is sent the shared snapshot this often (2 a second) until it is admitted
+const PREPARED_LIMIT = 3600u64;    // and dropped after this many steps unentered (60 s)
+const JOIN_WAIT_STEPS = 900u64;    // a client not in this many steps (15 s) after it started gives up
 const EMPTY_STEPS = 30u64;          // a server with --until-empty ends this long after its last client left
 
 pub const STEP_HZ = 60u64;
@@ -173,13 +175,17 @@ pub actor Sim {
   leaving: bool;                    // Player released the person: the next step removes them and fires Left
   retired: bool;                    // Player retired this zone: it ends without stopping the display and the sound
   atMouth: bool;                    // the person has been at a mouth (a script that walked to it walked further than the walk check expects)
+  admitSent: bool;                  // a prepared client: it asked the server to admit the person (C_ADMIT)
+  admittedMsg: bool;                // a prepared client: the server said S_ADMITTED
+  failTold: bool;                   // a prepared client: the browser was told the zone failed (refused, or the server not reached)
+  admitAskedNs: i64;                // a prepared client: when C_ADMIT was sent (the join's own round trip is measured from here)
 
   pub fn init(self: &new, role: u32, render: RenderSink, audio: AudioSink, loader: Loader, start: SimStart, mutant: bool) {
     let prep = start.prepared;
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
       Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), String(), 0u64, false, 0u64, 0., 0u64, mutant, None[Published],
       NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
-      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false);
+      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64);
   }
 
   // Loader -> Sim (move): the next parts of the world, declared before the whole world is in (the Loader read the files that have
@@ -228,7 +234,7 @@ pub actor Sim {
     var behaviour = Behaviour.none();
     behaviour <-> img.behaviour;
     worldStep = step;
-    if role == SIM_WHOLE {
+    if role != SIM_SERVER {   // (a client senses its portals too: the way back from a shared world, W161)
       each d in &behaviour.portals {
         portals.push(PortalDecl(d.slot, d.to.clone(), d.arrival.clone(), d.instant, d.mouth, d.near));
         portalAsked.push(false);
@@ -355,12 +361,16 @@ pub actor Sim {
 
   // Sense: the person's feet against each portal's mouth and its near area (a whole zone's, not a server's or a client's)
   fn sense(self: &mut) {
-    if role != SIM_WHOLE || portals.len() == 0usize || crossing || !haveImage { return; }
+    if role == SIM_SERVER || portals.len() == 0usize || crossing || !haveImage { return; }
+    // a client holds no rules, so a mouth is where the image put the part that is the door; a prepared zone not yet entered senses nothing
+    if holdForAdmit && !admittedHere { return; }
     var clear = true;
     var i = 0usize;
     while i < portals.len() {
       let p = &portals[i];
-      let c = rules.slots.worldPoint(p.slot, Vec3(0., 0., 0.));
+      var c = Vec3(0., 0., 0.);
+      if role == SIM_WHOLE { c = rules.slots.worldPoint(p.slot, Vec3(0., 0., 0.)); }
+      else { each q in &parts { if q.slot == p.slot { c = q.placement.translation(); } } }
       let d = Vec3(person.feet.x - c.x, 0., person.feet.z - c.z).length();
       if d <= p.mouth + 0.5 { clear = false; }
       if d <= p.near && !*portalAsked[i] {
@@ -410,7 +420,27 @@ pub actor Sim {
     loader.stop();
   }
 
+  // A prepared client zone that cannot go on (refused, the server unreachable or gone, the definition different): it ends alone,
+  // without stopping the display, and tells the browser why, once (W161)
+  fn failPrepared(self: &mut, why: &str) {
+    running = false;
+    if failTold { return; }
+    failTold = true;
+    retired = true;
+    print <- "sim: zone "; print <- io.zone; print <- " cannot be joined: "; printStr(why); print <- "\n";
+    match &io.browser {
+      case let Some(b) { b.refused(io.zone, String.from(why)); }
+      case is None[BrowserSink] {}
+    }
+  }
+
   fn stepOnce(self: &mut, atNs: u64) {
+    if role == SIM_CLIENT && io.prepared && !admittedHere && (net.phase == PHASE_REFUSED || net.phase == PHASE_GONE) && missAt == 0u64 {
+      var why = String.from("the server could not be reached");
+      if net.phase == PHASE_REFUSED { why = net.refusedWhy.clone(); }
+      self.failPrepared(why.view());
+      return;
+    }
     if role == SIM_CLIENT && !self.clientReady() { return; }   // before it is in, a client's steps are not counted
     var justAdmitted = false;
     if holdForAdmit && !admittedHere && haveImage && step > worldStep {
@@ -418,6 +448,19 @@ pub actor Sim {
       if !welcomed {
         if parts.len() != heldParts { heldParts = parts.len(); self.publish(atNs); }
         return;
+      }
+      if role == SIM_CLIENT {
+        // a prepared client's admission is one round trip: ask, and wait for the server's answer
+        if !admitSent {
+          admitSent = true;
+          admitAskedNs = Instant.now().nanos();
+          match &mut net.link {
+            case var &mut Some(c) { sendReliable(c, &encodeAdmit("visitor")); }
+            else {}
+          }
+        }
+        if !admittedMsg { return; }
+        print <- "sim: the join answered in "; print <- u64.from((Instant.now().nanos() - admitAskedNs) / 1000i64); print <- " us\n";
       }
       welcomed = false;
       admittedHere = true;
@@ -681,9 +724,16 @@ pub actor Sim {
       // (the world's name is checked once the zone is loaded: serveJoins)
       net.clients[k].world = says.world.clone();
       net.clients[k].helloed = true;
+    } else if says.tag == C_PREPARED {
+      // before its Hello: this connection is only prepared (no person, no slot until C_ADMIT)
+      if net.clients[k].helloed { net.malformed = net.malformed + 1u64; return; }
+      net.clients[k].prepared = true;
+    } else if says.tag == C_ADMIT {
+      if !net.clients[k].staged || net.clients[k].declared { net.malformed = net.malformed + 1u64; return; }
+      self.admitStaged(k, says.world.view());
     } else if says.tag == C_DEFINES {
       // the definition the client built its world from must be the one this server runs: the same parts, by count and by their keys
-      if !net.clients[k].declared { net.malformed = net.malformed + 1u64; return; }
+      if !net.clients[k].declared && !net.clients[k].staged { net.malformed = net.malformed + 1u64; return; }
       let mine = definitionSum(&parts);
       if says.parts != u32.from(parts.len()) || says.sum != mine {
         print <- "sim: person "; print <- net.clients[k].id; print <- "'s world differs from this server's: "; print <- u64.from(says.parts);
@@ -730,17 +780,47 @@ pub actor Sim {
     if !haveImage || heldShapes.len() < zoneKeys { return; }
     var i = 0usize;
     while i < net.clients.len() {
-      if net.clients[i].helloed && !net.clients[i].declared && net.clients[i].hangUpAt == 0u64 {
+      if net.clients[i].helloed && !net.clients[i].declared && !net.clients[i].staged && net.clients[i].hangUpAt == 0u64 {
         var live = 0usize;
         each q in &net.clients { if q.declared { live = live + 1usize; } }
         // a client that names no world has none: it is told this one's address in the Welcome, and gets the world from there
         if net.clients[i].world.len() > 0usize && net.clients[i].world.view() != worldName.view() { self.refuse(i, "this server runs another world"); }
         else if net.clients[i].world.len() == 0usize && !isUrl(worldName.view()) { self.refuse(i, "this server's world is a file on its own disk, not at an address a client can fetch from"); }
+        else if net.clients[i].prepared { self.stagePerson(i); }
         else if live >= MOST_PEOPLE { self.refuse(i, "the zone is full"); }
         else { self.admitPerson(i); }
       }
       i = i + 1usize;
     }
+  }
+
+  // A prepared connection (W161): everything up to admission. The welcome, the declarations and Joined go as for any client, so
+  // the client can check the version and the definition; the row holds no slot and no person, and is sent the shared snapshot
+  // slowly until C_ADMIT
+  fn stagePerson(self: &mut, i: usize) {
+    let r = &mut net.clients[i];
+    sendReliable(&mut r.conn, &encodeWelcome(r.id, worldName.view(), person.feet, parts.len(), definitionSum(&parts), heldShapes.len()));
+    var sh = encodeShapes(&heldShapes);
+    each m in &sh { sendReliable(&mut r.conn, m); }
+    sendReliable(&mut r.conn, &encodeJoined());
+    r.staged = true;
+    r.stagedAt = step;
+    print <- "sim: connection "; print <- r.id; print <- " prepared at step "; print <- step; print <- ": "; print <- u64.from(sh.len() + 2usize);
+    print <- " declaration messages, not admitted\n";
+  }
+
+  // C_ADMIT on a prepared row: the person is placed at the start and admitted, or the zone is full and the connection is refused
+  fn admitStaged(self: &mut, k: usize, name: &str) {
+    var live = 0usize;
+    each q in &net.clients { if q.declared { live = live + 1usize; } }
+    if live >= MOST_PEOPLE { self.refuse(k, "the zone is full"); return; }
+    let r = &mut net.clients[k];
+    r.person = PersonState(person.feet, 0.);
+    r.declared = true;
+    net.joins = net.joins + 1u64;
+    net.everJoined = true;
+    sendReliable(&mut r.conn, &encodeAdmitted());
+    print <- "sim: person "; print <- r.id; print <- " admitted at step "; print <- step; print <- " (name "; printStr(name); print <- ")\n";
   }
 
   // Row 'i' is let in: its welcome, the declarations as bulk, and Joined
@@ -772,7 +852,7 @@ pub actor Sim {
     let head = encodePeople(step, &people);        // the people half is the same for all, encoded once
     var first = true;
     each r in &mut net.clients {
-      if r.declared {
+      if r.declared || (r.staged && step % PREPARED_EVERY == 0u64) {
         // the parts half is this client's: what changed after the last change it acknowledged
         var deltas = PartDeltas();
         let fresh = r.resync;
@@ -797,10 +877,12 @@ pub actor Sim {
         first = false;
         sendLatest(&mut r.conn, STREAM_SHARED, shared);
         net.sharedSent = net.sharedSent + 1u64;
-        let personal = bytesOfList(&encodePersonal(step, r));
-        if personal.len() > net.largestPersonal { net.largestPersonal = personal.len(); }
-        sendLatest(&mut r.conn, STREAM_PERSONAL, personal);
-        net.personalSent = net.personalSent + 1u64;
+        if r.declared {
+          let personal = bytesOfList(&encodePersonal(step, r));
+          if personal.len() > net.largestPersonal { net.largestPersonal = personal.len(); }
+          sendLatest(&mut r.conn, STREAM_PERSONAL, personal);
+          net.personalSent = net.personalSent + 1u64;
+        }
       }
     }
   }
@@ -808,6 +890,8 @@ pub actor Sim {
   fn hangUps(self: &mut) {
     each r in &mut net.clients {
       if r.hangUpAt != 0u64 && step >= r.hangUpAt { r.hangUpAt = 0u64; r.conn.close(); }
+      // a prepared connection nobody entered for PREPARED_LIMIT steps is dropped (the client retires its zone the same way)
+      if r.staged && !r.declared && step >= r.stagedAt + PREPARED_LIMIT { r.staged = false; r.prepared = false; r.hangUpAt = 0u64; r.conn.close(); }
     }
   }
 
@@ -850,7 +934,11 @@ pub actor Sim {
     if role != SIM_CLIENT || net.phase != PHASE_DIALLING || (!haveImage && !io.net.fromServer) { return; }
     var sent = false;
     match &mut net.link {
-      case var &mut Some(c) { sendReliable(c, &encodeHello(worldName.view())); sent = true; }
+      case var &mut Some(c) {
+        if io.prepared { sendReliable(c, &encodePrepared()); }   // (W161) only prepared: nothing about the person goes until the admission
+        sendReliable(c, &encodeHello(worldName.view()));
+        sent = true;
+      }
       else {}
     }
     if sent { net.phase = PHASE_ASKED; }
@@ -882,10 +970,12 @@ pub actor Sim {
         // `clientReady` then holds this copy to the server's
         worldAsked = true;
         print <- "sim: the server runs the world at "; printStr(says.world.view()); print <- ": fetching it from there\n";
-        loader.openWorld(says.world.clone(), selfactor);
+        loader.openWorld(says.world.clone(), selfactor, SIM_CLIENT);
       }
     } else if says.tag == S_SHAPES {
       each s in &says.shapes { net.shapesGot.push(*s); }
+    } else if says.tag == S_ADMITTED {
+      admittedMsg = true;
     } else if says.tag == S_JOINED {
       if u32.from(net.shapesGot.len()) == net.wantKeys {
         net.joinedMsg = true;
@@ -964,7 +1054,9 @@ pub actor Sim {
     if declaredFromServer { return true; }
     if missAt != 0u64 {
       missAt = missAt + 1u64;                  // (steps are not counted before the join, so the waiting is counted here)
-      if missAt > 20u64 { self.endRun(); }
+      if missAt > 20u64 {
+        if io.prepared && !admittedHere { self.failPrepared(net.refusedWhy.view()); } else { self.endRun(); }
+      }
       return false;
     }
     if net.joinedMsg && haveImage {
@@ -999,7 +1091,7 @@ pub actor Sim {
     idleSteps = idleSteps + 1u64;
     if net.phase == PHASE_REFUSED || net.phase == PHASE_GONE || idleSteps > JOIN_WAIT_STEPS {
       print <- "sim: not joined after "; print <- idleSteps; print <- " steps\n";
-      self.endRun();
+      if io.prepared && !admittedHere { self.failPrepared("the server did not answer"); } else { self.endRun(); }
     }
     false
   }
@@ -1035,7 +1127,8 @@ pub actor Sim {
       net.predictor.acknowledge(snap.ack, snap.feet, snap.yaw);
       net.personal = None[PersonalSnap];
     }
-    let m = io.moves.newest();
+    var m = io.moves.newest();
+    if crossing { m = MoveIntent(0., 0.); }      // held at a mouth: no more of the person's movement (W161: a client's crossing)
     let look = io.looks.newest();
     _ = net.predictor.sample(m.forward, m.strafe, look.yaw);
     net.predictor.smooth();
