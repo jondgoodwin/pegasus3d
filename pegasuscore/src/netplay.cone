@@ -19,7 +19,7 @@
 // Every number is written most significant byte first. A message that does not
 // parse is dropped whole and counted: nothing from outside is trusted.
 
-pub const NET_VERSION = 4u32;     // the wire's version: bump it when anything here changes
+pub const NET_VERSION = 5u32;    // the wire's version: bump it when anything here changes
 
 // netmsg's latest-wins streams, by number
 pub const STREAM_INPUT = 1u32;      // client -> server: the unacknowledged input samples
@@ -148,7 +148,110 @@ pub fn walkDelta(yaw: f32, forward: f32, strafe: f32) Vec3 {
 }
 
 pub fn applyBody(p: &mut PersonState, forward: f32, strafe: f32, yaw: f32) {
-  applyBodyOn(p, forward, strafe, yaw, &Ground.none());
+  applyBodyOn(p, forward, strafe, yaw, false, 0., &Ground.none());
+}
+
+// ---- Flight (W200): the visitor's own movement mode, not world content ----
+
+pub const FLY_SPEED: f32 = 4.;           // m/s, climbing or descending at full 'rise'
+pub const FLY_CEILING: f32 = 200.;       // m: the highest the feet go over the ground below
+const FLY_EASE_SECONDS: f32 = 0.3;       // a flying wish reaches its full size, or none, over this long
+const LAND_RISE: f32 = 0.5;              // the descent when flight is turned off in the air: half the climb's speed
+const LANDED_WITHIN: f32 = 0.02;         // m: feet this near the floor are on it
+
+// The floor flight stands on at (x, z): the land's height, else the plane y = 0
+pub fn floorAt(ground: &Ground, x: f32, z: f32) f32 {
+  if ground.on { groundHeight(&ground.island, x, z) } else { 0. }
+}
+
+// What a run of flight measured (the check fly lines): steps in flight, the highest and lowest the feet were over the floor,
+// the largest change of climb between two steps in flight clear of the floor (the ease keeps it small), and the landings
+pub struct FlyStats {
+  pub steps: u64;
+  pub peak: f32;
+  pub lowest: f32;
+  pub jolt: f32;
+  pub landings: u64;
+  wasAir: bool;
+  prevY: f32;
+  prevDy: f32;
+  haveDy: bool;
+
+  pub fn make() FlyStats { FlyStats(0u64, 0., 1000000., 0., 0u64, false, 0., 0., false) }
+
+  pub fn record(self: &mut, feet: Vec3, floor: f32, air: bool) {
+    if air {
+      steps = steps + 1u64;
+      let gap = feet.y - floor;
+      if gap > peak { peak = gap; }
+      if gap < lowest { lowest = gap; }
+      let dy = feet.y - prevY;
+      if wasAir && haveDy && gap > 0.5 {
+        var change = dy - prevDy;
+        if change < 0. { change = 0. - change; }
+        if change > jolt { jolt = change; }
+      }
+      prevDy = dy;
+      haveDy = wasAir;
+    } else {
+      if wasAir { landings = landings + 1u64; }
+      haveDy = false;
+    }
+    prevY = feet.y;
+    wasAir = air;
+  }
+}
+
+fn clampBetween(v: f32, lo: f32, hi: f32) f32 {
+  if v < lo { return lo; }
+  if v > hi { return hi; }
+  v
+}
+
+// The visitor's flight, as the wish turned into the samples the body rule takes: it holds whether the body is in flight
+// (turning flight off in the air keeps it so until it has come down), and the wishes eased in and out over
+// FLY_EASE_SECONDS, so that nothing starts or stops with a jolt. On the ground and not flying it passes the wish through
+// untouched: a visitor who never flies is walked exactly as before. The body rule (applyBodyOn) takes the sample's
+// 'fly' and 'rise'; this is only the client's side of making them.
+pub struct Flier {
+  pub air: bool;                    // the sample made is a flying one
+  pub forward: f32;                 // the (eased) wish
+  pub strafe: f32;
+  pub rise: f32;
+  noEase: bool;                     // the mutant fly-no-ease: the wish is passed on at once
+
+  pub fn make() Flier { Flier(false, 0., 0., 0., mutantIs("fly-no-ease")) }
+
+  fn toward(now: f32, target: f32) f32 {
+    let most = STEP_SECONDS / FLY_EASE_SECONDS;
+    if target > now + most { return now + most; }
+    if target < now - most { return now - most; }
+    target
+  }
+
+  // One step: 'on' is the visitor's choice, the 'want' values what is held, 'feet' where the body is, 'ground' what it
+  // stands on. Afterwards 'air', 'forward', 'strafe' and 'rise' are what the step's sample carries
+  pub fn step(self: &mut, on: bool, wantForward: f32, wantStrafe: f32, wantRise: f32, feet: Vec3, ground: &Ground) {
+    if on && !air {
+      air = true;
+      forward = 0.; strafe = 0.; rise = 0.;
+    }
+    if !air { forward = wantForward; strafe = wantStrafe; rise = 0.; return; }
+    var tf = wantForward;
+    var ts = wantStrafe;
+    var tr = wantRise;
+    if !on { tf = 0.; ts = 0.; tr = 0. - LAND_RISE; }       // coming down: no travel, a gentle descent
+    if noEase { forward = tf; strafe = ts; rise = tr; }
+    else {
+      forward = Flier.toward(forward, tf);
+      strafe = Flier.toward(strafe, ts);
+      rise = Flier.toward(rise, tr);
+    }
+    if !on && feet.y <= floorAt(ground, feet.x, feet.z) + LANDED_WITHIN {
+      air = false;
+      forward = wantForward; strafe = wantStrafe; rise = 0.;
+    }
+  }
 }
 
 // The ground the body stands on, for a world that has the island's land (`islandLand()`): the feet follow the land's height,
@@ -164,13 +267,21 @@ pub struct Ground {
 }
 
 // The body rule on 'ground': the one code the server runs and the client replays
-pub fn applyBodyOn(p: &mut PersonState, forward: f32, strafe: f32, yaw: f32, ground: &Ground) {
+// 'fly' is the sample's flight (Flier): the feet rise by 'rise' (-1 to 1) of FLY_SPEED, never below the ground (or the plane y = 0
+// where there is no land) and never above FLY_CEILING over it; the land still stops the walk at the wading limit
+pub fn applyBodyOn(p: &mut PersonState, forward: f32, strafe: f32, yaw: f32, fly: bool, rise: f32, ground: &Ground) {
   p.yaw = yaw;
   let from = p.feet;
   var to = from + walkDelta(yaw, forward, strafe);
+  let climb = clampUnit(rise) * FLY_SPEED * STEP_SECONDS;
   if ground.on {
     to = constrain(&ground.island, from, to);
-    to.y = groundHeight(&ground.island, to.x, to.z);
+    let floor = groundHeight(&ground.island, to.x, to.z);
+    if !fly { to.y = floor; }
+    else if mutantIs("fly-below-ground") { to.y = from.y + climb; }
+    else { to.y = clampBetween(from.y + climb, floor, floor + FLY_CEILING); }
+  } else if fly {
+    to.y = clampBetween(from.y + climb, 0., FLY_CEILING);
   }
   p.feet = to;
 }
@@ -183,6 +294,8 @@ pub struct BodySample {
   pub forward: f32;
   pub strafe: f32;
   pub yaw: f32;
+  pub fly: bool;                    // W200: the body is in flight this step (Flier)
+  pub rise: f32;                    // and climbs (+) or descends (-), -1 to 1
   pub after: Vec3;
 }
 alias BodySamples = List[BodySample];
@@ -218,11 +331,11 @@ pub struct Predictor {
 
   // The person's wish for this step: the body moves at once (prediction) and
   // the sample is kept until acknowledged. Returns its number
-  pub fn sample(self: &mut, forward: f32, strafe: f32, yaw: f32) u32 {
-    applyBodyOn(&mut person, forward, strafe, yaw, &ground);
+  pub fn sample(self: &mut, forward: f32, strafe: f32, yaw: f32, fly: bool, rise: f32) u32 {
+    applyBodyOn(&mut person, forward, strafe, yaw, fly, rise, &ground);
     let seq = nextSeq;
     nextSeq = nextSeq + 1u32;
-    history.push(BodySample(seq, forward, strafe, yaw, person.feet));
+    history.push(BodySample(seq, forward, strafe, yaw, fly, rise, person.feet));
     if history.len() > MOST_HELD_SAMPLES {
       history.remove(0usize);
       gaveUp = gaveUp + 1u64;
@@ -269,7 +382,7 @@ pub struct Predictor {
       var k = 0usize;
       while k < history.len() {
         let s = &mut history[k];
-        applyBodyOn(&mut p, s.forward, s.strafe, s.yaw, &ground);
+        applyBodyOn(&mut p, s.forward, s.strafe, s.yaw, s.fly, s.rise, &ground);
         s.after = p.feet;
         k = k + 1usize;
       }
@@ -303,6 +416,7 @@ pub struct Predictor {
     while i < history.len() {
       let s = &history[i];
       putU32(&mut out, s.seq); putF32(&mut out, s.forward); putF32(&mut out, s.strafe); putF32(&mut out, s.yaw);
+      putU8(&mut out, if s.fly { 1u32 } else { 0u32 }); putF32(&mut out, s.rise);
       i = i + 1usize;
     }
     out
@@ -452,7 +566,7 @@ pub struct ClientRow {
     while k < got.len() {
       let seq = got[k].seq;
       if seq > newest {
-        pending.push(BodySample(seq, got[k].forward, got[k].strafe, got[k].yaw, Vec3(0., 0., 0.)));
+        pending.push(BodySample(seq, got[k].forward, got[k].strafe, got[k].yaw, got[k].fly, got[k].rise, Vec3(0., 0., 0.)));
         newest = seq;
       }
       k = k + 1usize;
@@ -465,7 +579,9 @@ pub struct ClientRow {
     while i < pending.len() {
       let s = &pending[i];
       if s.seq > lastApplied + 1u32 { gaps = gaps + u64.from(s.seq - lastApplied - 1u32); }
-      applyBodyOn(&mut person, s.forward, s.strafe, s.yaw, ground);
+      // (the mutant server-ignores-fly: the server takes no flight from the input, so the client's prediction must disagree)
+      let flies = !mutantIs("server-ignores-fly");
+      applyBodyOn(&mut person, s.forward, s.strafe, s.yaw, flies && s.fly, if flies { s.rise } else { 0. }, ground);
       if firstMoveNs == 0i64 && (s.forward != 0. || s.strafe != 0.) { firstMoveNs = nowNs; }
       lastApplied = s.seq;
       applied = applied + 1u64;
@@ -571,7 +687,9 @@ pub fn decodeInput(data: Bytes, out: &mut BodySamples, ackParts: &mut u64) bool 
     let f = t.rf32();
     let s = t.rf32();
     let y = t.rf32();
-    out.push(BodySample(seq, f, s, y, Vec3(0., 0., 0.)));
+    let fl = t.r8();
+    let ri = t.rf32();
+    out.push(BodySample(seq, f, s, y, fl != 0u32, ri, Vec3(0., 0., 0.)));
     i = i + 1u32;
   }
   t.ok

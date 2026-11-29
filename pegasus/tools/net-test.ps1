@@ -49,6 +49,7 @@ switch ($Scenario) {
   "avatar" { $srvArgs += @("--steps", "1800", "--until-empty") }
   "glideloss" { $srvArgs += @("--steps", "1800", "--until-empty", "--impair", "50", "20", "10") }
   "rejoin" { $srvArgs += @("--steps", "900") }
+  "fly" { $srvArgs += @("--steps", "1500", "--until-empty") }   # W200: A flies (PEGASUS_FLY_AT) and lands; B stands and watches
   "refuse" { $srvArgs += @("--steps", "400") }
 }
 $srv = Start-P "server" $srvArgs
@@ -84,6 +85,15 @@ if ($Scenario -eq "glide" -or $Scenario -eq "glideloss") {
   Start-Sleep -Milliseconds 1000
   $a = Start-P "clientA" ($cl + @("--steps", "520"))
   Wait-Exit $a 60; Wait-Exit $b 60; Wait-Exit $srv 60
+} elseif ($Scenario -eq "fly") {
+  # A climbs, travels and comes down against the server (its prediction must agree with the server's body at every acknowledged
+  # sample: "check prediction" and "check fly" in clientA's log); B stands. The mutant server-ignores-fly (PEGASUS_MUTANT on the server) must fail A
+  $b = Start-P "clientB" ($cl + @("--steps", "900", "--stand"))
+  Start-Sleep -Milliseconds 1500
+  $env:PEGASUS_FLY_AT = "100"
+  $a = Start-P "clientA" ($cl + @("--steps", "800", "--stand"))
+  Remove-Item Env:PEGASUS_FLY_AT -ErrorAction SilentlyContinue
+  Wait-Exit $a 90; Wait-Exit $b 90; Wait-Exit $srv 90
 } elseif ($Scenario -eq "rejoin") {
   $a1 = Start-P "clientA1" ($cl + @("--steps", "200"))
   Wait-Exit $a1 40
