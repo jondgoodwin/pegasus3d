@@ -15,8 +15,9 @@ pub enum Abi { Win64; SysV; }
 pub const TRAP_BADFUNC = 255u64;
 
 pub const MC_MAJOR = 1u16;
-pub const MC_MINOR = 2u16;      // 1: each function's frame size and the largest (NB4: native code runs on a stack of its own);
-                                // 2: the stack the code needs, from its call graph (NB5)
+pub const MC_MINOR = 3u16;      // 1: each function's frame size and the largest (NB4: native code runs on a stack of its own);
+                                // 2: the stack the code needs, from its call graph (NB5);
+                                // 3: Windows unwind tables stored after the code (NB7)
 
 // One trap stub: where it starts in the code, the kind it returns, and the site it stores in the context
 pub struct TrapSite {
@@ -41,13 +42,22 @@ pub struct MachineCode {
   // and a slack (execmem.cone).
   pub stackNeed: u64;
   pub traps: List[TrapSite];
+  // Windows x64 unwind information (winunwind.cone), stored inside 'bytes' after the code: 'unwindCount' RUNTIME_FUNCTIONs
+  // (12 bytes each, as the system defines them, with offsets from the start of the code) at 'unwindOffset', then the
+  // UNWIND_INFOs they point at. Zero for SysV (its companion is .eh_frame, not written yet). 'load' registers the table.
+  pub unwindOffset: u32;
+  pub unwindCount: u32;
   // The content key (design section 7): set by whoever compiled from some form, and carried and checked by the cache; the
   // backend itself never reads it
   pub key: List[u8];
 
   pub fn make(abi: Abi) MachineCode {
-    MachineCode(abi, List[u8](), 0u32, List[u32](), List[u32](), List[u32](), List[u32](), 0u32, 0u64, List[TrapSite](), List[u8]())
+    MachineCode(abi, List[u8](), 0u32, List[u32](), List[u32](), List[u32](), List[u32](), 0u32, 0u64, List[TrapSite](), 0u32, 0u32, List[u8]())
   }
+}
+
+fn u32At(b: &List[u8], at: usize) u32 {
+  u32.from(*b[at]) | (u32.from(*b[at + 1usize]) << 8u32) | (u32.from(*b[at + 2usize]) << 16u32) | (u32.from(*b[at + 3usize]) << 24u32)
 }
 
 fn targetByte(abi: Abi) u8 { if abi == Abi.Win64 { 0u8 } else { 1u8 } }
@@ -105,6 +115,8 @@ pub fn encode(mc: &MachineCode) List[u8] {
     put64(&mut o, t.site);
     i = i + 1usize;
   }
+  put32(&mut o, mc.unwindOffset);
+  put32(&mut o, mc.unwindCount);
   put32(&mut o, u32.from(mc.bytes.len()));
   i = 0usize;
   while i < mc.bytes.len() { o.push(*mc.bytes[i]); i = i + 1usize; }
@@ -163,7 +175,7 @@ pub fn decode(data: &Array[u8]) Result[MachineCode, String] {
   let minor = u16.from(r.u8v()) | (u16.from(r.u8v()) << 8u16);
   if major != MC_MAJOR { return Err(String.from("the container's major version is not one this reader knows")); }
   if minor > MC_MINOR { return Err(String.from("the container's minor version is newer than this reader")); }
-  if minor < MC_MINOR { return Err(String.from("the container's minor version is older than this reader needs (no frame sizes, and its entry stub does not switch stacks): compile it again")); }
+  if minor < MC_MINOR { return Err(String.from("the container's minor version is older than this reader needs (no frame sizes or unwind tables, or its entry stub does not switch stacks): compile it again")); }
   let target = r.u8v();
   if target > 1u8 { return Err(String.from("a target this reader does not know")); }
   var mc = MachineCode.make(if target == 0u8 { Abi.Win64 } else { Abi.SysV });
@@ -202,6 +214,8 @@ pub fn decode(data: &Array[u8]) Result[MachineCode, String] {
     mc.traps.push(TrapSite(off, kind, site));
     i = i + 1usize;
   }
+  mc.unwindOffset = r.u32v();
+  mc.unwindCount = r.u32v();
   let nb = usize.from(r.u32v());
   if !r.need(nb) { return Err(String.from("the code runs past the end")); }
   i = 0usize;
@@ -218,6 +232,27 @@ pub fn decode(data: &Array[u8]) Result[MachineCode, String] {
   while i < nt {
     if usize.from(mc.traps[i].offset) >= nb { return Err(String.from("a trap stub lies outside the code")); }
     i = i + 1usize;
+  }
+  // the unwind table: aligned and inside the code, each entry a range inside the code, in order, with its info inside too (the
+  // system reads these if a walk meets this code, so a damaged table must not send it outside)
+  if mc.unwindCount == 0u32 {
+    if mc.unwindOffset != 0u32 { return Err(String.from("an unwind offset with no table")); }
+  } else {
+    if mc.abi != Abi.Win64 { return Err(String.from("only a Windows container has unwind tables")); }
+    let at = usize.from(mc.unwindOffset);
+    let n = usize.from(mc.unwindCount);
+    if at % 4usize != 0usize || at + n * 12usize > nb { return Err(String.from("the unwind table lies outside the code")); }
+    var prev = 0u32;
+    i = 0usize;
+    while i < n {
+      let b = u32At(&mc.bytes, at + i * 12usize);
+      let e = u32At(&mc.bytes, at + i * 12usize + 4usize);
+      let u = u32At(&mc.bytes, at + i * 12usize + 8usize);
+      if b >= e || usize.from(e) > nb || b < prev { return Err(String.from("an unwind table entry is out of order or outside the code")); }
+      if u % 4u32 != 0u32 || usize.from(u) + 4usize > nb { return Err(String.from("an unwind info lies outside the code")); }
+      prev = e;
+      i = i + 1usize;
+    }
   }
   Ok(mc)
 }

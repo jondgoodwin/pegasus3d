@@ -1,0 +1,477 @@
+// Unwind information on Windows (NB7): the system's own unwinder (RtlVirtualUnwind, the one a debugger or a crash dump
+// uses) walks through generated code. Two kinds of walk:
+//   - from a gate import called three deep, from inside the host's gate function, up through the gate thunk, the three Funcs
+//     and the entry stub to the host's frames and this test's main, with the frames it found shown;
+//   - one at every instruction boundary of a prologue (a Func's, the entry stub's), on a made-up stack in the state the
+//     processor would have there, which must come back to the caller with its return address, its stack pointer and every
+//     callee-saved register (rbp, rbx, rsi, rdi, r12-r15 and xmm6-xmm15, the ones the stub saves) as the caller had them.
+// The unwind tables made with the prologue sizes one too large (MUT_UNWIND_OFF_BY_ONE) must be caught by the second walk.
+
+mod unwind;
+
+import testing use *;
+import stdio use *;
+import collections use *;
+import codegen use *;
+import libc;
+
+extern {
+  fn @c(system) RtlLookupFunctionEntry(pc: u64, base: *u64, history: *u8) *u8;
+  fn @c(system) RtlVirtualUnwind(kind: u32, base: u64, pc: u64, fe: *u8, ctx: *u8, handlerData: *u64, establisher: *u64, ptrs: *u8) *u8;
+  fn @c(system) RtlCaptureContext(ctx: *u8);
+  fn @c(system) RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *u64, hash: *u32) u16;
+}
+
+// ---- the CONTEXT record (x64), by offset ----
+const C_SIZE = 1232usize;
+const C_FLAGS = 0x30usize;
+const C_RBX = 0x90usize;
+const C_RSP = 0x98usize;
+const C_RBP = 0xA0usize;
+const C_RSI = 0xA8usize;
+const C_RDI = 0xB0usize;
+const C_R12 = 0xD8usize;
+const C_R13 = 0xE0usize;
+const C_R14 = 0xE8usize;
+const C_R15 = 0xF0usize;
+const C_RIP = 0xF8usize;
+const C_XMM6 = 0x200usize;
+
+fn adr(fpa: usize, i: usize) u64 { u64.from(fpa) + u64.from(i) * 8u64 }
+fn wantAt(j: usize) u32 {
+  if j == 0usize { 200u32 } else if j == 1usize { 102u32 } else if j == 2usize { 2u32 } else if j == 3usize { 1u32 }
+  else if j == 4usize { 0u32 } else { 100u32 }
+}
+
+fn rd64(p: *u8, off: usize) u64 { *((p + off) as *u64) }
+fn wr64(p: *u8, off: usize, v: u64) { *((p + off) as *u64) = v; }
+
+// A context record in memory the system can use: 16-aligned inside an over-sized buffer
+struct Ctx {
+  raw: List[u8];
+  p: *u8;
+
+  fn make() Ctx {
+    var raw = List[u8]();
+    raw.resize(C_SIZE + 32usize, 0u8);
+    let base = raw.viewMut() as *u8;
+    let adj = (16usize - ((base as usize) % 16usize)) % 16usize;
+    Ctx(raw, base + adj)
+  }
+}
+
+// One step of the system's unwinder from the context's rip: false when there was no function information for it (then the
+// step is the leaf's: the return address on top of the stack)
+fn step(c: *u8) bool {
+  let rip = rd64(c, C_RIP);
+  var base = 0u64;
+  let fe = RtlLookupFunctionEntry(rip, &mut base as *u64, null);
+  if (fe as usize) == 0usize {
+    let sp = rd64(c, C_RSP);
+    wr64(c, C_RIP, *(usize.from(sp) as *u64));
+    wr64(c, C_RSP, sp + 8u64);
+    return false;
+  }
+  var hd = 0u64;
+  var est = 0u64;
+  RtlVirtualUnwind(0u32, base, rip, fe, c, &mut hd as *u64, &mut est as *u64, null);
+  true
+}
+
+// The first byte of the function the system knows at 'rip' (0 for none)
+fn beginOf(rip: u64) u64 {
+  var base = 0u64;
+  let fe = RtlLookupFunctionEntry(rip, &mut base as *u64, null);
+  if (fe as usize) == 0usize { return 0u64; }
+  base + u64.from(*(fe as *u32))
+}
+
+// ---- the program: f0 calls f1 calls f2, which calls the gate; each adds one ----
+fn take(b: &mut FuncBuilder) Func {
+  var f = Func(String(), List[u8](), List[Block](), 0u32, 0u32, 0u64);
+  f <-> b.func;
+  f
+}
+
+fn callerFn(name: &str, callee: u64, site: u64) Func {
+  var b = FuncBuilder.make(name, 1u32, site);
+  b.needOut(1u32);
+  let n = b.vreg(CLASS_INT);
+  let r = b.vreg(CLASS_INT);
+  let one = b.vreg(CLASS_INT);
+  b.opImm(IR_ARG_GET, n, NO_REG, 0u64);
+  b.opImm(IR_OUT_SET, NO_REG, n, 0u64);
+  b.sited(IR_CALL, callee, site + 1u64);
+  b.opImm(IR_OUT_GET, r, NO_REG, 0u64);
+  b.opImm(IR_ICONST, one, NO_REG, 1u64);
+  b.op3(IR_IADD, r, r, one);
+  b.opImm(IR_ARG_SET, NO_REG, r, 0u64);
+  b.ret();
+  take(&mut b)
+}
+
+fn gatingFn(site: u64) Func {
+  var b = FuncBuilder.make("f2", 1u32, site);
+  b.needOut(1u32);
+  let n = b.vreg(CLASS_INT);
+  let g = b.vreg(CLASS_INT);
+  b.opImm(IR_ARG_GET, n, NO_REG, 0u64);
+  b.opImm(IR_OUT_SET, NO_REG, n, 0u64);
+  b.sited(IR_GATE, 1u64, site + 1u64);
+  b.opImm(IR_OUT_GET, g, NO_REG, 0u64);
+  b.opImm(IR_ARG_SET, NO_REG, g, 0u64);
+  b.ret();
+  take(&mut b)
+}
+
+fn program() Funcs {
+  var fs = Funcs();
+  fs.push(callerFn("f0", 1u64, 0x100u64));
+  fs.push(callerFn("f1", 2u64, 0x200u64));
+  fs.push(gatingFn(0x300u64));
+  fs
+}
+
+// ---- the walk from inside the gate ----
+struct Walk {
+  ctx: Ctx;
+  frames: List[u64];       // the rip of each frame found, innermost first
+  hadInfo: List[bool];     // whether the system had function information for it
+  bt: List[u64];           // what RtlCaptureStackBackTrace found
+  btN: u32;
+  calls: u32;
+}
+
+fn @c walkGate(ctx: *u8, k: u64, slots: *u64) u64 {
+  let nc = ctx as *NativeCtx;
+  let w = &mut *((*nc).user as *Walk);
+  w.calls = w.calls + 1u32;
+  let c = w.ctx.p;
+  RtlCaptureContext(c);
+  var n = 0u32;
+  while n < 64u32 {
+    let rip = rd64(c, C_RIP);
+    if rip == 0u64 { break; }
+    w.frames.push(rip);
+    let had = step(c);
+    w.hadInfo.push(had);
+    n = n + 1u32;
+  }
+  w.bt.resize(64usize, 0u64);
+  let fr = w.bt.viewMut() as *u64;
+  w.btN = u32.from(RtlCaptureStackBackTrace(0u32, 62u32, fr, null as *u32));
+  *slots = *slots + 100u64;
+  1u64
+}
+
+// What a rip is: the index of the Func it is in (0..n), 100 the entry stub, 101 the trap unwind, 102 the thunk, 200 outside the code
+fn classify(rip: u64, base: u64, mc: &MachineCode, mk: &StubMarks) u32 {
+  if rip < base || rip >= base + u64.from(mc.bytes.len()) { return 200u32; }
+  let off = u32.from(rip - base);
+  var i = 0usize;
+  while i < mc.funcOffsets.len() {
+    if off >= *mc.funcOffsets[i] && off < *mc.funcOffsets[i] + *mc.funcSizes[i] { return u32.from(i); }
+    i = i + 1usize;
+  }
+  if off >= mk.start && off < mk.stubEnd { return 100u32; }
+  if off >= mk.stubEnd && off < mk.thunkStart { return 101u32; }
+  if off >= mk.thunkStart && off < mk.thunkEnd { return 102u32; }
+  200u32
+}
+
+fn nameOf(c: u32) String {
+  if c == 100u32 { return String.from("stub"); }
+  if c == 101u32 { return String.from("unwind"); }
+  if c == 102u32 { return String.from("thunk"); }
+  if c == 200u32 { return String.from("host"); }
+  var s = String.from("f");
+  s.appendInt(i64.from(c));
+  s
+}
+
+fn suiteWalk(mainBegin: u64) {
+  var mk = StubMarks.make();
+  let opts = defaultOptions();
+  let fs = program();
+  match compileX64Marked(&fs, hostAbi(), &opts, &mut mk) {
+    case let Err(e) { expect(false, "the program compiles"); }
+    case let Ok(mc) {
+      expect(mc.unwindCount == u32.from(fs.len()) + 4u32, "a RUNTIME_FUNCTION for each Func, the stub, the trap unwind (two parts) and the thunk");
+      match load(&mc) {
+        case let Err(e) { print <- "load: ", e, "\n"; expect(false, "the program loads"); }
+        case let Ok(lc) {
+          expect(lc.hasUnwind(), "the unwind table is registered with the system");
+          match NativeStack.make(nativeStackBytes(mc.stackNeed)) {
+            case let Err(e) { expect(false, "a native stack"); }
+            case let Ok(st) {
+              var w = Walk(Ctx.make(), List[u64](), List[bool](), List[u64](), 0u32, 0u32);
+              var ctx = newCtx(&walkGate as usize, 100000u64, (&mut w as *u8) as usize);
+              st.bind(&mut ctx);
+              var area = List[u64]();
+              area.push(5u64);
+              let t = lc.call(&mut ctx, 0u32, area.viewMut());
+              expect(t == 0u64 && *area[0usize] == 5u64 + 100u64 + 2u64, "the walk's program runs and the gate answers (5 + 100 + 1 + 1)");
+              expect(w.calls == 1u32, "the gate was called once");
+              let base = u64.from(lc.address());
+              // the frames: gate (host), thunk, f2, f1, f0, stub, then the host's
+              var line = String.from("walk from the gate, depth 3:");
+              var j = 0usize;
+              var cls = List[u32]();
+              while j < w.frames.len() {
+                let c = classify(*w.frames[j], base, &mc, &mk);
+                cls.push(c);
+                if j < 6usize { line <- " "; line <- nameOf(c).view(); }
+                j = j + 1usize;
+              }
+              line <- " ... main";
+              print <- line.view(), "\n";
+              var okSeq = cls.len() > 6usize;
+              j = 0usize;
+              while j < 6usize && j < cls.len() { if *cls[j] != wantAt(j) { okSeq = false; } j = j + 1usize; }
+              expect(okSeq, "the walk goes gate, thunk, f2, f1, f0, entry stub, the host");
+              var reachedMain = false;
+              j = 6usize;
+              while j < w.frames.len() {
+                if beginOf(*w.frames[j]) == mainBegin { reachedMain = true; }
+                j = j + 1usize;
+              }
+              expect(reachedMain, "the walk reaches the host's main, out of the generated frames");
+              // every frame of the generated code had the system's information
+              var allInfo = true;
+              j = 1usize;
+              while j < 6usize && j < w.hadInfo.len() { if !*w.hadInfo[j] { allInfo = false; } j = j + 1usize; }
+              expect(allInfo, "the system had function information for every generated frame");
+              let yes = if reachedMain { "yes" } else { "no" };
+              print <- "main is among the frames the walk found: ", yes, "\n";
+              // (RtlCaptureStackBackTrace from the same place stops at the thunk: it checks every frame against the thread's own
+              // stack limits, and the native stack is a stack of ours. A debugger's step-by-step walk, above, does not.)
+            }
+          }
+          // freeing the code takes the table out
+          let probe = u64.from(lc.address()) + u64.from(*mc.funcOffsets[0usize]) + 8u64;
+          expect(beginOf(probe) != 0u64, "while the code is loaded the system finds its functions");
+          var lcm = lc;
+          lcm.free();
+          expect(beginOf(probe) == 0u64, "after free the table is gone: the system knows nothing at that address");
+        }
+      }
+    }
+  }
+}
+
+// ---- the prologue walks ----
+// Original values the caller (the host) has in each callee-saved register, and the garbage the generated code leaves in them
+fn orig(i: u64) u64 { 0x0123456700000000u64 + i * 0x1111u64 }
+fn junk(i: u64) u64 { 0xDEAD000000000000u64 + i }
+
+// The registers the stub saves, and their place in the context
+fn regOff(reg: u8) usize {
+  if reg == 3u8 { C_RBX } else if reg == 5u8 { C_RBP } else if reg == 6u8 { C_RSI } else if reg == 7u8 { C_RDI }
+  else if reg == 12u8 { C_R12 } else if reg == 13u8 { C_R13 } else if reg == 14u8 { C_R14 } else { C_R15 }
+}
+
+// Sets each callee-saved register of the context to what the caller had (garbage = false) or to junk
+fn setRegs(c: *u8, garbage: bool) {
+  var r = 0u8;
+  while r < 16u8 {
+    if r == 3u8 || r == 5u8 || r == 6u8 || r == 7u8 || (r >= 12u8) {
+      wr64(c, regOff(r), if garbage { junk(u64.from(r)) } else { orig(u64.from(r)) });
+    }
+    r = r + 1u8;
+  }
+}
+
+fn setXmm(c: *u8, x: u8, garbage: bool) {
+  let off = C_XMM6 + usize.from(x - 6u8) * 16usize;
+  wr64(c, off, if garbage { junk(100u64 + u64.from(x)) } else { orig(100u64 + u64.from(x)) });
+  wr64(c, off + 8usize, if garbage { junk(200u64 + u64.from(x)) } else { orig(200u64 + u64.from(x)) });
+}
+
+// After the unwind: the return address, the stack pointer and every callee-saved register the caller's
+fn callerRestored(c: *u8, ret: u64, spAfter: u64, withXmm: bool) bool {
+  var ok = rd64(c, C_RIP) == ret && rd64(c, C_RSP) == spAfter;
+  var r = 0u8;
+  while r < 16u8 {
+    if r == 3u8 || r == 5u8 || r == 6u8 || r == 7u8 || (r >= 12u8) {
+      if rd64(c, regOff(r)) != orig(u64.from(r)) { ok = false; }
+    }
+    r = r + 1u8;
+  }
+  if withXmm {
+    var x = 6u8;
+    while x < 16u8 {
+      let off = C_XMM6 + usize.from(x - 6u8) * 16usize;
+      if rd64(c, off) != orig(100u64 + u64.from(x)) || rd64(c, off + 8usize) != orig(200u64 + u64.from(x)) { ok = false; }
+      x = x + 1u8;
+    }
+  }
+  ok
+}
+
+// The walks at each prologue boundary of a Func and of the stub; 'mutant' only names it in the report. Gives the names of the
+// checks that failed.
+fn suitePrologues(opts: &Options, fails: &mut List[String]) {
+  var mk = StubMarks.make();
+  let fs = program();
+  match compileX64Marked(&fs, hostAbi(), opts, &mut mk) {
+    case let Err(e) { fails.push(String.from("the program compiles")); }
+    case let Ok(mc) {
+      match load(&mc) {
+        case let Err(e) { fails.push(String.from("the program loads")); }
+        case let Ok(lc) {
+          let base = u64.from(lc.address());
+          var fake = List[u64]();
+          fake.resize(256usize, 0u64);
+          let fp = fake.viewMut() as *u64;
+          let fpa = fp as usize;
+          var cx = Ctx.make();
+          let c = cx.p;
+          let RET = 0x00007FF700001234u64;
+
+          // ---- a Func: before push rbp, after it, after mov rbp,rsp, and well into the body ----
+          var f = 0usize;
+          while f < mc.funcOffsets.len() {
+            var k = 0usize;
+            while k < 4usize {
+              var i = 0usize;
+              while i < 256usize { fake.set(i, 0u64); i = i + 1usize; }
+              wr64(c, C_FLAGS, 0x10000Bu64);
+              setRegs(c, false);
+              var off = 0u32;
+              if k == 0usize {                              // at the first byte: the return address is on top
+                fake.set(100usize, RET);
+                wr64(c, C_RSP, adr(fpa, 100usize));
+              } else if k == 1usize {                       // after push rbp
+                fake.set(100usize, RET); fake.set(99usize, orig(5u64));
+                wr64(c, C_RSP, adr(fpa, 99usize)); off = 1u32;
+              } else if k == 2usize {                       // after mov rbp,rsp
+                fake.set(100usize, RET); fake.set(99usize, orig(5u64));
+                wr64(c, C_RSP, adr(fpa, 99usize)); wr64(c, C_RBP, adr(fpa, 99usize)); off = 4u32;
+              } else {                                      // well into the body: the frame is large, rbp stayed
+                fake.set(100usize, RET); fake.set(99usize, orig(5u64));
+                wr64(c, C_RSP, adr(fpa, 60usize)); wr64(c, C_RBP, adr(fpa, 99usize)); off = 4u32 + 40u32;
+              }
+              wr64(c, C_RIP, base + u64.from(*mc.funcOffsets[f] + off));
+              step(c);
+              if !callerRestored(c, RET, adr(fpa, 101usize), false) {
+                var nm = String.from("a Func's prologue: the walk at byte ");
+                nm.appendInt(i64.from(off)); nm.append(" comes back to its caller");
+                fails.push(nm);
+              }
+              k = k + 1usize;
+            }
+            f = f + 1usize;
+          }
+
+          // ---- the entry stub, at the start and after each instruction of its prologue ----
+          let np = mk.pushEnd.len();
+          let nx = mk.xmmEnd.len();
+          let stages = 1usize + np + 1usize + nx + 1usize;
+          var s = 0usize;
+          while s < stages {
+            var i = 0usize;
+            while i < 256usize { fake.set(i, 0u64); i = i + 1usize; }
+            wr64(c, C_FLAGS, 0x10000Bu64);
+            setRegs(c, false);
+            var x = 6u8;
+            while x < 16u8 { setXmm(c, x, false); x = x + 1u8; }
+            let hs = 200usize;                                // the host's rsp at the stub's first instruction
+            fake.set(hs, RET);
+            var rsp = adr(fpa, hs);
+            var off = 0u32;
+            var framed = false;
+            // execute 's' steps: np pushes, the sub, nx saves, the frame register
+            var stepN = 0usize;
+            while stepN < s {
+              if stepN < np {
+                let reg = *mk.pushReg[stepN];
+                rsp = rsp - 8u64;
+                fake.set(200usize - (stepN + 1usize), orig(u64.from(reg)));
+                off = *mk.pushEnd[stepN];
+              } else if stepN == np {
+                rsp = rsp - u64.from(mk.alloc);
+                off = mk.allocEnd;
+              } else if stepN <= np + nx {
+                let xi = stepN - np - 1usize;
+                let disp = u64.from(*mk.xmmDisp[xi]);
+                let xr = *mk.xmmReg[xi];
+                let ap = rsp + disp;
+                let idx = usize.from((ap - u64.from(fpa)) / 8u64);
+                fake.set(idx, orig(100u64 + u64.from(xr)));
+                fake.set(idx + 1usize, orig(200u64 + u64.from(xr)));
+                off = *mk.xmmEnd[xi];
+              } else {
+                framed = true;
+                off = mk.fpEnd;
+              }
+              stepN = stepN + 1usize;
+            }
+            if framed {
+              // in the body: the generated code has clobbered everything, and rsp is wherever the native stack is
+              setRegs(c, true);
+              x = 6u8;
+              while x < 16u8 { setXmm(c, x, true); x = x + 1u8; }
+              wr64(c, C_RBP, rsp);
+              wr64(c, C_RSP, adr(fpa, 20usize));            // somewhere else on the native stack
+            } else {
+              wr64(c, C_RSP, rsp);
+            }
+            wr64(c, C_RIP, base + u64.from(mk.start + off));
+            step(c);
+            // (a prologue that has not yet clobbered anything leaves the caller's values in the context, so only the body,
+            // where the generated code has used every register, shows whether the saves were read back)
+            var good = rd64(c, C_RIP) == RET && rd64(c, C_RSP) == adr(fpa, hs + 1usize);
+            var r = 0u8;
+            while r < 16u8 {
+              if r == 3u8 || r == 5u8 || r == 6u8 || r == 7u8 || (r >= 12u8) {
+                if rd64(c, regOff(r)) != orig(u64.from(r)) { good = false; }
+              }
+              r = r + 1u8;
+            }
+            if framed {
+              var xq = 6u8;
+              while xq < 16u8 {
+                let xo = C_XMM6 + usize.from(xq - 6u8) * 16usize;
+                if rd64(c, xo) != orig(100u64 + u64.from(xq)) || rd64(c, xo + 8usize) != orig(200u64 + u64.from(xq)) { good = false; }
+                xq = xq + 1u8;
+              }
+            }
+            if !good {
+              var nm = String.from("the entry stub's prologue: the walk at byte ");
+              nm.appendInt(i64.from(off)); nm.append(" comes back to its caller with its registers");
+              fails.push(nm);
+            }
+            s = s + 1usize;
+          }
+        }
+      }
+    }
+  }
+}
+
+fn main() i32 {
+  // main's own first byte, as the system knows it: the walk must reach a frame that begins there
+  var mc0 = Ctx.make();
+  RtlCaptureContext(mc0.p);
+  let mainBegin = beginOf(rd64(mc0.p, C_RIP));
+  expect(mainBegin != 0u64, "the system knows this test's main");
+
+  suiteWalk(mainBegin);
+
+  var fails = List[String]();
+  let opts = defaultOptions();
+  suitePrologues(&opts, &mut fails);
+  expect(fails.len() == 0usize, "the walks at every instruction boundary of a Func's prologue and the stub's all come back to the caller");
+  var i = 0usize;
+  while i < fails.len() && i < 4usize { print <- "  failed: ", fails[i], "\n"; i = i + 1usize; }
+  print <- "prologue walks pass with the real unwind tables\n";
+
+  // the mutant: every size and code offset in the unwind tables one byte too large
+  var mo = defaultOptions();
+  mo.mutant = MUT_UNWIND_OFF_BY_ONE;
+  var mf = List[String]();
+  suitePrologues(&mo, &mut mf);
+  expect(mf.len() > 0usize, "caught: unwind tables with every prologue size one byte off fail the prologue walks");
+  if mf.len() > 0usize { print <- "mutant unwind prologue size off by one is caught by: ", mf[0usize], " (", mf.len(), " walks fail)\n"; }
+  done()
+}
