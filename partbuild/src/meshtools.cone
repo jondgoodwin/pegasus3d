@@ -12,6 +12,7 @@
 //   blendFrom            move a later run of vertices toward another mesh's, by a falloff around centres
 //   snapAxisX            vertices within a tolerance of the plane x = 0 put on it
 //   facesNear            the faces whose centroid lies within a radius of a point
+//   deleteFaces          cut one hole: delete a set of faces, tidied so the hole has a single clean rim
 
 pub const NO_VERTEX: u32 = 0xFFFFFFFFu32;
 const NO_TRACK: u32 = 4000000u32;
@@ -55,6 +56,257 @@ pub fn facesNear(m: &PolyMesh, origin: Vec3, r: f32) List[u32] {
     if (m.faceCentroid(u32.from(f)) - origin).length() < r { out.push(u32.from(f)); }
     f = f + 1usize;
   }
+  out
+}
+
+// W223: deleteFaces, one hole cut from a set of faces. What is deleted is the set, plus what it takes to leave a clean rim:
+// at a vertex where the faces left over would form two or more fans (a bow-tie), every fan but the longest (on a tie the one with
+// the lowest face) goes too; and an island of faces the hole cuts off from the rest of its piece, smaller than the set given,
+// goes too. The rim is then one simple loop in the mesh without those faces. Anything else is a refusal, in 'problems': no faces;
+// a face number past the mesh's last; a face on an open edge of the mesh (that would cut a notch, not a hole); no loop at all (the
+// set is a whole piece); two or more loops (two patches, a ring of faces, a tube cut through).
+//
+// The fans are walked only round the set; finding islands and counting the rim take one pass over the whole mesh.
+fn holeFind(parent: &mut List[u32], x: u32) u32 {
+  var r = x;
+  while *parent[usize.from(r)] != r {
+    parent.set(usize.from(r), *parent[usize.from(*parent[usize.from(r)])]);
+    r = *parent[usize.from(r)];
+  }
+  r
+}
+
+fn holeUnite(parent: &mut List[u32], a: u32, b: u32) {
+  let ra = holeFind(parent, a);
+  let rb = holeFind(parent, b);
+  if ra < rb { parent.set(usize.from(rb), ra); } else if rb < ra { parent.set(usize.from(ra), rb); }
+}
+
+struct HoleCut {
+  gone: List[bool];      // per face
+  all: List[u32];        // the faces to delete, in the order found
+  look: List[u32];       // vertices whose fans are to be looked at
+  open: bool;            // a face to delete lies on an open edge of the mesh
+}
+
+fn holeTake(cut: &mut HoleCut, m: &PolyMesh, f: u32) {
+  if *cut.gone[usize.from(f)] { return; }
+  cut.gone.set(usize.from(f), true);
+  cut.all.push(f);
+  let vs = m.faceVertices(f);
+  var i = 0usize;
+  while i < vs.len() {
+    if m.isBoundaryVertex(*vs[i]) { cut.open = true; }
+    cut.look.push(*vs[i]);
+    i = i + 1usize;
+  }
+}
+
+// At each vertex touched, at most one fan of kept faces: the shorter fans are taken, which touches more vertices
+fn holeUnpinch(cut: &mut HoleCut, m: &PolyMesh) {
+  var going = true;
+  while going && !cut.open {
+    var v = 0u32;
+    match cut.look.pop() {
+      case let Some(x) { v = x; }
+      case is None { going = false; }
+    }
+    if going {
+      let out = m.vertexOutgoing(v);
+      let n = out.len();
+      var faces = List[u32].withCapacity(n);
+      var i = 0usize;
+      var start = n;
+      while i < n {
+        let f = m.face(*out[i]);
+        faces.push(f);
+        if f != NO_VERTEX && *cut.gone[usize.from(f)] { start = i; }
+        i = i + 1usize;
+      }
+      if start < n {
+        // the runs of kept faces, going round from a deleted one
+        var first = List[usize]();
+        var size = List[usize]();
+        var low = List[u32]();
+        var inRun = false;
+        i = 1usize;
+        while i <= n {
+          let at = (start + i) % n;
+          let f = *faces[at];
+          if f == NO_VERTEX || *cut.gone[usize.from(f)] { inRun = false; }
+          else if !inRun { first.push(at); size.push(1usize); low.push(f); inRun = true; }
+          else {
+            let r = size.len() - 1usize;
+            size.set(r, *size[r] + 1usize);
+            if f < *low[r] { low.set(r, f); }
+          }
+          i = i + 1usize;
+        }
+        if size.len() > 1usize {
+          var best = 0usize;
+          var r = 1usize;
+          while r < size.len() {
+            if *size[r] > *size[best] || (*size[r] == *size[best] && *low[r] < *low[best]) { best = r; }
+            r = r + 1usize;
+          }
+          r = 0usize;
+          while r < size.len() {
+            var k = 0usize;
+            while r != best && k < *size[r] { holeTake(cut, m, *faces[(*first[r] + k) % n]); k = k + 1usize; }
+            r = r + 1usize;
+          }
+        }
+      }
+    }
+  }
+}
+
+// Take the islands: pieces of kept faces the deletion cut off from the rest of their piece, each smaller than 'limit' faces.
+// True if any was taken.
+fn holeIslands(cut: &mut HoleCut, m: &PolyMesh, limit: usize) bool {
+  let nf = m.faceCount();
+  var whole = List[u32].withCapacity(nf);
+  var kept = List[u32].withCapacity(nf);
+  var f = 0usize;
+  while f < nf { whole.push(u32.from(f)); kept.push(u32.from(f)); f = f + 1usize; }
+  let ne = m.edgeCount();
+  var e = 0usize;
+  while e < ne {
+    let a = m.face(m.edgeHalfedge(u32.from(e), 0u32));
+    let b = m.face(m.edgeHalfedge(u32.from(e), 1u32));
+    if a != NO_VERTEX && b != NO_VERTEX {
+      holeUnite(&mut whole, a, b);
+      if !*cut.gone[usize.from(a)] && !*cut.gone[usize.from(b)] { holeUnite(&mut kept, a, b); }
+    }
+    e = e + 1usize;
+  }
+  var size = List[u32].withCapacity(nf);     // per kept piece's root
+  var main = List[u32].withCapacity(nf);     // per whole piece's root: its largest kept piece's root
+  f = 0usize;
+  while f < nf { size.push(0u32); main.push(NO_VERTEX); f = f + 1usize; }
+  f = 0usize;
+  while f < nf {
+    if !*cut.gone[f] {
+      let r = usize.from(holeFind(&mut kept, u32.from(f)));
+      size.set(r, *size[r] + 1u32);
+    }
+    f = f + 1usize;
+  }
+  f = 0usize;
+  while f < nf {
+    if !*cut.gone[f] && holeFind(&mut kept, u32.from(f)) == u32.from(f) {
+      let w = usize.from(holeFind(&mut whole, u32.from(f)));
+      if *main[w] == NO_VERTEX || *size[f] > *size[usize.from(*main[w])] { main.set(w, u32.from(f)); }
+    }
+    f = f + 1usize;
+  }
+  var small = List[u32]();
+  f = 0usize;
+  while f < nf {
+    if !*cut.gone[f] {
+      let r = holeFind(&mut kept, u32.from(f));
+      let w = usize.from(holeFind(&mut whole, u32.from(f)));
+      if r != *main[w] && usize.from(*size[usize.from(r)]) < limit { small.push(u32.from(f)); }
+    }
+    f = f + 1usize;
+  }
+  var i = 0usize;
+  while i < small.len() { holeTake(cut, m, *small[i]); i = i + 1usize; }
+  small.len() > 0usize
+}
+
+// How many loops the rim of the deleted faces makes (once unpinched, each rim vertex has one rim edge out)
+fn holeRims(cut: &HoleCut, m: &PolyMesh) usize {
+  let nv = m.vertexCount();
+  var to = List[u32].withCapacity(nv);
+  var v = 0usize;
+  while v < nv { to.push(NO_VERTEX); v = v + 1usize; }
+  var starts = List[u32]();
+  var i = 0usize;
+  while i < cut.all.len() {
+    let hs = m.faceHalfedges(*cut.all[i]);
+    var k = 0usize;
+    while k < hs.len() {
+      let h = *hs[k];
+      let across = m.face(m.twin(h));
+      if across != NO_VERTEX && !*cut.gone[usize.from(across)] {
+        let from = m.fromVertex(h);
+        to.set(usize.from(from), m.toVertex(h));
+        starts.push(from);
+      }
+      k = k + 1usize;
+    }
+    i = i + 1usize;
+  }
+  var loops = 0usize;
+  i = 0usize;
+  while i < starts.len() {
+    var at = *starts[i];
+    if *to[usize.from(at)] != NO_VERTEX { loops = loops + 1usize; }
+    while at != NO_VERTEX && *to[usize.from(at)] != NO_VERTEX {
+      let nx = *to[usize.from(at)];
+      to.set(usize.from(at), NO_VERTEX);
+      at = nx;
+    }
+    i = i + 1usize;
+  }
+  loops
+}
+
+fn holeRefusal(problems: &mut List[String], why: &str) {
+  var s = String.from("deleteFaces: ");
+  s.append(why);
+  problems.push(s);
+}
+
+// The faces deleteFaces takes for the set 'faces' (see above); 'added' is how many of them were not in it. Empty, with a line in
+// 'problems', when the call is refused.
+fn holeFaces(m: &PolyMesh, faces: &Array[u32], added: &mut usize, problems: &mut List[String]) List[u32] {
+  let none = List[u32]();
+  let nf = m.faceCount();
+  if faces.len == 0usize {
+    holeRefusal(problems, "the set has no faces (did facesNear reach the shape?)");
+    return none;
+  }
+  var gone = List[bool].withCapacity(nf);
+  var f = 0usize;
+  while f < nf { gone.push(false); f = f + 1usize; }
+  var cut = HoleCut(gone, List[u32](), List[u32](), false);
+  var i = 0usize;
+  while i < faces.len {
+    if usize.from(faces[i]) >= nf {
+      holeRefusal(problems, "the set is not of this shape (it names a face past the shape's last)");
+      return none;
+    }
+    holeTake(&mut cut, m, faces[i]);
+    i = i + 1usize;
+  }
+  let listed = cut.all.len();
+  var again = true;
+  while again && !cut.open {
+    holeUnpinch(&mut cut, m);
+    again = !cut.open && holeIslands(&mut cut, m, listed);
+  }
+  if cut.open {
+    holeRefusal(problems, "the faces reach an open edge of the shape, so they would cut a notch, not a hole");
+    return none;
+  }
+  let loops = holeRims(&cut, m);
+  if loops == 0usize {
+    holeRefusal(problems, "the faces are a whole piece of the shape, so they leave no hole");
+    return none;
+  }
+  if loops > 1usize {
+    var why = String.from("the faces would leave ");
+    why.appendUInt(u64.from(loops));
+    why.append(" separate loops, not one hole (two patches, a ring of faces, or a tube cut through)");
+    holeRefusal(problems, why.view());
+    return none;
+  }
+  *added = cut.all.len() - listed;
+  var out = List[u32].withCapacity(cut.all.len());
+  i = 0usize;
+  while i < cut.all.len() { out.push(*cut.all[i]); i = i + 1usize; }
   out
 }
 
@@ -409,6 +661,27 @@ fn toolDeleteFacesWhere(s: List[PolyMesh], yAbove: f32, yBelow: f32, zAbove: f32
 fn toolFacesNear(s: List[PolyMesh], center: Vec3, r: f32) List[u32] {
   let m = joinOne(s);
   facesNear(&m, center, r)
+}
+
+// W223: a refusal declines the call (the part is lost, with the line); faces taken beyond the set are told
+fn toolDeleteFaces(handles: &mut ToolHandles, s: List[PolyMesh], faces: List[u32]) List[PolyMesh] {
+  let m = joinOne(s);
+  var problems = List[String]();
+  var added = 0usize;
+  let all = holeFaces(&m, faces.view(), &mut added, &mut problems);
+  if problems.len() > 0usize {
+    refuse(handles, problems[0usize].view());
+    return pieceOf(m);
+  }
+  if added > 0usize {
+    var line = String.from("deleteFaces: also deleted ");
+    line.appendUInt(u64.from(added));
+    line.append(" faces beyond the set, to leave the hole a clean rim");
+    var said = List[String]();
+    said.push(line);
+    printProblems(&said);
+  }
+  pieceOf(sculpt.deleteFaces(&m, all.view()))
 }
 
 fn idsOf(h: &List[f32]) List[u32] {
