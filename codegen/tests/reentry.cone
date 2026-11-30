@@ -1,0 +1,406 @@
+// Native code entered again from inside a gate (W226): a host import runs a second run on a context and a stack of its own,
+// as a tool's closure does (conescript's OpenCaller). What must hold, on a thread of its own with a small commit:
+//   - the fuel left is in the outer context at the gate, and what the gate leaves there is the outer run's fuel from then on
+//     (here the gate gives the inner run the outer's fuel and gives back what is left);
+//   - the TEB: in both gates the thread's limits are the host's, never either native stack's, and the inner gate growing
+//     the host stack (W217's case) is kept by both thunks: after it, in the outer gate's next call and after the run, the
+//     saved and the live StackLimit are no higher than the deepest point;
+//   - an unwind from the inner gate goes through the inner thunk, the inner Funcs and entry stub, the host's outer gate,
+//     the outer thunk, the outer Funcs and stub, and on to the host (the system's unwinder, RtlVirtualUnwind);
+//   - an inner run that traps (its gate refusing) leaves the outer run going, and its limits as they should be.
+// test.ps1 runs this binary under CODEGEN_MUTANT=no-gate-fuel and =no-teb-resave: each must fail its checks.
+
+mod reentry;
+
+import testing use *;
+import stdio use *;
+import collections use *;
+import codegen use *;
+import libc;
+
+// Windows only: elsewhere the test is skipped (a Linux run has no TEB)
+#if #os == .windows {
+
+extern {
+  fn @c(system) CreateThread(sec: *u8, stack: usize, start: usize, param: *u8, flags: u32, id: *u32) usize;
+  fn @c(system) WaitForSingleObject(h: usize, ms: u32) u32;
+  fn @c(system) CloseHandle(h: usize) i32;
+  fn @c(system) VirtualAlloc(addr: *u8, size: usize, kind: u32, protect: u32) *u8;
+  fn @c(system) VirtualProtect(addr: *u8, size: usize, protect: u32, old: *u32) i32;
+  fn @c(system) FlushInstructionCache(process: usize, addr: *u8, size: usize) i32;
+  fn @c(system) GetCurrentProcess() usize;
+  fn @c(system) RtlLookupFunctionEntry(pc: u64, base: *u64, history: *u8) *u8;
+  fn @c(system) RtlVirtualUnwind(kind: u32, base: u64, pc: u64, fe: *u8, ctx: *u8, handlerData: *u64, establisher: *u64, ptrs: *u8) *u8;
+  fn @c(system) RtlCaptureContext(ctx: *u8);
+}
+
+const C_SIZE = 1232usize;
+const C_RSP = 0x98usize;
+const C_RIP = 0xF8usize;
+
+fn rd64(p: *u8, off: usize) u64 { *((p + off) as *u64) }
+fn wr64(p: *u8, off: usize, v: u64) { *((p + off) as *u64) = v; }
+
+// A routine that gives the TEB's field at gs:[off]
+fn makeReadTeb(off: u32) usize {
+  var a = Asm.make();
+  a.movRGs(RAX, off);
+  a.ret();
+  let mem = VirtualAlloc(null, 4096usize, 0x3000u32, 0x04u32);
+  var i = 0usize;
+  while i < a.code.len() { *(mem + i) = *a.code[i]; i = i + 1usize; }
+  var old = 0u32;
+  VirtualProtect(mem, 4096usize, 0x20u32, &mut old as *u32);
+  FlushInstructionCache(GetCurrentProcess(), mem, 4096usize);
+  mem as usize
+}
+
+fn readTeb(code: usize) usize {
+  let f = (code as *u8) as &fn @c () usize;
+  f()
+}
+
+fn take(b: &mut FuncBuilder) Func {
+  var f = Func(String(), List[u8](), List[Block](), 0u32, 0u32, 0u64);
+  f <-> b.func;
+  f
+}
+
+const OUTER = 1u64;     // the outer run's gate: run the inner
+const LOOK = 2u64;      // the outer run's next gate: what the limits and the fuel are
+const INNER = 3u64;     // the inner run's gate: grow, walk, look
+const REFUSE = 4u64;    // the inner run's gate refuses
+
+// 0 outer: charge 3, gate OUTER, charge 2, gate LOOK. 1 inner entry: charge 5, call 2, add 1. 2 inner leaf: charge 1, gate.
+// 3 inner refusing: charge 1, gate REFUSE.
+fn gateOn(b: &mut FuncBuilder, n: u32, k: u64, site: u64) {
+  b.opImm(IR_OUT_SET, NO_REG, n, 0u64);
+  b.sited(IR_GATE, k, site);
+}
+
+fn program() Funcs {
+  var fs = Funcs();
+  {
+    var b = FuncBuilder.make("outer", 1u32, 0x100u64);
+    b.needOut(1u32);
+    let n = b.vreg(CLASS_INT);
+    b.opImm(IR_ARG_GET, n, NO_REG, 0u64);
+    b.sited(IR_FUEL, 3u64, 0x101u64);
+    gateOn(&mut b, n, OUTER, 0x102u64);
+    let got = b.vreg(CLASS_INT);
+    b.opImm(IR_OUT_GET, got, NO_REG, 0u64);
+    b.sited(IR_FUEL, 2u64, 0x103u64);
+    gateOn(&mut b, got, LOOK, 0x104u64);
+    b.opImm(IR_ARG_SET, NO_REG, got, 0u64);
+    b.ret();
+    fs.push(take(&mut b));
+  }
+  {
+    var b = FuncBuilder.make("innerEntry", 1u32, 0x200u64);
+    b.needOut(1u32);
+    let n = b.vreg(CLASS_INT);
+    b.opImm(IR_ARG_GET, n, NO_REG, 0u64);
+    b.sited(IR_FUEL, 5u64, 0x201u64);
+    b.opImm(IR_OUT_SET, NO_REG, n, 0u64);
+    b.sited(IR_CALL, 2u64, 0x202u64);
+    let r = b.vreg(CLASS_INT);
+    b.opImm(IR_OUT_GET, r, NO_REG, 0u64);
+    let one = b.vreg(CLASS_INT);
+    b.opImm(IR_ICONST, one, NO_REG, 1u64);
+    b.op3(IR_IADD, r, r, one);
+    b.opImm(IR_ARG_SET, NO_REG, r, 0u64);
+    b.ret();
+    fs.push(take(&mut b));
+  }
+  {
+    var b = FuncBuilder.make("innerLeaf", 1u32, 0x300u64);
+    b.needOut(1u32);
+    let n = b.vreg(CLASS_INT);
+    b.opImm(IR_ARG_GET, n, NO_REG, 0u64);
+    b.sited(IR_FUEL, 1u64, 0x301u64);
+    gateOn(&mut b, n, INNER, 0x302u64);
+    let r = b.vreg(CLASS_INT);
+    b.opImm(IR_OUT_GET, r, NO_REG, 0u64);
+    b.opImm(IR_ARG_SET, NO_REG, r, 0u64);
+    b.ret();
+    fs.push(take(&mut b));
+  }
+  {
+    var b = FuncBuilder.make("innerRefuses", 1u32, 0x400u64);
+    b.needOut(1u32);
+    let n = b.vreg(CLASS_INT);
+    b.opImm(IR_ARG_GET, n, NO_REG, 0u64);
+    b.sited(IR_FUEL, 1u64, 0x401u64);
+    gateOn(&mut b, n, REFUSE, 0x402u64);
+    b.ret();
+    fs.push(take(&mut b));
+  }
+  fs
+}
+
+struct Rec {
+  limitCode: usize;      // reads gs:[0x10]
+  baseCode: usize;       // reads gs:[0x08]
+  lc: usize;             // the LoadedCode, and the inner run's stack
+  innerStack: usize;
+  innerFunc: u32;
+  hostBase: usize;       // the thread's StackBase before the run
+  outerStackLo: usize;   // the two native stacks, to check the limits are neither
+  innerStackLo: usize;
+  deepest: usize;
+  innerBase: usize;      // the TEB's StackBase in the inner gate
+  innerLimit: usize;
+  outerBase: usize;      // and in the outer gate
+  lookTeb: usize;        // the TEB's StackLimit at the LOOK gate
+  lookSaved: usize;      // the outer context's saved host limit then
+  fuelOuter: u64;        // the fuel the outer gate saw
+  fuelInnerGate: u64;    // the fuel the inner gate saw
+  fuelLook: u64;
+  innerTrap: u64;
+  innerSite: u64;
+  innerOut: u64;
+  innerFuelLeft: u64;
+  calls: u32;
+  frames: List[u32];     // from the inner gate: a code for each frame found (walk below)
+  rips: List[u64];
+  ctxRecord: List[u8];
+}
+
+// Recursion about 64 bytes a frame, every local live across the call; at the bottom the TEB's StackLimit is read
+fn deep(n: u64, read: usize, atBottom: *usize) u64 {
+  if n == 0u64 { *atBottom = readTeb(read); return 1u64; }
+  let a0 = n * 3u64; let a1 = n * 5u64; let a2 = n * 7u64; let a3 = n * 11u64; let a4 = n * 13u64; let a5 = n * 17u64;
+  let a6 = n * 19u64; let a7 = n * 23u64; let a8 = n * 29u64; let a9 = n * 31u64; let a10 = n * 37u64; let a11 = n * 41u64;
+  let a12 = n * 43u64; let a13 = n * 47u64; let a14 = n * 53u64; let a15 = n * 59u64; let a16 = n * 61u64; let a17 = n * 67u64;
+  let r = deep(n - 1u64, read, atBottom);
+  (r * 6364136223846793005u64 + a0) ^ (a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17)
+}
+
+const GROW_FRAMES = 9000u64;      // about 560 KiB of stack
+const MIN_GROWTH = 262144usize;
+
+// The system's unwinder from here, up to 64 frames: each frame's rip
+fn walk(r: &mut Rec) {
+  var raw = List[u8]();
+  raw.resize(C_SIZE + 32usize, 0u8);
+  let base = raw.viewMut() as *u8;
+  let c = base + (16usize - ((base as usize) % 16usize)) % 16usize;
+  RtlCaptureContext(c);
+  var n = 0u32;
+  while n < 64u32 {
+    let rip = rd64(c, C_RIP);
+    if rip == 0u64 { break; }
+    r.rips.push(rip);
+    var imageBase = 0u64;
+    let fe = RtlLookupFunctionEntry(rip, &mut imageBase as *u64, null);
+    if (fe as usize) == 0usize {
+      let sp = rd64(c, C_RSP);
+      wr64(c, C_RIP, *(usize.from(sp) as *u64));
+      wr64(c, C_RSP, sp + 8u64);
+    } else {
+      var hd = 0u64;
+      var est = 0u64;
+      RtlVirtualUnwind(0u32, imageBase, rip, fe, c, &mut hd as *u64, &mut est as *u64, null);
+    }
+    n = n + 1u32;
+  }
+}
+
+fn @c innerGate(ctx: *u8, k: u64, slots: *u64) u64 {
+  let nc = ctx as *NativeCtx;
+  let r = &mut *((*nc).user as *Rec);
+  r.calls = r.calls + 1u32;
+  if k == REFUSE { return 0u64; }
+  r.fuelInnerGate = (*nc).fuel;
+  r.innerBase = readTeb(r.baseCode);
+  r.innerLimit = readTeb(r.limitCode);
+  var bottom = 0usize;
+  if deep(GROW_FRAMES, r.limitCode, &mut bottom as *usize) == 0u64 { return 0u64; }
+  r.deepest = bottom;
+  walk(r);
+  *slots = *slots + 1000u64;
+  1u64
+}
+
+fn @c outerGate(ctx: *u8, k: u64, slots: *u64) u64 {
+  let nc = ctx as *NativeCtx;
+  let r = &mut *((*nc).user as *Rec);
+  r.calls = r.calls + 1u32;
+  if k == LOOK {
+    r.lookTeb = readTeb(r.limitCode);
+    r.lookSaved = (*nc).hostLimit;
+    r.fuelLook = (*nc).fuel;
+    return 1u64;
+  }
+  r.fuelOuter = (*nc).fuel;
+  r.outerBase = readTeb(r.baseCode);
+  let lc = &*(r.lc as *LoadedCode);
+  let st = &*(r.innerStack as *NativeStack);
+  var ctx2 = newCtx(&innerGate as usize, (*nc).fuel, r as usize);
+  st.bind(&mut ctx2);
+  var area = List[u64]();
+  area.push(*slots);
+  r.innerTrap = lc.call(&mut ctx2, r.innerFunc, area.viewMut());
+  r.innerSite = ctx2.trapSite;
+  r.innerOut = *area[0usize];
+  r.innerFuelLeft = ctx2.fuel;
+  (*nc).fuel = ctx2.fuel;           // what the inner run spent is the outer's
+  *slots = if r.innerTrap == TRAP_NONE { *area[0usize] } else { 7u64 };
+  1u64
+}
+
+struct Job { lc: usize; ctx: usize; area: usize; rec: usize; result: u64; before: usize; after: usize; base: usize; }
+
+fn @c runMain(p: *u8) u32 {
+  let j = &mut *(p as *Job);
+  let lc = &*(j.lc as *LoadedCode);
+  let ctx = &mut *(j.ctx as *NativeCtx);
+  let r = &mut *(j.rec as *Rec);
+  j.before = readTeb(r.limitCode);
+  r.hostBase = readTeb(r.baseCode);
+  j.result = lc.call(ctx, 0u32, mem.sliceFromPartsMut(j.area as *u64, 1usize));
+  j.after = readTeb(r.limitCode);
+  0u32
+}
+
+fn ck(fails: &mut List[String], ok: bool, name: &str) { if !ok { fails.push(String.from(name)); } }
+
+const FUEL = 1000u64;
+
+fn newRec(limitCode: usize, baseCode: usize, lc: usize, st: usize, func: u32) Rec {
+  Rec(limitCode, baseCode, lc, st, func, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0u64, 0u64, 0u64,
+      99u64, 0u64, 0u64, 0u64, 0u32, List[u32](), List[u64](), List[u8]())
+}
+
+// What a rip is: the index of the Func it is in, 100 the entry stub, 101 the trap unwind, 102 the thunk, 200 outside the code
+fn classify(rip: u64, base: u64, mc: &MachineCode, mk: &StubMarks) u32 {
+  if rip < base || rip >= base + u64.from(mc.bytes.len()) { return 200u32; }
+  let off = u32.from(rip - base);
+  var i = 0usize;
+  while i < mc.funcOffsets.len() {
+    if off >= *mc.funcOffsets[i] && off < *mc.funcOffsets[i] + *mc.funcSizes[i] { return u32.from(i); }
+    i = i + 1usize;
+  }
+  if off >= mk.start && off < mk.stubEnd { return 100u32; }
+  if off >= mk.thunkStart && off < mk.thunkEnd { return 102u32; }
+  200u32
+}
+
+// The generated-code frames of the walk, innermost first, with each run of host frames as one 200
+fn shape(r: &Rec, base: u64, mc: &MachineCode, mk: &StubMarks) List[u32] {
+  var out = List[u32]();
+  var i = 0usize;
+  while i < r.rips.len() {
+    let c = classify(*r.rips[i], base, mc, mk);
+    if !(c == 200u32 && out.len() > 0usize && *out[out.len() - 1usize] == 200u32) { out.push(c); }
+    i = i + 1usize;
+  }
+  out
+}
+
+// One run of the outer function on a thread of its own, the inner function being 'inner'
+fn runCase(lc: &LoadedCode, mc: &MachineCode, mk: &StubMarks, outerSt: &NativeStack, innerSt: &NativeStack, limitCode: usize,
+           baseCode: usize, inner: u32, refusing: bool, fails: &mut List[String]) {
+  var rec = newRec(limitCode, baseCode, (lc as *u8) as usize, (innerSt as *u8) as usize, inner);
+  var ctx = newCtx(&outerGate as usize, FUEL, (&mut rec as *u8) as usize);
+  outerSt.bind(&mut ctx);
+  rec.outerStackLo = ctx.natAlloc;
+  var probe = newCtx(&innerGate as usize, 0u64, 0usize);
+  innerSt.bind(&mut probe);
+  rec.innerStackLo = probe.natAlloc;
+  var area = List[u64]();
+  area.push(5u64);
+  var job = Job((lc as *u8) as usize, (&mut ctx as *u8) as usize, (area.viewMut() as *u64) as usize, (&mut rec as *u8) as usize,
+                99u64, 0usize, 0usize, 0usize);
+  var tid = 0u32;
+  let th = CreateThread(null, 8usize * 1024usize * 1024usize, &runMain as usize, (&mut job as *u8), 0x10000u32, &mut tid as *u32);
+  if th == 0usize { fails.push(String.from("a thread")); return; }
+  WaitForSingleObject(th, 0xFFFFFFFFu32);
+  CloseHandle(th);
+  ck(fails, job.result == TRAP_NONE, "the outer run finishes");
+  // the fuel: charged 3, then the inner run's own charges, then 2
+  ck(fails, rec.fuelOuter == FUEL - 3u64, "the outer gate sees the fuel left after the outer's charge");
+  if !refusing {
+    ck(fails, rec.innerTrap == TRAP_NONE && rec.innerOut == 1006u64 && *area[0usize] == 1006u64, "the inner run gives its answer, which the outer run takes");
+    ck(fails, rec.fuelInnerGate == FUEL - 9u64, "the inner gate sees the fuel left after the inner's charges (5 and 1, and the call's none)");
+    ck(fails, rec.innerFuelLeft == FUEL - 9u64, "the inner run ends with that fuel");
+    ck(fails, rec.fuelLook == FUEL - 11u64 && ctx.fuel == FUEL - 11u64, "the outer run goes on with what the gate left, charged 2 more");
+  } else {
+    ck(fails, rec.innerTrap == TRAP_GATE && rec.innerSite == 0x402u64 && *area[0usize] == 7u64, "the inner run traps at its gate and the outer goes on");
+    ck(fails, rec.fuelLook == FUEL - 6u64 && ctx.fuel == FUEL - 6u64, "after the inner trap the outer has the fuel the inner left");
+  }
+  // the TEB
+  ck(fails, rec.outerBase == rec.hostBase, "in the outer gate the TEB names the host's stack");
+  if !refusing {
+    ck(fails, rec.innerBase == rec.hostBase, "in the inner gate the TEB names the host's stack, not a native one");
+    ck(fails, rec.innerLimit != rec.outerStackLo && rec.innerLimit != rec.innerStackLo, "nor is its limit a native stack's");
+    ck(fails, rec.deepest != 0usize && rec.deepest + MIN_GROWTH < job.before, "the inner gate grew the host stack by hundreds of KiB");
+    ck(fails, rec.lookTeb <= rec.deepest, "at the outer run's next gate the TEB's StackLimit is no higher than at the inner gate's deepest");
+    ck(fails, rec.lookSaved <= rec.deepest, "and the outer context's saved host limit is no higher");
+    ck(fails, job.after <= rec.deepest, "after the run the thread's StackLimit is no higher either");
+    // the walk: host (inner gate), thunk, innerLeaf, innerEntry, stub, host (outer gate), thunk, outer, stub, host
+    let s = shape(&rec, u64.from(lc.address()), mc, mk);
+    var line = String.from("walk from the inner gate:");
+    var i = 0usize;
+    while i < s.len() { line <- " "; line <- *s[i]; i = i + 1usize; }
+    print <- line.view(), "\n";
+    var want = List[u32]();
+    want.push(200u32); want.push(102u32); want.push(2u32); want.push(1u32); want.push(100u32); want.push(200u32);
+    want.push(102u32); want.push(0u32); want.push(100u32); want.push(200u32);
+    var okShape = s.len() >= want.len();
+    i = 0usize;
+    while okShape && i < want.len() { if *s[i] != *want[i] { okShape = false; } i = i + 1usize; }
+    ck(fails, okShape, "an unwind from the inner gate crosses both levels and reaches the host");
+  }
+}
+
+fn main() i32 {
+  var o = defaultOptions();
+  let mv = libc.getenv("CODEGEN_MUTANT");
+  if (mv as usize) != 0usize {
+    // "no-gate-fuel" or "no-teb-resave"
+    if *(mv + 3usize) == 'g' { o.mutant = MUT_NO_GATE_FUEL; } else { o.mutant = MUT_NO_TEB_RESAVE; }
+  }
+  var fails = List[String]();
+  var built = false;
+  var mk = StubMarks.make();
+  let fs = program();
+  match compileX64Marked(&fs, hostAbi(), &o, &mut mk) {
+    case let Err(e) { print <- "compile: ", e, "\n"; }
+    case let Ok(mc) {
+      match load(&mc) {
+        case let Err(e) { print <- "load: ", e, "\n"; }
+        case let Ok(lc) {
+          let bytes = usize.from(nativeStackBytes(mc.stackNeed));
+          match NativeStack.make(bytes) {
+            case let Err(e) { print <- "stack: ", e, "\n"; }
+            case let Ok(outerSt) {
+              match NativeStack.make(bytes) {
+                case let Err(e) { print <- "stack: ", e, "\n"; }
+                case let Ok(innerSt) {
+                  built = true;
+                  let limitCode = makeReadTeb(0x10u32);
+                  let baseCode = makeReadTeb(0x08u32);
+                  runCase(&lc, &mc, &mk, &outerSt, &innerSt, limitCode, baseCode, 1u32, false, &mut fails);
+                  runCase(&lc, &mc, &mk, &outerSt, &innerSt, limitCode, baseCode, 3u32, true, &mut fails);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  ck(&mut fails, built, "the program compiles, loads and has two stacks");
+  var i = 0usize;
+  while i < fails.len() { print <- "FAILED: ", fails[i], "\n"; i = i + 1usize; }
+  expectInt(i64.from(fails.len()), 0i64, "native code entered again from inside a gate keeps the fuel, the TEB's limits and the walk across both levels");
+  print.flush();
+  done()
+}
+
+} #else {
+
+fn main() i32 { skip("the TEB is Windows's") }
+
+}

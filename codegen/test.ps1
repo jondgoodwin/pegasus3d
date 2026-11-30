@@ -27,7 +27,11 @@ foreach ($m in @("no-trap-switch", "gg")) {
 #   thunk CODEGEN_MUTANT=no-teb-resave   the thunk keeps the StackLimit from before the gate: the growth case's checks fail
 #   thunk CODEGEN_MUTANT=teb-host-late   the thunk sets the host's limits after its pushes: the first touch of the guard page by
 #                                        a push kills the process (0x80000001)
-foreach ($pair in @(@("teb", "no-teb-trap-restore"), @("dump", "no-teb-swap"), @("thunk", "no-teb-resave"), @("thunk", "teb-host-late"))) {
+# W226, native code entered again from inside a gate (tests\reentry.cone):
+#   reentry CODEGEN_MUTANT=no-gate-fuel   the thunk leaves ctx.fuel stale at a gate: the fuel checks fail
+#   reentry CODEGEN_MUTANT=no-teb-resave  the outer thunk puts back a StackLimit from before the inner gate grew the stack
+foreach ($pair in @(@("teb", "no-teb-trap-restore"), @("dump", "no-teb-swap"), @("thunk", "no-teb-resave"), @("thunk", "teb-host-late"),
+                    @("reentry", "no-gate-fuel"), @("reentry", "no-teb-resave"))) {
   $exe2 = "$PSScriptRoot\build\release\tests\$($pair[0])\$($pair[0]).exe"
   $env:CODEGEN_MUTANT = $pair[1]
   & $exe2 2>&1 | Select-Object -Last 2 | Out-Null

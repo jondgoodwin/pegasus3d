@@ -208,7 +208,7 @@ fn liftUnit(v: &VerifiedCode, u: usize, opts: LiftOpts, flipped: *u8) Func {
        || op == OP_LOCAL_SET || op == OP_LOCAL_TEE || op == OP_PART_CONST || op == OP_TUPLE_MAKE || op == OP_SELECT
        || op == OP_DROP || op == OP_CALL || op == OP_IMPORT {
       a1 = getU(cb, &mut pos, cb.len, &mut bad);
-    } else if op == OP_TUPLE_GET || op == OP_LIST_MAKE || op == OP_CLOSURE_MAKE {      // (never run: see 'exec')
+    } else if op == OP_TUPLE_GET || op == OP_LIST_MAKE || op == OP_CLOSURE_MAKE {
       a1 = getU(cb, &mut pos, cb.len, &mut bad);
       a2 = getU(cb, &mut pos, cb.len, &mut bad);
     } else if op == OP_F64_CONST {
@@ -408,6 +408,21 @@ fn liftUnit(v: &VerifiedCode, u: usize, opts: LiftOpts, flipped: *u8) Func {
         lf.stack.truncate(lf.stack.len() - total);
         k = 0usize;
         while k < n { lf.stack.push(*keep[k]); k = k + 1usize; }
+      }
+      case OP_CLOSURE_MAKE {
+        // a runtime entry like list.make: the captured values (their tuple's slots) go out, a handle comes back, and the
+        // closure is two slots, the unit and the handle. Always through the gate, none captured too, as the interpreter's
+        let envT = u32.from(a2);
+        let total = if envT == NO_ENV { 0usize } else { usize.from(*v.slots[usize.from(envT)]) };
+        let base = lf.stack.len() - total;
+        var k = 0usize;
+        while k < total { lf.fb.opImm(IR_OUT_SET, NO_REG, *lf.stack[base + k], u64.from(k)); k = k + 1usize; }
+        lf.stack.truncate(base);
+        lf.fb.needOut(u32.from(if total > 1usize { total } else { 1usize }));
+        lf.fb.sited(IR_GATE, CLOSURE_GATE | u64.from(total), site);
+        lf.iconst(a1);
+        let d = lf.push(CLASS_INT);
+        lf.fb.opImm(IR_OUT_GET, d, NO_REG, 0u64);
       }
       case OP_LIST_MAKE {
         let t = usize.from(a1);
@@ -625,12 +640,22 @@ struct GateCtx {
   tables: *u8;
   code: *u8;
   win: *u8;               // the runner's List[u64] for an import's window, kept between calls so that none allocates
-  dispatch: &fn(handles: *u8, tables: *u8, code: *u8, win: *u8, k: u64, slots: *u64) u64;
+  native: *NativeCode;    // the code that is running: an import that takes a closure is told to run it natively too
+  stopped: Option[Trap];  // a closure's trap, which is the run's (it takes the place of the import's refusal)
+  refSlots: *u64;         // OPEN_MUT_BY_REF (tests): where the last closure's captured values were
+  dispatch: &fn(g: *u8, ctx: *u8, k: u64, slots: *u64) u64;
 }
 
-// list.make's runtime entry and every import: what the interpreter's OP_LIST_MAKE and OP_IMPORT do
-fn dispatch[V](hp: *u8, tp: *u8, cp: *u8, wp: *u8, k: u64, slots: *u64) u64 {
-  let handles = hp as *HandleTable[V];
+// A gate key's high half for closure.make's runtime entry (the low half is how many slots it captures): list.make's is 1,
+// the maths ops' 2 (maths.cone)
+const CLOSURE_GATE = 3u64 << 32u64;
+
+// list.make's and closure.make's runtime entries and every import: what the interpreter's OP_LIST_MAKE, OP_CLOSURE_MAKE and
+// OP_IMPORT do. 'ctx' is the NativeCtx, whose fuel is current at a gate
+fn dispatch[V](gp: *u8, ctx: *u8, k: u64, slots: *u64) u64 {
+  let g = gp as *GateCtx;
+  let nc = ctx as *NativeCtx;
+  let handles = (*g).handles as *HandleTable[V];
   if (k >> 32u64) == 2u64 {
     // a maths op: the same routine as the interpreter's (maths.cone); a domain refusal says why and is the gate's 0
     let op = u8.from(k & 0xFFu64);
@@ -650,8 +675,25 @@ fn dispatch[V](hp: *u8, tp: *u8, cp: *u8, wp: *u8, k: u64, slots: *u64) u64 {
     *slots = h;
     return 1u64;
   }
-  let tables = tp as *ImportTables[V];
-  let code = cp as *VerifiedCode;
+  let tables = (*g).tables as *ImportTables[V];
+  if (k >> 32u64) == 3u64 {
+    // closure.make: the captured values copied (by value) into a handle of their own; none captured is handle 0
+    let total = usize.from(k & 0xFFFFFFFFu64);
+    var h = 0u64;
+    if total != 0usize {
+      let reversed = ((*tables).openMutant & OPEN_MUT_ENV_REVERSED) != 0u32;
+      var payload = List[u64]();
+      var i = 0usize;
+      while i < total { payload.push(*(slots + (if reversed { total - 1usize - i } else { i }))); i = i + 1usize; }
+      let hm = &mut *handles;
+      h = hm.alloc(HANDLE_ENV, payload);
+      if ((*tables).openMutant & OPEN_MUT_BY_REF) != 0u32 { hm.open.refEnv = h; (*g).refSlots = slots; }
+    }
+    *slots = h;
+    return 1u64;
+  }
+  let wp = (*g).win;
+  let code = (*g).code as *VerifiedCode;
   let ri = &(*code).imports[usize.from(k)];
   let n = usize.from(ri.paramSlots);
   let r = usize.from(ri.resultSlots);
@@ -659,9 +701,27 @@ fn dispatch[V](hp: *u8, tp: *u8, cp: *u8, wp: *u8, k: u64, slots: *u64) u64 {
   let f = (*tables).entries[usize.from(ri.table)].call;
   // (a failure message is cleared only when there is one: assigning a fresh String runs the old one's drop every import)
   if (*handles).fail.len() != 0usize { (*handles).fail = String(); }
+  // an import that takes a closure: what Interpreter.callImport does. The fuel left is the context's here (the thunk put it
+  // there), and goes back there; the closure runs natively too
+  let takes = ri.closures;
+  if takes {
+    let hm = &mut *handles;
+    if hm.open.refEnv != 0u64 {
+      var j = 0usize;
+      while j < hm.data[usize.from(hm.open.refEnv)].len() {
+        (&mut hm.data[usize.from(hm.open.refEnv)]).set(j, *((*g).refSlots + j));
+        j = j + 1usize;
+      }
+      hm.open.refEnv = 0u64;
+    }
+    hm.open.ready(&*code, (*nc).fuel);
+    let running = (*g).native;
+    hm.open.useNative(&*running, (*tables).openMutant);
+  }
   // NB8: the import works on the native slots themselves, as a view of 'w' of them (the generated code's outgoing area,
   // which holds at least that many), so nothing is copied in or out. The interpreter gives it a window of the same length,
   // and nothing else reads the slots while it runs.
+  var ok = false;
   if (wp as usize) != 0usize {
     // test fault (NativeRunner.importMutant = 1): the window path before NB8 but with the copy-back of the results left out
     let kept = &mut *(wp as *List[u64]);
@@ -670,19 +730,47 @@ fn dispatch[V](hp: *u8, tp: *u8, cp: *u8, wp: *u8, k: u64, slots: *u64) u64 {
     win.clear();
     var q = 0usize;
     while q < w { win.push(*(slots + q)); q = q + 1usize; }
-    let okm = f(&mut *handles, win.viewMut());
+    ok = f(&mut *handles, win.viewMut());
     win <-> *kept;
-    return if okm { 1u64 } else { 0u64 };
+  } else {
+    ok = f(&mut *handles, mem.sliceFromPartsMut(slots, w));
   }
-  let ok = f(&mut *handles, mem.sliceFromPartsMut(slots, w));
+  if takes {
+    let hm = &mut *handles;
+    if ((*tables).openMutant & OPEN_MUT_NO_CHARGE) == 0u32 { (*nc).fuel = hm.open.fuel; }
+    let stopped = hm.open.done();
+    match stopped {
+      case let Some(t) {
+        // the closure's own trap says what went wrong, not 'an import refused'
+        if ((*tables).openMutant & OPEN_MUT_IMPORT_FAILED) == 0u32 {
+          (*g).stopped = Some[Trap](t);
+          return 0u64;
+        }
+      }
+      case is None {}
+    }
+  }
   if ok { 1u64 } else { 0u64 }
+}
+
+// A closure's gate: the maths ops and nothing else (rule 5b). A domain refusal is noted for OpenCaller, which says it
+fn @c openGate(ctx: *u8, k: u64, slots: *u64) u64 {
+  let nc = ctx as *NativeCtx;
+  let caller = (*nc).user as *OpenCaller;
+  if (k >> 32u64) != 2u64 { return 0u64; }
+  let op = u8.from(k & 0xFFu64);
+  let a = f64.fromBits(*slots);
+  let b = if mathArity(op) == 2usize { f64.fromBits(*(slots + 1usize)) } else { 0.0 };
+  if mathDomain(op, a, b) { (*caller).domainOp = op; return 0u64; }
+  *slots = mathApply(op, a, b).bits();
+  1u64
 }
 
 fn @c nativeGate(ctx: *u8, k: u64, slots: *u64) u64 {
   let nc = ctx as *NativeCtx;
   let g = (*nc).user as *GateCtx;
   let d = (*g).dispatch;
-  d((*g).handles, (*g).tables, (*g).code, (*g).win, k, slots)
+  d(g as *u8, ctx, k, slots)
 }
 
 fn nativeTrap(kind: TrapKind, site: u64, message: String) Option[Trap] {
@@ -730,7 +818,10 @@ pub struct NativeRunner {
                        unit: u32, args: &Array[u64], out: &mut List[u64]) Option[Trap] {
     self.runsInterp = self.runsInterp + 1u64;
     self.interp.setFuel(self.fuel);
+    // (the closures of this run go to the child interpreter, and are counted)
+    handles.open.runnerFellBack = true;
     let r = self.interp.run(v, tables, handles, unit, args, out);
+    handles.open.runnerFellBack = false;
     self.fuel = self.interp.fuelLeft();
     r
   }
@@ -757,9 +848,6 @@ pub struct NativeRunner {
   fn exec[V](self: &mut, n: &NativeCode, v: &VerifiedCode, tables: &ImportTables[V], handles: &mut HandleTable[V],
              unit: u32, args: &Array[u64], out: &mut List[u64]) Option[Trap] {
     if self.fellBack { return self.runInterpreted(v, tables, handles, unit, args, out); }
-    // A unit that makes closures (by itself or by a call) runs on the interpreter: native code does not yet make them or call
-    // a tool's OpenCaller (native-backend's, open-functions spec section 5)
-    if usize.from(unit) < v.unitCount() && v.makesClosures(usize.from(unit)) { return self.runInterpreted(v, tables, handles, unit, args, out); }
     out.clear();
     let cur = usize.from(unit);
     if cur >= v.units.len() || cur >= n.funcs.len() || args.len != usize.from(v.units[cur].paramSlots) {
@@ -770,7 +858,8 @@ pub struct NativeRunner {
     self.area.resize(usize.from(n.funcs[cur].nArea), 0u64);
     var i = 0usize;
     while i < args.len { self.area.set(i, args[i]); i = i + 1usize; }
-    var g = GateCtx(handles as *u8, tables as *u8, v as *u8, if self.importMutant == 1u32 { (&mut self.win) as *u8 } else { 0usize as *u8 }, &dispatch[V]);
+    var g = GateCtx(handles as *u8, tables as *u8, v as *u8, if self.importMutant == 1u32 { (&mut self.win) as *u8 } else { 0usize as *u8 },
+                    n as *NativeCode, None[Trap], 0usize as *u64, &dispatch[V]);
     var ctx = newCtx(&nativeGate as usize, self.fuel, (&mut g as *u8) as usize);
     var t = 0u64;
     if n.native {
@@ -805,6 +894,12 @@ pub struct NativeRunner {
     }
     if t == TRAP_FUEL { return nativeTrap(TrapKind.FuelOut, ctx.trapSite, String.from("out of fuel")); }
     if t == TRAP_GATE {
+      // a closure's trap is the run's, as the interpreter gives it
+      if g.stopped is Some {
+        var s = None[Trap];
+        s <-> g.stopped;
+        return s;
+      }
       let m = if handles.fail.len() == 0usize { String.from("an import refused") } else { handles.fail.clone() };
       // a maths op's refusal is a Domain trap (its text is the one the interpreter gives)
       if m.view() == mathDomainText(OP_F64_LN) || m.view() == mathDomainText(OP_F64_POW) {
