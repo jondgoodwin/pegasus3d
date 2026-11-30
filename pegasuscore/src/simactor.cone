@@ -651,7 +651,10 @@ pub actor Sim {
     else if role == SIM_SERVER { self.moveServer(); }
     else { self.move(); }
     if role != SIM_CLIENT { rules.animate(step, STEP_NS); }   // move: the animators (a client's parts are the server's)
-    if role != SIM_CLIENT { rules.stepAll(step, STEP_NS); }   // move: the step functions (W148, for review)
+    // (PEGASUS_MUTANT=step-pause-empty: a server runs no step function while nobody is there, which gallery-test must catch)
+    if role != SIM_CLIENT && !(role == SIM_SERVER && net.clients.len() == 0usize && mutantIs("step-pause-empty")) {
+      rules.stepAll(step, STEP_NS);   // move: the step functions (W148, for review)
+    }
     if role != SIM_CLIENT { self.testLightChange(); }
     self.sense();
     self.react();
@@ -810,7 +813,9 @@ pub actor Sim {
     let handler = eventHandler(Uni[fn(ev: NetEvent) + Sendable](fn(ev: NetEvent) [me] { me.onNet(ev); }));
     if role == SIM_SERVER {
       let bindTo = if io.net.loopback { SocketAddr.localhost(u16.from(io.net.port)) } else { SocketAddr.v4(0u8, 0u8, 0u8, 0u8, u16.from(io.net.port)) };
-      let bound = mustListen(bindTo, NetConfig.defaults(), handler);
+      var cfg = NetConfig.defaults();
+      cfg.goodRate = SERVER_RATE;          // a flock's snapshot is several packets (netplay.cone)
+      let bound = mustListen(bindTo, cfg, handler);
       net.port = u32.from(bound.port);
       printStr(numberLine("Serving on UDP port ", u64.from(net.port), "\n").view());   // one string: with two instances in a process another's line must not tear it
       if io.net.impairLoss > 0u32 || io.net.impairLatency > 0u32 || io.net.impairJitter > 0u32 {
@@ -1049,6 +1054,23 @@ pub actor Sim {
         }
         first = false;
         sendLatest(&mut r.conn, STREAM_SHARED, shared);
+        // what did not fit follows in further pieces, each the next changes by version (netplay.cone).
+        // (PEGASUS_MUTANT=snapshot-one-packet: none, as before W228, which starves a flock's later birds)
+        var at = through;
+        var piece = 1usize;
+        while at != net.tracker.version && piece < MOST_PIECES && !mutantIs("snapshot-one-packet") {
+          var more = PartDeltas();
+          let next = net.tracker.select(at, pieceRoom(), false, &mut more);
+          if next == at || more.len() == 0usize { break; }
+          var whole = 0u64;
+          if next == net.tracker.version { whole = statesHash(&net.tracker.states(), &net.tracker.materials(), &net.tracker.looks()); }
+          let bytes = encodePiece(step, u32.from(piece), encodePartTail(next, &more, whole));
+          net.sharedBytes = net.sharedBytes + u64.from(bytes.len());
+          net.partEntries = net.partEntries + u64.from(more.len());
+          sendLatest(&mut r.conn, STREAM_PIECE + u32.from(piece), bytesOfList(&bytes));
+          at = next;
+          piece = piece + 1usize;
+        }
         net.sharedSent = net.sharedSent + 1u64;
         if r.declared {
           let personal = bytesOfList(&encodePersonal(step, r));
@@ -1160,6 +1182,22 @@ pub actor Sim {
   }
 
   fn clientUpdate(self: &mut, stream: u16, data: Bytes) {
+    // a further piece of a snapshot too big for one packet (netplay.cone): its parts are applied as they come
+    if u32.from(stream) >= STREAM_PIECE && u32.from(stream) < STREAM_PIECE + u32.from(MOST_PIECES) {
+      var s = 0u64;
+      var i = 0u32;
+      var through = 0u64;
+      var deltas = PartDeltas();
+      var hash = 0u64;
+      if !decodePiece(data, &mut s, &mut i, &mut through, &mut deltas, &mut hash) { net.malformed = net.malformed + 1u64; return; }
+      if !haveImage { return; }
+      let run = net.chain.extend(s, i);
+      net.view.apply(s, if run { through } else { 0u64 }, &deltas);
+      self.takeMaterialsFromView();
+      self.takeLooksFromView();
+      if run && hash != 0u64 { self.checkHash(s, hash); }
+      return;
+    }
     if u32.from(stream) == STREAM_SHARED {
       var s = 0u64;
       var all = OtherPersons();
@@ -1176,6 +1214,7 @@ pub actor Sim {
       each p in &all { if p.id != net.myId { others.push(*p); } }
       // an older snapshot than one held is dropped whole: its parts too, and its acknowledgement is never given
       if net.interp.add(s, Instant.now().nanos(), others) {
+        net.chain.begin(s);
         net.view.apply(s, through, &deltas);
         if deltas.len() > 0usize { net.partsGot = net.partsGot + 1u64; }
         self.takeMaterialsFromView();

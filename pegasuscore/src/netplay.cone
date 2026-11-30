@@ -19,12 +19,15 @@
 // Every number is written most significant byte first. A message that does not
 // parse is dropped whole and counted: nothing from outside is trusted.
 
-pub const NET_VERSION = 5u32;    // the wire's version: bump it when anything here changes
+pub const NET_VERSION = 6u32;    // the wire's version: bump it when anything here changes
 
 // netmsg's latest-wins streams, by number
 pub const STREAM_INPUT = 1u32;      // client -> server: the unacknowledged input samples
 pub const STREAM_SHARED = 2u32;     // server -> every client: every person's body
 pub const STREAM_PERSONAL = 4u32;   // server -> one client: the last input it applied, and the body after
+pub const STREAM_PIECE = 16u32;     // server -> one client: further piece i (1 on) of a shared snapshot too big for one packet, on 16 + i
+pub const MOST_PIECES = 8usize;     // pieces of a snapshot at most, the first on STREAM_SHARED (about 120 moving parts)
+pub const SERVER_RATE = 180u32;     // packets a second a server may send a client (netmsg's own is 30): MOST_PIECES in 45 ms
 
 // Reliable message tags (a byte)
 pub const C_HELLO = 1u32;
@@ -856,9 +859,15 @@ pub fn decodeShared(data: Bytes, step: &mut u64, out: &mut OtherPersons, through
     out.push(OtherPerson(id, feet, yaw));
     i = i + 1u32;
   }
+  takeTail(&mut t, through, deltas, hash);
+  t.ok
+}
+
+// The part tail of a shared snapshot or a further piece (`encodePartTail`)
+fn takeTail(t: &mut Take, through: &mut u64, deltas: &mut PartDeltas, hash: &mut u64) {
   let parts = t.r8();
   if parts > 0u32 { *through = t.r64(); }
-  i = 0u32;
+  var i = 0u32;
   while i < parts && t.ok {
     let id = t.r32();
     let mask = t.r8();
@@ -881,7 +890,6 @@ pub fn decodeShared(data: Bytes, step: &mut u64, out: &mut OtherPersons, through
   }
   *hash = 0u64;
   if t.r8() == 1u32 { *hash = t.r64(); }
-  t.ok
 }
 
 // What the personal part says
@@ -1003,6 +1011,7 @@ pub struct NetState {
   pub partEntries: u64;             // server: changed parts sent, in all
   pub sizeShown: usize;             // server: the shared snapshot size last printed
   pub partsGot: u64;                // client: shared snapshots that carried parts
+  pub chain: PieceChain;            // client: which pieces of a snapshot too big for one packet came without a gap
 
   pub fn make(skipReplay: bool, takeStalePersonal: bool, takeStaleShared: bool) NetState {
     NetState(None[Endpoint], None[LossyRelay], 0u32, 0u32,
@@ -1010,7 +1019,8 @@ pub struct NetState {
       None[Connection], PHASE_DIALLING, 0u32, false, String(), String(), Vec3(0., 0., 0.), 0u32, 0u32, 0u64, ShapeTable(), false,
       Predictor.make(Vec3(0., 0., 0.), skipReplay, takeStalePersonal), Interpolator.make(takeStaleShared), None[PersonalSnap],
       0u64, 0u64, 0u64, 0u64, 0usize, 0i64, Vec3(0., 0., 0.), 0u32, false,
-      PartTracker.make(&List[Mat4](), &List[ContentKey](), &List[PartLook](), false), PartView.make(0usize), 0u64, 0usize, 0u64)
+      PartTracker.make(&List[Mat4](), &List[ContentKey](), &List[PartLook](), false), PartView.make(0usize), 0u64, 0usize, 0u64,
+      PieceChain.make(mutantIs("pieces-unchained")))
   }
 
   pub fn row(self: &, id: u32) usize {
@@ -1020,6 +1030,59 @@ pub struct NetState {
       i = i + 1usize;
     }
     NO_ROW
+  }
+}
+
+// ---- A shared snapshot too big for one packet (W228: a flock moves more parts in a step than one packet holds) ----
+//
+// netmsg carries a latest-wins value only if it fits one packet and leaves the splitting to the application (network.md).
+// The shared snapshot goes as before on STREAM_SHARED, with as many changed parts as fit. Those that did not fit follow
+// in up to MOST_PIECES - 1 further pieces, piece i on stream STREAM_PIECE + i: the step, i, and the same part tail (the
+// next changes by version, and the version they run through). Each piece is applied as it arrives, so a lost one costs
+// only its own parts that step. Only an unbroken run of a step's pieces from the shared snapshot is acknowledged, so a
+// change in a lost piece is sent again. Without the pieces the changes oldest first never got past the first packetful
+// of parts that change every step.
+
+// How many bytes of changed parts fit in a further piece (beside its step and number, the tail's count, version and hash)
+pub fn pieceRoom() usize { MOST_RELIABLE_BYTES - 9usize - 1usize - 8usize - 9usize }
+
+// Further piece 'i' of step 'step', with its part tail (`encodePartTail`)
+pub fn encodePiece(step: u64, i: u32, tail: List[u8]) List[u8] {
+  var out = List[u8]();
+  putU64(&mut out, step); putU8(&mut out, i);
+  out.appendList(tail);
+  out
+}
+
+pub fn decodePiece(data: Bytes, step: &mut u64, i: &mut u32, through: &mut u64, deltas: &mut PartDeltas, hash: &mut u64) bool {
+  var t = Take.make(data);
+  *step = t.r64();
+  *i = t.r8();
+  takeTail(&mut t, through, deltas, hash);
+  t.ok
+}
+
+// The client's side: which of a step's pieces have been applied without a gap from the shared snapshot (piece 0).
+// 'unchained' is the mutant (PEGASUS_MUTANT=pieces-unchained): every piece is acknowledged, whatever was lost before it
+pub struct PieceChain {
+  step: u64;                        // the step of the newest shared snapshot applied
+  next: u32;                        // the piece of it that continues the run
+  unchained: bool;
+
+  pub fn make(unchained: bool) PieceChain { PieceChain(0u64, 0u32, unchained) }
+
+  // The shared snapshot of 'step' was applied
+  pub fn begin(self: &mut, at: u64) {
+    step = at;
+    next = 1u32;
+  }
+
+  // Further piece 'i' of step 'at' arrived: whether what it runs through may be acknowledged
+  pub fn extend(self: &mut, at: u64, i: u32) bool {
+    if unchained { return true; }
+    if at != step || i != next { return false; }
+    next = next + 1u32;
+    true
   }
 }
 
