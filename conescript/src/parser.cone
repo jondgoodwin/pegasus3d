@@ -206,7 +206,7 @@ pub struct PartDecl {
 pub fn parse(src: &Array[u8], names: &mut Names, problems: &mut List[Problem]) List[PartDecl] {
   var table = Names.empty();
   table <-> *names;
-  var p = Parser(lexer(src, table), token(TokKind.End, Spot(1u32, 1u32, 0u32)), token(TokKind.End, Spot(1u32, 1u32, 0u32)), false);
+  var p = Parser(lexer(src, table), token(TokKind.End, Spot(1u32, 1u32, 0u32)), token(TokKind.End, Spot(1u32, 1u32, 0u32)), false, List[Expr]());
   p.cur = p.lex.next();
   p.ahead = p.lex.next();
   let parts = p.top();
@@ -227,7 +227,7 @@ pub fn parseState(src: &Array[u8], names: &mut Names, problems: &mut List[Proble
   table <-> *names;
   var lx = lexer(src, table);
   lx.file = FILE_STATE;
-  var p = Parser(lx, token(TokKind.End, Spot(1u32, 1u32, FILE_STATE)), token(TokKind.End, Spot(1u32, 1u32, FILE_STATE)), false);
+  var p = Parser(lx, token(TokKind.End, Spot(1u32, 1u32, FILE_STATE)), token(TokKind.End, Spot(1u32, 1u32, FILE_STATE)), false, List[Expr]());
   p.cur = p.lex.next();
   p.ahead = p.lex.next();
   var children = List[PartDecl]();
@@ -250,6 +250,8 @@ struct Parser['a] {
   cur: Token;
   ahead: Token;
   failedHere: bool;              // a step function's statement failed (W148): the mistake is told
+  pending: List[Expr];           // an 'if' read where a statement could start that turned out to give a value (W210): the
+                                 // next primary read
 
   fn kind(self: &) TokKind { self.cur.kind }
   fn at(self: &) Spot { self.cur.at }
@@ -549,22 +551,7 @@ struct Parser['a] {
       self.advance();
       return self.stmtEnd(at, STMT_ASSIGN, n);
     }
-    if self.isName(N_IF) {
-      self.advance();
-      var cond = List[Expr]();
-      match self.expr() { case let Some(e) { cond.push(e); } case is None { self.failedHere = true; return None; } }
-      var body = List[Stmt]();
-      if !self.stmtBlock(&mut body) { return None; }
-      var other = List[Stmt]();
-      if self.isName(N_ELSE) {
-        self.advance();
-        if self.isName(N_IF) {
-          match self.statement(false) { case let Some(s) { other.push(s); } case is None { self.failedHere = true; return None; } }
-        }
-        else if !self.stmtBlock(&mut other) { return None; }
-      }
-      return Some[Stmt](Stmt(at, STMT_IF, N_NONE, cond, body, other));
-    }
+    if self.isName(N_IF) { return self.ifStatement(at, last); }
     if self.isName(N_EACH) {
       self.advance();
       if self.kind() != TokKind.Name { return self.stmtFail("expected the name each part is given"); }
@@ -602,6 +589,63 @@ struct Parser['a] {
       if !self.isName(N_SET) { return None; }
     }
     self.stmtEnd(at, STMT_DO, N_NONE)
+  }
+
+  // 'if' where a statement starts: a statement, its blocks statements. Where a value may stand ('last': a function's body,
+  // or such an if's block), an 'if' whose first block ends in a value is the value 'if' (W210): it is left in 'pending' for
+  // the reading of the result, and None is given, as for any result
+  fn ifStatement(self: &mut, at: Spot, last: bool) Option[Stmt] {
+    self.advance();                                   // 'if'
+    var cond = List[Expr]();
+    match self.expr() { case let Some(e) { cond.push(e); } case is None { self.failedHere = true; return None; } }
+    var body = List[Stmt]();
+    var value = List[Expr]();
+    if !self.ifBlock(&mut body, &mut value, last) { return None; }
+    if value.len() > 0usize {
+      if body.len() > 0usize { return self.stmtFail("an 'if' that gives a value has only the value in each { }, for now"); }
+      match value.pop() { case let Some(e) { cond.push(e); } case is None {} }
+      match self.otherValue(at, cond) {
+        case let Some(e) { self.pending.push(e); return None; }
+        case is None { self.failedHere = true; return None; }
+      }
+    }
+    var other = List[Stmt]();
+    if self.isName(N_ELSE) {
+      self.advance();
+      if self.isName(N_IF) {
+        match self.statement(false) { case let Some(s) { other.push(s); } case is None { self.failedHere = true; return None; } }
+      }
+      else if !self.stmtBlock(&mut other) { return None; }
+    }
+    Some[Stmt](Stmt(at, STMT_IF, N_NONE, cond, body, other))
+  }
+
+  // '{' STMT ... [VALUE] '}', the value only where one may stand ('valued'); false after a mistake
+  fn ifBlock(self: &mut, block: &mut List[Stmt], value: &mut List[Expr], valued: bool) bool {
+    if !valued { return self.stmtBlock(block); }
+    if !self.isSymbol('{') { _ = self.stmtFail("expected '{' and the block's statements"); return false; }
+    self.advance();
+    while true {
+      match self.statement(true) {
+        case let Some(s) { block.push(s); continue; }
+        case is None { if self.failedHere { return false; } }
+      }
+      if self.pending.len() == 0usize && self.isSymbol('}') { break; }
+      let at = self.at();
+      match self.expr() {
+        case let Some(e) {
+          if !self.isSymbol(';') { value.push(e); break; }
+          self.advance();                             // an act, as in any block
+          var v = List[Expr]();
+          v.push(e);
+          block.push(Stmt(at, STMT_DO, N_NONE, v, List[Stmt](), List[Stmt]()));
+        }
+        case is None { self.failedHere = true; return false; }
+      }
+    }
+    if !self.isSymbol('}') { _ = self.stmtFail("expected '}' where the block ends"); return false; }
+    self.advance();
+    true
   }
 
   fn stmtFail(self: &mut, message: &str) Option[Stmt] {
@@ -748,6 +792,7 @@ struct Parser['a] {
 
   // -a, !a; a negative number is folded into the number
   fn unary(self: &mut) Option[Expr] {
+    if self.pending.len() > 0usize { return self.postfix(); }   // the token here follows a value already read
     if self.isSymbol('!') {
       let at = self.at();
       self.advance();
@@ -782,6 +827,7 @@ struct Parser['a] {
 
   // A primary, then a path's names and a call's arguments
   fn postfix(self: &mut) Option[Expr] {
+    if self.pending.len() > 0usize { var done: Option[Expr] = self.pending.pop(); return done; }
     let at = self.at();
     if self.kind() == TokKind.Number {
       let value = self.cur.value;
@@ -906,7 +952,7 @@ struct Parser['a] {
     }
   }
 
-  // if COND { A } else { B }
+  // if COND { A } else { B }; B may be a further 'if ... else ...'
   fn choice(self: &mut) Option[Expr] {
     let at = self.at();
     self.advance();                                   // 'if'
@@ -915,23 +961,38 @@ struct Parser['a] {
       case let Some(e) { parts.push(e); }
       case is None { return None; }
     }
-    var k = 0u32;
-    while k < 2u32 {
-      if k == 1u32 {
-        if !self.isName(N_ELSE) { self.fail("expected 'else' and the other value in { }"); return None; }
-        self.advance();
-      }
-      if !self.isSymbol('{') { self.fail("expected '{'"); return None; }
-      self.advance();
-      match self.expr() {
-        case let Some(e) { parts.push(e); }
-        case is None { return None; }
-      }
-      if !self.isSymbol('}') { self.fail("expected '}'"); return None; }
-      self.advance();
-      k = k + 1u32;
+    match self.braced() {
+      case let Some(e) { parts.push(e); }
+      case is None { return None; }
     }
-    Some[Expr](Expr.If(at, parts))
+    self.otherValue(at, parts)
+  }
+
+  // '{' EXPR '}'
+  fn braced(self: &mut) Option[Expr] {
+    if !self.isSymbol('{') { self.fail("expected '{'"); return None; }
+    self.advance();
+    match self.expr() {
+      case let Some(e) {
+        if !self.isSymbol('}') { self.fail("expected '}'"); return None; }
+        self.advance();
+        Some[Expr](e)
+      }
+      case is None { None }
+    }
+  }
+
+  // The rest of an 'if' that gives a value, its condition and first value read ('parts'): 'else' and the other
+  fn otherValue(self: &mut, at: Spot, parts: List[Expr]) Option[Expr] {
+    if !self.isName(N_ELSE) { self.fail("an 'if' that gives a value needs 'else' and the other value in { }"); return None; }
+    self.advance();
+    let other = if self.isName(N_IF) { self.choice() } else { self.braced() };
+    var all = parts;
+    match other {
+      case let Some(e) { all.push(e); }
+      case is None { return None; }
+    }
+    Some[Expr](Expr.If(at, all))
   }
 }
 
