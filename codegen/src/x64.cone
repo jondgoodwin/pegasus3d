@@ -17,6 +17,10 @@
 // thunk puts r14 in the context's fuel and takes it back afterwards, so the host sees the fuel left and may spend of it (W226:
 // a closure a tool calls draws on the run's fuel).
 //
+// LEAF CALLS (W226). IR_LEAF calls a helper of the context's table directly: no thunk, no stack switch, no TEB swap, so
+// the helper runs on the native stack and must be a true leaf (ir.cone, THE LEAF HELPERS). Fuel stays in r14 (callee-saved
+// in both conventions) and is not stored. When the helper answers 0 the gate call is made out of line with the same slots.
+//
 // THE STACKS (NB4). Generated code runs on a stack of its own, which the host reserves (execmem.cone, NativeStack) and
 // puts in the context. The entry stub keeps its own frame on the host stack, saves the host rsp in the context, switches
 // rsp to the native stack's top, copies the area in below it and calls; it switches back on the way out, and a trap's unwind
@@ -70,6 +74,8 @@ pub const MUT_UNWIND_SAVE_OFF = 13u32;  // every saved register's offset in a Fu
 pub const MUT_NO_TEB_RESAVE = 15u32;     // the thunk puts back the host's StackLimit from before the gate (W217's first defect)
 pub const MUT_TEB_HOST_LATE = 16u32;     // the thunk sets the host's limits after it has written the host stack (W217's second)
 pub const MUT_NO_GATE_FUEL = 17u32;      // the thunk neither stores the fuel left for the gate nor reads it back
+pub const MUT_NO_LEAF_STACK = 18u32;     // no room is kept for a leaf helper: not in the prologue's check nor in stackNeed
+pub const MUT_NO_LEAF_GATE = 19u32;      // a leaf helper's 0 is ignored: no gate call follows it
 
 const XMM_SCRATCH = 14u8;
 const XMM_SCRATCH2 = 15u8;
@@ -89,6 +95,14 @@ struct Stub {
   giveDepth: bool;   // put back the depth count a refused call took
 }
 
+// The way a leaf call's refusal goes: the gate call, out of line, then back
+struct Refused {
+  label: u32;
+  back: u32;
+  k: u64;
+  site: u64;
+}
+
 struct Gen {
   a: Asm;
   win: bool;
@@ -106,6 +120,7 @@ struct Gen {
   marks: StubMarks;          // where the entry stub, the trap unwind and the thunk lie (for the Windows unwind tables)
   traps: List[TrapSite];
   next: u32;                 // the block that follows the one being emitted, NO_BLOCK after the last
+  refused: List[Refused];    // the current function's leaf calls' ways to the gate
 }
 
 // ---- checking the input: only well-formed code is compiled ----
@@ -172,6 +187,8 @@ fn checkInst(f: &Func, i: &Inst, nFuncs: usize, b: usize, n: usize) Option[Strin
     if i.k >= u64.from(f.outSlots) { return badAt(f, b, n, "the slot is outside the outgoing area"); }
   } else if op == IR_CALL {
     if i.k >= u64.from(nFuncs) { return badAt(f, b, n, "call of a function the container does not have"); }
+  } else if op == IR_LEAF {
+    if i.cc >= LEAF_ENTRIES { return badAt(f, b, n, "a leaf call of a helper past the table's end"); }
   } else if op == IR_GATE || op == IR_FUEL || op == IR_TRAP {
     // any constant is a meaning for these
   } else if op == IR_JMP {
@@ -554,6 +571,47 @@ fn tebToNative(g: &mut Gen, s: u8) {
 
 fn fitsI32(k: u64) bool { let s = k as i64; s >= -2147483648i64 && s <= 2147483647i64 }
 
+// The gate call: (ctx, k, &outgoing[0]) in the host's first three argument registers, through the thunk, and the trap
+// when it answers 0
+fn gateCall(g: &mut Gen, k: u64, site: u64) {
+  let stub = newStub(g, TRAP_GATE, site, 0u64);
+  if g.win {
+    g.a.movRR(RCX, R15); g.a.movRI(RDX, k); g.a.leaRM(R8, mbase(RSP, 32i32));
+  } else {
+    g.a.movRR(RDI, R15); g.a.movRI(RSI, k); g.a.leaRM(RDX, mbase(RSP, 32i32));
+  }
+  if g.mutant == MUT_GATE_ON_NATIVE { g.a.callM(mbase(R15, i32.from(CTX_GATE))); }
+  else { let th = g.gateThunk; g.a.call(th); }
+  g.a.testRR(RAX, RAX);
+  g.a.jcc(XC_E, stub);
+}
+
+// A leaf call: the helper on the stack the code is on (rsp is 16-aligned and the 32 bytes above it are the callee's
+// shadow space, as for any call), no thunk. Its 0 goes out of line to the gate call with the same slots
+fn leafCall(g: &mut Gen, helper: u8, k: u64, site: u64) {
+  if g.win { g.a.leaRM(RCX, mbase(RSP, 32i32)); } else { g.a.leaRM(RDI, mbase(RSP, 32i32)); }
+  g.a.movRM(RAX, mbase(R15, i32.from(CTX_LEAF)));
+  g.a.callM(mbase(RAX, 8i32 * i32.from(u32.from(helper))));
+  if g.mutant == MUT_NO_LEAF_GATE { return; }
+  let away = g.a.newLabel();
+  let back = g.a.newLabel();
+  g.a.testRR(RAX, RAX);
+  g.a.jcc(XC_E, away);
+  g.a.bind(back);
+  g.refused.push(Refused(away, back, k, site));
+}
+
+fn hasLeaf(f: &Func) bool {
+  var b = 0usize;
+  while b < f.blocks.len() {
+    let insts = &f.blocks[b].insts;
+    var k = 0usize;
+    while k < insts.len() { if insts[k].op == IR_LEAF { return true; } k = k + 1usize; }
+    b = b + 1usize;
+  }
+  false
+}
+
 fn emitInst(g: &mut Gen, f: &Func, insts: &List[Inst], n: usize) {
   let i = &insts[n];
   let op = i.op;
@@ -659,19 +717,8 @@ fn emitInst(g: &mut Gen, f: &Func, insts: &List[Inst], n: usize) {
       g.a.call(target);
       g.a.aluRI(ALU_ADD, R13, 1);
     }
-    case IR_GATE {
-      let stub = newStub(g, TRAP_GATE, i.site, 0u64);
-      // (ctx, k, &outgoing[0]) in the host's first three argument registers
-      if g.win {
-        g.a.movRR(RCX, R15); g.a.movRI(RDX, i.k); g.a.leaRM(R8, mbase(RSP, 32i32));
-      } else {
-        g.a.movRR(RDI, R15); g.a.movRI(RSI, i.k); g.a.leaRM(RDX, mbase(RSP, 32i32));
-      }
-      if g.mutant == MUT_GATE_ON_NATIVE { g.a.callM(mbase(R15, i32.from(CTX_GATE))); }
-      else { let th = g.gateThunk; g.a.call(th); }
-      g.a.testRR(RAX, RAX);
-      g.a.jcc(XC_E, stub);
-    }
+    case IR_GATE { gateCall(g, i.k, i.site); }
+    case IR_LEAF { leafCall(g, i.cc, i.k, i.site); }
     case IR_FUEL {
       let stub = newStub(g, TRAP_FUEL, i.site, i.k);
       if i.k <= 0x7FFFFFFFu64 { g.a.aluRI(ALU_SUB, R14, i32.from(i.k)); }
@@ -740,6 +787,7 @@ fn emitFunc(g: &mut Gen, funcs: &Funcs, idx: usize, rf: &RegFile) {
   b = 0usize;
   while b < f.blocks.len() { let l = g.a.newLabel(); g.blockLabels.push(l); b = b + 1usize; }
   g.stubs = List[Stub]();
+  g.refused = List[Refused]();
 
   // the frame: shadow space, the outgoing area, the spill slots, rounded to 16
   let frame = (32u32 + 8u32 * f.outSlots + savedFloatBase(g) + 16u32 * u32.from(g.al.usedSavedFloats.len()) + 15u32) & 0xFFFFFFF0u32;
@@ -750,14 +798,17 @@ fn emitFunc(g: &mut Gen, funcs: &Funcs, idx: usize, rf: &RegFile) {
   g.a.push(RBP);
   g.a.movRR(RBP, RSP);
   g.marks.funcPrologue = g.a.here() - prologueAt;
-  // the stack guard: refuse to go below the limit, before touching anything below it
+  // the stack guard: refuse to go below the limit, before touching anything below it. A Func with a leaf call must also
+  // leave a helper its room above the limit
   let guard = newStub(g, TRAP_DEPTH, f.site, 0u64);
-  g.a.leaRM(R10, mbase(RSP, 0i32 - i32.from(frame)));
+  let room = if hasLeaf(f) && g.mutant != MUT_NO_LEAF_STACK { LEAF_STACK } else { 0u32 };
+  g.a.leaRM(R10, mbase(RSP, 0i32 - i32.from(frame + room)));
   g.a.aluRM(ALU_CMP, R10, mbase(R15, i32.from(CTX_STACK_LIMIT)));
   g.a.jcc(XC_B, guard);
   // a frame of a page or more is touched a page at a time, the way the system grows a stack
   var off = 4096u32;
   while off < frame { g.a.aluMR(ALU_CMP, mbase(RSP, 0i32 - i32.from(off)), RAX); off = off + 4096u32; }
+  if room != 0u32 { g.a.leaRM(R10, mbase(RSP, 0i32 - i32.from(frame))); }
   g.a.movRR(RSP, R10);
   saveSaved(g);
   // where the prologue ends and what it saved, for the unwind information (winunwind.cone)
@@ -781,6 +832,15 @@ fn emitFunc(g: &mut Gen, funcs: &Funcs, idx: usize, rf: &RegFile) {
     var n = 0usize;
     while n < insts.len() { emitInst(g, f, insts, n); n = n + 1usize; }
     b = b + 1usize;
+  }
+  // the leaf calls' ways to the gate (before the trap stubs: each asks for one)
+  var r = 0usize;
+  while r < g.refused.len() {
+    let way = Refused(g.refused[r].label, g.refused[r].back, g.refused[r].k, g.refused[r].site);
+    g.a.bind(way.label);
+    gateCall(g, way.k, way.site);
+    g.a.jmp(way.back);
+    r = r + 1usize;
   }
   // the trap stubs this function asked for
   var s = 0usize;
@@ -1004,8 +1064,9 @@ fn emitEntry(g: &mut Gen, nFuncs: usize, maxArea: u32, base: u32, table: u32) {
 //   in every case:                at most MAX_CALL_DEPTH frames of the largest reachable frame, which is the whole bound when
 //                                 there is a cycle (the simple bound, not the largest frame on a cycle plus the acyclic part:
 //                                 it costs a few lines, where the finer one needs the cycles found).
+// Where a reachable function makes a leaf call, 'leafStack' more: one helper runs at a time, at the end of a chain.
 // 'treatAllAcyclic' is a test mutant: a cycle is ignored, and only the chain Kahn's order reaches is summed.
-fn stackNeed(funcs: &Funcs, frames: &List[u32], treatAllAcyclic: bool) u64 {
+fn stackNeed(funcs: &Funcs, frames: &List[u32], treatAllAcyclic: bool, leafStack: u64) u64 {
   let n = funcs.len();
   var calls = List[List[u32]]();
   var i = 0usize;
@@ -1033,9 +1094,11 @@ fn stackNeed(funcs: &Funcs, frames: &List[u32], treatAllAcyclic: bool) u64 {
     stack.push(u32.from(e));
     seen.set(e, true);
     var maxF = 0u64;
+    var leaves = false;
     while stack.len() > 0usize {
       let u = usize.from(stack.pop().unwrap());
       order.push(u32.from(u));
+      if hasLeaf(&funcs[u]) { leaves = true; }
       let fu = u64.from(*frames[u]);
       if fu > maxF { maxF = fu; }
       var c = 0usize;
@@ -1079,6 +1142,7 @@ fn stackNeed(funcs: &Funcs, frames: &List[u32], treatAllAcyclic: bool) u64 {
     let acyclic = head == order.len() || treatAllAcyclic;
     var need = MAX_CALL_DEPTH * maxF;
     if acyclic && chain < need { need = chain; }
+    if leaves { need = need + leafStack; }
     if need > best { best = need; }
     e = e + 1usize;
   }
@@ -1113,7 +1177,7 @@ pub fn compileX64Marked(funcs: &Funcs, abi: Abi, opts: &Options, marks: &mut Stu
   }
   var g = Gen(Asm.make(), abi == Abi.Win64, opts.mutant,
               Allocation(List[Loc](), List[u32](), List[u32](), 0u32, List[u8](), List[u8]()), List[u8](), List[u32](), List[u32](), List[u32](),
-              List[Stub](), List[u32](), 0u32, 0u32, List[u32](), StubMarks.make(), List[TrapSite](), NO_BLOCK);
+              List[Stub](), List[u32](), 0u32, 0u32, List[u32](), StubMarks.make(), List[TrapSite](), NO_BLOCK, List[Refused]());
   g.marks.offByOne = opts.mutant == MUT_UNWIND_OFF_BY_ONE;
   g.marks.saveOff = opts.mutant == MUT_UNWIND_SAVE_OFF;
   let base = g.a.newLabel();
@@ -1141,7 +1205,8 @@ pub fn compileX64Marked(funcs: &Funcs, abi: Abi, opts: &Options, marks: &mut Stu
     if fr > mc.maxFrame { mc.maxFrame = fr; }
     i = i + 1usize;
   }
-  mc.stackNeed = stackNeed(funcs, &mc.frameSizes, g.mutant == MUT_ALL_ACYCLIC);
+  mc.stackNeed = stackNeed(funcs, &mc.frameSizes, g.mutant == MUT_ALL_ACYCLIC,
+                           if g.mutant == MUT_NO_LEAF_STACK { 0u64 } else { u64.from(LEAF_STACK) });
   alignTo(&mut g, 16u32);
   mc.entryOffset = g.a.here();
   emitEntry(&mut g, funcs.len(), maxArea, base, table);

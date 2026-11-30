@@ -1,0 +1,301 @@
+// The leaf call (W226, IR_LEAF): a helper of the context's table called straight from generated code, with no gate thunk.
+// What must hold:
+//   - the helper gets the outgoing slots, 16-byte aligned, and what it writes there is read back; the gate is not called;
+//   - a helper that answers 0 has written nothing, and the gate is then called with the same slots and the IR_LEAF's k;
+//     a gate that refuses there traps TRAP_GATE at the IR_LEAF's site;
+//   - values live across a leaf call (more of them than the callee-saved registers) and the fuel come through;
+//   - the machine code and the evaluator give the same results;
+//   - stackNeed counts LEAF_STACK for a chain with a leaf call, and at the stack guard no helper is entered with less than
+//     LEAF_STACK bytes above the limit.
+// test.ps1 runs this binary under CODEGEN_MUTANT=no-leaf-gate and =no-leaf-stack: each must fail its checks.
+
+mod leaf;
+
+import testing use *;
+import stdio use *;
+import collections use *;
+import codegen use *;
+import libc;
+
+struct Rec {
+  helperCalls: u64;
+  gateCalls: u64;
+  lastK: u64;
+  badAlign: u64;
+  lowest: usize;       // the lowest local of a helper seen
+  refuse: bool;        // the gate refuses
+}
+
+fn newRec() Rec { Rec(0u64, 0u64, 0u64, 0u64, 0xFFFFFFFFFFFFFFFFusize, false) }
+
+fn note(slots: *u64) {
+  let r = usize.from(*(slots + 2usize)) as *Rec;
+  (*r).helperCalls = (*r).helperCalls + 1u64;
+  if (slots as usize) % 16usize != 0usize { (*r).badAlign = (*r).badAlign + 1u64; }
+  var probe = 0u8;
+  let here = (&mut probe as *u8) as usize;
+  if here < (*r).lowest { (*r).lowest = here; }
+}
+
+// slot 0 = slot 0 + slot 1 (floats); slot 2 is the record
+fn @c addHelper(slots: *u64) u64 {
+  note(slots);
+  *slots = (f64.fromBits(*slots) + f64.fromBits(*(slots + 1usize))).bits();
+  1u64
+}
+
+fn @c refuseHelper(slots: *u64) u64 {
+  note(slots);
+  0u64
+}
+
+// What the gate does when a helper has refused: slot 0 = slot 0 - slot 1
+fn @c leafGate(ctx: *u8, k: u64, slots: *u64) u64 {
+  let nc = ctx as *NativeCtx;
+  let r = (*nc).user as *Rec;
+  (*r).gateCalls = (*r).gateCalls + 1u64;
+  (*r).lastK = k;
+  if (*r).refuse { return 0u64; }
+  *slots = (f64.fromBits(*slots) - f64.fromBits(*(slots + 1usize))).bits();
+  1u64
+}
+
+fn take(b: &mut FuncBuilder) Func {
+  var f = Func(String(), List[u8](), List[Block](), 0u32, 0u32, 0u64);
+  f <-> b.func;
+  f
+}
+
+fn leafOp(b: &mut FuncBuilder, helper: u8, k: u64, site: u64) {
+  b.emit(Inst(IR_LEAF, helper, NO_REG, NO_REG, NO_REG, NO_REG, NO_BLOCK, NO_BLOCK, k, site));
+}
+
+const HELD_F = 12usize;
+const HELD_I = 6usize;
+const ADD_KEY = 0x20000000Au64;
+const REFUSE_KEY = 0x20000000Bu64;
+const REFUSE_SITE = 0x0000000100000077u64;
+
+// Arguments a, b (floats) and the record. Holds HELD_F floats and HELD_I integers across two leaf calls: the first adds
+// (a + b), the second refuses, so the gate subtracts b again. The result is that (a), plus every held value.
+fn holdingFunc() Func {
+  var b = FuncBuilder.make("holding", 3u32, 0x100u64);
+  b.needOut(3u32);
+  let a = b.vreg(CLASS_F64);
+  b.opImm(IR_ARG_GET, a, NO_REG, 0u64);
+  let c = b.vreg(CLASS_F64);
+  b.opImm(IR_ARG_GET, c, NO_REG, 1u64);
+  let rec = b.vreg(CLASS_INT);
+  b.opImm(IR_ARG_GET, rec, NO_REG, 2u64);
+  var held = List[u32]();
+  var i = 0usize;
+  while i < HELD_F {
+    let k = b.vreg(CLASS_F64);
+    b.opImm(IR_FCONST, k, NO_REG, f64.from(u64.from(i) + 1u64).bits());
+    let v = b.vreg(CLASS_F64);
+    b.op3(IR_FMUL, v, a, k);
+    held.push(v);
+    i = i + 1usize;
+  }
+  var ints = List[u32]();
+  i = 0usize;
+  while i < HELD_I {
+    let k = b.vreg(CLASS_INT);
+    b.opImm(IR_ICONST, k, NO_REG, 100u64 + u64.from(i));
+    ints.push(k);
+    i = i + 1usize;
+  }
+  b.sited(IR_FUEL, 10u64, 0x101u64);
+  b.opImm(IR_OUT_SET, NO_REG, a, 0u64);
+  b.opImm(IR_OUT_SET, NO_REG, c, 1u64);
+  b.opImm(IR_OUT_SET, NO_REG, rec, 2u64);
+  leafOp(&mut b, 0u8, ADD_KEY, 0x102u64);
+  let sum = b.vreg(CLASS_F64);
+  b.opImm(IR_OUT_GET, sum, NO_REG, 0u64);
+  b.opImm(IR_OUT_SET, NO_REG, sum, 0u64);
+  b.opImm(IR_OUT_SET, NO_REG, c, 1u64);
+  b.opImm(IR_OUT_SET, NO_REG, rec, 2u64);
+  leafOp(&mut b, 1u8, REFUSE_KEY, REFUSE_SITE);
+  let back = b.vreg(CLASS_F64);
+  b.opImm(IR_OUT_GET, back, NO_REG, 0u64);
+  b.sited(IR_FUEL, 4u64, 0x103u64);
+  i = 0usize;
+  while i < HELD_F { b.op3(IR_FADD, back, back, *held[i]); i = i + 1usize; }
+  let total = b.vreg(CLASS_INT);
+  b.opImm(IR_ICONST, total, NO_REG, 0u64);
+  i = 0usize;
+  while i < HELD_I { b.op3(IR_IADD, total, total, *ints[i]); i = i + 1usize; }
+  let asF = b.vreg(CLASS_F64);
+  b.op3(IR_I2F, asF, total, NO_REG);
+  b.op3(IR_FADD, back, back, asF);
+  b.opImm(IR_ARG_SET, NO_REG, back, 0u64);
+  b.ret();
+  take(&mut b)
+}
+
+// The record in the area: calls the add helper, then itself, until the stack guard stops it
+fn recursing() Func {
+  var b = FuncBuilder.make("recursing", 1u32, 0x500u64);
+  b.needOut(3u32);
+  let rec = b.vreg(CLASS_INT);
+  b.opImm(IR_ARG_GET, rec, NO_REG, 0u64);
+  let z = b.vreg(CLASS_F64);
+  b.opImm(IR_FCONST, z, NO_REG, 0u64);
+  b.opImm(IR_OUT_SET, NO_REG, z, 0u64);
+  b.opImm(IR_OUT_SET, NO_REG, z, 1u64);
+  b.opImm(IR_OUT_SET, NO_REG, rec, 2u64);
+  leafOp(&mut b, 0u8, ADD_KEY, 0x501u64);
+  b.opImm(IR_OUT_SET, NO_REG, rec, 0u64);
+  b.sited(IR_CALL, 0u64, 0x502u64);
+  b.ret();
+  take(&mut b)
+}
+
+// One function, no calls but the one leaf or gate
+fn oneCall(leafy: bool) Func {
+  var b = FuncBuilder.make("one", 3u32, 0x600u64);
+  b.needOut(3u32);
+  let rec = b.vreg(CLASS_INT);
+  b.opImm(IR_ARG_GET, rec, NO_REG, 2u64);
+  b.opImm(IR_OUT_SET, NO_REG, rec, 2u64);
+  if leafy { leafOp(&mut b, 0u8, ADD_KEY, 0x601u64); } else { b.sited(IR_GATE, ADD_KEY, 0x601u64); }
+  b.ret();
+  take(&mut b)
+}
+
+fn funcs1(f: Func) Funcs { var fs = Funcs(); fs.push(f); fs }
+
+fn expected(a: f64, b: f64) f64 {
+  var back = (a + b) - b;
+  var i = 0usize;
+  while i < HELD_F { back = back + a * f64.from(u64.from(i) + 1u64); i = i + 1usize; }
+  var total = 0u64;
+  i = 0usize;
+  while i < HELD_I { total = total + 100u64 + u64.from(i); i = i + 1usize; }
+  back + f64.from(total)
+}
+
+const FUEL = 1000u64;
+
+fn areaFor(a: f64, b: f64, r: &mut Rec) List[u64] {
+  var area = List[u64]();
+  area.push(a.bits());
+  area.push(b.bits());
+  area.push(u64.from((r as *Rec) as usize));
+  area
+}
+
+fn main() i32 {
+  var o = defaultOptions();
+  let mv = libc.getenv("CODEGEN_MUTANT");
+  if (mv as usize) != 0usize {
+    // "no-leaf-gate" or "no-leaf-stack"
+    if *(mv + 8usize) == 'g' { o.mutant = MUT_NO_LEAF_GATE; } else { o.mutant = MUT_NO_LEAF_STACK; }
+  }
+  var table = List[usize]();
+  table.push(&addHelper as usize);
+  table.push(&refuseHelper as usize);
+  let leaves = (table.view() as *usize) as usize;
+
+  // ---- the results, native and evaluated ----
+  let fs = funcs1(holdingFunc());
+  match compileX64With(&fs, hostAbi(), &o) {
+    case let Err(e) { print <- "compile: ", e, "\n"; expect(false, "the program compiles"); }
+    case let Ok(mc) {
+      match load(&mc) {
+        case let Err(e) { print <- "load: ", e, "\n"; expect(false, "the program loads"); }
+        case let Ok(lc) {
+          match NativeStack.make(usize.from(nativeStackBytes(mc.stackNeed))) {
+            case let Err(e) { expect(false, "a stack"); }
+            case let Ok(st) {
+              var pass = 0u32;
+              while pass < 2u32 {
+                let refusing = pass == 1u32;
+                var rec = newRec();
+                rec.refuse = refusing;
+                var ctx = newCtx(&leafGate as usize, FUEL, (&mut rec as *u8) as usize, leaves);
+                st.bind(&mut ctx);
+                var area = areaFor(1.25, 0.5, &mut rec);
+                let t = lc.call(&mut ctx, 0u32, area.viewMut());
+                var erec = newRec();
+                erec.refuse = refusing;
+                var ectx = newCtx(&leafGate as usize, FUEL, (&mut erec as *u8) as usize, leaves);
+                var earea = areaFor(1.25, 0.5, &mut erec);
+                let et = evalFuncs(&fs, &mut ectx, 0u32, earea.viewMut(), &leafGate);
+                expectUInt(rec.helperCalls, 2u64, "both helpers are called");
+                expectUInt(rec.gateCalls, 1u64, "the gate is called once, for the helper that refused");
+                expectUInt(rec.lastK, REFUSE_KEY, "with the leaf call's key");
+                expectUInt(rec.badAlign, 0u64, "the slots are 16-byte aligned");
+                expectUInt(et, t, "the evaluator ends the same way");
+                expectUInt(ectx.fuel, ctx.fuel, "with the same fuel");
+                expectUInt(erec.gateCalls, rec.gateCalls, "and the same gate calls");
+                if !refusing {
+                  expectUInt(t, TRAP_NONE, "the run finishes");
+                  expectUInt(*area[0usize], expected(1.25, 0.5).bits(), "every value held across the leaf calls comes through");
+                  expectUInt(*earea[0usize], *area[0usize], "the evaluator gives the same bits");
+                  expectUInt(ctx.fuel, FUEL - 14u64, "the fuel is kept across the leaf calls");
+                } else {
+                  expectUInt(t, TRAP_GATE, "a gate that refuses after a helper's 0 traps");
+                  expectUInt(ctx.trapSite, REFUSE_SITE, "at the leaf call's site");
+                  expectUInt(ctx.fuel, FUEL - 10u64, "with the fuel left");
+                }
+                pass = pass + 1u32;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---- the stack need ----
+  let leafy = funcs1(oneCall(true));
+  let gated = funcs1(oneCall(false));
+  match compileX64With(&leafy, hostAbi(), &o) {
+    case let Err(e) { expect(false, "the one-leaf program compiles"); }
+    case let Ok(a) {
+      match compileX64With(&gated, hostAbi(), &o) {
+        case let Err(e) { expect(false, "the one-gate program compiles"); }
+        case let Ok(b) {
+          expectUInt(u64.from(a.maxFrame), u64.from(b.maxFrame), "a leaf call takes no larger a frame than a gate");
+          expectUInt(b.stackNeed, u64.from(b.maxFrame), "without a leaf call the need is the frame");
+          expectUInt(a.stackNeed, u64.from(a.maxFrame) + u64.from(LEAF_STACK), "with one it holds the helper's room too");
+          expect(decode(encode(&a).view()) is Ok, "and the stored form with that need is read back");
+        }
+      }
+    }
+  }
+
+  // ---- at the stack guard ----
+  let deep = funcs1(recursing());
+  match compileX64With(&deep, hostAbi(), &o) {
+    case let Err(e) { expect(false, "the recursing program compiles"); }
+    case let Ok(mc) {
+      match load(&mc) {
+        case let Err(e) { expect(false, "it loads"); }
+        case let Ok(lc) {
+          match NativeStack.make(usize.from(nativeStackBytes(mc.stackNeed))) {
+            case let Err(e) { expect(false, "a stack"); }
+            case let Ok(st) {
+              var rec = newRec();
+              var ctx = newCtx(&leafGate as usize, FUEL, (&mut rec as *u8) as usize, leaves);
+              st.bind(&mut ctx);
+              // a limit well above the bottom, so that even a helper entered too low stays on the stack
+              ctx.stackLimit = ctx.stackTop - 20480usize;
+              ctx.depth = 1u64 << 40u64;
+              var area = List[u64]();
+              area.push(u64.from((&mut rec as *Rec) as usize));
+              let t = lc.call(&mut ctx, 0u32, area.viewMut());
+              expectUInt(t, TRAP_DEPTH, "the recursion stops at the stack guard");
+              expect(rec.helperCalls > 50u64, "after many leaf calls");
+              // a helper's local lies a little under the stack pointer it was entered with
+              expect(rec.lowest >= ctx.stackLimit + usize.from(LEAF_STACK) - 256usize, "no helper is entered without its room above the limit");
+            }
+          }
+        }
+      }
+    }
+  }
+  print.flush();
+  done()
+}
