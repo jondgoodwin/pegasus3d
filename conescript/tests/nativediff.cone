@@ -3,7 +3,8 @@
 // control-flow units, the fuzz seeds and their accepted mutants (and the corpus's accepted unit), with a fuel sweep
 // and the call-depth limit, all three must agree on: result slots (every NaN one value), the trap's kind, unit, offset
 // and message, the fuel left, and the handle table's kinds and payloads. Then three faults put into the lift are
-// shown caught.
+// shown caught. Closure programs and their mutants (W226, closureSuite below) are held to the same, their closures run
+// natively with no call falling back, and each fault in the native closure path is shown caught.
 
 mod nativediff;
 
@@ -1613,6 +1614,7 @@ fn main() i32 {
   expect(m1.badEval > 0u64, "caught: no moves into a label's result vregs");
   expect(m2.badEval > 0u64, "caught: fuel charged on a forward branch");
   expect(m3.badEval > 0u64, "caught: the operands of f64.sub swapped");
+  closureSuite();
   done()
 }
 
@@ -1640,3 +1642,348 @@ fn mutantDiff(label: &str, c: &Code, tb: &ImportTables[u8], fuels: &List[u64], a
     }
   }
 }
+
+// ---- W226: closures made and called natively ----
+// A test vocabulary: probe(height: Fn, x:, y:) calls its function once, sweep(height: Fn, n:) calls it n times (200 at most)
+// and sums. Every program runs through the interpreter, the evaluator (whose closures run on the child interpreter) and
+// native code (whose closures run natively, on the caller's own context and stack), and all must agree: results, the
+// trap's kind, unit, offset and message, the fuel left and the handles. The native runs must have run their closures
+// natively, none falling back. Then each fault put into the native path is shown caught.
+
+fn envOf(h: &HandleTable[u8], id: u64) List[u64] {
+  var env = List[u64]();
+  if id != 0u64 && usize.from(id) < h.size() {
+    let p = h.payload(id);
+    var i = 0usize;
+    while i < p.len() { env.push(*p[i]); i = i + 1usize; }
+  }
+  env
+}
+fn impProbe(h: &mut HandleTable[u8], s: &mut Array[u64]) bool {
+  let env = envOf(h, s[1usize]);
+  match h.open.call(u32.from(s[0usize]), &env, &[f64.fromBits(s[2usize]), f64.fromBits(s[3usize])]) {
+    case let Some(r) { s[0usize] = r.bits(); true }
+    case is None { false }
+  }
+}
+fn impSweep(h: &mut HandleTable[u8], s: &mut Array[u64]) bool {
+  let env = envOf(h, s[1usize]);
+  let n = f64.fromBits(s[2usize]);
+  var sum = 0.0;
+  var i = 0u32;
+  while i < 200u32 && f64.from(i) < n {
+    match h.open.call(u32.from(s[0usize]), &env, &[f64.from(i) * 0.37 - 3.0, 1.0 - f64.from(i) * 0.21]) {
+      case let Some(r) { sum = sum + r; }
+      case is None { h.fail = String.from("sweep: the function stopped"); return false; }
+    }
+    i = i + 1u32;
+  }
+  s[0usize] = sum.bits();
+  true
+}
+
+fn cParam(names: &mut Names, name: &str, ty: Ty, arity: u32) ToolParam {
+  ToolParam(names.intern(name), ty, true, List[u64](), arity)
+}
+fn closureVocabulary(names: &mut Names) Vocabulary {
+  var tools = List[ToolSignature]();
+  var p1 = List[u32](); p1.push(names.intern("probe"));
+  var a = List[ToolParam]();
+  a.push(cParam(names, "height", Ty.Function, 2u32));
+  a.push(cParam(names, "x", Ty.Pure, 0u32));
+  a.push(cParam(names, "y", Ty.Pure, 0u32));
+  tools.push(ToolSignature(p1, a, Ty.Pure, 1u32, 1u32, N_NONE));
+  var p2 = List[u32](); p2.push(names.intern("sweep"));
+  var b = List[ToolParam]();
+  b.push(cParam(names, "height", Ty.Function, 2u32));
+  b.push(cParam(names, "n", Ty.Pure, 0u32));
+  tools.push(ToolSignature(p2, b, Ty.Pure, 1u32, 1u32, N_NONE));
+  Vocabulary(tools, 0xFFFFFFFFu32, 0xFFFFFFFFu32, false, false, false)
+}
+fn closureTables(v: &Vocabulary, mutant: u32) ImportTables[u8] {
+  var t = ImportTables[u8].make();
+  t.add(NS_VOCABULARY, "probe", toolSignature(&mut t.types, &v.tools[0usize]), false, 1u32, &impProbe);
+  t.add(NS_VOCABULARY, "sweep", toolSignature(&mut t.types, &v.tools[1usize]), false, 2u32, &impSweep);
+  t.openMutant = mutant;
+  t
+}
+
+fn closureTexts() List[String] {
+  var l = List[String]();
+  // captured by value: k set again after the closure is made
+  l.push(String.from("  fn t() number { var k = 1; let p = probe(height: (a, b) => k * 10 + a + b, x: 2, y: 3); k = 2; let q = probe(height: (a, b) => k, x: 0, y: 0); p * 100 + q }\n"));
+  // two numbers captured, whose order shows; a point and a truth captured
+  l.push(String.from("  fn t() number { let d = 7; let e = 3; probe(height: (a, b) => (d - e) * a + d / e + b, x: 2, y: 3) }\n"));
+  l.push(String.from("  fn pick(on: bool, a: number) number { if on { return a; } 0 }\n  fn t() number { let c = (3, 4, 5); let on = true; probe(height: (u, v) => pick(on, c.x * u + c.z * v), x: 10, y: 1) }\n"));
+  // none captured, a named function
+  l.push(String.from("  fn sub(a: number, b: number) number { a - b }\n  fn t() number { probe(height: sub, x: 10, y: 3) + sweep(height: sub, n: 20) }\n"));
+  // maths on the closure's own stack, many calls
+  l.push(String.from("  fn t() number { let s = 0.3; sweep(height: (u, v) => sin(u) * cos(v * s) + exp(0 - u * u * s) + ln(1 + u * u) + atan2(u, v) + pow(abs(u) + 1, s) + sqrt(abs(v)) + min(u, v) + max(u, 0.5), n: 100) }\n"));
+  // a call chain in the closure, with a loop and a recursion
+  l.push(String.from("  fn fib(n: number) number { if n < 2 { return n; } fib(n - 1) + fib(n - 2) }\n  fn loop3(a: number) number { var s = 0; var i = 0; while i < 3 { s = s + fib(8) + a; i = i + 1; } s }\n  fn t() number { let k = 2; sweep(height: (u, v) => loop3(k) + u - v, n: 12) }\n"));
+  // many captures
+  l.push(String.from("  fn t() number { let a = 1; let b = 2; let c = 3; let d = 4; let e = 5; let f = 6; let g = 7; let h = 8; let i = 9; let j = 10; let k = 11; let m = 12; let n = (1, 2, 3); probe(height: (u, v) => a - b + c - d + e - f + g - h + i - j + k - m + n.x - n.y + n.z + u * v, x: 3, y: 5) }\n"));
+  // the traps: out of fuel, too deep, ln and pow outside their domains, and a trap after good samples
+  l.push(String.from("  fn forever(a: number, b: number) number { var i = 0; while true { i = i + 1; } i }\n  fn t() number { probe(height: forever, x: 2, y: 3) }\n"));
+  l.push(String.from("  fn deep(a: number, b: number) number { deep(a, b) + 1 }\n  fn t() number { probe(height: deep, x: 2, y: 3) }\n"));
+  l.push(String.from("  fn bad(a: number, b: number) number { ln(a - b) }\n  fn t() number { probe(height: bad, x: 2, y: 3) }\n"));
+  l.push(String.from("  fn inner(a: number) number { pow(a, 0.5) }\n  fn t() number { sweep(height: (u, v) => inner(0 - 5 + u * u), n: 40) }\n"));
+  l.push(String.from("  fn t() number { let top = 5; sweep(height: (u, v) => ln(top - u * u), n: 60) }\n"));
+  // two makers, one calling the other, and a closure made in a loop
+  l.push(String.from("  fn inside(k: number) number { probe(height: (u, v) => u * k + v, x: 3, y: 1) }\n  fn t() number { var s = 0; each i in 0 ..< 6 { s = s + inside(i) + probe(height: (u, v) => i * u, x: 2, y: 0); } s }\n"));
+  l
+}
+
+// The texts read and lowered, each with the vocabulary's names; 'vocab' is filled with the vocabulary of the first
+fn closureCodes(tables: &mut List[ImportTables[u8]]) List[Code] {
+  var codes = List[Code]();
+  let texts = closureTexts();
+  var i = 0usize;
+  while i < texts.len() {
+    var names = Names.standard();
+    let vocab = closureVocabulary(&mut names);
+    var text = String.from("part hello\n");
+    text.append(texts[i].view());
+    let r = read(text.view(), names, vocab);
+    if r.problems.len() == 0usize {
+      if tables.len() == 0usize { tables.push(closureTables(&r.understood.vocab, 0u32)); }
+      codes.push(lower(&r.understood));
+    } else {
+      print <- "closure text "; print <- i; print <- ": "; printStr(r.problems[0usize].message.view()); print <- "\n";
+    }
+    i = i + 1usize;
+  }
+  codes
+}
+
+struct CTally { runs: u64; badEval: u64; badNative: u64; trapped: u64; nativeCalls: u64; fell: u64; reentry: u64; noStack: u64; runner: u64; printed: u32; }
+fn newCTally() CTally { CTally(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u32) }
+
+// One native run with the closure counts added to 't'
+fn runCounted(r: &mut NativeRunner, nc: &NativeCode, v: &VerifiedCode, tb: &ImportTables[u8], unit: u32, args: &Array[u64], fuel: u64, t: &mut CTally) Snap {
+  r.setFuel(fuel);
+  var h = HandleTable[u8].make();
+  h.alloc(77u32, List[u64]());
+  var out = List[u64]();
+  let res = r.run(nc, v, tb, &mut h, unit, args, &mut out);
+  t.nativeCalls = t.nativeCalls + h.open.nativeCalls;
+  t.fell = t.fell + h.open.fallbacks();
+  t.reentry = t.reentry + h.open.fellReentry;
+  t.noStack = t.noStack + h.open.fellNoStack;
+  t.runner = t.runner + h.open.fellRunner;
+  snap(&res, &out, r.fuelLeft(), &h)
+}
+
+// Every unit of 'code' at every fuel. The interpreter and the evaluator run with 'tb'; native code with 'ntb' (the same
+// imports, with a fault on where a mutant is being shown caught)
+fn closureDiff(label: &str, code: &Code, tb: &ImportTables[u8], ntb: &ImportTables[u8], fuels: &List[u64], t: &mut CTally, say: bool) {
+  match verifyEach(code, tb) {
+    case let Err(ps) { return; }
+    case let Ok(v) {
+      if v.unitCount() == 0usize { return; }
+      let ev = compileNativeEval(&v);
+      match compileNative(&v) {
+        case let Err(e) { t.badNative = t.badNative + 1u64; }
+        case let Ok(nc) {
+          var u = 0usize;
+          while u < v.unitCount() {
+            var args = List[u64]();
+            var q = 0u32;
+            while q < v.paramSlots(u) { args.push(0u64); q = q + 1u32; }
+            var fi = 0usize;
+            while fi < fuels.len() {
+              let fuel = *fuels[fi];
+              let a = runInterp(&v, tb, u32.from(u), args.view(), fuel);
+              let b = runNative(&ev, &v, tb, u32.from(u), args.view(), fuel);
+              var runner = NativeRunner.make();
+              let c = runCounted(&mut runner, &nc, &v, ntb, u32.from(u), args.view(), fuel, t);
+              let de = differ(&a, &b);
+              let dn = differ(&a, &c);
+              t.runs = t.runs + 1u64;
+              if a.trapped { t.trapped = t.trapped + 1u64; }
+              if de.len() > 0usize { t.badEval = t.badEval + 1u64; }
+              if dn.len() > 0usize { t.badNative = t.badNative + 1u64; }
+              if say && (de.len() > 0usize || dn.len() > 0usize) && t.printed < 8u32 {
+                t.printed = t.printed + 1u32;
+                print <- "CLOSURE MISMATCH "; print <- label; print <- " unit "; print <- u; print <- " fuel "; print <- fuel;
+                print <- ": eval '"; print <- de.view(); print <- "' native '"; print <- dn.view(); print <- "'\n";
+              }
+              fi = fi + 1usize;
+            }
+            u = u + 1usize;
+          }
+        }
+      }
+    }
+  }
+}
+
+// A closure's unit that reaches 'what' (0: closure.make, 1: list.make), by itself (rule 5b: the verifier refuses the maker)
+fn closureReaches(what: u32, tb: &ImportTables[u8]) bool {
+  var w = CodeWriter.make();
+  let none = List[u32]();
+  let leaf = w.code.types.sig(none.view(), &[TY_F64]);
+  let body = w.code.types.sig(&[TY_F64, TY_F64], &[TY_F64]);
+  let lf = w.code.types.list(TY_F64);
+  let ct = closureTypeOf(&mut w.code.types, 2u32);
+  _ = w.beginUnit(body, "inner");
+  w.f64Const(0.);
+  w.endUnit();
+  _ = w.beginUnit(body, "body");
+  if what == 0u32 {
+    w.opUU(OP_CLOSURE_MAKE, 0u32, NO_ENV);
+    w.opU(OP_DROP, ct);
+  } else {
+    w.opUU(OP_LIST_MAKE, lf, 0u32);
+    w.opU(OP_DROP, lf);
+  }
+  w.f64Const(0.);
+  w.endUnit();
+  _ = w.beginUnit(leaf, "maker");
+  w.opUU(OP_CLOSURE_MAKE, 1u32, NO_ENV);
+  w.opU(OP_DROP, ct);
+  w.f64Const(0.);
+  w.endUnit();
+  match verify(&w.code, tb) {
+    case let Ok(v) { false }
+    case let Err(ps) { ps[0usize].what.view().contains("reaches an import") }
+  }
+}
+
+fn closureSuite() {
+  var tbs = List[ImportTables[u8]]();
+  let codes = closureCodes(&mut tbs);
+  expectInt(i64.from(codes.len()), i64.from(closureTexts().len()), "closures: every text reads and lowers");
+  if tbs.len() == 0usize { return; }
+  let tb = &tbs[0usize];
+
+  // ---- the programs, with a fuel sweep ----
+  var fuels = List[u64]();
+  var f = 0u64;
+  while f <= 60u64 { fuels.push(f); f = f + 1u64; }
+  fuels.push(200u64); fuels.push(500u64); fuels.push(1000u64); fuels.push(2000u64); fuels.push(20000u64); fuels.push(1000000u64);
+  var t = newCTally();
+  var i = 0usize;
+  while i < codes.len() { closureDiff("closure text", &codes[i], tb, tb, &fuels, &mut t, true); i = i + 1usize; }
+  print <- "closures: "; print <- t.runs; print <- " unit runs ("; print <- t.trapped; print <- " trapped), eval differs "; print <- t.badEval;
+  print <- ", native differs "; print <- t.badNative; print <- "; closure calls native "; print <- t.nativeCalls; print <- ", fell back "; print <- t.fell; print <- "\n";
+  expect(t.runs > 1000u64 && t.trapped > 100u64, "closures: the programs ran, some trapping");
+  expectInt(i64.from(t.badEval), 0i64, "closures: the lift on the evaluator matches the interpreter");
+  expectInt(i64.from(t.badNative), 0i64, "closures: native code matches the interpreter");
+  expect(t.nativeCalls > 1000u64, "closures: the native runs ran their closures natively");
+  expectInt(i64.from(t.fell), 0i64, "closures: no closure call fell back to the interpreter");
+
+  // ---- rule 5b: a closure's unit cannot make a closure or a list, so nothing can call back into a run ----
+  expect(closureReaches(0u32, tb), "closures: a closure's unit that makes a closure is refused");
+  expect(closureReaches(1u32, tb), "closures: a closure's unit that makes a list is refused");
+
+  // ---- the faults, each put into the native path alone and caught ----
+  var big = List[u64](); big.push(1000000u64); big.push(50u64); big.push(500u64);
+  var names = Names.standard();
+  let vocab = closureVocabulary(&mut names);
+  var mu = 0u32;
+  while mu < 5u32 {
+    let which = if mu == 0u32 { OPEN_MUT_ENV_REVERSED } else if mu == 1u32 { OPEN_MUT_BY_REF } else if mu == 2u32 { OPEN_MUT_NO_CHARGE }
+                else if mu == 3u32 { OPEN_MUT_IMPORT_FAILED } else { OPEN_MUT_AS_REENTRY };
+    let what = if mu == 0u32 { "the captured values reversed (results)" } else if mu == 1u32 { "capture by reference" }
+               else if mu == 2u32 { "the closure's fuel not charged" } else if mu == 3u32 { "the closure's trap told as ImportFailed (traps)" }
+               else { "every call taken for a re-entry (counted)" };
+    var r = newCTally();
+    var j = 0usize;
+    while j < codes.len() {
+      var mt = closureTables(&vocab, which);
+      closureDiff("mutant", &codes[j], tb, &mt, &big, &mut r, false);
+      j = j + 1usize;
+    }
+    print <- "mutant, "; print <- what; print <- ": "; print <- r.badNative; print <- " of "; print <- r.runs; print <- " runs differ, "; print <- r.fell; print <- " calls fell back\n";
+    if mu == 4u32 {
+      expectInt(i64.from(r.badNative), 0i64, "re-entry: the child interpreter gives the interpreter's answers, traps and fuel");
+      expect(r.reentry > 0u64 && r.fell == r.reentry && r.nativeCalls == 0u64, "caught: every call counted as a re-entry that fell back");
+    } else {
+      expect(r.badNative > 0u64, "caught: a fault in the native closure path");
+    }
+    mu = mu + 1u32;
+  }
+
+  // ---- the counted fall backs: no stack for the closure; the runner itself fallen back ----
+  match verifyEach(&codes[4usize], tb) {
+    case let Ok(v) {
+      match compileNative(&v) {
+        case let Ok(nc) {
+          var unit = 0u32;
+          var u = 0usize;
+          while u < v.unitCount() { if v.source().units[u].name.view() == "t" { unit = u32.from(u); } u = u + 1usize; }
+          let none = List[u64]();
+          let want = runInterp(&v, tb, unit, none.view(), 1000000u64);
+          // the runner's stack is made by the first run; the closure's caller (a new table's) then cannot have one
+          var runner = NativeRunner.make();
+          var a = newCTally();
+          let first = runCounted(&mut runner, &nc, &v, tb, unit, none.view(), 1000000u64, &mut a);
+          setTestFail(1u32);
+          var b = newCTally();
+          let second = runCounted(&mut runner, &nc, &v, tb, unit, none.view(), 1000000u64, &mut b);
+          // a new runner cannot have its stack: the run is the interpreter's, and its closure calls are counted
+          var other = NativeRunner.make();
+          other.quiet = true;
+          var c = newCTally();
+          let third = runCounted(&mut other, &nc, &v, tb, unit, none.view(), 1000000u64, &mut c);
+          setTestFail(0u32);
+          expect(!want.trapped && differ(&want, &first).len() == 0usize && a.nativeCalls == 100u64 && a.fell == 0u64, "closures: 100 calls ran natively");
+          expect(differ(&want, &second).len() == 0usize && b.noStack == 100u64 && b.fell == 100u64 && b.nativeCalls == 0u64,
+                 "no native stack for the closure: the child runs it, the same answer and fuel, each call counted");
+          expect(differ(&want, &third).len() == 0usize && c.runner == 100u64 && c.fell == 100u64 && c.nativeCalls == 0u64,
+                 "the runner fallen back: its closure calls are counted");
+          print <- "fall backs counted: no stack "; print <- b.noStack; print <- ", the runner "; print <- c.runner; print <- "\n";
+        }
+        case let Err(e) { expect(false, "the maths closure compiles"); }
+      }
+    }
+    case let Err(ps) { expect(false, "the maths closure verifies"); }
+  }
+
+  // ---- fuzz: byte and code mutants of the closure programs, 6,000 accepted of each ----
+  var rng = Rng(0x2545F4914F6CDD1Du64);
+  var ft = newCTally();
+  var ff = fuelsOne(3000u64);
+  var accepted = 0u32;
+  var made = 0u32;
+  while accepted < 6000u32 && made < 200000u32 {
+    made = made + 1u32;
+    let s = &codes[rng.below(codes.len())];
+    var bytes = encode(s);
+    let edits = 1usize + rng.below(3usize);
+    var e = 0usize;
+    while e < edits { damageBytes(&mut bytes, &mut rng); e = e + 1usize; }
+    match decode(bytes.view()) {
+      case let Ok(c) {
+        match verifyEach(&c, tb) {
+          case let Ok(vv) { if vv.unitCount() > 0usize { accepted = accepted + 1u32; closureDiff("closure byte mutant", &c, tb, tb, &ff, &mut ft, true); } }
+          case let Err(ps) {}
+        }
+      }
+      case let Err(p) {}
+    }
+  }
+  let byBytes = accepted;
+  accepted = 0u32;
+  made = 0u32;
+  while accepted < 6000u32 && made < 200000u32 {
+    made = made + 1u32;
+    var c = cloneCode(&codes[rng.below(codes.len())]);
+    let edits = 1usize + rng.below(3usize);
+    var e = 0usize;
+    while e < edits { damageCode(&mut c, &mut rng); e = e + 1usize; }
+    match verifyEach(&c, tb) {
+      case let Ok(vv) { if vv.unitCount() > 0usize { accepted = accepted + 1u32; closureDiff("closure code mutant", &c, tb, tb, &ff, &mut ft, true); } }
+      case let Err(ps) {}
+    }
+  }
+  print <- "closure fuzz: "; print <- byBytes; print <- " byte mutants and "; print <- accepted; print <- " code mutants, "; print <- ft.runs; print <- " unit runs (";
+  print <- ft.trapped; print <- " trapped), eval differs "; print <- ft.badEval; print <- ", native differs "; print <- ft.badNative;
+  print <- "; closure calls native "; print <- ft.nativeCalls; print <- ", fell back "; print <- ft.fell; print <- "\n";
+  expect(byBytes + accepted >= 10000u32 && ft.nativeCalls > 1000u64, "closure fuzz: enough mutants ran closures natively");
+  expectInt(i64.from(ft.badEval), 0i64, "closure fuzz: the lift on the evaluator matches the interpreter");
+  expectInt(i64.from(ft.badNative), 0i64, "closure fuzz: native code matches the interpreter");
+  expectInt(i64.from(ft.fell), 0i64, "closure fuzz: no closure call fell back");
+}
+
