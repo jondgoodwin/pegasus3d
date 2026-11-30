@@ -72,7 +72,9 @@ try {
   # not there), then eight crossings, four of them by a Home card, ending in a Home that works. cardsa is rewritten as this run's hub: card 0
   # a local world (cardsd), card 1 the server's world, card 2 a world that is not there. (The server world's Home card leads to cardsa.)
   # PEGASUS_MUTANT=zone-starts-spent never gets a start back after the session's first three: the same run must then fail.
-  $m = (Get-Content (Join-Path $worlds 'cardshub.ddd') -Raw) -replace '(?m)^part cardshub\b', 'part cardsa' -replace 'to: cardsb, as: card, title: "Desert"', 'to: cardsd, as: card, title: "Desert"' `
+  # (--cross-back-at never fires; it gives each later zone 900 steps, 15 s, in place of 300: the card to the missing world must reach
+  # the 10 s crossing limit before that world's zone, which never gets a world to hold at, ends the headless run.)
+  $m =(Get-Content (Join-Path $worlds 'cardshub.ddd') -Raw) -replace '(?m)^part cardshub\b', 'part cardsa' -replace 'to: cardsb, as: card, title: "Desert"', 'to: cardsd, as: card, title: "Desert"' `
     -replace 'to: "https://localhost:@PORT@/cardsb.ddd"', 'to: cardsserver' -replace 'to: cardsb, as: card, title: "Far card"', 'to: nowhere, as: card, title: "Nowhere"' -replace 'at: \(0, 1.12, -4.5\)', 'at: (0, 1.45, -1.0)'
   Set-Content (Join-Path $dir 'cardsa.ddd') $m -NoNewline
   $d = (Get-Content (Join-Path $worlds 'cardsb.ddd') -Raw) -replace '(?m)^part cardsb\b', 'part cardsd' -replace 'to: cardshub\b', 'to: cardsa' -replace 'at: \(0, 1.12, 2.5\)', 'at: (0, 1.12, 5.0)' -replace 'at: \(0, 0, 2.4\)', 'at: (0, 0, 4.9)'
@@ -83,7 +85,7 @@ try {
     $tag = if ($mutant) { 'many-mutant' } else { 'many' }
     $s = Start-Server $tag '300'
     $env:PEGASUS_MUTANT = $mutant
-    $o = & $exe --no-audio --world "$base/cardsa.ddd" --steps 3600 --stand @flags 2>&1 | Out-String
+    $o = & $exe --no-audio --world "$base/cardsa.ddd" --steps 3600 --stand --cross-back-at 100000 @flags 2>&1 | Out-String
     $code = $LASTEXITCODE
     $env:PEGASUS_MUTANT = ''
     Set-Content (Join-Path $tmp "$tag.txt") $o
