@@ -1,7 +1,9 @@
-# Portal cards (W198): crossing with a card, both ways, prepared and cold; the hold and the reach; the way back. Serves a copy of worlds\
+# Portal cards (W198): crossing with a card, both ways, prepared and cold; the click, the reach and what pointing may prepare; the bound on
+# prepared worlds (W206). Serves a copy of worlds\
 # (cardshub.ddd with @PORT@ made the server's port, so its "Desert elsewhere" card is another origin: localhost, not 127.0.0.1) over https on
 # loopback with a self-signed certificate, and drives the headless person's pointer with --card-press STEP,HOLD_MS,INDEX (cards in the
-# order cardshub.ddd writes them: 0 Desert (same origin), 1 Desert elsewhere (another origin: needs the 0.4 s hold), 2 Far card (4.5 m away)).
+# order cardshub.ddd writes them: 0 Desert (same origin), 1 Desert elsewhere (another origin: crosses on a click like any card, but is not prepared by pointing), 2 Far card (4.5 m
+# away)).
 # Run from anywhere:  pwsh tools\card-test.ps1 [-Exe path\to\pegasus.exe]
 param([string]$Exe = '')
 $here = Split-Path -Parent $PSCommandPath
@@ -33,21 +35,24 @@ try {
     $env:PEGASUS_MUTANT = ''
     Set-Content (Join-Path $tmp "$label.txt") $o
     Write-Host "run $label (exit $LASTEXITCODE)"
-    Write-Host (($o -split "`n" | Where-Object { $_ -match 'player: (card|the hold|the way back|crossing to|the person inhabits)|crossing: first frame' } | ForEach-Object { '    ' + $_.Trim() }) -join "`n")
+    Write-Host (($o -split "`n" | Where-Object { $_ -match 'player: (card|not preparing|zone \d+ started|the way back|crossing to|the person inhabits)|crossing: first frame' } | ForEach-Object { '    ' + $_.Trim() }) -join "`n")
     return $o
   }
   $o = Run 'same-cold' @('--no-proximity', '--card-press', '120,50,0')
-  Expect 'same-origin card crosses on a plain press, cold' (($o -match 'completes: crossing to') -and ($o -match 'not prepared') -and ($o -notmatch 'the hold begins')) ''
+  Expect 'same-origin card crosses on a plain press, cold' (($o -match 'completes: crossing to') -and ($o -match 'not prepared')) ''
   $o = Run 'same-prepared' @('--card-press', '100,0,0', '--card-press', '500,50,0')   # (a hover with no press at step 100: the world is prepared by pointing at it)
   Expect 'same-origin card, prepared by pointing at it' (($o -match 'completes: crossing to') -and ($o -match 'crossing to cardsb.ddd \(prepared, ready\)')) ''
-  $o = Run 'away-cold' @('--no-proximity', '--card-press', '120,700,1')
-  Expect 'another origin: needs the hold, crosses when it completes' (($o -match 'the hold begins') -and ($o -match 'completes: crossing to')) ''
-  $o = Run 'away-short' @('--card-press', '120,200,1')
-  Expect 'another origin: held 0.2 s does not cross' (($o -match 'the hold begins') -and ($o -match 'let go early') -and ($o -notmatch 'completes: crossing to') -and ($o -notmatch 'player: crossing to')) ''
-  $o = Run 'away-click-mutant' @('--card-press', '120,60,1') 'card-click-crosses'
-  Expect 'MUTANT card-click-crosses: a 60 ms click crosses (the test sees it)' ($o -match 'completes: crossing to') ''
+  $o = Run 'away-cold' @('--no-proximity', '--card-press', '120,50,1')
+  Expect 'another origin: a plain click crosses, cold' (($o -match 'completes: crossing to https://localhost') -and ($o -match 'the person inhabits zone 1')) ''
   $o = Run 'away-click' @('--card-press', '120,60,1')
-  Expect 'another origin: a 60 ms click does not cross' ($o -notmatch 'completes: crossing to') ''
+  $clicked = $o.IndexOf('completes: crossing to'); $started = $o.IndexOf('player: zone 1 started')
+  Expect 'another origin: pointed at, nothing is prepared before the click; the 60 ms click crosses' (($clicked -ge 0) -and ($started -gt $clicked) -and ($o -match 'the person inhabits zone 1')) ''
+  $o = Run 'away-hover' @('--card-press', '120,0,1')
+  Expect 'another origin: pointing alone prepares nothing and does not cross' (($o -match "is pointed at") -and ($o -match 'not preparing') -and ($o -notmatch 'player: zone \d+ started') -and ($o -notmatch 'completes: crossing to')) ''
+  $o = Run 'away-hover-mutant' @('--card-press', '120,0,1') 'card-hover-contacts'
+  Expect 'MUTANT card-hover-contacts: pointing prepares another origin (the test sees it)' ($o -match 'player: zone \d+ started') ''
+  $o = Run 'away-click-mutant' @('--card-press', '120,60,1') 'card-needs-hold'
+  Expect 'MUTANT card-needs-hold: a 60 ms click does not cross (the test sees it)' ($o -notmatch 'completes: crossing to') ''
   $o = Run 'far' @('--card-press', '120,900,2')
   Expect 'a card 4.5 m away cannot be pressed' (($o -notmatch 'is pointed at') -and ($o -notmatch 'completes: crossing to')) ''
   # (the way back by the Home card is checked in card-server-test.ps1, whose run goes on after the first crossing)
