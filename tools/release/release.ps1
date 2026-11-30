@@ -48,7 +48,7 @@ if (-not $SkipBuild) {
 $files = @(
   @{ src = "$rel\browser.exe";                         dst = "browser.exe" },
   @{ src = "$rel\browser.spv";                         dst = "browser.spv" },
-  @{ src = "$rel\sdfmesh.spv";                         dst = "sdfmesh.spv" },
+  @{ src = "$rel\sdfmeshgpu.spv";                      dst = "sdfmeshgpu.spv" },
   @{ src = "$Sdl\SDL3.dll";                            dst = "SDL3.dll" },
   @{ src = "$VcRedist\vcruntime140.dll";               dst = "vcruntime140.dll" },
   @{ src = "$OpenSsl\libssl-3.dll";                    dst = "libssl-3.dll" },

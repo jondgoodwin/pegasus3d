@@ -37,7 +37,7 @@ program). With the Vulkan SDK installed, the validation layer is off in a window
 `GPU_POWER_PREFERENCE=low-power` picks the integrated GPU where there are two.
 
 The build also compiles the browser's `gpu/` folder (the starship's distance field and kernels) for the
-GPU, into `build\release\browser.spv`, beside `sdfmesh.spv`; the program reads both at run time. The
+GPU, into `build\release\browser.spv`, beside `sdfmeshgpu.spv`; the program reads both at run time. The
 first run after a driver's shader cache is cleared makes the kernels in about 4 s; after that, 0.4 s.
 
 ## The people
