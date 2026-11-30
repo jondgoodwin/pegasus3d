@@ -12,7 +12,7 @@
 # 4. a restarted server starts the world again: 50 birds, 000.
 # -Mutant runs the server (or both) with PEGASUS_MUTANT=NAME; the run must then FAIL:
 #    step-pause-empty (the server runs no step functions while nobody is there), snapshot-one-packet (a snapshot is one
-#    packet, as before W228), step-never (no step runs).
+#    packet, as before W228).
 # Every run is --no-audio. Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
 param([string]$Mutant = '', [int]$Wait = 20)
 $here = Split-Path -Parent $PSCommandPath
