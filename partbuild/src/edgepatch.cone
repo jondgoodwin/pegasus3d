@@ -16,10 +16,41 @@
 //
 // The interior is the Coons blend S(s,t) = (1-t)B(s) + tT(s) + (1-s)L(t) + sR(t) - bilinear(corners), s and t the arc fractions.
 // Faces turn with the right-hand rule about the way s runs and then t runs (bottom along +x, left along +y: the normal is +z).
-// Pure and deterministic: IEEE arithmetic only, no libc.
+// Pure and deterministic: IEEE arithmetic and detmath only, no libc.
+//
+// Through points (W214). The sides alone cannot give a dish with a flat middle and steep sides, so the call may name points
+// inside the patch that the surface goes through: S(s,t) + D(s,t), S the Coons blend and D a displacement that is zero on the
+// whole boundary. Each point P is given its place (s_i,t_i), where the Coons surface is nearest to it, and D(s_i,t_i) is
+// P - S(s_i,t_i). Between the points D is the thin plate under tension, held at zero on the four sides: the smooth field of
+// least (bending^2 + EDGE_TENSION * slope^2) through them, on a rectangle as long as the patch's two directions (the shorter
+// one unit). Its Green's function is a sine series, so D is a sum of sines, each zero on every side, and one small linear
+// system gives the weights. Bending alone bulges between points (half again over a ring of them); the tension keeps a ring of
+// points at one depth flat within about a tenth inside. D is fixed by the sides and the points alone, not by cell or level, so
+// a coarser patch samples the same surface. The sides' samples are not touched, so shared sides weld as before; with no
+// through points the mesh is bit for bit what it was.
+//
+// For a dish: a ring of points near the rim at the floor's depth. Eight (corners and middles, 0.15 in on a square) give a
+// floor within -2% to +7% of the depth and walls that ripple about 5% of the depth between the points; a closer ring smooths
+// the walls but sinks the floor up to a fifth too deep, unless a few points on the floor hold it.
+//
+// What it does badly: a lone point gives a peak with straight flanks, not a bowl; points much farther apart than their
+// distance to the sides sag between; nothing stops the surface folding if neighbouring points ask for very different depths;
+// the mesh passes through a point only as closely as its triangles follow the surface; D is added at the place where the
+// Coons surface is nearest, which on a strongly curved base may not be the place the caller had in mind; a point near a
+// three-sided patch's apex acts on a narrow part of it.
+//
+// Refused: more than EDGE_THROUGH_MAX points; a point whose place is within EDGE_THROUGH_MARGIN of a side (D is zero there;
+// this takes points on a side and points beyond the patch's outline); two points whose places are within EDGE_THROUGH_APART.
 
 pub const EDGE_PATCH_CORNER_TOL: f32 = 0.001;
 const EDGE_PATCH_MAX_VERTICES: usize = 4000000usize;
+const EDGE_THROUGH_MAX: usize = 64usize;
+const EDGE_THROUGH_MARGIN: f64 = 0.03;     // as a fraction of the way across the patch
+const EDGE_THROUGH_APART: f64 = 0.03;      // on the rectangle whose shorter side is one
+const EDGE_TENSION: f64 = 300.0;           // on the same rectangle
+const EDGE_MODES_PER_UNIT: f64 = 32.0;     // sine waves along a direction, per unit of its length
+const EDGE_MODES_MAX: usize = 128usize;
+const EDGE_PI: f64 = 3.14159265358979323846;
 
 // A side as a polyline with the length along it at each point
 struct EdgePoly {
@@ -170,6 +201,272 @@ fn edgeCoons(b: &EdgePoly, r: &EdgePoly, t: &EdgePoly, l: &EdgePoly, p00: Vec3, 
   sides - corners
 }
 
+// The displacement field: 'm' sine waves along s and 'n' along t, each pair with a vector weight (three numbers). m = 0: none.
+struct EdgeLift {
+  m: usize;
+  n: usize;
+  coef: List[f64];
+}
+
+fn edgeNoLift() EdgeLift { EdgeLift(0usize, 0usize, List[f64]()) }
+
+// sin(k * pi * x) for k = 1 .. count
+fn edgeSines(x: f64, count: usize) List[f64] {
+  var out = List[f64]();
+  var k = 1u32;
+  while usize.from(k) <= count { out.push(detmath.sin(f64.from(k) * EDGE_PI * x)); k = k + 1u32; }
+  out
+}
+
+fn edgeLiftAt(lift: &EdgeLift, s: f64, t: f64) Vec3 {
+  let ss = edgeSines(s, lift.m);
+  let st = edgeSines(t, lift.n);
+  var x: f64 = 0.0;
+  var y: f64 = 0.0;
+  var z: f64 = 0.0;
+  var i = 0usize;
+  while i < lift.m {
+    var rx: f64 = 0.0;
+    var ry: f64 = 0.0;
+    var rz: f64 = 0.0;
+    var j = 0usize;
+    while j < lift.n {
+      let at = (i * lift.n + j) * 3usize;
+      let w = *st[j];
+      rx = rx + *lift.coef[at] * w;
+      ry = ry + *lift.coef[at + 1usize] * w;
+      rz = rz + *lift.coef[at + 2usize] * w;
+      j = j + 1usize;
+    }
+    let w = *ss[i];
+    x = x + rx * w;
+    y = y + ry * w;
+    z = z + rz * w;
+    i = i + 1usize;
+  }
+  Vec3(f32.from(x), f32.from(y), f32.from(z))
+}
+
+// The surface at (s, v): the blend, displaced when there are through points
+fn edgeSurface(lift: &EdgeLift, b: &EdgePoly, r: &EdgePoly, t: &EdgePoly, l: &EdgePoly, p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3,
+               s: f64, v: f64) Vec3 {
+  let base = edgeCoons(b, r, t, l, p00, p10, p01, p11, s, v);
+  if lift.m == 0usize { return base; }
+  base + edgeLiftAt(lift, s, v)
+}
+
+fn edgeClamp01(x: f64) f64 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+// A place on the patch
+struct EdgePlace {
+  s: f64;
+  t: f64;
+}
+
+// The square of the distance between two points, in f64: a point far off the surface changes its distance too little for f32
+// to place it
+fn edgeDist2(a: Vec3, b: Vec3) f64 {
+  let x = f64.from(a.x) - f64.from(b.x);
+  let y = f64.from(a.y) - f64.from(b.y);
+  let z = f64.from(a.z) - f64.from(b.z);
+  x * x + y * y + z * z
+}
+
+// Where the Coons surface is nearest to a point: the best of 49 by 49 places, then steps to the eight places around it,
+// the step halved when none of them is nearer
+fn edgeNearest(b: &EdgePoly, r: &EdgePoly, t: &EdgePoly, l: &EdgePoly, p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3, p: Vec3) EdgePlace {
+  var bs: f64 = 0.0;
+  var bt: f64 = 0.0;
+  var best = edgeDist2(edgeCoons(b, r, t, l, p00, p10, p01, p11, 0.0, 0.0), p);
+  var j = 0u32;
+  while j <= 48u32 {
+    var i = 0u32;
+    while i <= 48u32 {
+      let s = f64.from(i) / 48.0;
+      let v = f64.from(j) / 48.0;
+      let d = edgeDist2(edgeCoons(b, r, t, l, p00, p10, p01, p11, s, v), p);
+      if d < best { best = d; bs = s; bt = v; }
+      i = i + 1u32;
+    }
+    j = j + 1u32;
+  }
+  var step: f64 = 1.0 / 96.0;
+  var moves = 0u32;
+  while step > 0.0000001 && moves < 4000u32 {
+    var moved = false;
+    var k = 0u32;
+    while k < 9u32 {
+      let s = edgeClamp01(bs + (f64.from(k % 3u32) - 1.0) * step);
+      let v = edgeClamp01(bt + (f64.from(k / 3u32) - 1.0) * step);
+      let d = edgeDist2(edgeCoons(b, r, t, l, p00, p10, p01, p11, s, v), p);
+      if d < best { best = d; bs = s; bt = v; moved = true; }
+      k = k + 1u32;
+    }
+    if !moved { step = step * 0.5; }
+    moves = moves + 1u32;
+  }
+  EdgePlace(bs, bt)
+}
+
+// A refusal of a through point, named by its number in the list (from 1)
+fn edgeThroughProblem(problems: &mut List[String], index: usize, what: &str) {
+  var m = String.from("edgePatch: through point ");
+  m.appendUInt(u64.from(index + 1usize));
+  m.append(what);
+  problems.push(m);
+}
+
+// The sine waves along a direction of length 'len' (in units of the shorter one)
+fn edgeModes(len: f64) usize {
+  var n = 0u32;
+  while f64.from(n) < len * EDGE_MODES_PER_UNIT && usize.from(n) < EDGE_MODES_MAX { n = n + 1u32; }
+  usize.from(n)
+}
+
+// The field through the points (see the top of this file); a refusal pushes its message and returns no field
+fn edgeLiftThrough(through: &List[Vec3], b: &EdgePoly, r: &EdgePoly, t: &EdgePoly, l: &EdgePoly,
+                   p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3, problems: &mut List[String]) EdgeLift {
+  let count = through.len();
+  if count == 0usize { return edgeNoLift(); }
+  if count > EDGE_THROUGH_MAX {
+    edgeProblem(problems, "edgePatch: more than 64 through points");
+    return edgeNoLift();
+  }
+  // the rectangle: each direction as long as the mean of its two sides (a side left out counts as nothing), the shorter one unit
+  var la = (edgePolyLength(b) + edgePolyLength(t)) * 0.5;
+  var lb = (edgePolyLength(l) + edgePolyLength(r)) * 0.5;
+  let unit = if la < lb { la } else { lb };
+  la = la / unit;
+  lb = lb / unit;
+  let m = edgeModes(la);
+  let n = edgeModes(lb);
+  let modes = m * n;
+
+  // each point's place, and how far from the blend there it asks the surface to be
+  var at = List[EdgePlace]();
+  var want = List[Vec3]();
+  var i = 0usize;
+  while i < count {
+    let p = *through[i];
+    let q = edgeNearest(b, r, t, l, p00, p10, p01, p11, p);
+    let low = EDGE_THROUGH_MARGIN;
+    let high = 1.0 - EDGE_THROUGH_MARGIN;
+    if !(q.s >= low && q.s <= high && q.t >= low && q.t <= high) {
+      edgeThroughProblem(problems, i, " is on or beside a side, or beyond the patch's outline (the sides fix the surface there)");
+      return edgeNoLift();
+    }
+    var k = 0usize;
+    while k < at.len() {
+      let ds = (q.s - (*at[k]).s) * la;
+      let dt = (q.t - (*at[k]).t) * lb;
+      if ds * ds + dt * dt < EDGE_THROUGH_APART * EDGE_THROUGH_APART {
+        edgeThroughProblem(problems, i, " is over the same place of the patch as an earlier one");
+        return edgeNoLift();
+      }
+      k = k + 1usize;
+    }
+    want.push(p - edgeCoons(b, r, t, l, p00, p10, p01, p11, q.s, q.t));
+    at.push(q);
+    i = i + 1usize;
+  }
+
+  // each wave pair's weight, 1 / (mu * (mu + tension)), mu its wave number squared
+  var weight = List[f64]();
+  var a = 0u32;
+  while usize.from(a) < m {
+    var c = 0u32;
+    while usize.from(c) < n {
+      let u = f64.from(a + 1u32) / la;
+      let v = f64.from(c + 1u32) / lb;
+      let mu = EDGE_PI * EDGE_PI * (u * u + v * v);
+      weight.push(1.0 / (mu * (mu + EDGE_TENSION)));
+      c = c + 1u32;
+    }
+    a = a + 1u32;
+  }
+  // each point's value of every wave pair
+  var phi = List[f64]();
+  i = 0usize;
+  while i < count {
+    let ss = edgeSines((*at[i]).s, m);
+    let st = edgeSines((*at[i]).t, n);
+    var x = 0usize;
+    while x < m {
+      var y = 0usize;
+      while y < n { phi.push(*ss[x] * *st[y]); y = y + 1usize; }
+      x = x + 1usize;
+    }
+    i = i + 1usize;
+  }
+  // the system K c = want, K symmetric positive definite: its Cholesky factor, row by row
+  var f = List[f64]();
+  i = 0usize;
+  while i < count * count { f.push(0.0); i = i + 1usize; }
+  i = 0usize;
+  while i < count {
+    var j = 0usize;
+    while j <= i {
+      var sum: f64 = 0.0;
+      var k = 0usize;
+      while k < modes { sum = sum + *phi[i * modes + k] * *weight[k] * *phi[j * modes + k]; k = k + 1usize; }
+      k = 0usize;
+      while k < j { sum = sum - *f[i * count + k] * *f[j * count + k]; k = k + 1usize; }
+      if i == j {
+        if !(sum > 0.0) {
+          edgeThroughProblem(problems, i, " cannot be told apart from the earlier ones");
+          return edgeNoLift();
+        }
+        f[i * count + j] = sum.sqrt();
+      } else {
+        f[i * count + j] = sum / *f[j * count + j];
+      }
+      j = j + 1usize;
+    }
+    i = i + 1usize;
+  }
+  // forward and back for each of x, y, z
+  var solved = List[f64]();
+  var axis = 0u32;
+  while axis < 3u32 {
+    var c = List[f64]();
+    i = 0usize;
+    while i < count {
+      let w = *want[i];
+      var v = f64.from(if axis == 0u32 { w.x } else if axis == 1u32 { w.y } else { w.z });
+      var k = 0usize;
+      while k < i { v = v - *f[i * count + k] * *c[k]; k = k + 1usize; }
+      c.push(v / *f[i * count + i]);
+      i = i + 1usize;
+    }
+    var back = count;
+    while back > 0usize {
+      let row = back - 1usize;
+      var v = *c[row];
+      var k = back;
+      while k < count { v = v - *f[k * count + row] * *c[k]; k = k + 1usize; }
+      c[row] = v / *f[row * count + row];
+      back = row;
+    }
+    i = 0usize;
+    while i < count { solved.push(*c[i]); i = i + 1usize; }
+    axis = axis + 1u32;
+  }
+  var coef = List[f64]();
+  var k = 0usize;
+  while k < modes {
+    var ax = 0usize;
+    while ax < 3usize {
+      var sum: f64 = 0.0;
+      i = 0usize;
+      while i < count { sum = sum + *solved[ax * count + i] * *phi[i * modes + k]; i = i + 1usize; }
+      coef.push(sum * *weight[k]);
+      ax = ax + 1usize;
+    }
+    k = k + 1usize;
+  }
+  EdgeLift(m, n, coef)
+}
+
 fn edgeEmpty(problems: &mut List[String]) PolyMesh {
   let pos = List[Vec3]();
   let counts = List[u32]();
@@ -189,9 +486,10 @@ fn edgeRingPush(ring: &mut List[EdgeRingPoint], id: u32, u: f64) {
 }
 
 // The patch between the sides (see the top of this file). 'bottom', 'right', 'top', 'left' are the sides' points, an empty list for a
-// side left out; 'cell' the step at level 0. Problems are pushed on 'problems' and an empty mesh returned.
-pub fn edgePatchMesh(bottom: &List[Vec3], right: &List[Vec3], top: &List[Vec3], left: &List[Vec3], cell: f32, level: u32,
-                     problems: &mut List[String]) PolyMesh {
+// side left out; 'through' the points inside that the surface goes through (empty: none); 'cell' the step at level 0. Problems
+// are pushed on 'problems' and an empty mesh returned.
+pub fn edgePatchMesh(bottom: &List[Vec3], right: &List[Vec3], top: &List[Vec3], left: &List[Vec3], through: &List[Vec3],
+                     cell: f32, level: u32, problems: &mut List[String]) PolyMesh {
   let hasB = bottom.len() > 0usize;
   let hasR = right.len() > 0usize;
   let hasT = top.len() > 0usize;
@@ -249,6 +547,9 @@ pub fn edgePatchMesh(bottom: &List[Vec3], right: &List[Vec3], top: &List[Vec3], 
   let p01 = *pT.pts[0usize];
   let p11 = *pT.pts[pT.pts.len() - 1usize];
 
+  let lift = edgeLiftThrough(through, &pB, &pR, &pT, &pL, p00, p10, p01, p11, problems);
+  if problems.len() > 0usize { return edgeEmpty(problems); }
+
   // each given side's samples; a collapsed side takes the segment count of the one opposite
   var sB = if hasB { edgeSample(&pB, h) } else { EdgeSamples(List[Vec3](), List[f64]()) };
   var sT = if hasT { edgeSample(&pT, h) } else { EdgeSamples(List[Vec3](), List[f64]()) };
@@ -264,7 +565,8 @@ pub fn edgePatchMesh(bottom: &List[Vec3], right: &List[Vec3], top: &List[Vec3], 
   let cR = sR.pts.len() - 1usize;
   var nx = if cB > cT { cB } else { cT };
   var ny = if cL > cR { cL } else { cR };
-  let plain = cB == cT && cL == cR;
+  // a grid one quad across has no vertex inside to move: with through points it takes the ring strip, which has an inside
+  let plain = cB == cT && cL == cR && (lift.m == 0usize || (nx >= 2usize && ny >= 2usize));
   if !plain {
     if nx < 3usize { nx = 3usize; }
     if ny < 3usize { ny = 3usize; }
@@ -302,7 +604,7 @@ pub fn edgePatchMesh(bottom: &List[Vec3], right: &List[Vec3], top: &List[Vec3], 
           else if j == ny { at = *sT.pts[i]; }
           else if i == 0usize { at = *sL.pts[j]; }
           else if i == nx { at = *sR.pts[j]; }
-          else { at = edgeCoons(&pB, &pR, &pT, &pL, p00, p10, p01, p11, *sc[i], *tc[j]); }
+          else { at = edgeSurface(&lift, &pB, &pR, &pT, &pL, p00, p10, p01, p11, *sc[i], *tc[j]); }
           id = edgeAdd(&mut pos, at);
         }
         ids.push(id);
@@ -385,7 +687,8 @@ pub fn edgePatchMesh(bottom: &List[Vec3], right: &List[Vec3], top: &List[Vec3], 
   while j < ny {
     var i = 1usize;
     while i < nx {
-      inner.push(edgeAdd(&mut pos, edgeCoons(&pB, &pR, &pT, &pL, p00, p10, p01, p11, f64.from(u32.from(i)) / fx, f64.from(u32.from(j)) / fy)));
+      inner.push(edgeAdd(&mut pos, edgeSurface(&lift, &pB, &pR, &pT, &pL, p00, p10, p01, p11,
+                                               f64.from(u32.from(i)) / fx, f64.from(u32.from(j)) / fy)));
       i = i + 1usize;
     }
     j = j + 1usize;
@@ -439,10 +742,11 @@ pub fn edgePatchMesh(bottom: &List[Vec3], right: &List[Vec3], top: &List[Vec3], 
 }
 
 // The row's glue: the patch at the part's detail level; a refusal declines the call with its message
-fn toolEdgePatch(handles: &mut ToolHandles, bottom: List[Vec3], right: List[Vec3], top: List[Vec3], left: List[Vec3], cell: f32) List[PolyMesh] {
+fn toolEdgePatch(handles: &mut ToolHandles, bottom: List[Vec3], right: List[Vec3], top: List[Vec3], left: List[Vec3], cell: f32,
+                 through: List[Vec3]) List[PolyMesh] {
   var problems = List[String]();
   let level = toolLevel(handles);
-  let m = edgePatchMesh(&bottom, &right, &top, &left, cell, level, &mut problems);
+  let m = edgePatchMesh(&bottom, &right, &top, &left, &through, cell, level, &mut problems);
   if problems.len() > 0usize { refuse(handles, problems[0usize].view()); }
   pieceOf(m)
 }
