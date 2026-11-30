@@ -40,10 +40,16 @@ struct Frame {
 }
 
 // How a tool calls a function it was given (an open function, closure(sig) in the form). It lives in the run's HandleTable;
-// the interpreter readies it before an import that takes a closure and takes it back after. The function runs on a child
-// interpreter over the same verified code, which rule 5b keeps from any import and any handle. Its fuel is the calling
-// run's remaining fuel, which the calls draw on; a trap in it (out of fuel, too deep, a maths domain) makes 'call' answer
-// None, and the tool then returns false at once.
+// the executor readies it before an import that takes a closure and takes it back after. The function runs natively when
+// the calling run is native ('useNative'), else on a child interpreter, over the same verified code, which rule 5b keeps
+// from any import and any handle. Its fuel is the calling run's remaining fuel, which the calls draw on; a trap in it (out
+// of fuel, too deep, a maths domain) makes 'call' answer None, and the tool then returns false at once.
+//
+// THE NATIVE PATH (W226) has a context and a native stack of its own, never the outer run's (the outer run is stopped in a
+// gate, its frames live on its stack), made at the first call and kept for the caller's life. A closure's code can reach no
+// import, list or closure (rule 5b, and 'call' is the form's only call, of a unit named in the code), so its one gate
+// serves the maths and a re-entry cannot happen. Should one happen it goes to the child interpreter and is counted, as is
+// every other call the native path could not take.
 pub struct OpenCaller {
   code: *VerifiedCode;      // set only while an import that takes a closure runs; null otherwise
   child: Interpreter;
@@ -53,19 +59,52 @@ pub struct OpenCaller {
   out: List[u64];
   refEnv: u64;              // OPEN_MUT_BY_REF (tests): the env to read again, and where
   refBase: usize;
+  // the native path: the code to run natively (null: the child interpreter), and what it keeps between calls
+  nat: *NativeCode;
+  nctx: List[NativeCtx];    // one element, made at the first native call
+  nstack: List[NativeStack];
+  narea: List[u64];
+  noStackFor: usize;        // a stack of this size was refused in the import at hand: not asked for again until the next
+  busy: bool;               // a native call of this caller is running
+  asReentry: bool;          // OPEN_MUT_AS_REENTRY (tests)
+  domainOp: u8;             // the maths op the closure's gate refused, or 0
+  runnerFellBack: bool;     // the native runner gave up, and this import is run for it by the interpreter
+  // How many calls ran natively, and how many that a native run should have taken went to the child interpreter instead, by
+  // why. Calls of a run that was never native are in none of them.
+  pub nativeCalls: u64;
+  pub fellReentry: u64;     // a native call of this caller was already running
+  pub fellNoStack: u64;     // the system gave no memory for the native stack
+  pub fellNoCode: u64;      // the native code has no such function, or its pages are gone
+  pub fellRunner: u64;      // the native runner had fallen back to the interpreter
 
   pub fn make() OpenCaller {
-    OpenCaller(0usize as *VerifiedCode, Interpreter.make(), 0u64, None[Trap], List[u64](), List[u64](), 0u64, 0usize)
+    OpenCaller(0usize as *VerifiedCode, Interpreter.make(), 0u64, None[Trap], List[u64](), List[u64](), 0u64, 0usize,
+               0usize as *NativeCode, List[NativeCtx](), List[NativeStack](), List[u64](), 0usize, false, false, 0u8, false,
+               0u64, 0u64, 0u64, 0u64, 0u64)
   }
+
+  // Every call that a native run should have taken and did not
+  pub fn fallbacks(self: &) u64 { self.fellReentry + self.fellNoStack + self.fellNoCode + self.fellRunner }
 
   fn ready(self: &mut, v: &VerifiedCode, fuel: u64) {
     self.code = v as *VerifiedCode;
     self.fuel = fuel;
     self.stopped = None[Trap];
+    self.nat = 0usize as *NativeCode;
+    self.asReentry = false;
+    self.noStackFor = 0usize;
+  }
+
+  // After 'ready', from a native run: the closures of this import run as the machine code 'n' (not for the evaluator's)
+  fn useNative(self: &mut, n: &NativeCode, mutant: u32) {
+    if !n.native { return; }
+    self.nat = n as *NativeCode;
+    self.asReentry = (mutant & OPEN_MUT_AS_REENTRY) != 0u32;
   }
 
   fn done(self: &mut) Option[Trap] {
     self.code = 0usize as *VerifiedCode;
+    self.nat = 0usize as *NativeCode;
     var t = None[Trap];
     t <-> self.stopped;
     t
@@ -83,6 +122,15 @@ pub struct OpenCaller {
     while i < args.len { self.args.push(args[i].bits()); i = i + 1usize; }
     // the call itself costs one, as any call does
     if self.fuel < 1u64 { self.fail(v, TrapKind.FuelOut, unit, "out of fuel"); return None; }
+    if self.runnerFellBack { self.fellRunner = self.fellRunner + 1u64; }
+    else if (self.nat as usize) != 0usize {
+      // (a call that is wrong in itself goes to the child, which says so)
+      let u = usize.from(unit);
+      if u < v.units.len() && self.args.len() == usize.from(v.units[u].paramSlots) && !*v.refused[u] {
+        var answer = None[f64];
+        if self.callNative(v, unit, &mut answer) { return answer; }
+      }
+    }
     self.child.setFuel(self.fuel - 1u64);
     self.out.clear();
     match self.child.start(v, unit, self.args.view()) {
@@ -101,6 +149,57 @@ pub struct OpenCaller {
       self.fail(v, TrapKind.Unreachable, unit, "a function a tool calls reached an import, a list or a closure");
     }
     None
+  }
+
+  // The call run as machine code, on this caller's own context and stack. False when it could not be taken (counted, and
+  // nothing spent); else 'answer' and the fuel and trap are as the child interpreter would leave them
+  fn callNative(self: &mut, v: &VerifiedCode, unit: u32, answer: &mut Option[f64]) bool {
+    if self.busy || self.asReentry { self.fellReentry = self.fellReentry + 1u64; return false; }
+    let n = &*self.nat;
+    let u = usize.from(unit);
+    if n.loaded.len() == 0usize || u >= n.funcs.len() { self.fellNoCode = self.fellNoCode + 1u64; return false; }
+    let lc = &n.loaded[0usize];
+    let want = usize.from(nativeStackBytes(lc.stackNeed()));
+    if self.nstack.len() == 0usize || self.nstack[0usize].bytes() < want {
+      if self.noStackFor == want { self.fellNoStack = self.fellNoStack + 1u64; return false; }
+      match NativeStack.make(want) {
+        case let Ok(s) { self.nstack.clear(); self.nstack.push(s); }
+        case let Err(e) { self.noStackFor = want; self.fellNoStack = self.fellNoStack + 1u64; return false; }
+      }
+    }
+    if self.nctx.len() == 0usize { self.nctx.push(newCtx(&openGate as usize, 0u64, 0usize)); }
+    self.narea.clear();
+    self.narea.resize(usize.from(n.funcs[u].nArea), 0u64);
+    var i = 0usize;
+    while i < self.args.len() { self.narea.set(i, *self.args[i]); i = i + 1usize; }
+    let me = (self as *OpenCaller) as usize;
+    let cx = &mut self.nctx[0usize];
+    cx.user = me;
+    cx.fuel = self.fuel - 1u64;               // the call itself costs one
+    cx.depth = MAX_CALL_DEPTH - 1u64;
+    cx.trapSite = 0u64;
+    self.nstack[0usize].bind(cx);
+    self.domainOp = 0u8;
+    self.busy = true;
+    let t = lc.call(cx, unit, self.narea.viewMut());
+    self.busy = false;
+    // nothing ran: the pages are not there
+    if t == TRAP_BADFUNC { self.fellNoCode = self.fellNoCode + 1u64; return false; }
+    let site = self.nctx[0usize].trapSite;
+    self.fuel = self.nctx[0usize].fuel;
+    self.nativeCalls = self.nativeCalls + 1u64;
+    let at = u32.from(site >> 32u64);
+    if t == TRAP_NONE {
+      if v.units[u].resultSlots == 1u32 { *answer = Some[f64](f64.fromBits(*self.narea[0usize])); }
+      else { self.fail(v, TrapKind.Unreachable, unit, "a function a tool calls reached an import, a list or a closure"); }
+    }
+    else if t == TRAP_FUEL { self.fail(v, TrapKind.FuelOut, at, "out of fuel"); }
+    else if t == TRAP_DEPTH { self.fail(v, TrapKind.DepthOut, at, "call depth exceeded"); }
+    else if t == TRAP_UNREACHABLE { self.fail(v, TrapKind.Unreachable, at, "unreachable executed"); }
+    else if t == TRAP_GATE && self.domainOp != 0u8 { self.fail(v, TrapKind.Domain, at, mathDomainText(self.domainOp)); }
+    else if t == TRAP_GATE { self.fail(v, TrapKind.Unreachable, unit, "a function a tool calls reached an import, a list or a closure"); }
+    else { self.fail(v, TrapKind.BadCall, unit, "the native code refused the call"); }
+    true
   }
 
   // The child's trap, told with the function's name
