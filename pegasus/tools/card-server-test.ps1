@@ -68,6 +68,41 @@ try {
   Expect 'the dropped zone was prepared again by the next hover (the zone was started twice)' ($started -ge 2)
   Expect 'and the click crossed into it' (($o -match 'completes: crossing to') -and ($o -match 'the person inhabits zone [1-9]'))
   Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue
+  # 3. W206: a session has no limit on zone starts. A prepared zone the server drops, a crossing that is cancelled (a card to a world that is
+  # not there), then eight crossings, four of them by a Home card, ending in a Home that works. cardsa is rewritten as this run's hub: card 0
+  # a local world (cardsd), card 1 the server's world, card 2 a world that is not there. (The server world's Home card leads to cardsa.)
+  # PEGASUS_MUTANT=zone-starts-spent never gets a start back after the session's first three: the same run must then fail.
+  $m = (Get-Content (Join-Path $worlds 'cardshub.ddd') -Raw) -replace '(?m)^part cardshub\b', 'part cardsa' -replace 'to: cardsb, as: card, title: "Desert"', 'to: cardsd, as: card, title: "Desert"' `
+    -replace 'to: "https://localhost:@PORT@/cardsb.ddd"', 'to: cardsserver' -replace 'to: cardsb, as: card, title: "Far card"', 'to: nowhere, as: card, title: "Nowhere"' -replace 'at: \(0, 1.12, -4.5\)', 'at: (0, 1.45, -1.0)'
+  Set-Content (Join-Path $dir 'cardsa.ddd') $m -NoNewline
+  $d = (Get-Content (Join-Path $worlds 'cardsb.ddd') -Raw) -replace '(?m)^part cardsb\b', 'part cardsd' -replace 'to: cardshub\b', 'to: cardsa' -replace 'at: \(0, 1.12, 2.5\)', 'at: (0, 1.12, 5.0)' -replace 'at: \(0, 0, 2.4\)', 'at: (0, 0, 4.9)'
+  Set-Content (Join-Path $dir 'cardsd.ddd') $d -NoNewline
+  $plan = @('100,0,1', '600,50,2', '700,50,0', '1,50,0', '1,50,1', '1,50,0', '1,50,0', '1,50,0', '1,50,1', '1,50,0')
+  $flags = @($plan | ForEach-Object { '--card-press'; $_ })
+  foreach ($mutant in '', 'zone-starts-spent') {
+    $tag = if ($mutant) { 'many-mutant' } else { 'many' }
+    $s = Start-Server $tag '300'
+    $env:PEGASUS_MUTANT = $mutant
+    $o = & $exe --no-audio --world "$base/cardsa.ddd" --steps 3600 --stand @flags 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    $env:PEGASUS_MUTANT = ''
+    Set-Content (Join-Path $tmp "$tag.txt") $o
+    $crossed = [regex]::Matches($o, 'player: the person inhabits zone ').Count
+    $homes = [regex]::Matches($o, "player: card 'Home' completes").Count
+    $held = @([regex]::Matches($o, 'retired \((\d+) zones? held\)') | ForEach-Object { [int]$_.Groups[1].Value } | Sort-Object)[-1]
+    $last = ($o -split "`n" | Where-Object { $_ -match "player: (card '.*' completes|the person inhabits zone|no start is left)" } | Select-Object -Last 2 | ForEach-Object { $_.Trim() }) -join ' / '
+    Write-Output "    run $tag (exit $code): $crossed crossings, $homes by Home, most zones held after a retirement $held, ends: $last"
+    $good = ($crossed -eq 8) -and ($homes -eq 4) -and ($o -notmatch 'no start is left') -and ($last -match "'Home' completes.*the person inhabits zone")
+    if (-not $mutant) {
+      Expect 'a prepared zone the server dropped, and a crossing to a world that is not there cancelled' (($o -match 'the world could not be joined: .*prepared connection') -and ($o -match 'the crossing is cancelled'))
+      Expect 'then eight crossings, four of them by Home, ending with a Home that works' $good
+      Expect 'the zones left are let go: Player holds at most 5 after any retirement' (($null -ne $held) -and ($held -le 5))
+      Expect 'the run exits cleanly' (($code -eq 0) -and ($o -match 'pegasus: ok'))
+    } else {
+      Expect 'MUTANT zone-starts-spent: the same run runs out of starts (the test sees it)' ((-not $good) -and ($o -match 'no start is left'))
+    }
+    Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue
+  }
 }
 finally { foreach ($q in $procs) { Stop-Process -Id $q.Id -Force -ErrorAction SilentlyContinue } }
 Write-Output "card-server-test: $fails failure(s); runs saved in $tmp"

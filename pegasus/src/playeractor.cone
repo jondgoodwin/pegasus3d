@@ -17,6 +17,7 @@ pub const HOLD_DOWN = 32u32;        // C, descend
 pub const SCANCODE_F = 9u32;        // SDL's scancode of F (the sdl package names no F), the flight toggle
 const LOOK_PER_PIXEL: f32 = 0.0025; // radians of look per pixel of mouse movement
 const MOST_PITCH: f32 = 1.4;
+const MOST_PREPARED = 3usize;       // zones held prepared and not entered, at most (W206): the oldest gives way to a new one
 
 // What the shell read from the devices since the last sample
 pub struct InputSample {
@@ -121,7 +122,8 @@ actor Player {
   zones: Zones;                     // the zones Player runs: the first, and each one it prepared
   current: u32;                     // the zone the person is in
   nextZone: u32;
-  spares: List[SimStart];           // starts for zones to come (the shell makes them: a Sim takes a start whole)
+  finished: Sender[i32];            // each later zone's Sim is given a clone of this, as the first zone's is: whom a headless run tells its verdict
+  zoneSteps: u64;                   // how many steps a later zone runs (0: until stopped; a headless run's second zone ends the run)
   worldUrl: String;                 // the first zone's world: a portal's far world is the file of its name beside this
   cross: Crossing;                  // the crossing under way, if any
   crossFrom: u32;
@@ -159,7 +161,7 @@ actor Player {
   flyAt: u64;                       // PEGASUS_FLY_AT=STEP, a headless run: the person flies from this step (a climb, a travel, a descent, a landing); 0: no
 
   fn init(self: &new, render: Render, loader: Loader, audio: Audio, moves: StateWriter[MoveIntent],
-      looks: StateWriter[LookIntent], drawn: StateReader[DrawnFrame], rays: StateReader[HandRay], mutant: bool, xr: bool) {
+      looks: StateWriter[LookIntent], drawn: StateReader[DrawnFrame], rays: StateReader[HandRay], finished: Sender[i32], mutant: bool, xr: bool) {
     var limit = 10000u64;
     let e = libc.getenv("PEGASUS_CROSS_LIMIT_MS");
     if (e as usize) != 0usize { limit = argNumber(e); }
@@ -167,7 +169,7 @@ actor Player {
     let fe = libc.getenv("PEGASUS_FLY_AT");
     if (fe as usize) != 0usize { flyStep = argNumber(fe); }
     *self = Self(render, loader, audio, moves, looks, drawn, None[Sim], 0., -0.15, 0., true, false, mutant, ScriptPresses(), 0usize, false,
-      rays, 0u64, xr, Zones(), 0u32, 1u32, List[SimStart](), String(), Crossing.idle(mutantIs("release-before-admit")), 0u32, 0u32, 0u64, 0u64,
+      rays, 0u64, xr, Zones(), 0u32, 1u32, finished, 0u64, String(),Crossing.idle(mutantIs("release-before-admit")), 0u32, 0u32, 0u64, 0u64,
       List[Receiver[bool]](), false, 0u64, 0u64, false, limit, 0u64,
       CardDecls(), 0u32, Hold.idle(mutantIs("card-click-crosses")), NO_CARD, 0., NO_CARD, List[String](), List[Back](), String(), Vec3(0., 0., 0.), 0.,
       List[CardPress](), 0usize, 0u64, 0u32, List[String](), NO_CARD, false, 0u64, flyStep);
@@ -176,9 +178,9 @@ actor Player {
   // Scripted card presses for a headless run
   pub async fn cardPresses(self, list: List[CardPress]) { cardPlan = list; }
 
-  // The starts of the zones a crossing may prepare (up to as many as are given), and the policies a run sets
-  pub async fn crossings(self, starts: List[SimStart], noProximity: bool, crossAt: u64, prepareAt: u64, crossBackAt: u64) {
-    spares = starts;
+  // How many steps a zone a crossing prepares runs, and the policies a run sets
+  pub async fn crossings(self, zoneSteps: u64, noProximity: bool, crossAt: u64, prepareAt: u64, crossBackAt: u64) {
+    self.zoneSteps = zoneSteps;
     self.crossBackAt = crossBackAt;
     self.noProximity = noProximity;
     self.crossAt = crossAt;
@@ -238,12 +240,89 @@ actor Player {
     zones.len()
   }
 
+  // The start of one more zone, made anew each time (a Sim takes a start whole), so a session has no limit on the zones it starts
+  // (W206): it reads the same intents and drawn frames as the first zone's
+  fn freshStart(self: &) SimStart {
+    SimStart(moves.reader(MoveIntent(0., 0., false, 0.)), looks.reader(LookIntent(0., -0.15, 0.)), drawn.reader(zeroFrame()),
+      zoneSteps, 0u64, 0u64, finished.clone(), NetStart.whole(), None[BrowserSink], 0u32, false)
+  }
+
+  // A zone alive that the person is not in and is not crossing between: one prepared, and not entered
+  fn isSpare(self: &, i: usize) bool {
+    zones[i].alive && zones[i].id != current && !(cross.live && (zones[i].id == crossTo || zones[i].id == crossFrom))
+  }
+
+  // At most MOST_PREPARED zones are held prepared: before one more is started, the oldest gives way (W206)
+  fn makeRoom(self: &mut) {
+    while true {
+      var held = 0usize;
+      var oldest = zones.len();
+      var i = 0usize;
+      while i < zones.len() {
+        if self.isSpare(i) {
+          held = held + 1usize;
+          if oldest == zones.len() { oldest = i; }     // ('zones' is in the order they were started)
+        }
+        i = i + 1usize;
+      }
+      if held < MOST_PREPARED { return; }
+      print <- "player: zone "; print <- zones[oldest].id; print <- " (the world "; printStr(zones[oldest].url.view());
+      print <- ") gives way: "; print <- u64.from(MOST_PREPARED); print <- " worlds are prepared already\n";
+      self.dropZone(oldest);
+    }
+  }
+
+  // Zone 'i' is not wanted any more: nothing finds it from now, and it is retired (`retireZone`). Every retire path comes through here
+  fn dropZone(self: &mut, i: usize) {
+    if !zones[i].alive { return; }
+    (&mut zones[i]).alive = false;
+    selfactor.retireZone(zones[i].id);
+  }
+
+  // The zone's Sim ends, Render lets go of every key its Loader built that no zone alive uses (W199: a world prepared beside it may share
+  // meshes with it), and Player lets go of the zone, so a session's zones do not pile up. Zones are found by id after each wait, not by
+  // index: others may have been dropped meanwhile
+  pub async fn retireZone(self, id: u32) {
+    var keep = List[ContentKey]();
+    var next = 0u32;
+    while true {
+      var j = 0usize;
+      while j < zones.len() && !(zones[j].alive && zones[j].id >= next) { j = j + 1usize; }
+      if j >= zones.len() { break; }
+      next = zones[j].id + 1u32;
+      let more = await zones[j].loader.builtKeys();
+      keepAlso(&mut keep, &more);
+    }
+    let i = self.zoneIndex(id);
+    if i >= zones.len() { return; }
+    zones[i].sim.retire();
+    zones[i].loader.retireWorld(keep);
+    _ = zones.remove(i);
+    print <- "player: zone "; print <- id; print <- " retired ("; print <- u64.from(zones.len()); print <- " zones held)\n";
+  }
+
+  // The verdicts of Loaders that have stopped are taken and their channels let go (they are read by no one)
+  fn dropReports(self: &mut) {
+    var i = 0usize;
+    while i < reports.len() {
+      var done = false;
+      match (&mut reports[i]).tryRecv() {
+        case let Some(_clean) { done = true; }
+        case is None[bool] {}
+      }
+      if done { _ = reports.remove(i); } else { i = i + 1usize; }
+    }
+  }
+
   // PREPARING (design: "What preparing does"): start Sim B for the far world, ask the Loader to open it for B, nearest the arrival
   // first, and tell this when its builds near the arrival are delivered. B holds at its first steps. Hands over nothing of the person
   // 'server' is the HOST:PORT the far world's rendering file points to ("" for a world run whole here): the role follows from it
   fn startZone(self: &mut, to: String, server: String) usize {
-    if spares.len() == 0usize { print <- "player: no start is left for another zone\n"; return zones.len(); }
-    var st = spares.remove(0usize);
+    // PEGASUS_MUTANT=zone-starts-spent: a session's first three starts are all it gets (card-server-test.ps1 must see it)
+    if mutantIs("zone-starts-spent") && nextZone > 3u32 { print <- "player: no start is left for another zone\n"; return zones.len(); }
+    self.makeRoom();
+    self.dropReports();
+    var st = self.freshStart();
     var role = SIM_WHOLE;
     if server.len() > 0usize {
       role = SIM_CLIENT;
@@ -353,22 +432,10 @@ actor Player {
     let to = self.zoneIndex(crossTo);
     let from = self.zoneIndex(crossFrom);
     if to < zones.len() && from < zones.len() {
-      let fromLoader = zones[from].loader;
-      var keep = await fromLoader.builtKeys();
-      // W199: and the keys any other zone alive holds (a world prepared beside this one shares meshes with it)
-      var j = 0usize;
-      while j < zones.len() {
-        if j != to && j != from && zones[j].alive {
-          let more = await zones[j].loader.builtKeys();
-          keepAlso(&mut keep, &more);
-        }
-        j = j + 1usize;
-      }
-      zones[to].sim.retire();
-      zones[to].loader.retireWorld(keep);
-      (&mut zones[to]).alive = false;
+      self.dropZone(to);
       zones[from].sim.resume();
     }
+    cardBlockZone = NO_CARD;   // (the person is still here: a card script's next press is made in this zone)
     render.crossCancelled();
     print <- "player: the crossing is cancelled; the person is in zone "; print <- crossFrom; print <- " again\n";
   }
@@ -455,23 +522,7 @@ actor Player {
       return;
     }
     if zone == current { return; }
-    let here = self.zoneIndex(current);
-    if here < zones.len() {
-      var keep = await zones[here].loader.builtKeys();
-      // W199: every other zone alive keeps its keys too, not the zone the person is in alone (a prepared desert shares meshes with
-      // a prepared server world: retiring the server's zone left the desert's meshes released, and its crossing drew a bare ground)
-      var j = 0usize;
-      while j < zones.len() {
-        if j != zi && j != here && zones[j].alive {
-          let more = await zones[j].loader.builtKeys();
-          keepAlso(&mut keep, &more);
-        }
-        j = j + 1usize;
-      }
-      zones[zi].sim.retire();
-      zones[zi].loader.retireWorld(keep);
-    }
-    (&mut zones[zi]).alive = false;
+    self.dropZone(zi);
     self.sendStates();
   }
 
@@ -481,21 +532,7 @@ actor Player {
     let to = self.zoneIndex(crossTo);
     let from = self.zoneIndex(zone);
     if to >= zones.len() || from >= zones.len() { return; }
-    let toLoader = zones[to].loader;
-    var keep = await toLoader.builtKeys();
-    // W199: and the keys any other zone alive holds (one prepared beside the two)
-    var j = 0usize;
-    while j < zones.len() {
-      if j != to && j != from && zones[j].alive {
-        let more = await zones[j].loader.builtKeys();
-        keepAlso(&mut keep, &more);
-      }
-      j = j + 1usize;
-    }
-    zones[from].sim.retire();
-    zones[from].loader.retireWorld(keep);
-    (&mut zones[from]).alive = false;
-    print <- "player: zone "; print <- zone; print <- " retired\n";
+    self.dropZone(from);
   }
 
   // ---- Portal cards (W198) ----
@@ -635,7 +672,8 @@ actor Player {
       backs.push(Back(here.clone(), Vec3(c.centre.x + out.x * 0.7, feetY, c.centre.z + out.z * 0.7), atan2(0. - out.x, 0. - out.z)));
       placeUrl = String();
     }
-    visited.push(originOf(far.view()));
+    let origin = originOf(far.view());
+    if !visited.contains(&origin) { visited.push(origin); }
     selfactor.enter(current, c.to.clone(), c.arrival.clone(), nowNs);
   }
 
