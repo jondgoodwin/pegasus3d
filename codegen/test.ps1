@@ -23,7 +23,11 @@ foreach ($m in @("no-trap-switch", "gg")) {
 #                                            on a thread of its own, after a run that traps, must fail (it crashes or finds no frames)
 #   dump CODEGEN_MUTANT=no-teb-swap          the stub and thunk leave the TEB alone: the dump of a crash in generated code lacks the
 #                                            native stack, and the checks on it fail
-foreach ($pair in @(@("teb", "no-teb-trap-restore"), @("dump", "no-teb-swap"))) {
+# W217, the gate thunk and the host stack's limits (tests\thunk.cone):
+#   thunk CODEGEN_MUTANT=no-teb-resave   the thunk keeps the StackLimit from before the gate: the growth case's checks fail
+#   thunk CODEGEN_MUTANT=teb-host-late   the thunk sets the host's limits after its pushes: the first touch of the guard page by
+#                                        a push kills the process (0x80000001)
+foreach ($pair in @(@("teb", "no-teb-trap-restore"), @("dump", "no-teb-swap"), @("thunk", "no-teb-resave"), @("thunk", "teb-host-late"))) {
   $exe2 = "$PSScriptRoot\build\release\tests\$($pair[0])\$($pair[0]).exe"
   $env:CODEGEN_MUTANT = $pair[1]
   & $exe2 2>&1 | Select-Object -Last 2 | Out-Null

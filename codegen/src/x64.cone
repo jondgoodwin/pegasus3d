@@ -39,6 +39,11 @@
 // limits) and the host's imports run with the host's own limits (its stack grows by guard-page faults the system checks
 // against them). DeallocationStack is swapped too: stack growth and the system's own checks (and GetCurrentThreadStackLimits)
 // read it, and a fiber's switch changes it.
+// Two rules the thunk keeps (W217). The TEB names the host's stack BEFORE anything is written to the host's stack: a first touch
+// of its guard page is stack growth only if the TEB's limits hold the address, else the process dies of a guard-page violation.
+// After each gate the thunk reads the host's StackLimit again, because a gate that grew the stack lowered it, and a limit put
+// back from before the growth lets MSVC's __chkstk write its probe zeroes into live frames. Only StackLimit changes: a stack's
+// base and allocation are fixed for its life. The stub's way out and the trap unwind put back what the thunk last saved.
 //
 // FLOATS. Every float op is one scalar SSE2 instruction, rounded once to nearest, in the operand order the form says.
 // fmin and fmax are a ucomisd sequence with the exact meaning ir.cone gives them. Never emitted: minsd and maxsd (except
@@ -60,6 +65,8 @@ pub const MUT_UNWIND_OFF_BY_ONE = 10u32;  // every prologue size and code offset
 pub const MUT_NO_TEB_TRAP_RESTORE = 12u32;  // a trap's unwind leaves the native stack's limits in the TEB (Windows)
 pub const MUT_NO_TEB_SWAP = 14u32;        // the stub and the thunk leave the TEB's stack limits alone (as before NB9)
 pub const MUT_UNWIND_SAVE_OFF = 13u32;  // every saved register's offset in a Func's unwind information one slot (8 bytes) off
+pub const MUT_NO_TEB_RESAVE = 15u32;     // the thunk puts back the host's StackLimit from before the gate (W217's first defect)
+pub const MUT_TEB_HOST_LATE = 16u32;     // the thunk sets the host's limits after it has written the host stack (W217's second)
 
 const XMM_SCRATCH = 14u8;
 const XMM_SCRATCH2 = 15u8;
@@ -532,6 +539,10 @@ fn tebToHost(g: &mut Gen, s: u8) {
   g.a.movRM(s, mbase(R15, i32.from(CTX_HOST_LIMIT))); g.a.movGsR(TEB_LIMIT, s);
   g.a.movRM(s, mbase(R15, i32.from(CTX_HOST_ALLOC))); g.a.movGsR(TEB_DEALLOC, s);
 }
+// After a gate (the TEB holds the host's limits): the host's StackLimit is read again, since the gate may have grown the stack
+fn tebResaveHostLimit(g: &mut Gen, s: u8) {
+  g.a.movRGs(s, TEB_LIMIT); g.a.movMR(mbase(R15, i32.from(CTX_HOST_LIMIT)), s);
+}
 fn tebToNative(g: &mut Gen, s: u8) {
   g.a.movRM(s, mbase(R15, i32.from(CTX_STACK_TOP)));  g.a.movGsR(TEB_BASE, s);
   g.a.movRM(s, mbase(R15, i32.from(CTX_NAT_LIMIT)));  g.a.movGsR(TEB_LIMIT, s);
@@ -943,6 +954,12 @@ fn emitEntry(g: &mut Gen, nFuncs: usize, maxArea: u32, base: u32, table: u32) {
   let t0 = g.a.here();
   g.marks.thunkStart = t0;
   g.a.movRR(R10, RSP);
+  // (Windows) the host's limits go into the TEB first, while rsp is still on the native stack: the pushes below may be the first
+  // touch of the host stack's guard page (W217). Until the switch the unwinder reads the return address at [rsp], as in a leaf.
+  let tebOn = win && g.mutant != MUT_NO_TEB_SWAP;
+  let tebLate = g.mutant == MUT_TEB_HOST_LATE;
+  if tebOn && !tebLate { tebToHost(g, R11); }           // the host's code runs with the host's limits
+  g.marks.thunkSwitchAt = g.a.here() - t0;
   g.a.movRM(RSP, mbase(R15, i32.from(CTX_HOST_SP)));    // 16-aligned
   g.a.push(R10);                                        // ss
   g.a.leaRM(R11, mbase(R10, 8i32));
@@ -961,9 +978,10 @@ fn emitEntry(g: &mut Gen, nFuncs: usize, maxArea: u32, base: u32, table: u32) {
   g.marks.thunkAllocEnd = g.a.here() - t0;
   g.marks.thunkAlloc = u32.from(sub);
   g.a.movMR(mbase(RSP, natOff), R10);
-  let tebOn = win && g.mutant != MUT_NO_TEB_SWAP;
-  if tebOn { tebToHost(g, R11); }                       // the host's code runs with the host's limits
+  if tebOn && tebLate { tebToHost(g, R11); }
   g.a.callM(mbase(R15, i32.from(CTX_GATE)));
+  // the gate may have grown the host's stack: its new StackLimit is the one to put back from now on (rax is the gate's result)
+  if tebOn && g.mutant != MUT_NO_TEB_RESAVE { tebResaveHostLimit(g, R11); }
   if tebOn { tebToNative(g, R11); }
   g.a.movRM(RSP, mbase(RSP, natOff));
   g.a.ret();

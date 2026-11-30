@@ -1,0 +1,329 @@
+// The gate thunk and the host stack's limits (Windows, W217). The thunk puts the host's stack limits into the TEB for a gate
+// and takes them back after it. Two things it must do, each with its own case here and its own mutant:
+//   1. A gate that grows the host's stack lowers the TEB's StackLimit. The thunk saves it again after the gate, so that the next
+//      gate, the way out and a trap's unwind put back the lowered one. A stale one lets MSVC's __chkstk write its probe zeroes
+//      into live frames. Case: on a thread of its own with 8 MB reserved and a small commit, a gate recurses some hundreds of
+//      KiB; the StackLimit saved for the host after it returns to native, at the next gate and after the run (a normal way out
+//      and a trap) is no higher than at the deepest point inside the gate.
+//   2. The thunk sets the host's limits BEFORE it writes the host stack: the first touch of the guard page is stack growth only
+//      if the TEB's limits hold the address, else the process dies of a guard-page violation (0x80000001). Case: the entry
+//      stub's rsp (the thunk's starting rsp) is put exactly on the host stack's StackLimit, so that the thunk's first push is the
+//      first touch of the guard page.
+// test.ps1 runs this binary under CODEGEN_MUTANT=no-teb-resave (case 1 only; it must fail its checks) and
+// CODEGEN_MUTANT=teb-host-late (case 2 only; it must die).
+
+mod thunk;
+
+import testing use *;
+import stdio use *;
+import collections use *;
+import codegen use *;
+import libc;
+
+// Windows only: elsewhere the test is skipped (a Linux run has no TEB)
+#if #os == .windows {
+
+extern {
+  fn @c(system) CreateThread(sec: *u8, stack: usize, start: usize, param: *u8, flags: u32, id: *u32) usize;
+  fn @c(system) WaitForSingleObject(h: usize, ms: u32) u32;
+  fn @c(system) CloseHandle(h: usize) i32;
+  fn @c(system) VirtualAlloc(addr: *u8, size: usize, kind: u32, protect: u32) *u8;
+  fn @c(system) VirtualProtect(addr: *u8, size: usize, protect: u32, old: *u32) i32;
+  fn @c(system) FlushInstructionCache(process: usize, addr: *u8, size: usize) i32;
+  fn @c(system) GetCurrentProcess() usize;
+}
+
+// ---- two small routines of machine code ----
+
+// The bytes in pages of their own, made executable. Never freed (the test ends)
+fn executable(a: &Asm) usize {
+  let mem = VirtualAlloc(null, 4096usize, 0x3000u32, 0x04u32);
+  var i = 0usize;
+  while i < a.code.len() { *(mem + i) = *a.code[i]; i = i + 1usize; }
+  var old = 0u32;
+  VirtualProtect(mem, 4096usize, 0x20u32, &mut old as *u32);
+  FlushInstructionCache(GetCurrentProcess(), mem, 4096usize);
+  mem as usize
+}
+
+// usize (): the TEB's StackLimit, gs:[0x10]
+fn makeReadLimit() usize {
+  var a = Asm.make();
+  a.movRGs(RAX, 0x10u32);
+  a.ret();
+  executable(&a)
+}
+
+// u64 (target: usize, entry: usize, ctx: usize, func: u64, area: usize): moves rsp to 'target' (16-aligned, within this
+// thread's stack, below where it is), calls the entry stub there with (ctx, func, area), and comes back
+fn makeCallAt() usize {
+  var a = Asm.make();
+  a.push(RBX);
+  a.movRR(RBX, RSP);
+  a.movRR(R11, RDX);                       // entry
+  a.movRR(RSP, RCX);                       // target
+  a.aluRI(ALU_SUB, RSP, 32);               // the shadow space the callee may use
+  a.movRR(RCX, R8);                        // ctx
+  a.movRR(RDX, R9);                        // func
+  a.movRM(R8, mbase(RBX, 48i32));          // area, the fifth argument: [rbx + 8 (ret) + 32 (shadow) + 8 (rbx)]
+  a.callR(R11);
+  a.movRR(RSP, RBX);
+  a.pop(RBX);
+  a.ret();
+  executable(&a)
+}
+
+fn readLimit(code: usize) usize {
+  let f = (code as *u8) as &fn @c () usize;
+  f()
+}
+
+fn callAt(code: usize, target: usize, entry: usize, ctx: usize, func: u64, area: usize) u64 {
+  let f = (code as *u8) as &fn @c (target: usize, entry: usize, ctx: usize, func: u64, area: usize) u64;
+  f(target, entry, ctx, func, area)
+}
+
+// ---- the program and the gate ----
+
+fn take(b: &mut FuncBuilder) Func {
+  var f = Func(String(), List[u8](), List[Block](), 0u32, 0u32, 0u64);
+  f <-> b.func;
+  f
+}
+
+// One gate call with import number 'k', the number in outgoing slot 0
+fn gate(b: &mut FuncBuilder, n: u32, k: u64, site: u64) {
+  b.opImm(IR_OUT_SET, NO_REG, n, 0u64);
+  b.sited(IR_GATE, k, site);
+}
+
+const GROW = 1u64;       // the gate recurses far down the host stack
+const LOOK = 2u64;       // the gate records what the limits are
+const PLACE = 3u64;      // the gate records where the thunk began
+
+// 0: grow, then look.  1: grow, then trap.  2: place.
+fn program() Funcs {
+  var fs = Funcs();
+  {
+    var b = FuncBuilder.make("growThenLook", 1u32, 0x10u64);
+    b.needOut(1u32);
+    let n = b.vreg(CLASS_INT);
+    b.opImm(IR_ARG_GET, n, NO_REG, 0u64);
+    gate(&mut b, n, GROW, 0x11u64);
+    gate(&mut b, n, LOOK, 0x12u64);
+    b.ret();
+    fs.push(take(&mut b));
+  }
+  {
+    var b = FuncBuilder.make("growThenTrap", 1u32, 0x20u64);
+    b.needOut(1u32);
+    let n = b.vreg(CLASS_INT);
+    b.opImm(IR_ARG_GET, n, NO_REG, 0u64);
+    gate(&mut b, n, GROW, 0x21u64);
+    b.trap(TRAP_UNREACHABLE, 0x22u64);
+    fs.push(take(&mut b));
+  }
+  {
+    var b = FuncBuilder.make("place", 1u32, 0x30u64);
+    b.needOut(1u32);
+    let n = b.vreg(CLASS_INT);
+    b.opImm(IR_ARG_GET, n, NO_REG, 0u64);
+    gate(&mut b, n, PLACE, 0x31u64);
+    b.ret();
+    fs.push(take(&mut b));
+  }
+  fs
+}
+
+struct Rec {
+  read: usize;          // makeReadLimit's code
+  deepest: usize;       // the TEB's StackLimit at the bottom of the GROW gate's recursion
+  lookTeb: usize;       // the TEB's StackLimit in the LOOK gate
+  lookSaved: usize;     // and what the context holds as the host's: what the thunk saved after the GROW gate returned
+  hostSp: usize;        // the context's host rsp, in the PLACE gate
+  calls: u32;
+}
+
+// Recursion about 64 bytes a frame, every local live across the call, so that the frames are really used. At the bottom
+// the TEB's StackLimit is read.
+fn deep(n: u64, read: usize, atBottom: *usize) u64 {
+  if n == 0u64 { *atBottom = readLimit(read); return 1u64; }
+  let a0 = n * 3u64; let a1 = n * 5u64; let a2 = n * 7u64; let a3 = n * 11u64; let a4 = n * 13u64; let a5 = n * 17u64;
+  let a6 = n * 19u64; let a7 = n * 23u64; let a8 = n * 29u64; let a9 = n * 31u64; let a10 = n * 37u64; let a11 = n * 41u64;
+  let a12 = n * 43u64; let a13 = n * 47u64; let a14 = n * 53u64; let a15 = n * 59u64; let a16 = n * 61u64; let a17 = n * 67u64;
+  let r = deep(n - 1u64, read, atBottom);
+  // (not a plain sum of the call's result: the compiler turns that into a loop)
+  (r * 6364136223846793005u64 + a0) ^ (a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17)
+}
+
+const GROW_FRAMES = 9000u64;      // about 560 KiB of stack
+const MIN_GROWTH = 262144usize;   // the growth the case needs to be worth anything
+
+fn @c gateFn(ctx: *u8, k: u64, slots: *u64) u64 {
+  let nc = ctx as *NativeCtx;
+  let r = &mut *((*nc).user as *Rec);
+  r.calls = r.calls + 1u32;
+  if k == GROW {
+    var bottom = 0usize;
+    if deep(GROW_FRAMES, r.read, &mut bottom as *usize) == 0u64 { return 0u64; }
+    r.deepest = bottom;
+  } else if k == LOOK {
+    r.lookTeb = readLimit(r.read);
+    r.lookSaved = (*nc).hostLimit;
+  } else {
+    r.hostSp = (*nc).hostSp;
+  }
+  1u64
+}
+
+// ---- the threads ----
+
+struct Job {
+  lc: usize;
+  ctx: usize;
+  area: usize;
+  rec: usize;
+  read: usize;
+  callAt: usize;
+  func: u32;
+  before: usize;        // the TEB's StackLimit before the run
+  after: usize;         // and after it
+  result: u64;
+  target: usize;        // case 2: where rsp was put
+  placed: bool;         // case 2: the thunk did begin on the old StackLimit
+}
+
+// Case 1: one run of 'func' on this fresh thread
+fn @c growMain(p: *u8) u32 {
+  let j = &mut *(p as *Job);
+  let lc = &*(j.lc as *LoadedCode);
+  let ctx = &mut *(j.ctx as *NativeCtx);
+  j.before = readLimit(j.read);
+  j.result = lc.call(ctx, j.func, mem.sliceFromPartsMut(j.area as *u64, 1usize));
+  j.after = readLimit(j.read);
+  0u32
+}
+
+// Case 2: commit some stack, find how far the stub's rsp lies below the rsp it is called at, then call it so that the stub's rsp
+// (where the thunk starts its pushes) is exactly the StackLimit
+fn @c placeMain(p: *u8) u32 {
+  let j = &mut *(p as *Job);
+  let lc = &*(j.lc as *LoadedCode);
+  let rec = &mut *(j.rec as *Rec);
+  var unused = 0usize;
+  if deep(1000u64, j.read, &mut unused as *usize) == 0u64 { return 1u32; }
+  var probe = 0u64;
+  let here = (&mut probe as *u64) as usize;
+  let trial = (here - 8192usize) & 0xFFFFFFFFFFFFFFF0usize;
+  if trial < readLimit(j.read) + 4096usize { return 1u32; }       // not enough committed below to measure from
+  j.result = callAt(j.callAt, trial, lc.entryAddress(), j.ctx, u64.from(j.func), j.area);
+  if j.result != 0u64 || rec.hostSp == 0usize { return 1u32; }
+  let below = trial - rec.hostSp;
+  let limit = readLimit(j.read);
+  j.before = limit;
+  j.target = limit + below;
+  rec.hostSp = 0usize;
+  j.result = callAt(j.callAt, j.target, lc.entryAddress(), j.ctx, u64.from(j.func), j.area);
+  j.after = readLimit(j.read);
+  j.placed = rec.hostSp == limit;
+  0u32
+}
+
+fn runThread(start: usize, job: &mut Job, fails: &mut List[String]) {
+  var tid = 0u32;
+  // 8 MB reserved, the image's small commit
+  let th = CreateThread(null, 8usize * 1024usize * 1024usize, start, job as *u8, 0x10000u32, &mut tid as *u32);
+  if th == 0usize { fails.push(String.from("a thread")); return; }
+  WaitForSingleObject(th, 0xFFFFFFFFu32);
+  CloseHandle(th);
+}
+
+fn ck(fails: &mut List[String], ok: bool, name: &str) { if !ok { fails.push(String.from(name)); } }
+
+// Case 1 for one Func (a normal way out, or a trap's unwind): the limits after the gate are no higher than inside it
+fn caseGrow(lc: &LoadedCode, st: &NativeStack, read: usize, func: u32, trap: u64, fails: &mut List[String]) {
+  var rec = Rec(read, 0usize, 0usize, 0usize, 0usize, 0u32);
+  var ctx = newCtx(&gateFn as usize, 100000u64, (&mut rec as *u8) as usize);
+  st.bind(&mut ctx);
+  var area = List[u64]();
+  area.push(5u64);
+  var job = Job((lc as *u8) as usize, (&mut ctx as *u8) as usize, (area.viewMut() as *u64) as usize, (&mut rec as *u8) as usize,
+                read, 0usize, func, 0usize, 0usize, 99u64, 0usize, false);
+  runThread(&growMain as usize, &mut job, fails);
+  ck(fails, job.result == trap, "the run ends as it should");
+  ck(fails, rec.deepest != 0usize && rec.deepest + MIN_GROWTH < job.before, "the gate grew the thread's stack by hundreds of KiB");
+  if func == 0u32 {
+    ck(fails, rec.calls == 2u32, "both gates ran");
+    ck(fails, rec.lookSaved <= rec.deepest, "after the gate returns to native, the host's saved StackLimit is no higher than at the gate's deepest");
+    ck(fails, rec.lookTeb <= rec.deepest, "at the next gate the TEB's StackLimit is no higher than at the first gate's deepest");
+    ck(fails, job.after <= rec.deepest, "after the run the thread's StackLimit is no higher than at the gate's deepest");
+  } else {
+    ck(fails, job.after <= rec.deepest, "after a run that traps the thread's StackLimit is no higher than at the gate's deepest");
+  }
+}
+
+// Case 2: the thunk's pushes are the first touch of the host stack's guard page
+fn caseFirstTouch(lc: &LoadedCode, st: &NativeStack, read: usize, fails: &mut List[String]) {
+  var rec = Rec(read, 0usize, 0usize, 0usize, 0usize, 0u32);
+  var ctx = newCtx(&gateFn as usize, 100000u64, (&mut rec as *u8) as usize);
+  st.bind(&mut ctx);
+  var area = List[u64]();
+  area.push(5u64);
+  var job = Job((lc as *u8) as usize, (&mut ctx as *u8) as usize, (area.viewMut() as *u64) as usize, (&mut rec as *u8) as usize,
+                read, makeCallAt(), 2u32, 0usize, 0usize, 99u64, 0usize, false);
+  runThread(&placeMain as usize, &mut job, fails);
+  ck(fails, job.result == 0u64 && rec.calls == 2u32, "the placed run runs");
+  ck(fails, job.placed, "the thunk began exactly on the thread's StackLimit, so its first push touched the guard page");
+  ck(fails, job.after < job.before, "the system grew the stack for the thunk's pushes");
+}
+
+fn main() i32 {
+  var o = defaultOptions();
+  var doGrow = true;
+  var doFirst = true;
+  let mv = libc.getenv("CODEGEN_MUTANT");
+  if (mv as usize) != 0usize {
+    if *mv == 'n' { o.mutant = MUT_NO_TEB_RESAVE; doFirst = false; }
+    else { o.mutant = MUT_TEB_HOST_LATE; doGrow = false; }
+  }
+  var fails = List[String]();
+  let fs = program();
+  var built = false;
+  match compileX64With(&fs, hostAbi(), &o) {
+    case let Err(e) { print <- "compile: ", e, "\n"; }
+    case let Ok(mc) {
+      match load(&mc) {
+        case let Err(e) { print <- "load: ", e, "\n"; }
+        case let Ok(lc) {
+          match NativeStack.make(usize.from(nativeStackBytes(mc.stackNeed))) {
+            case let Err(e) { print <- "stack: ", e, "\n"; }
+            case let Ok(st) {
+              built = true;
+              let read = makeReadLimit();
+              if doGrow {
+                caseGrow(&lc, &st, read, 0u32, TRAP_NONE, &mut fails);
+                caseGrow(&lc, &st, read, 1u32, TRAP_UNREACHABLE, &mut fails);
+              }
+              if doFirst {
+                if !doGrow { print <- "the host's limits are set after the thunk's pushes: the first touch of the guard page must kill the process\n"; print.flush(); }
+                caseFirstTouch(&lc, &st, read, &mut fails);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  ck(&mut fails, built, "the program compiles, loads and has a stack");
+  var i = 0usize;
+  while i < fails.len() { print <- "FAILED: ", fails[i], "\n"; i = i + 1usize; }
+  expectInt(i64.from(fails.len()), 0i64, "the thunk keeps the host's grown StackLimit and sets the host's limits before it writes the host stack");
+  print.flush();
+  done()
+}
+
+} #else {
+
+fn main() i32 { skip("the TEB is Windows's") }
+
+}
