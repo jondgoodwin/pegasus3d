@@ -11,6 +11,7 @@ The list's format is described at the top of vocab.list. What this writes:
                      calls the row's expression, and writes the result over the slots from the first.
 A wrong Cone type or expression in the list is a compile error in the generated file, not something this reads.
 """
+import re
 import struct
 import sys
 from pathlib import Path
@@ -39,6 +40,8 @@ RESULTS = {"Shape", "Material", "Color", "Rotation", "Light", "Volume", "SimTime
 def slots_of(ty):
     if ty in NUMBERS:
         return 1
+    if ty == "Function":
+        return 2
     if ty in SLOTS:
         return SLOTS[ty]
     return 1
@@ -105,12 +108,16 @@ def rows():
             pname, _, rest = head.partition(":")
             ty, _, cast = rest.strip().partition(" as ")
             pname, ty, cast = pname.strip(), ty.strip(), cast.strip()
-            if ty not in NUMBERS and ty not in SLOTS and ty not in HANDLES:
+            # a function the tool calls: Fn(Pure, Pure) Pure, so many numbers in and one out
+            arity = 0
+            fn = re.fullmatch(r"Fn\((Pure(?:, *Pure)*)\) Pure", ty)
+            if fn:
+                ty, arity = "Function", len(fn.group(1).split(","))
+            elif ty not in NUMBERS and ty not in SLOTS and ty not in HANDLES:
                 sys.exit(f"{where}: unknown parameter type {ty} for {pname}")
-            plist.append({"name": pname, "ty": ty, "cast": cast,
+            plist.append({"name": pname, "ty": ty, "cast": cast, "arity": arity,
                           "default": parse_default(default, ty, where) if default.strip() else None})
         names = {p["name"] for p in plist}
-        import re
         for used in re.findall(r"\{(\w+)\}", expr):
             if used not in names:
                 sys.exit(f"{where}: the expression uses {{{used}}}, which is not a parameter")
@@ -129,6 +136,8 @@ def unpack(p, offset):
         if cast == "u32":
             return "u32", f"u32.from(i64.from({num(o)}))"
         return "f32", f"f32.from({num(o)})"
+    if ty == "Function":
+        return "", f"readClosure(handles, slots[{o}usize], slots[{o + 1}usize])"
     if ty == "Truth":
         return "bool", f"slots[{o}usize] != 0u64"
     if ty in ("Point", "Direction"):
@@ -177,7 +186,7 @@ def generate():
         out.append(f"fn row{i}(names: &mut Names) ToolSignature {{")
         out.append("  var path = List[u32]();")
         if not r["name"].startswith("["):
-            for part in r["name"].split("."):
+            for part in r["name"].split(":")[0].split("."):
                 out.append(f'  path.push(names.intern("{part}"));')
         out.append("  var params = List[ToolParam]();")
         for k, p in enumerate(r["params"]):
@@ -185,8 +194,10 @@ def generate():
             if p["default"] is not None:
                 for w in p["default"]:
                     out.append(f"  fallback{k}.push(0x{w:016X}u64);")
-            out.append(f'  params.push(ToolParam(names.intern("{p["name"]}"), Ty.{p["ty"]}, {"true" if p["default"] is None else "false"}, fallback{k}));')
-        out.append(f"  ToolSignature(path, params, Ty.{r['makes']}, {slots_of(r['makes'])}u32, 1u32)")
+            out.append(f'  params.push(ToolParam(names.intern("{p["name"]}"), Ty.{p["ty"]}, {"true" if p["default"] is None else "false"}, fallback{k}, {p["arity"]}u32));')
+        form = r["name"].partition(":")[2]
+        form_id = f'names.intern("{form}")' if form else "N_NONE"
+        out.append(f"  ToolSignature(path, params, Ty.{r['makes']}, {slots_of(r['makes'])}u32, 1u32, {form_id})")
         out.append("}")
         out.append("")
     out.append("// The table: every row, in the list's order")
@@ -209,7 +220,6 @@ def generate():
             out.append(f"  let p_{p['name']}{': ' + cty if cty else ''} = {code};")
             off += slots_of(p["ty"])
         out.append("  if refused(handles) { return false; }")
-        import re
         expr = re.sub(r"\{(\w+)\}", lambda m: "p_" + m.group(1), expr)
         out.append(f"  let result = {expr};")
         out.append("  if refused(handles) { return false; }")

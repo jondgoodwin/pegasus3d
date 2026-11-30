@@ -22,6 +22,7 @@ struct ResolvedImport {
   resultSlots: u32;
   weight: u32;
   why: String;            // empty if the host offers it as declared; else what is wrong (a unit that uses it is refused)
+  closures: bool;         // it takes a function: the interpreter readies the HandleTable's OpenCaller before it
 }
 
 // Code that has passed 'verify'; the only thing the interpreter runs
@@ -32,6 +33,9 @@ pub struct VerifiedCode {
   imports: List[ResolvedImport];
   refused: List[bool];            // by unit: its code did not verify, or it calls a unit that did not
   found: List[CodeProblem];       // what 'verifyEach' found, one per unit it refused
+  closes: List[bool];             // by unit: it makes a closure, by itself or by a call
+
+  pub fn makesClosures(self: &, unit: usize) bool { *self.closes[unit] }
 
   // True if the unit was refused: it has no side tables, and 'run' will not run it
   pub fn isRefused(self: &, unit: usize) bool { *self.refused[unit] }
@@ -61,7 +65,11 @@ fn analyzeTypes(types: &TypeTable, canon: &mut List[u32], slots: &mut List[u32],
       if usize.from(d.kind) != i { ok = false; }
       n = 1u32;
     } else {
-      if d.kind < T_HANDLE || d.kind > T_SIG { ok = false; }
+      if d.kind < T_HANDLE || d.kind > T_CLOSURE { ok = false; }
+      if d.kind == T_CLOSURE {
+        if usize.from(d.arg) >= i || types.defs[usize.from(d.arg)].kind != T_SIG { ok = false; }
+        n = 2u32;
+      }
       if d.kind == T_LIST {
         if usize.from(d.arg) >= i || !isValue(types.defs[usize.from(d.arg)].kind) { ok = false; }
         n = 1u32;
@@ -106,7 +114,7 @@ fn analyzeTypes(types: &TypeTable, canon: &mut List[u32], slots: &mut List[u32],
 
 fn sameCanon(a: &TypeDef, b: &TypeDef, canon: &List[u32]) bool {
   if a.kind == T_HANDLE { return a.arg == b.arg; }
-  if a.kind == T_LIST { return *canon[usize.from(a.arg)] == *canon[usize.from(b.arg)]; }
+  if a.kind == T_LIST || a.kind == T_CLOSURE { return *canon[usize.from(a.arg)] == *canon[usize.from(b.arg)]; }
   if a.kind == T_TUPLE || a.kind == T_SIG {
     if a.items.len() != b.items.len() || a.results.len() != b.results.len() { return false; }
     var i = 0usize;
@@ -309,7 +317,7 @@ fn simple(op: u8) Simple {
 // Whether a type holds a handle or a list somewhere, so a local of it must be set before it is read
 fn needsInit(types: &TypeTable, t: u32) bool {
   let d = &types.defs[usize.from(t)];
-  if d.kind == T_HANDLE || d.kind == T_LIST { return true; }
+  if d.kind == T_HANDLE || d.kind == T_LIST || d.kind == T_CLOSURE { return true; }      // an unset closure would name unit 0
   if d.kind == T_TUPLE {
     var i = 0usize;
     while i < d.items.len() { if needsInit(types, *d.items[i]) { return true; } i = i + 1usize; }
@@ -335,8 +343,43 @@ fn slotsOfList(slots: &List[u32], ts: &List[u32]) u32 {
 
 // What the pass found out about a unit
 struct UnitFacts {
-  callees: List[u32];
+  callees: List[u32];     // the units it calls or makes closures of (a refused one refuses it too)
   imports: List[u32];     // every import it uses directly
+  calls: List[u32];       // the units it calls
+  made: List[u32];        // the units it makes closures of
+  lists: bool;            // it makes a list
+}
+
+// A number, a truth, or a tuple of numbers: what a function a tool calls may be given, hold and give back
+fn isPlain(types: &TypeTable, t: u32) bool {
+  let d = &types.defs[usize.from(t)];
+  if d.kind == T_F64 || d.kind == T_BOOL { return true; }
+  if d.kind != T_TUPLE { return false; }
+  var i = 0usize;
+  while i < d.items.len() { if types.defs[usize.from(*d.items[i])].kind != T_F64 { return false; } i = i + 1usize; }
+  true
+}
+
+// The type of the closure made of unit signature 'us' with 'taken' of its parameters captured: the first closure type in the
+// table whose signature is the rest and the results, or NO_ENV
+fn closureOf(code: &Code, canon: &List[u32], us: &TypeDef, taken: usize) u32 {
+  var t = 4usize;
+  while t < code.types.defs.len() {
+    let d = &code.types.defs[t];
+    if d.kind == T_CLOSURE {
+      let s = &code.types.defs[usize.from(d.arg)];
+      if s.items.len() + taken == us.items.len() && s.results.len() == us.results.len() {
+        var same = true;
+        var i = 0usize;
+        while i < s.items.len() { if *canon[usize.from(*s.items[i])] != *canon[usize.from(*us.items[taken + i])] { same = false; } i = i + 1usize; }
+        i = 0usize;
+        while i < s.results.len() { if *canon[usize.from(*s.results[i])] != *canon[usize.from(*us.results[i])] { same = false; } i = i + 1usize; }
+        if same { return *canon[t]; }
+      }
+    }
+    t = t + 1usize;
+  }
+  NO_ENV
 }
 
 // Checks one unit. The unit's signature and locals have been checked already. On a mistake, says so in 'problems'.
@@ -557,10 +600,48 @@ fn checkUnit[V](code: &Code, canon: &List[u32], slots: &List[u32], imps: &List[R
           if usize.from(t) >= code.types.defs.len() || code.types.defs[usize.from(t)].kind != T_LIST { ps.fail("list.make needs a list type"); }
           else if n > 65535u32 { ps.fail("list.make with too many items"); }
           else {
+            facts.lists = true;
             let elem = *canon[usize.from(code.types.defs[usize.from(t)].arg)];
             var j = 0u32;
             while j < n { ps.pop(elem); j = j + 1u32; }
             ps.push(*canon[usize.from(t)]);
+          }
+        }
+      }
+      case OP_CLOSURE_MAKE {
+        let c = ps.immed(cb, &mut pos);
+        let envT = ps.immed(cb, &mut pos);
+        if !ps.failed {
+          if usize.from(c) >= code.units.len() { ps.fail("a closure of a unit that does not exist"); }
+          else if usize.from(code.units[usize.from(c)].sig) >= code.types.defs.len()
+                  || code.types.defs[usize.from(code.units[usize.from(c)].sig)].kind != T_SIG { ps.fail("a closure of a unit whose type is not a signature"); }
+          else if envT != NO_ENV && (usize.from(envT) >= code.types.defs.len() || code.types.defs[usize.from(envT)].kind != T_TUPLE) {
+            ps.fail("a closure's captured values are not a tuple");
+          }
+          else {
+            let us = &code.types.defs[usize.from(code.units[usize.from(c)].sig)];
+            let taken = if envT == NO_ENV { 0usize } else { code.types.defs[usize.from(envT)].items.len() };
+            var fit = taken <= us.items.len();
+            var j = 0usize;
+            while fit && j < taken {
+              if *canon[usize.from(*code.types.defs[usize.from(envT)].items[j])] != *canon[usize.from(*us.items[j])] { fit = false; }
+              j = j + 1usize;
+            }
+            j = 0usize;
+            while fit && j < us.items.len() { if !isPlain(&code.types, *us.items[j]) { fit = false; } j = j + 1usize; }
+            j = 0usize;
+            while fit && j < us.results.len() { if !isPlain(&code.types, *us.results[j]) { fit = false; } j = j + 1usize; }
+            if !fit { ps.fail("a closure's unit must take the captured values first, and numbers, truths and points only"); }
+            else {
+              let made = closureOf(code, canon, us, taken);
+              if made == NO_ENV { ps.fail("a closure of a signature no closure type has"); }
+              else {
+                facts.callees.push(c);
+                facts.made.push(c);
+                if envT != NO_ENV { ps.pop(*canon[usize.from(envT)]); }
+                ps.push(made);
+              }
+            }
           }
         }
       }
@@ -589,6 +670,7 @@ fn checkUnit[V](code: &Code, canon: &List[u32], slots: &List[u32], imps: &List[R
                   || code.types.defs[usize.from(code.units[usize.from(c)].sig)].kind != T_SIG { ps.fail("a call to a unit whose type is not a signature"); }
           else {
             facts.callees.push(c);
+            facts.calls.push(c);
             let cs = &code.types.defs[usize.from(code.units[usize.from(c)].sig)];
             var j = cs.items.len();
             while j > 0usize { j = j - 1usize; ps.pop(*canon[usize.from(*cs.items[j])]); }
@@ -692,17 +774,29 @@ pub fn verifyEach[V](code: &Code, tables: &ImportTables[V]) Result[VerifiedCode,
     let m = &code.imports[i];
     var found = false;
     if usize.from(m.sig) >= code.types.defs.len() || code.types.defs[usize.from(m.sig)].kind != T_SIG {
-      imps.push(ResolvedImport(0u32, 0u32, 0u32, 1u32, String.from("an import whose type is not a signature")));
+      imps.push(ResolvedImport(0u32, 0u32, 0u32, 1u32, String.from("an import whose type is not a signature"), false));
     } else {
       var k = 0usize;
-      var ri = ResolvedImport(0u32, 0u32, 0u32, 1u32, String());
+      var ri = ResolvedImport(0u32, 0u32, 0u32, 1u32, String(), false);
       while k < tables.entries.len() && !found {
         let e = &tables.entries[k];
         if e.ns == m.ns && e.name == m.name {
           found = true;
           if sameType(&code.types, m.sig, &tables.types, e.sig) {
+            var takes = false;
+            var j = 0usize;
+            while j < code.types.defs[usize.from(m.sig)].items.len() {
+              if code.types.defs[usize.from(*code.types.defs[usize.from(m.sig)].items[j])].kind == T_CLOSURE { takes = true; }
+              j = j + 1usize;
+            }
             ri = ResolvedImport(u32.from(k), slotsOfList(&slots, &code.types.defs[usize.from(m.sig)].items),
-                                slotsOfList(&slots, &code.types.defs[usize.from(m.sig)].results), if e.weight == 0u32 { 1u32 } else { e.weight }, String());
+                                slotsOfList(&slots, &code.types.defs[usize.from(m.sig)].results), if e.weight == 0u32 { 1u32 } else { e.weight }, String(), takes);
+            // a host never makes a closure: only closure.make does, so a result of that type is refused
+            j = 0usize;
+            while j < code.types.defs[usize.from(m.sig)].results.len() {
+              if code.types.defs[usize.from(*code.types.defs[usize.from(m.sig)].results[j])].kind == T_CLOSURE { ri.why = String.from("an import may not give a closure"); }
+              j = j + 1usize;
+            }
           } else {
             var w = String.from("the import ");
             w.append(m.ns.view()); w.append("."); w.append(m.name.view()); w.append(" has a different signature from the host's");
@@ -733,7 +827,7 @@ pub fn verifyEach[V](code: &Code, tables: &ImportTables[V]) Result[VerifiedCode,
     let u = &code.units[i];
     let problemsBefore = problems.len();
     var info = UnitInfo(List[u32](), List[u32](), List[u32](), 0u32, List[u32](), List[u32](), 0u32, 0u32, 0u32);
-    var facts = UnitFacts(List[u32](), List[u32]());
+    var facts = UnitFacts(List[u32](), List[u32](), List[u32](), List[u32](), false);
     var ok = true;
     if usize.from(u.sig) >= code.types.defs.len() || code.types.defs[usize.from(u.sig)].kind != T_SIG {
       problems.push(CodeProblem(u32.from(i), 0u32, String.from("the unit's type is not a signature")));
@@ -801,6 +895,48 @@ pub fn verifyEach[V](code: &Code, tables: &ImportTables[V]) Result[VerifiedCode,
     i = i + 1usize;
   }
 
+  // Rule 5b: a unit made into a closure, and every unit it reaches by 'call', reaches no import, makes no list and makes no
+  // closure: a function a tool calls needs no host and no handle table
+  var effects = List[bool]();
+  i = 0usize;
+  while i < code.units.len() {
+    effects.push(allFacts[i].imports.len() > 0usize || allFacts[i].lists || allFacts[i].made.len() > 0usize);
+    i = i + 1usize;
+  }
+  // Which units make a closure, by themselves or by a call: native code leaves those to the interpreter
+  var closes = List[bool]();
+  i = 0usize;
+  while i < code.units.len() { closes.push(allFacts[i].made.len() > 0usize); i = i + 1usize; }
+  changed = true;
+  while changed {
+    changed = false;
+    i = 0usize;
+    while i < code.units.len() {
+      var j = 0usize;
+      while j < allFacts[i].calls.len() {
+        let c = usize.from(*allFacts[i].calls[j]);
+        if *effects[c] && !*effects[i] { effects.set(i, true); changed = true; }
+        if *closes[c] && !*closes[i] { closes.set(i, true); changed = true; }
+        j = j + 1usize;
+      }
+      i = i + 1usize;
+    }
+  }
+  if (tables.openMutant & OPEN_MUT_NO_RULE_5B) == 0u32 {
+    i = 0usize;
+    while i < code.units.len() {
+      var j = 0usize;
+      while j < allFacts[i].made.len() && !*refused[i] {
+        if *effects[usize.from(*allFacts[i].made[j])] {
+          problems.push(CodeProblem(u32.from(i), 0u32, String.from("a unit made into a closure reaches an import (or makes a list or a closure)")));
+          refused.set(i, true);
+        }
+        j = j + 1usize;
+      }
+      i = i + 1usize;
+    }
+  }
+
   // A unit that calls a refused one is refused too, with no line of its own: the cause is already told
   changed = true;
   while changed {
@@ -817,7 +953,7 @@ pub fn verifyEach[V](code: &Code, tables: &ImportTables[V]) Result[VerifiedCode,
       i = i + 1usize;
     }
   }
-  Ok[VerifiedCode, List[CodeProblem]](VerifiedCode(cloneCode(code), slots, infos, imps, refused, problems))
+  Ok[VerifiedCode, List[CodeProblem]](VerifiedCode(cloneCode(code), slots, infos, imps, refused, problems, closes))
 }
 
 // The strict form: any problem refuses the whole code. For a caller that has nothing to do with part of it.

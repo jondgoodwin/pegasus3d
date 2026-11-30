@@ -39,9 +39,89 @@ struct Frame {
   base: usize;
 }
 
+// How a tool calls a function it was given (an open function, closure(sig) in the form). It lives in the run's HandleTable;
+// the interpreter readies it before an import that takes a closure and takes it back after. The function runs on a child
+// interpreter over the same verified code, which rule 5b keeps from any import and any handle. Its fuel is the calling
+// run's remaining fuel, which the calls draw on; a trap in it (out of fuel, too deep, a maths domain) makes 'call' answer
+// None, and the tool then returns false at once.
+pub struct OpenCaller {
+  code: *VerifiedCode;      // set only while an import that takes a closure runs; null otherwise
+  child: Interpreter;
+  fuel: u64;                // what the calling run has left
+  stopped: Option[Trap];    // the child's trap
+  args: List[u64];
+  out: List[u64];
+  refEnv: u64;              // OPEN_MUT_BY_REF (tests): the env to read again, and where
+  refBase: usize;
+
+  pub fn make() OpenCaller {
+    OpenCaller(0usize as *VerifiedCode, Interpreter.make(), 0u64, None[Trap], List[u64](), List[u64](), 0u64, 0usize)
+  }
+
+  fn ready(self: &mut, v: &VerifiedCode, fuel: u64) {
+    self.code = v as *VerifiedCode;
+    self.fuel = fuel;
+    self.stopped = None[Trap];
+  }
+
+  fn done(self: &mut) Option[Trap] {
+    self.code = 0usize as *VerifiedCode;
+    var t = None[Trap];
+    t <-> self.stopped;
+    t
+  }
+
+  // Calls the closure of unit 'unit' that captured 'env' with the numbers 'args', and gives the number it gives; None when
+  // it trapped, when the closure is not one this code made, or outside an import that takes a closure
+  pub fn call(self: &mut, unit: u32, env: &List[u64], args: &Array[f64]) Option[f64] {
+    if (self.code as usize) == 0usize || self.stopped is Some { return None; }
+    let v = &*self.code;
+    self.args.clear();
+    var i = 0usize;
+    while i < env.len() { self.args.push(*env[i]); i = i + 1usize; }
+    i = 0usize;
+    while i < args.len { self.args.push(args[i].bits()); i = i + 1usize; }
+    // the call itself costs one, as any call does
+    if self.fuel < 1u64 { self.fail(v, TrapKind.FuelOut, unit, "out of fuel"); return None; }
+    self.child.setFuel(self.fuel - 1u64);
+    self.out.clear();
+    match self.child.start(v, unit, self.args.view()) {
+      case let Some(t) { self.stopped = Some[Trap](t); return None; }
+      case is None {}
+    }
+    let why = self.child.drive(v, &mut self.out);
+    self.fuel = self.child.fuelLeft();
+    if why == STOP_DONE && self.out.len() == 1usize { return Some[f64](f64.fromBits(*self.out[0usize])); }
+    if why == STOP_TRAP {
+      match self.child.takeTrap() {
+        case let Some(t) { self.fail(v, t.kind, t.unit, t.message.view()); }
+        case is None {}
+      }
+    } else {
+      self.fail(v, TrapKind.Unreachable, unit, "a function a tool calls reached an import, a list or a closure");
+    }
+    None
+  }
+
+  // The child's trap, told with the function's name
+  fn fail(self: &mut, v: &VerifiedCode, kind: TrapKind, unit: u32, what: &str) {
+    var m = String();
+    if usize.from(unit) < v.code.units.len() { m.append(v.code.units[usize.from(unit)].name.view()); m.append(": "); }
+    m.append(what);
+    self.stopped = Some[Trap](Trap(kind, unit, 0u32, m));
+  }
+}
+
 fn trap(kind: TrapKind, unit: usize, offset: usize, message: &str) Option[Trap] {
   Some(Trap(kind, u32.from(unit), u32.from(offset), String.from(message)))
 }
+
+// Why 'drive' stopped: the run is over, it trapped, or it needs what only its caller holds (the host and the handles)
+const STOP_DONE = 0u32;
+const STOP_TRAP = 1u32;
+const STOP_IMPORT = 2u32;          // pend: the import's number
+const STOP_LIST = 3u32;            // pend: the list's type; pendN: how many items
+const STOP_CLOSURE = 4u32;         // pend: the unit; pendN: the captured values' tuple type, or NO_ENV
 
 pub struct Interpreter {
   stack: List[u64];
@@ -49,8 +129,43 @@ pub struct Interpreter {
   fuel: u64;
   pub profiling: bool;
   pub profile: Profile;
+  // Where a run stands while it is stopped for its caller, and what it asks for
+  rcur: usize;
+  rpc: usize;
+  rbase: usize;
+  rsp: usize;
+  pendAt: usize;
+  pend: u32;
+  pendN: u32;
+  trapped: Option[Trap];
 
-  pub fn make() Interpreter { Interpreter(List[u64](), List[Frame](), 0u64, false, Profile(0u64, 0i64, 0u64, 0i64, 0i64)) }
+  pub fn make() Interpreter {
+    Interpreter(List[u64](), List[Frame](), 0u64, false, Profile(0u64, 0i64, 0u64, 0i64, 0i64), 0usize, 0usize, 0usize, 0usize, 0usize,
+      0u32, 0u32, None[Trap])
+  }
+
+  fn stop(self: &mut, kind: TrapKind, unit: usize, offset: usize, message: &str) u32 {
+    self.trapped = trap(kind, unit, offset, message);
+    STOP_TRAP
+  }
+
+  fn takeTrap(self: &mut) Option[Trap] {
+    var t = None[Trap];
+    t <-> self.trapped;
+    t
+  }
+
+  // Where the run stands, kept for its caller to resume from
+  fn suspend(self: &mut, why: u32, cur: usize, pc: usize, base: usize, sp: usize, at: usize, pend: u32, pendN: u32) u32 {
+    self.rcur = cur;
+    self.rpc = pc;
+    self.rbase = base;
+    self.rsp = sp;
+    self.pendAt = at;
+    self.pend = pend;
+    self.pendN = pendN;
+    why
+  }
 
   // The fuel the next run may spend
   pub fn setFuel(self: &mut, fuel: u64) { self.fuel = fuel; }
@@ -85,25 +200,132 @@ pub struct Interpreter {
   fn exec[V](self: &mut, v: &VerifiedCode, tables: &ImportTables[V], handles: &mut HandleTable[V], unit: u32,
              args: &Array[u64], out: &mut List[u64]) Option[Trap] {
     out.clear();
+    match self.start(v, unit, args) {
+      case let Some(t) { return Some[Trap](t); }
+      case is None {}
+    }
+    while true {
+      let why = self.drive(v, out);
+      if why == STOP_DONE { return None; }
+      if why == STOP_TRAP { return self.takeTrap(); }
+      if why == STOP_LIST {
+        let total = usize.from(self.pendN) * usize.from(*v.slots[usize.from(v.code.types.defs[usize.from(self.pend)].arg)]);
+        var payload = List[u64]();
+        var k = 0usize;
+        while k < total { payload.push(self.rd(self.rsp - total + k)); k = k + 1usize; }
+        self.rsp = self.rsp - total;
+        self.wr(self.rsp, handles.alloc(HANDLE_LIST, payload));
+        self.rsp = self.rsp + 1usize;
+      } else if why == STOP_CLOSURE {
+        let total = if self.pendN == NO_ENV { 0usize } else { usize.from(*v.slots[usize.from(self.pendN)]) };
+        var payload = List[u64]();
+        var k = 0usize;
+        while k < total { payload.push(self.rd(self.rsp - total + k)); k = k + 1usize; }
+        self.rsp = self.rsp - total;
+        let h = if total == 0usize { 0u64 } else { handles.alloc(HANDLE_ENV, payload) };
+        if (tables.openMutant & OPEN_MUT_BY_REF) != 0u32 { handles.open.refEnv = h; handles.open.refBase = self.rbase; }
+        self.wr(self.rsp, u64.from(self.pend));
+        self.wr(self.rsp + 1usize, h);
+        self.rsp = self.rsp + 2usize;
+      } else {
+        match self.callImport(v, tables, handles) {
+          case let Some(t) { return Some[Trap](t); }
+          case is None {}
+        }
+      }
+    }
+    None
+  }
+
+  // The checks and the first frame of a run of 'unit' with the argument slots given
+  fn start(self: &mut, v: &VerifiedCode, unit: u32, args: &Array[u64]) Option[Trap] {
     self.frames.clear();
-    var cur = usize.from(unit);
+    let cur = usize.from(unit);
     if cur >= v.units.len() || args.len != usize.from(v.units[cur].paramSlots) {
       return trap(TrapKind.BadCall, cur, 0usize, "a unit that does not exist, or the wrong number of arguments");
     }
     if *v.refused[cur] { return trap(TrapKind.Refused, cur, 0usize, "the unit's code was refused"); }
-    var base = 0usize;
-    var pc = 0usize;
     self.ensure(usize.from(v.units[cur].localSlots) + usize.from(v.units[cur].maxDepth) + 8usize);
     var i = 0usize;
     while i < usize.from(v.units[cur].localSlots) { self.wr(i, if i < args.len { args[i] } else { 0u64 }); i = i + 1usize; }
-    var sp = base + usize.from(v.units[cur].localSlots);
+    self.rcur = cur;
+    self.rpc = 0usize;
+    self.rbase = 0usize;
+    self.rsp = usize.from(v.units[cur].localSlots);
+    None
+  }
+
+  // The import the run stopped at: its window copied out of the stack to the host and back
+  fn callImport[V](self: &mut, v: &VerifiedCode, tables: &ImportTables[V], handles: &mut HandleTable[V]) Option[Trap] {
+    let k = usize.from(self.pend);
+    let ri = &v.imports[k];
+    let n = usize.from(ri.paramSlots);
+    let r = usize.from(ri.resultSlots);
+    let takes = ri.closures;
+    let lo = self.rsp - n;
+    let hi = lo + if n > r { n } else { r };
+    let f = tables.entries[usize.from(ri.table)].call;
+    handles.fail = String();
+    if takes {
+      // what a child interpreter needs: the verified code (only while the import runs) and what is left of the fuel
+      if handles.open.refEnv != 0u64 {
+        var j = 0usize;
+        while j < handles.data[usize.from(handles.open.refEnv)].len() {
+          (&mut handles.data[usize.from(handles.open.refEnv)]).set(j, self.rd(handles.open.refBase + j));
+          j = j + 1usize;
+        }
+        handles.open.refEnv = 0u64;
+      }
+      handles.open.ready(v, self.fuel);
+    }
+    // The window is copied out and back: the host may reshape lists the compiler cannot tell from the stack
+    let t0 = if self.profiling { Instant.now().nanos() } else { 0i64 };
+    var win = List[u64]();
+    var q = lo;
+    while q < hi { win.push(self.rd(q)); q = q + 1usize; }
+    let t1 = if self.profiling { Instant.now().nanos() } else { 0i64 };
+    let ok = f(handles, win.viewMut());
+    let t2 = if self.profiling { Instant.now().nanos() } else { 0i64 };
+    q = lo;
+    while q < hi { self.wr(q, *win[q - lo]); q = q + 1usize; }
+    if self.profiling {
+      let t3 = Instant.now().nanos();
+      self.profile.imports = self.profile.imports + 1u64;
+      self.profile.callNs = self.profile.callNs + (t2 - t1);
+      self.profile.copyNs = self.profile.copyNs + (t1 - t0) + (t3 - t2);
+    }
+    if takes {
+      if (tables.openMutant & OPEN_MUT_NO_CHARGE) == 0u32 { self.fuel = handles.open.fuel; }
+      let stopped = handles.open.done();
+      match stopped {
+        case let Some(t) {
+          // the child's own trap says what went wrong, not 'an import refused'
+          if (tables.openMutant & OPEN_MUT_IMPORT_FAILED) == 0u32 { return Some[Trap](t); }
+        }
+        case is None {}
+      }
+    }
+    if !ok {
+      let mut_msg = if handles.fail.len() == 0usize { String.from("an import refused") } else { handles.fail.clone() };
+      return Some(Trap(TrapKind.ImportFailed, u32.from(self.rcur), u32.from(self.pendAt), mut_msg));
+    }
+    self.rsp = lo + r;
+    None
+  }
+
+  // Runs from where the run stands until it is over, it traps, or it needs its caller (see STOP_*)
+  fn drive(self: &mut, v: &VerifiedCode, out: &mut List[u64]) u32 {
+    var cur = self.rcur;
+    var pc = self.rpc;
+    var base = self.rbase;
+    var sp = self.rsp;
     while true {
       let at = pc;
       let cb = v.code.units[cur].code.view();
       let op = cb[pc];
       pc = pc + 1usize;
       match op {
-        case OP_UNREACHABLE { return trap(TrapKind.Unreachable, cur, at, "unreachable executed"); }
+        case OP_UNREACHABLE { return self.stop(TrapKind.Unreachable, cur, at, "unreachable executed"); }
         case OP_BLOCK { var bad = false; getU(cb, &mut pc, cb.len, &mut bad); }
         case OP_LOOP { var bad = false; getU(cb, &mut pc, cb.len, &mut bad); }
         case OP_IF {
@@ -122,7 +344,7 @@ pub struct Interpreter {
             if self.frames.len() == 0usize {
               j = 0usize;
               while j < r { out.push(self.rd(j)); j = j + 1usize; }
-              return None;
+              return STOP_DONE;
             }
             let f = self.frames.pop().unwrap();
             cur = f.unit; pc = f.pc; base = f.base;
@@ -132,7 +354,7 @@ pub struct Interpreter {
           var bad = false;
           getU(cb, &mut pc, cb.len, &mut bad);
           let tg = usize.from(*v.units[cur].tgt[at]);
-          if tg <= at && !self.charge(1u64) { return trap(TrapKind.FuelOut, cur, at, "out of fuel"); }
+          if tg <= at && !self.charge(1u64) { return self.stop(TrapKind.FuelOut, cur, at, "out of fuel"); }
           sp = self.branchTo(v, cur, at, sp);
           pc = tg;
         }
@@ -142,7 +364,7 @@ pub struct Interpreter {
           sp = sp - 1usize;
           if self.rd(sp) != 0u64 {
             let tg = usize.from(*v.units[cur].tgt[at]);
-            if tg <= at && !self.charge(1u64) { return trap(TrapKind.FuelOut, cur, at, "out of fuel"); }
+            if tg <= at && !self.charge(1u64) { return self.stop(TrapKind.FuelOut, cur, at, "out of fuel"); }
             sp = self.branchTo(v, cur, at, sp);
             pc = tg;
           }
@@ -224,27 +446,27 @@ pub struct Interpreter {
         case OP_F64_NEG { let x = self.rd(sp - 1usize); self.wr(sp - 1usize, x ^ 0x8000000000000000u64); }
         case OP_F64_ABS { let x = self.rd(sp - 1usize); self.wr(sp - 1usize, x & 0x7FFFFFFFFFFFFFFFu64); }
         case OP_F64_SQRT { let x = self.rdf(sp - 1usize); self.wrf(sp - 1usize, x.sqrt()); }
-        case OP_F64_EXP { if !self.charge(1u64) { return trap(TrapKind.FuelOut, cur, at, "out of fuel"); } self.wrf(sp - 1usize, mathApply(op, self.rdf(sp - 1usize), 0.0)); }
+        case OP_F64_EXP { if !self.charge(1u64) { return self.stop(TrapKind.FuelOut, cur, at, "out of fuel"); } self.wrf(sp - 1usize, mathApply(op, self.rdf(sp - 1usize), 0.0)); }
         case OP_F64_LN {
-          if !self.charge(1u64) { return trap(TrapKind.FuelOut, cur, at, "out of fuel"); }
+          if !self.charge(1u64) { return self.stop(TrapKind.FuelOut, cur, at, "out of fuel"); }
           let x = self.rdf(sp - 1usize);
-          if mathDomain(op, x, 0.0) { return trap(TrapKind.Domain, cur, at, mathDomainText(op)); }
+          if mathDomain(op, x, 0.0) { return self.stop(TrapKind.Domain, cur, at, mathDomainText(op)); }
           self.wrf(sp - 1usize, mathApply(op, x, 0.0));
         }
-        case OP_F64_SIN { if !self.charge(1u64) { return trap(TrapKind.FuelOut, cur, at, "out of fuel"); } self.wrf(sp - 1usize, mathApply(op, self.rdf(sp - 1usize), 0.0)); }
-        case OP_F64_COS { if !self.charge(1u64) { return trap(TrapKind.FuelOut, cur, at, "out of fuel"); } self.wrf(sp - 1usize, mathApply(op, self.rdf(sp - 1usize), 0.0)); }
+        case OP_F64_SIN { if !self.charge(1u64) { return self.stop(TrapKind.FuelOut, cur, at, "out of fuel"); } self.wrf(sp - 1usize, mathApply(op, self.rdf(sp - 1usize), 0.0)); }
+        case OP_F64_COS { if !self.charge(1u64) { return self.stop(TrapKind.FuelOut, cur, at, "out of fuel"); } self.wrf(sp - 1usize, mathApply(op, self.rdf(sp - 1usize), 0.0)); }
         case OP_F64_ATAN2 {
-          if !self.charge(1u64) { return trap(TrapKind.FuelOut, cur, at, "out of fuel"); }
+          if !self.charge(1u64) { return self.stop(TrapKind.FuelOut, cur, at, "out of fuel"); }
           sp = sp - 1usize;
           let r = mathApply(op, self.rdf(sp - 1usize), self.rdf(sp));
           self.wrf(sp - 1usize, r);
         }
         case OP_F64_POW {
-          if !self.charge(1u64) { return trap(TrapKind.FuelOut, cur, at, "out of fuel"); }
+          if !self.charge(1u64) { return self.stop(TrapKind.FuelOut, cur, at, "out of fuel"); }
           sp = sp - 1usize;
           let a = self.rdf(sp - 1usize);
           let b = self.rdf(sp);
-          if mathDomain(op, a, b) { return trap(TrapKind.Domain, cur, at, mathDomainText(op)); }
+          if mathDomain(op, a, b) { return self.stop(TrapKind.Domain, cur, at, mathDomainText(op)); }
           self.wrf(sp - 1usize, mathApply(op, a, b));
         }
         case OP_F64_EQ { sp = sp - 1usize; let r = self.rdf(sp - 1usize) == self.rdf(sp); self.wr(sp - 1usize, if r { 1u64 } else { 0u64 }); }
@@ -283,16 +505,9 @@ pub struct Interpreter {
         }
         case OP_LIST_MAKE {
           var bad = false;
-          let t = usize.from(getU(cb, &mut pc, cb.len, &mut bad));
-          let n = usize.from(getU(cb, &mut pc, cb.len, &mut bad));
-          let e = usize.from(*v.slots[usize.from(v.code.types.defs[t].arg)]);
-          let total = n * e;
-          var payload = List[u64]();
-          var k = 0usize;
-          while k < total { payload.push(self.rd(sp - total + k)); k = k + 1usize; }
-          sp = sp - total;
-          self.wr(sp, handles.alloc(HANDLE_LIST, payload));
-          sp = sp + 1usize;
+          let t = u32.from(getU(cb, &mut pc, cb.len, &mut bad));
+          let n = u32.from(getU(cb, &mut pc, cb.len, &mut bad));
+          return self.suspend(STOP_LIST, cur, pc, base, sp, at, t, n);
         }
         case OP_SELECT {
           var bad = false;
@@ -318,8 +533,8 @@ pub struct Interpreter {
         case OP_CALL {
           var bad = false;
           let c = usize.from(getU(cb, &mut pc, cb.len, &mut bad));
-          if !self.charge(1u64) { return trap(TrapKind.FuelOut, cur, at, "out of fuel"); }
-          if u64.from(self.frames.len()) + 1u64 >= MAX_CALL_DEPTH { return trap(TrapKind.DepthOut, cur, at, "call depth exceeded"); }
+          if !self.charge(1u64) { return self.stop(TrapKind.FuelOut, cur, at, "out of fuel"); }
+          if u64.from(self.frames.len()) + 1u64 >= MAX_CALL_DEPTH { return self.stop(TrapKind.DepthOut, cur, at, "call depth exceeded"); }
           self.frames.push(Frame(cur, pc, base));
           let ci = &v.units[c];
           let nb = sp - usize.from(ci.paramSlots);
@@ -333,42 +548,21 @@ pub struct Interpreter {
         }
         case OP_IMPORT {
           var bad = false;
-          let k = usize.from(getU(cb, &mut pc, cb.len, &mut bad));
-          let ri = &v.imports[k];
-          let w = u64.from(ri.weight);
-          if !self.charge(w) { return trap(TrapKind.FuelOut, cur, at, "out of fuel"); }
-          let n = usize.from(ri.paramSlots);
-          let r = usize.from(ri.resultSlots);
-          let lo = sp - n;
-          let hi = lo + if n > r { n } else { r };
-          let f = tables.entries[usize.from(ri.table)].call;
-          handles.fail = String();
-          // The window is copied out and back: the host may reshape lists the compiler cannot tell from the stack
-          let t0 = if self.profiling { Instant.now().nanos() } else { 0i64 };
-          var win = List[u64]();
-          var q = lo;
-          while q < hi { win.push(self.rd(q)); q = q + 1usize; }
-          let t1 = if self.profiling { Instant.now().nanos() } else { 0i64 };
-          let ok = f(handles, win.viewMut());
-          let t2 = if self.profiling { Instant.now().nanos() } else { 0i64 };
-          q = lo;
-          while q < hi { self.wr(q, *win[q - lo]); q = q + 1usize; }
-          if self.profiling {
-            let t3 = Instant.now().nanos();
-            self.profile.imports = self.profile.imports + 1u64;
-            self.profile.callNs = self.profile.callNs + (t2 - t1);
-            self.profile.copyNs = self.profile.copyNs + (t1 - t0) + (t3 - t2);
-          }
-          if !ok {
-            let mut_msg = if handles.fail.len() == 0usize { String.from("an import refused") } else { handles.fail.clone() };
-            return Some(Trap(TrapKind.ImportFailed, u32.from(cur), u32.from(at), mut_msg));
-          }
-          sp = lo + r;
+          let k = getU(cb, &mut pc, cb.len, &mut bad);
+          let w = u64.from(v.imports[usize.from(k)].weight);
+          if !self.charge(w) { return self.stop(TrapKind.FuelOut, cur, at, "out of fuel"); }
+          return self.suspend(STOP_IMPORT, cur, pc, base, sp, at, u32.from(k), 0u32);
         }
-        else { return trap(TrapKind.Unreachable, cur, at, "an op the verifier should have refused"); }
+        case OP_CLOSURE_MAKE {
+          var bad = false;
+          let c = u32.from(getU(cb, &mut pc, cb.len, &mut bad));
+          let envT = u32.from(getU(cb, &mut pc, cb.len, &mut bad));
+          return self.suspend(STOP_CLOSURE, cur, pc, base, sp, at, c, envT);
+        }
+        else { return self.stop(TrapKind.Unreachable, cur, at, "an op the verifier should have refused"); }
       }
     }
-    None
+    STOP_DONE
   }
 
   // A branch's stack effect: the slots it carries move down over the ones it drops; returns the new top

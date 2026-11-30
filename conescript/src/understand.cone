@@ -63,6 +63,7 @@ pub enum Ty {
   SweepTracks;    // a list of sweep tracks
   FaceSet;        // a set of a mesh's faces: facesNear(...)
   HeightPatch;    // a grid of heights over a frame: heightPatch(...), what displaceRegionNear presses into a surface
+  Function;       // a function a tool calls: Fn(Pure, Pure) Pure in vocab.list (how many numbers it takes is the row's: ToolParam.fnArity)
 }
 
 
@@ -118,6 +119,19 @@ pub enum Val {
   Call(usize);            // a function called, by its number
   Apply(Applied);         // a function called with values (W154)
   Dyn(List[FnExpr]);      // a number or truth worked out as the code runs (one FnExpr): a parameter, a local, arithmetic (W154)
+  Closure(Lambda);        // a function written where a tool takes one: a named function, or (a, b) => expr (open functions)
+}
+
+// An open function: the function the tool will call, and the values it holds, read when it is made
+pub struct Lambda {
+  pub f: usize;               // the function's number: its parameters are what it captured, then what the tool gives
+  pub captures: List[Val];    // each a local of the function it is written in (Val.Local)
+}
+
+// Where an open function is written, for it to be judged once every function is read
+struct OpenUse {
+  f: usize;
+  at: Spot;
 }
 
 // A function called with values, each argument one of the function's parameters in order
@@ -451,6 +465,7 @@ fn tyName(t: Ty) &str {
   if t == Ty.SweepTracks { return "a list of sweep tracks, in [ ]"; }
   if t == Ty.FaceSet { return "a set of faces, such as facesNear(...)"; }
   if t == Ty.HeightPatch { return "a height patch, such as heightPatch(...)"; }
+  if t == Ty.Function { return "a function, such as (a, b) => a * b"; }
   if t == Ty.Modifiers { return "a list of modifiers, in [ ]"; }
   "a light"
 }
@@ -487,7 +502,7 @@ pub fn understand(decls: &List[PartDecl], names: Names, vocab: Vocabulary, probl
   var c = Checker(List[Node](), List[Problem](), names, List[FieldInfo](), List[AreaInfo](),
     List[DeriveInfo](), List[usize](), List[RuleInfo](), List[Problem](), List[FnInfo](),
     List[u32](), List[Ty](), List[usize](), List[MoveInfo](), vocab, List[usize](), List[PortalInfo](), List[StatePointerInfo](), List[StepperInfo](), List[PlaceField](),
-    List[u32](), false, FnScope(List[FnName](), List[FnLocal](), 0usize, 0u32, Ty.Pure));
+    List[u32](), false, FnScope(List[FnName](), List[FnLocal](), 0usize, 0u32, Ty.Pure), List[OpenUse]());
   var units = List[Unit]();
   if decls.len() > 0usize {
     if c.vocab.stateFieldsFirst { c.placeFieldsOf(&decls[0], 0usize, true); }     // the check's mutant: the state's numbered first
@@ -579,6 +594,7 @@ struct Checker {
   placeNames: List[u32];
   acts: bool;                // the function being checked reads or sets parts' places, or goes through parts
   cur: FnScope;              // a copy of the function being checked's names, for 'value' to work out a number (see syncLets)
+  opens: List[OpenUse];      // the open functions written, judged by settleFunctions
 
   fn failName(self: &mut, at: Spot, a: &str, name: u32, c: &str) {
     var m = String.from(a);
@@ -1178,6 +1194,214 @@ struct Checker {
         self.fail(r.at, "expected ", tyName(want), ": a range written '..<' is for 'each', for now");
         return None;
       }
+      case let Closure(c) {
+        self.fail(c.at, "expected ", tyName(want), ": a function is written only where a tool takes one, and is not stored, returned or passed on");
+        return None;
+      }
+    }
+  }
+
+  // -------- open functions: a function written where a tool takes one --------
+
+  // The argument of a parameter of function type: a named function in reach, or a short one, '(a, b) => expr'. The tool
+  // calls it with 'arity' numbers and takes a number
+  fn openArg(self: &mut, e: &Expr, arity: u32, tool: u32, scope: usize) Option[Val] {
+    match e {
+      case let Closure(c) { return self.openClosure(c.at, &c.params, &c.body[0usize], arity, tool, scope); }
+      case let Path(p) {
+        if p.names.len() == 1usize {
+          match self.fnOutward(*p.names[0usize], scope) {
+            case let Some(f) { return self.openNamed(f, arity, tool, p.at); }
+            case is None {}
+          }
+        }
+      }
+      else {}
+    }
+    self.failName(e.spot(), "'", tool, "' calls a function here: write a function's name, or (a, b) => an expression");
+    None
+  }
+
+  fn openNamed(self: &mut, f: usize, arity: u32, tool: u32, at: Spot) Option[Val] {
+    if self.fns[f].params.len() != usize.from(arity) {
+      var m = String.from("'");
+      m.append(self.names.text(tool));
+      m.append("' calls its function with ");
+      m.appendInt(i64.from(arity));
+      m.append(" numbers, and '");
+      m.append(self.names.text(self.fns[f].name));
+      m.append("' takes ");
+      m.appendInt(i64.from(self.fns[f].params.len()));
+      self.problems.push(Problem(at, m));
+      return None;
+    }
+    var k = 0usize;
+    while k < self.fns[f].params.len() {
+      if self.fns[f].params[k].st != ST_NUM {
+        self.failName(at, "'", tool, "' calls its function with numbers, and a parameter of the one named here is not a number");
+        return None;
+      }
+      k = k + 1usize;
+    }
+    if self.fns[f].ty != Ty.Pure {
+      self.failName(at, "'", tool, "' takes a number from its function, and the one named here does not give a number");
+      return None;
+    }
+    self.opens.push(OpenUse(f, at));
+    Some[Val](Val.Closure(Lambda(f, List[Val]())))
+  }
+
+  // '(a, b) => body': what the body names of the function it is written in is captured, by value, and the whole becomes a
+  // function of its own: the captured values, then the tool's numbers
+  fn openClosure(self: &mut, at: Spot, params: &List[u32], body: &Expr, arity: u32, tool: u32, scope: usize) Option[Val] {
+    if params.len() != usize.from(arity) {
+      var m = String.from("'");
+      m.append(self.names.text(tool));
+      m.append("' calls its function with ");
+      m.appendInt(i64.from(arity));
+      m.append(" numbers, and this one takes ");
+      m.appendInt(i64.from(params.len()));
+      self.problems.push(Problem(at, m));
+      return None;
+    }
+    var i = 0usize;
+    while i < params.len() {
+      var k = 0usize;
+      while k < i {
+        if *params[k] == *params[i] { self.failName(at, "'", *params[i], "' names two of this function's parameters"); return None; }
+        k = k + 1usize;
+      }
+      if self.clashes(*params[i], at, scope) { return None; }
+      i = i + 1usize;
+    }
+    var free = List[u32]();
+    var calls = List[u32]();
+    openNames(body, &mut free, &mut calls);
+    i = 0usize;
+    while i < calls.len() {
+      var one = List[u32]();
+      one.push(*calls[i]);
+      match self.vocab.find(&one) {
+        case let Some(t) {
+          self.failName(at, "this function calls '", *calls[i], "': a function a tool calls may not call the vocabulary");
+          return None;
+        }
+        case is None {}
+      }
+      i = i + 1usize;
+    }
+    // the captured: the enclosing function's names the body reads, in the order first read
+    var captures = List[Val]();
+    var sc = FnScope(List[FnName](), List[FnLocal](), scope, 0u32, Ty.Pure);
+    var ps = List[FnParam]();
+    i = 0usize;
+    while i < free.len() {
+      let n = *free[i];
+      i = i + 1usize;
+      var own = false;
+      var k = 0usize;
+      while k < params.len() { if *params[k] == n { own = true; } k = k + 1usize; }
+      if own || sc.find(n) is Some { continue; }
+      match self.cur.find(n) {
+        case let Some(x) {
+          let st = self.cur.names[x].ty;
+          let vty = self.cur.names[x].vty;
+          let local = self.cur.names[x].local;
+          if st != ST_NUM && st != ST_BOOL && st != ST_POINT {
+            var m = String.from("a function a tool calls captures numbers, truths and points only, and '");
+            m.append(self.names.text(n));
+            m.append("' is ");
+            m.append(stName(st));
+            self.problems.push(Problem(at, m));
+            return None;
+          }
+          _ = sc.add(n, st, vty, false);
+          ps.push(FnParam(n, st, at, Ty.Pure));
+          captures.push(Val.Local(usize.from(local)));
+        }
+        case is None {}
+      }
+    }
+    i = 0usize;
+    while i < params.len() {
+      _ = sc.add(*params[i], ST_NUM, Ty.Pure, false);
+      ps.push(FnParam(*params[i], ST_NUM, at, Ty.Pure));
+      i = i + 1usize;
+    }
+    let saved = self.cur.copy();
+    let acted = self.acts;
+    var result = sx(SX_NUM, ST_NUM);
+    var ok = true;
+    match self.stepExpr(body, &mut sc) {
+      case let Some(r) { result = r; }
+      case is None { ok = false; }
+    }
+    self.syncLets(&saved);
+    self.acts = acted;
+    if !ok { return None; }
+    if result.ty != ST_NUM {
+      self.failName(at, "'", tool, "' takes a number from its function, and this one does not give a number");
+      return None;
+    }
+    // a name no text can spell, so nothing finds it: it says what it calls, for a message
+    var name = String.from("height: ");
+    name.append(if calls.len() > 0usize { self.names.text(*calls[0usize]) } else { "(a short function)" });
+    let id = self.names.intern(name.view());
+    var locals = List[FnLocal]();
+    locals <-> sc.locals;
+    let f = self.fns.len();
+    self.fns.push(FnInfo(scope, id, at, Ty.Pure, ps, locals, List[FnStmt](), result, true, false, false, false, List[Problem]()));
+    self.opens.push(OpenUse(f, at));
+    Some[Val](Val.Closure(Lambda(f, captures)))
+  }
+
+  // What every function a tool calls may do: arithmetic, the maths, 'if', loops over numbers and calls of other such
+  // functions; no value of the vocabulary, and no reading or moving of a part. Judged once every function is read
+  fn checkOpens(self: &mut) {
+    var u = 0usize;
+    while u < self.opens.len() {
+      let first = self.opens[u].f;
+      let at = self.opens[u].at;
+      u = u + 1usize;
+      var work = List[usize]();
+      var seen = List[usize]();
+      work.push(first);
+      var why = String();
+      var who = N_NONE;
+      while work.len() > 0usize && why.len() == 0usize {
+        var f = 0usize;
+        match work.pop() { case let Some(x) { f = x; } case is None {} }
+        var done = false;
+        var k = 0usize;
+        while k < seen.len() { if *seen[k] == f { done = true; } k = k + 1usize; }
+        if done { continue; }
+        seen.push(f);
+        if !self.fns[f].ok { continue; }
+        var vocab = false;
+        var parts = false;
+        impureStmts(&self.fns[f].body, &mut vocab, &mut parts);
+        impureExpr(&self.fns[f].result, &mut vocab, &mut parts);
+        k = 0usize;
+        while k < self.fns[f].locals.len() {
+          let st = self.fns[f].locals[k].st;
+          if st == ST_PART { parts = true; }
+          else if st == ST_VALUE { vocab = true; }
+          k = k + 1usize;
+        }
+        if vocab { why = String.from("may not call the vocabulary or hold what it makes"); who = self.fns[f].name; }
+        else if parts { why = String.from("may not read or move a part: it reads only the values it is given"); who = self.fns[f].name; }
+        callsInStmts(&self.fns[f].body, &mut work);
+        callsInExpr(&self.fns[f].result, &mut work);
+      }
+      if why.len() > 0usize {
+        var m = String.from("a function a tool calls ");
+        m.append(why.view());
+        m.append(" ('");
+        m.append(self.names.text(who));
+        m.append("')");
+        self.problems.push(Problem(at, m));
+        (&mut self.fns[first]).ok = false;
+      }
     }
   }
 
@@ -1377,6 +1601,10 @@ struct Checker {
               self.failName(args[k].value.spot(), "'", *callee[0], "' takes a part, and only a step function gives one a part");
               return None;
             }
+            if isClosure(&args[k].value) {
+              self.failName(args[k].value.spot(), "'", *callee[0], "' is a function of this world: only a tool takes a function");
+              return None;
+            }
             match self.value(&args[k].value, wantArg, scope) {
               case let Some(v) { vals.push(v); }
               case is None { return None; }
@@ -1392,6 +1620,11 @@ struct Checker {
       self.failName(at, "there is no '", *callee[callee.len() - 1usize], "' to call, for now");
       return None;
     }
+    // a name with more than one form: the one that has the names this call gives its values by
+    var labels = List[u32]();
+    var li = 0usize;
+    while li < args.len() { labels.push(args[li].label); li = li + 1usize; }
+    tool = self.vocab.formFor(tool, &labels);
     let made = self.vocab.tools[usize.from(tool)].makes;
     if made != want {
       var m = String.from("expected ");
@@ -1446,7 +1679,11 @@ struct Checker {
         self.failName(args[i].value.spot(), "'", params[p].name, "' is given twice");
         return None;
       }
-      match self.value(&args[i].value, params[p].ty, scope) {
+      let got = if params[p].ty == Ty.Function {
+          let arity = self.vocab.tools[usize.from(tool)].params[p].fnArity;
+          self.openArg(&args[i].value, arity, *callee[callee.len() - 1usize], scope)
+        } else { self.value(&args[i].value, params[p].ty, scope) };
+      match got {
         case let Some(v) { vals.set(p, v); given.set(p, true); }
         case is None { ok = false; }
       }
@@ -1531,7 +1768,8 @@ struct Checker {
     }
     else { match &fd.value {
       case let Some(e) {
-        match self.value(e, ty, slot) {
+        if isClosure(e) { self.fail(e.spot(), "a field holds no function: a function is written only where a tool takes one", "", ""); }
+        else { match self.value(e, ty, slot) {
           case let Some(v) {
             match &v {
               case let Num(x) { (&mut self.fields[idx]).init = *x; }
@@ -1540,7 +1778,7 @@ struct Checker {
             }
           }
           case is None {}
-        }
+        } }
       }
       case is None {}
     } }
@@ -2835,6 +3073,10 @@ struct Checker {
         else { self.fail(c.at, "a number or a truth is made by a function that gives one, length(v) or dot(a, b), for now", "", ""); }
         None
       }
+      case let Closure(c) {
+        self.fail(c.at, "a function is written only where a tool takes one: it is not stored, returned or passed on", "", "");
+        None
+      }
       else {
         self.fail(e.spot(), "this is not understood in a step function yet", "", "");
         None
@@ -2890,6 +3132,10 @@ struct Checker {
       let pst = self.fns[f].params[k].st;
       let pty = self.fns[f].params[k].ty;
       var given = sx(SX_NUM, ST_NUM);
+      if isClosure(&args[k].value) {
+        self.failName(args[k].value.spot(), "'", self.fns[f].name, "' is a function of this world: only a tool takes a function");
+        return None;
+      }
       if pst == ST_VALUE {
         self.syncLets(sc);
         match self.value(&args[k].value, pty, sc.slot) {
@@ -3052,6 +3298,7 @@ struct Checker {
       callsInStmts(&self.fns[f].body, &mut work);
       callsInExpr(&self.fns[f].result, &mut work);
     }
+    self.checkOpens();
     // A function that calls one left out is left out too (it would call a unit that is not there)
     var changed = true;
     while changed {
@@ -3297,6 +3544,7 @@ struct Checker {
 fn callsInVal(v: &Val, out: &mut List[usize]) {
   match v {
     case let Call(f) { out.push(*f); }
+    case let Closure(l) { out.push(l.f); }
     case let Apply(a) {
       out.push(a.f);
       var i = 0usize;
@@ -3330,11 +3578,67 @@ fn callsInStmts(l: &List[FnStmt], out: &mut List[usize]) {
   }
 }
 
+fn isClosure(e: &Expr) bool {
+  match e {
+    case let Closure(c) { true }
+    else { false }
+  }
+}
+
+// The names an expression reads (paths' first names) and the names it calls by one word
+fn openNames(e: &Expr, reads: &mut List[u32], calls: &mut List[u32]) {
+  match e {
+    case let Path(p) { reads.push(*p.names[0usize]); }
+    case let Tuple(t) { openNamesOf(&t.items, reads, calls); }
+    case let Range(r) { openNamesOf(&r.ends, reads, calls); }
+    case let Below(r) { openNamesOf(&r.ends, reads, calls); }
+    case let Items(l) { openNamesOf(&l.items, reads, calls); }
+    case let Negative(g) { openNamesOf(&g.operand, reads, calls); }
+    case let Not(g) { openNamesOf(&g.operand, reads, calls); }
+    case let If(i) { openNamesOf(&i.parts, reads, calls); }
+    case let Binary(b) { openNamesOf(&b.operands, reads, calls); }
+    case let Call(c) {
+      if c.callee.len() == 1usize { calls.push(*c.callee[0usize]); }
+      var i = 0usize;
+      while i < c.args.len() { openNames(&c.args[i].value, reads, calls); i = i + 1usize; }
+    }
+    case let Closure(c) { openNamesOf(&c.body, reads, calls); }
+    else {}
+  }
+}
+
+fn openNamesOf(l: &List[Expr], reads: &mut List[u32], calls: &mut List[u32]) {
+  var i = 0usize;
+  while i < l.len() { openNames(&l[i], reads, calls); i = i + 1usize; }
+}
+
+// Does a function's code hold or make a value of the vocabulary, or read or move a part?
+fn impureExpr(e: &FnExpr, vocab: &mut bool, parts: &mut bool) {
+  if e.op == SX_VAL { *vocab = true; }
+  if e.op == SX_PART || e.op == SX_PLACE || e.op == SX_FIELD { *parts = true; }
+  var i = 0usize;
+  while i < e.args.len() { impureExpr(&e.args[i], vocab, parts); i = i + 1usize; }
+}
+
+fn impureStmts(l: &List[FnStmt], vocab: &mut bool, parts: &mut bool) {
+  var i = 0usize;
+  while i < l.len() {
+    let op = l[i].op;
+    if op == SS_EACH || op == SS_SET_PLACE || op == SS_SET_FIELD || op == SS_SET_FACING { *parts = true; }
+    var k = 0usize;
+    while k < l[i].value.len() { impureExpr(&l[i].value[k], vocab, parts); k = k + 1usize; }
+    impureStmts(&l[i].body, vocab, parts);
+    impureStmts(&l[i].other, vocab, parts);
+    i = i + 1usize;
+  }
+}
+
 // Does a checked value, expression or list of statements call the vocabulary (or name a part's value)? Sim has none of it
 fn valMakes(v: &Val) bool {
   match v {
     case let Make(m) { true }
     case let Ref(s) { true }
+    case let Closure(l) { true }
     case let Tuple(items) { anyMakes(items) }
     case let Range(items) { anyMakes(items) }
     case let Items(items) { anyMakes(items) }
@@ -3660,6 +3964,7 @@ fn showVal(v: &Val) {
     case let Items(items) { print <- "["; showVals(items); print <- "]"; }
     case let Local(k) { print <- "step"; print <- *k; }
     case let Call(f) { print <- "fn"; print <- *f; print <- "()"; }
+    case let Closure(l) { print <- "closure fn"; print <- l.f; print <- "("; showVals(&l.captures); print <- ")"; }
     else { print <- "-"; }
   }
 }
