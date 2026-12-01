@@ -269,6 +269,38 @@ actor Reader {
   }
 }
 
+// A file a manifest world uses (`worldUses`, W243), added to the world's text as a one-file world adds it
+struct UsedFile {
+  stem: String;                     // the name its parts are reached by: the file's name less ".ddd"
+  loc: String;                      // where it is
+  entry: usize;                     // the manifest's held line (PATH "-") for it, or NOT_LISTED: fetched on its own
+  text: String;                     // the text fetched on its own (a held line's is in `pieces`)
+  have: bool;                       // a file fetched on its own has answered
+}
+alias UsedFiles = List[UsedFile];
+const NOT_LISTED = 0xFFFFFFFFusize;
+
+// Whether 'text' says "worldUses" anywhere: only such a world is read for the files it uses
+fn mentionsUses(text: &Array[u8]) bool {
+  let key = "worldUses";
+  let k: &Array[u8] = key;
+  var i = 0usize;
+  while i + k.len <= text.len {
+    var j = 0usize;
+    while j < k.len && text[i + j] == k[j] { j = j + 1usize; }
+    if j == k.len { return true; }
+    i = i + 1usize;
+  }
+  false
+}
+
+// The name a used file's parts are under: its name less ".ddd"
+fn stemOf(file: &str) String {
+  var stem = String.from(file);
+  if stem.len() > 4usize { stem.truncate(stem.len() - 4usize); }
+  stem
+}
+
 // The Loader's writer: puts the cache files a build made on the disk, off the path that delivers the product to Render. The Loader
 // hands it the file's bytes (made by the worker that built, so no product is copied) and goes on; the key counts as kept only when
 // the Loader hears back that the file is whole (`writeEntry`: temporary name, then rename). It is asked in the order builds landed
@@ -346,6 +378,9 @@ pub actor Loader {
   leftOutFails: bool;               // a driven run (--steps, --shot): a part left out fails it. A person's session and a live server only say the count
   leftOutOnly: bool;                // 'report' is told only whether a left-out part fails the run (a shot, whose exit code reads no other check here)
   readerLeft: u64;                  // parts the reader left out on their own, for a field of no value (W240): counted with the builds'
+  uses: UsedFiles;                  // a manifest world's used files, in the order its text names them (W243)
+  scanned: usize;                   // how many files of the run were looked at for `worldUses`
+  pieceIn: List[bool];              // for each manifest file, whether it is in (or left out)
 
   pub fn init(self: &new, render: RenderSink, report: Sender[bool], expectBuilds: u64, retire: bool, offByOne: bool, simOnly: bool, web: WebFetch,
       leftOutFails: bool, leftOutOnly: bool) {
@@ -369,7 +404,8 @@ pub actor Loader {
       MeshCache.make(Path.from(cacheFolder().view()), buildStamp(), CACHE_CAP_BYTES), 0u64, 0u64, 0u64, Instant.now(), false,
       Fetcher(web), String(), List[String](), Reader(), FileArrival.make(0usize, false), List[u32](), List[ContentKey](), List[ContentKey](), false,
       String(), 0u64, String(), 0u64, List[ContentKey](), has, 0u64, 0u64, 0u64, List[ManifestEntry](), List[bool](), None[BrowserSink], 0u32, false, Writer(), lost, false, buildBound(),
-      mutantIs("no-build-bound"), List[ContentKey](), 0u64, 0xFFFFFFFFFFFFFFFFu64, leftOutFails, leftOutOnly, 0u64);
+      mutantIs("no-build-bound"), List[ContentKey](), 0u64, 0xFFFFFFFFFFFFFFFFu64, leftOutFails, leftOutOnly, 0u64,
+      UsedFiles(), 0usize, List[bool]());
   }
 
   // Player -> Loader (event): tell 'browser' (as zone 'zone') when every build within READY_RADIUS metres of the arrival is delivered
@@ -462,10 +498,14 @@ pub actor Loader {
       filesKept = 0u64;
       filesFetched = 0u64;
       filesLeftOut = 0u64;
+      uses = UsedFiles();
+      scanned = 0usize;
+      pieceIn = List[bool]();
       var i = 0usize;
       while i < names.len() {
         pieces.push(String());
         fromKept.push(false);
+        pieceIn.push(false);
         let n = &names[i];
         selfactor.piece(i, siblingOf(world.view(), n.name.view()), n.name.clone(), n.size, n.hash.clone(), n.path.clone(), n.ok);
         i = i + 1usize;
@@ -492,8 +532,7 @@ pub actor Loader {
           printStr("loader: the world "); printStr(world.view()); printStr(" uses "); printStr(designLoc.view()); printStr(", which could not be fetched. The world does not open.\n");
           return;
         }
-        var stem = String.from(designFiles[di].view());
-        stem.truncate(stem.len() - 4usize);
+        let stem = stemOf(designFiles[di].view());
         text = withDesign(text.view(), ds.text.view(), stem.view());
         di = di + 1usize;
       }
@@ -591,7 +630,9 @@ pub actor Loader {
     }
     // a file's text must begin where the manifest says: the part its first line declares must be the path's last part. Judged from
     // the file's own text, so a file left out for this (or any other reason) moves no other file's place. A mismatch is left out, said once
-    if lineOk && text.len() > 0usize {
+    // (a held file, PATH "-", has no place in the world's text)
+    let held = path.view() == "-";
+    if lineOk && !held && text.len() > 0usize {
       let place = placeOfText(text.view());
       if !placeFits(path.view(), &place) {
         printStr(pathLine(name.view(), path.view(), &place).view());
@@ -600,8 +641,9 @@ pub actor Loader {
         filesLeftOut = filesLeftOut + 1u64;
       }
     }
-    let bytes = text.len();
+    let bytes = if held { 0usize } else { text.len() };
     pieces.set(i, text);
+    pieceIn.set(i, true);
     arrival.arrive(i, bytes);
     if arrival.allIn() {
       printStr(numberLine("arrival: ", u64.from(pieces.len()), numberLine(" files: ", filesKept, numberLine(" kept, ", filesFetched,
@@ -611,21 +653,97 @@ pub actor Loader {
     self.readNext();
   }
 
-  // The files that have arrived: their texts one after the other, a newline between two that did not have one
-  fn joined(self: &, files: usize) String {
+  // The files that have arrived: their texts one after the other, a newline between two that did not have one (a held file is not
+  // one of them)
+  fn joinedFiles(self: &, files: usize) String {
     var out = String();
     var f = 0usize;
     while f < files && f < pieces.len() {
-      out.appendBytes(pieces[f].view());
-      out.append(joinAfter(pieces[f].view()).view());
+      if entries[f].path.view() != "-" {
+        out.appendBytes(pieces[f].view());
+        out.append(joinAfter(pieces[f].view()).view());
+      }
       f = f + 1usize;
     }
     out
   }
 
+  // The text a read is given: the files, then each used file that is in, as a one-file world adds it. A copy from a used file
+  // that is not in yet finds no design, so a prefix holds it back, and what follows (W243). A used file that could not be had adds
+  // nothing
+  fn joined(self: &, files: usize) String {
+    var out = self.joinedFiles(files);
+    var u = 0usize;
+    while u < uses.len() {
+      let e = uses[u].entry;
+      if e == NOT_LISTED {
+        if uses[u].have && uses[u].text.len() > 0usize { out = withDesign(out.view(), uses[u].text.view(), uses[u].stem.view()); }
+      } else if e < pieces.len() && *pieceIn[e] && pieces[e].len() > 0usize {
+        out = withDesign(out.view(), pieces[e].view(), uses[u].stem.view());
+      }
+      u = u + 1usize;
+    }
+    out
+  }
+
+  // Look at the files new to the run for `worldUses`, and ask for each file the run's text names that was not named before. The
+  // names are in the text's order and a longer run keeps the earlier ones first. PEGASUS_MUTANT=split-no-uses looks for none, as
+  // before W243, and tools\uses-test.ps1 must fail on it
+  fn findUses(self: &mut) {
+    var again = false;
+    while scanned < arrival.inRun() && scanned < pieces.len() {
+      if entries[scanned].path.view() != "-" && mentionsUses(pieces[scanned].view()) { again = true; }
+      scanned = scanned + 1usize;
+    }
+    if !again || mutantIs("split-no-uses") { return; }
+    let run = self.joinedFiles(scanned);
+    let names = designFilesOf(run.view());
+    var k = uses.len();
+    while k < names.len() {
+      let loc = resolveUrl(pendingWorld.view(), names[k].view());
+      var entry = NOT_LISTED;
+      var e = 0usize;
+      while e < entries.len() && entry == NOT_LISTED {
+        if entries[e].path.view() == "-" && resolveUrl(pendingWorld.view(), entries[e].name.view()).view() == loc.view() { entry = e; }
+        e = e + 1usize;
+      }
+      uses.push(UsedFile(stemOf(names[k].view()), loc.clone(), entry, String(), false));
+      if entry == NOT_LISTED { selfactor.usedFile(k, loc); }
+      k = k + 1usize;
+    }
+  }
+
+  // Whether a used file is still to come
+  fn usesAwaited(self: &) bool {
+    var u = 0usize;
+    while u < uses.len() {
+      let e = uses[u].entry;
+      if e == NOT_LISTED { if !uses[u].have { return true; } }
+      else if e < pieceIn.len() && !*pieceIn[e] { return true; }
+      u = u + 1usize;
+    }
+    false
+  }
+
+  // The fetch of a used file the manifest does not list: as a one-file world fetches it, with no size or hash to check
+  async fn usedFile(self, k: usize, loc: String) {
+    var one = await fetcher.text(loc.clone());
+    var text = String();
+    if one.ok { text <-> one.text; }
+    else {
+      printStr("loader: the world "); printStr(pendingWorld.view()); printStr(" uses "); printStr(loc.view()); printStr(", which could not be fetched: the copies from it are left out\n");
+    }
+    if k < uses.len() {
+      uses.set(k, UsedFile(uses[k].stem.clone(), loc, NOT_LISTED, text, true));
+    }
+    self.readNext();
+  }
+
   // Start the next read the arrived files call for, if none is under way: the first files read (a prefix, whose shape parts Sim
-  // declares now), or every file read (the whole world: its rules and derives start only now)
+  // declares now), or every file read (the whole world: its rules and derives start only now, with every used file in)
   fn readNext(self: &mut) {
+    self.findUses();
+    if arrival.allIn() && self.usesAwaited() { return; }
     let what = arrival.next();
     if what == READ_PREFIX { selfactor.readPrefix(arrival.inRun()); }
     if what == READ_WHOLE { selfactor.readWhole(arrival.inRun()); }
