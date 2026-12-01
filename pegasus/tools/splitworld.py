@@ -10,10 +10,12 @@ world, the files are heavier, so a slow link has something to carry).
 
 The manifest line of a file: NAME; SIZE, its bytes; HASH, the SHA-256 of the file as 64 lower-case hex digits (the
 Loader's `contentHash`); PATH, the dotted path of the part declared on the file's first line, or when the file starts with
-something else (a field, an each, an on), of the part that line sits in.
+something else (a field, an each, an on), of the part that line sits in. After them, a line with PATH "-" for every file
+the world uses (`worldUses`), copied from beside WORLD.ddd.
 """
 import hashlib
 import os
+import re
 import sys
 
 
@@ -78,9 +80,32 @@ def main():
         with open(os.path.join(out, fname), "wb") as f:
             f.write(data)
         entries.append("%s %d %s %s" % (fname, len(data), content_hash(data), paths[n] or name))
+    # every file the world uses, held (PATH "-"): the Loader refuses one the manifest does not list
+    used = used_files(lines)
+    for fname in used:
+        parts = fname.split("/")
+        if (len(fname.split()) != 1 or "\\" in fname or ":" in fname or ".." in parts or "" in parts
+                or fname in [e.split(" ")[0] for e in entries]):
+            sys.exit("splitworld: '%s' is used by the world and cannot be listed beside its manifest" % fname)
+        with open(os.path.join(os.path.dirname(src), fname), "rb") as f:
+            data = f.read()
+        os.makedirs(os.path.dirname(os.path.join(out, fname)), exist_ok=True)
+        with open(os.path.join(out, fname), "wb") as f:
+            f.write(data)
+        entries.append("%s %d %s -" % (fname, len(data), content_hash(data)))
     with open(os.path.join(out, name + ".world"), "w", encoding="utf-8", newline="\n") as f:
         f.write("// the files of the world, in order: NAME SIZE HASH PATH\n" + "\n".join(entries) + "\n")
     print("%s: %d files" % (name, len(entries)))
+
+
+def used_files(lines):
+    """The files named by 'worldUses(file: "x.ddd")' on lines that are not comments, each once, in order."""
+    out = []
+    for line in lines:
+        m = re.match(r'\s*worldUses\(\s*file:\s*"([^"]*)"', line)
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
 
 
 main()

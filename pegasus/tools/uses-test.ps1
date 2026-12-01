@@ -1,8 +1,11 @@
-# W243, driven: a split (manifest) world that uses a file (`worldUses`) gives what its one-file form gives. The world is written
-# here in both forms, served on loopback https (tools\worldserve.py) and run headless: the one-file form, then the manifest
-# form cold and warm (the same file and mesh cache), once with the used file listed in the manifest as a held line (PATH "-")
-# and once not listed. Compared: the parts, key counts and mesh hashes; with -Shot, the picture too (--shot, off screen: needs
-# the GPU). PEGASUS_MUTANT=split-no-uses (the Loader looks for no used file, as before W243) makes it FAIL.
+# W243 and W247, driven: a split (manifest) world that uses a file (`worldUses`) gives what its one-file form gives. The world is
+# written here in both forms, served on loopback https (tools\worldserve.py) and run headless: the one-file form, then the
+# manifest form with the used file listed as a held line (PATH "-"), cold and warm (the same file and mesh cache), as written here
+# and as tools\splitworld.py writes it. Compared: the parts, key counts and mesh hashes. A used file that is not listed (refused,
+# never fetched), of the wrong hash, or missing (split and one-file) leaves out the three copies from it, counted, and the world
+# opens with the rest, the same in every case.
+# With -Shot (--shot, off screen: needs the GPU), also: the pictures agree; a shot of a world whose files come late, with a warm
+# mesh cache, waits for the whole world; and a shot of a world that never opens ends on its bound, with no picture.
 #   pwsh tools\uses-test.ps1 [-Shot] [-Keep DIR]
 param([switch]$Shot, [string]$Keep = '')
 $here = Split-Path -Parent $PSCommandPath
@@ -58,8 +61,19 @@ foreach ($n in $pieces.Keys) {
 }
 [IO.File]::WriteAllText((Join-Path $served 'one.ddd'), $whole)
 $lines = @($pieces.Keys | ForEach-Object { Line $_ $paths[$_] })
-[IO.File]::WriteAllText((Join-Path $served 'listed.world'), (($lines + (Line 'lib.ddd' '-')) -join "`n") + "`n")
+$libLine = Line 'lib.ddd' '-'
+[IO.File]::WriteAllText((Join-Path $served 'listed.world'), (($lines + $libLine) -join "`n") + "`n")
 [IO.File]::WriteAllText((Join-Path $served 'unlisted.world'), ($lines -join "`n") + "`n")
+$bad = $lines + "lib.ddd $((Get-Item (Join-Path $served 'lib.ddd')).Length) $('0' * 64) -"
+[IO.File]::WriteAllText((Join-Path $served 'bad.world'), ($bad -join "`n") + "`n")
+
+$failed = 0
+function Check($what, $good) { if ($good) { Write-Output "PASS $what" } else { Write-Output "FAIL $what"; $script:failed++ } }
+
+# splitworld.py lists the used file, with its size and hash
+$null = python (Join-Path $here 'splitworld.py') (Join-Path $served 'one.ddd') (Join-Path $served 'py') one
+$held = @(Get-Content (Join-Path $served 'py\one.world') -ErrorAction SilentlyContinue | Where-Object { $_ -match ' -$' })
+Check "splitworld.py lists the used file with its size and hash ($held)" ($held.Count -eq 1 -and $held[0] -ceq $libLine)
 
 $certs = Join-Path $dir 'certs'
 $null = & (Join-Path $here 'selfsigned.ps1') $certs
@@ -69,8 +83,6 @@ $errLog = Join-Path $dir 'server.err'
 $server = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), $served, '--port', '0', '--mbit', '8', '--latency-ms', '40',
   '--delay', 'b.ddd=100', '--delay', 'c.ddd=200', '--delay', 'lib.ddd=500', '--delay', 'd.ddd=900', '--delay', 'e.ddd=1300', '--tls',(Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
   -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
-$failed = 0
-function Check($what, $good) { if ($good) { Write-Output "PASS $what" } else { Write-Output "FAIL $what"; $script:failed++ } }
 try {
   $port = 0
   for ($i = 0; $i -lt 50 -and $port -eq 0; $i++) {
@@ -79,61 +91,99 @@ try {
   }
   if ($port -eq 0) { Write-Output 'the server did not start'; exit 3 }
 
-  # ($steps: run headless even with -Shot; a world missing its used file never lands every key, so a shot of it would never come)
-  function Open-World($name, $run, [switch]$steps) {
+  # One run of the world at $name: headless, or with -AsShot a shot (no --shot-after: the shot itself waits for the world).
+  # $counted: the one-file form's key count is checked (not for a world that is meant to lose its copies)
+  function Open-World($name, $run, [switch]$AsShot, [switch]$counted) {
     $before = (Get-Content $errLog -ErrorAction SilentlyContinue | Measure-Object).Count
-    $arg = @('--world', "https://127.0.0.1:$port/$name", '--keys-from', (Join-Path $served 'one.ddd'), '--no-audio')
-    # (--keys-from names the one-file form, whose used file is added to it: both forms are checked against its key count)
-    # (--shot-after: Render takes a shot once the keys are resident, which with a warm cache and a late file can be before the
-    # whole world's parts reach it; step 300 is 5 s in, well after the last file)
-    if ($Shot -and -not $steps) { $arg +=@('--shot', (Join-Path $dir "$run.bmp"), '--shot-after', '300') } else { $arg += @('--steps', '900') }
+    $arg = @('--world', "https://127.0.0.1:$port/$name", '--no-audio')
+    if ($counted) { $arg += @('--keys-from', (Join-Path $served 'one.ddd')) }
+    $bmp = Join-Path $dir "$run.bmp"
+    if ($AsShot) { $arg += @('--shot', $bmp) } else { $arg += @('--steps', '900') }
     $env:PEGASUS_MESH_HASHES = '1'
+    $watch = [Diagnostics.Stopwatch]::StartNew()
     $out = & $exe @arg 2>&1 | Out-String
     $code = $LASTEXITCODE
+    $seconds = $watch.Elapsed.TotalSeconds
     Set-Content -Path (Join-Path $dir "$run.txt") -Value $out
     $log = @(Get-Content $errLog -ErrorAction SilentlyContinue | Select-Object -Skip $before | Where-Object { $_ -match ' GET /' })
     $summary = @([regex]::Matches($out, '\d+ parts, \d+ distinct mesh keys, \d+ distinct material keys') | ForEach-Object Value) -join ';'
     $hashes = @($out -split "`r?`n" | Where-Object { $_ -match '^meshhash ' } | Sort-Object -Unique) -join "`n"
-    [pscustomobject]@{ out = $out; code = $code; summary = $summary; hashes = $hashes
+    $lost = if ($out -match 'after the builds: (\d+) parts left out') { [int]$Matches[1] } else { 0 }
+    [pscustomobject]@{ out = $out; code = $code; summary = $summary; hashes = $hashes; lost = $lost; seconds = $seconds
       fetched = @($log | ForEach-Object { if ($_ -match ' GET /(\S+)') { $Matches[1] } })
-      bmp = if ($Shot -and (Test-Path (Join-Path $dir "$run.bmp"))) { (Get-FileHash (Join-Path $dir "$run.bmp")).Hash } else { '' } }
+      bmp = if (Test-Path $bmp) { (Get-FileHash $bmp).Hash } else { '' } }
   }
 
   # the one-file form: what the split forms must give (the used file is added by the Loader's one-file branch)
   $env:PEGASUS_MESH_CACHE = Join-Path $dir 'cache-one'
-  $one = Open-World 'one.ddd' 'one'
-  Check "one file: ok, $($one.summary)" (($one.code -eq 0) -and $one.summary -and $one.hashes)
+  $one = Open-World 'one.ddd' 'one' -counted
+  Check "one file: ok, $($one.summary)" (($one.code -eq 0) -and $one.summary -and $one.hashes -and $one.lost -eq 0)
+  if ($Shot) {
+    $onePicture = (Open-World 'one.ddd' 'one-shot' -AsShot -counted).bmp
+    Check 'one file: a shot is taken' ($onePicture -ne '')
+  }
 
-  foreach ($form in 'listed', 'unlisted') {
-    $env:PEGASUS_MESH_CACHE = Join-Path $dir "cache-$form"
+  foreach ($form in 'listed', 'py/one') {
+    $tag = $form.Replace('/', '-')
+    $env:PEGASUS_MESH_CACHE = Join-Path $dir "cache-$tag"
     foreach ($temp in 'cold', 'warm') {
-      $r = Open-World "$form.world" "$form-$temp"
-      Check "$form ${temp}: ok (exit $($r.code))" (($r.code -eq 0) -and $r.out -match 'pegasus: ok')
-      Check "$form ${temp}: the same parts and key counts ($($r.summary))" ($r.summary -ceq $one.summary)
-      Check "$form ${temp}: the same mesh hashes" ($r.hashes -ceq $one.hashes)
-      Check "$form ${temp}: nothing declared early reads otherwise" ($r.out -notmatch 'read differently|differ from the')
-      if ($Shot) { Check "$form ${temp}: the same picture" ($r.bmp -and $r.bmp -eq $one.bmp) }
+      $r = Open-World "$form.world" "$tag-$temp" -counted
+      Check "$tag ${temp}: ok (exit $($r.code))" (($r.code -eq 0) -and $r.out -match 'pegasus: ok' -and $r.lost -eq 0)
+      Check "$tag ${temp}: the same parts and key counts ($($r.summary))" ($r.summary -ceq $one.summary)
+      Check "$tag ${temp}: the same mesh hashes" ($r.hashes -ceq $one.hashes)
+      Check "$tag ${temp}: nothing declared early reads otherwise" ($r.out -notmatch 'read differently|differ from the')
       Write-Output "  fetched: $($r.fetched -join ' ')"
       $early = @([regex]::Matches($r.out, '(\d+) parts declared early \((\d+) of') | ForEach-Object { "$($_.Groups[1].Value)@$($_.Groups[2].Value)" })
       Write-Output "  declared early (parts@files): $($early -join ' ')"
       # copies are declared early once the used file is in (the copies make more than the one part before them)
-      if ($temp -eq 'cold') { Check "$form cold: copies from the used file are declared early once it is in" (@($early | Where-Object { [int]($_ -split '@')[0] -gt 1 }).Count -gt 0) }
+      if ($form -eq 'listed' -and $temp -eq 'cold') { Check "$tag cold: copies from the used file are declared early once it is in" (@($early | Where-Object { [int]($_ -split '@')[0] -gt 1 }).Count -gt 0) }
+      if ($Shot) {
+        $s = Open-World "$form.world" "$tag-$temp-shot" -AsShot -counted
+        Check "$tag ${temp}: the same picture" ($s.bmp -and $s.bmp -eq $onePicture)
+      }
     }
     if ($form -eq 'listed') { Check 'listed warm: the held file is kept by its hash, not fetched again' ($r.fetched -notcontains 'lib.ddd') }
   }
+  if ($Shot) {
+    # the meshes of every part are in the cache and no file is: the first parts are resident at once, the rest come late
+    $env:PEGASUS_MESH_CACHE = Join-Path $dir 'cache-late'
+    Copy-Item -Recurse (Join-Path $dir 'cache-one') $env:PEGASUS_MESH_CACHE
+    $s = Open-World 'listed.world' 'late' -AsShot -counted
+    Check "late files, warm mesh cache: the shot waits for the whole world (exit $($s.code))" ($s.code -eq 0 -and $s.bmp -and $s.bmp -eq $onePicture)
+  }
 
-  # a held line whose hash is wrong: the used file is left out and said, the rest of the world stays
-  $bad = $lines + "lib.ddd $((Get-Item (Join-Path $served 'lib.ddd')).Length) $('0' * 64) -"
-  [IO.File]::WriteAllText((Join-Path $served 'bad.world'), ($bad -join "`n") + "`n")
-  $env:PEGASUS_MESH_CACHE = Join-Path $dir 'cache-bad'
-  $r = Open-World 'bad.world' 'bad' -steps
-  Check "a held file of the wrong hash is left out and said ($($r.summary))" ($r.out -match 'file lib\.ddd \(subtree -\) left out: its hash is' -and $r.summary -cne $one.summary)
-
-  # a used file that cannot be had: said, and the rest of the world stays
+  # a used file refused, wrong or missing: said, its three copies left out and counted, the world opens with the rest
+  $script:without = $null
+  function Check-Without($name, $tag, $said, $fetches) {
+    $env:PEGASUS_MESH_CACHE = Join-Path $dir "cache-$tag"
+    $r = Open-World $name $tag
+    Check "${tag}: said" ($r.out -match $said)
+    Check "${tag}: the three copies are left out and counted ($($r.lost)), and the driven run fails" ($r.lost -eq 3 -and $r.code -eq 1)
+    Check "${tag}: the world opens with the rest ($($r.summary))" ($r.summary -and $r.summary -cne $one.summary -and $r.hashes)
+    if ($script:without) { Check "${tag}: the same parts and meshes as the other worlds without the file" ($r.summary -ceq $script:without.summary -and $r.hashes -ceq $script:without.hashes) }
+    else { $script:without = $r }
+    Check "${tag}: lib.ddd fetched $fetches time(s)" (@($r.fetched | Where-Object { $_ -eq 'lib.ddd' }).Count -eq $fetches)
+    if ($Shot) {
+      $s = Open-World $name "$tag-shot" -AsShot
+      if (-not $script:withoutPicture) { $script:withoutPicture = $s.bmp }
+      Check "${tag}: a shot is taken of the rest, the same each way, and says a part is left out (exit $($s.code))" ($s.bmp -and $s.bmp -eq $script:withoutPicture -and $s.bmp -ne $onePicture -and $s.code -eq 1)
+    }
+  }
+  $script:withoutPicture = ''
+  Check-Without 'unlisted.world' 'unlisted' "which its manifest does not list" 0
+  Check-Without 'bad.world' 'bad' 'file lib\.ddd \(subtree -\) left out: its hash is' 1
   Remove-Item (Join-Path $served 'lib.ddd')
-  $env:PEGASUS_MESH_CACHE = Join-Path $dir 'cache-gone'
-  $r = Open-World 'unlisted.world' 'gone' -steps
-  Check "a used file that cannot be fetched is said ($($r.summary))" ($r.out -match 'which could not be fetched: the copies from it are left out' -and $r.summary -cne $one.summary)
+  Check-Without 'listed.world' 'gone-split' "which could not be had: the copies from it are left out" 1
+  Check-Without 'one.ddd' 'gone-one' "which could not be had: the copies from it are left out" 1
+
+  if ($Shot) {
+    # a world that never opens: the shot ends on its bound (a build's bound, here 2 s, and a fetch's 30 s), with no picture
+    $env:PEGASUS_BUILD_BOUND_MS = '2000'
+    $env:PEGASUS_MESH_CACHE = Join-Path $dir 'cache-none'
+    $s = Open-World 'none.world' 'none-shot' -AsShot
+    Remove-Item Env:PEGASUS_BUILD_BOUND_MS
+    Check "a world that never opens: the shot ends, says so, fails and writes nothing ($([int]$s.seconds) s)" ($s.code -eq 1 -and -not $s.bmp -and $s.out -match 'is not written' -and $s.seconds -lt 60)
+  }
 }
 finally {
   if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
