@@ -41,6 +41,23 @@ part w
 '@
 $out3 = (& $exe --world $above --steps 900 --no-audio 2>&1 | Out-String)
 $code3 = $LASTEXITCODE
+# W248: a mistake found as the world is read counts the part it leaves out: a part with no material, one using a used file
+# that is not there, and the part writing a function below a copy with the design's name. Each is counted, and the run FAILED
+$edges = Join-Path $dir 'edges.ddd'
+Set-Content -Path $edges -Value @'
+part w
+  worldUses(file: "gone.ddd")
+  part bare: box(x: -1 ..= 1, y: 0 ..= 1, z: -1 ..= 1)
+  part lost: box(x: -1 ..= 1, y: 0 ..= 1, z: -1 ..= 1), material: gone.mats.oak
+  part d, inWorld: false
+    part body: box(x: -1 ..= 1, y: 0 ..= 1, z: -1 ..= 1), material: plain(color(0.5, 0.5, 0.5))
+  part room
+    part one: d, at: (3, 0, 0)
+    fn d() shape { box(x: -1 ..= 1, y: 0 ..= 1, z: -1 ..= 1) }
+  part floor: box(x: -1 ..= 1, y: 0 ..= 1, z: -1 ..= 1), material: plain(color(0.5, 0.5, 0.5))
+'@
+$out4 = (& $exe --world $edges --steps 900 --no-audio 2>&1 | Out-String)
+$code4 = $LASTEXITCODE
 Remove-Item -Recurse -Force $dir
 $aboveFails = $out3 -match "'d' is written below this copy" -and $out3 -match 'after the builds: 1 parts left out, 0 refusals' -and $code3 -ne 0 -and $out3 -match 'pegasus: FAILED'
 Write-Output "a copy above its design: counted, run FAILED (exit $code3): $aboveFails"
@@ -50,9 +67,12 @@ $built = $out -match '(?m)^meshhash seat ' -and $out -match '2 parts, 1 distinct
 $counted = $out -match 'after the builds: 1 parts left out, 0 refusals'
 $failed = $code -ne 0 -and $out -match 'pegasus: FAILED' -and -not ($out -match 'pegasus: ok')
 Write-Output "told: $told; copies built: $built; counted 1: $counted; run FAILED (exit $code): $failed; a warning not counted (exit $code2): $uncounted"
-if ($told -and $built -and $counted -and $failed -and $uncounted -and $aboveFails) { Write-Output 'unbuilt-test: ok'; exit 0 }
+$edgesFail = $out4 -match 'after the builds: 3 parts left out, 0 refusals' -and $out4 -match '1 parts, 1 distinct mesh keys' -and $out4 -match "'d' on line 9 gives a nearer meaning to a name line 8 reads as a design" -and $code4 -ne 0 -and $out4 -match 'pegasus: FAILED'
+Write-Output "mistakes found as read: 3 counted, run FAILED (exit $code4): $edgesFail"
+if ($told -and $built -and $counted -and $failed -and $uncounted -and $aboveFails -and $edgesFail) { Write-Output 'unbuilt-test: ok'; exit 0 }
 Write-Output $out
 Write-Output $out2
 Write-Output $out3
+Write-Output $out4
 Write-Output 'unbuilt-test: FAILED'
 exit 1

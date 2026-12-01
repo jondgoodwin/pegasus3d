@@ -16,7 +16,7 @@ Per world:
              browser, driven by W119's clicks) against pegasus's "sim: step N, ..." lines (driven by pegasus's own
              script: walk, then a press at step 240). The two scripts differ, so only events in both are "same"; events
              only the guide has are reported (the guide's click is not reproduced), and pegasus-only ones likewise.
-  checks     pegasus's own "check ..." lines and its final "pegasus: ok".
+  checks     pegasus's own "check ..." lines and its final "pegasus: ok" (the worlds in EXPECT_FAILED must end FAILED).
 Needs SDL3 and the CEF runtime on PATH for the guide browser (SDL3_LIB, CEF_RELEASE override the folders).
 """
 import argparse
@@ -131,7 +131,11 @@ LOOK_VIEWS = {
     "guide3": "0,160,300,0,160,100,60",
 }
 LOOK_FRAME = 400        # past the guide's settling: its auto-exposure has come up by then, and a big world has arrived
-LOOK_CELL_LIMIT = 40.0  # a 3 x 3 cell's mean colour that differs from the guide's by more than this (of 255) is a look difference
+# Worlds broken on purpose, whose driven run must end FAILED (W248): (problems in the loader line, parts left out after the
+# builds; None: no after-build line is printed because nothing builds, which W252 changes, and broken's entry with it)
+EXPECT_FAILED = {"broken": (11, None), "unchecked": (14, 13)}
+
+LOOK_CELL_LIMIT = 40.0 # a 3 x 3 cell's mean colour that differs from the guide's by more than this (of 255) is a look difference
 
 
 def bmp_cells(path: Path):
@@ -235,7 +239,13 @@ def main() -> int:
         okline = any(l == "pegasus: ok" for l in plines)
         killed = [l for l in plines if l.startswith("KILLED: ")]
         chk = "ok" if okline and not checks and not killed else f"FAILED exit {pcode}: {checks + killed}"
-        if loads != "ok" or (differ or onlyg or onlyp) or chk != "ok" or leftout != 0:
+        clean = chk == "ok" and leftout == 0
+        if name in EXPECT_FAILED:
+            # the run must end FAILED, for the parts left out and nothing else, with exactly these counts
+            asked = (m is not None and (int(m.group(4)), leftout) == EXPECT_FAILED[name])
+            clean = asked and pcode == 1 and not okline and not checks and not killed
+            chk = "FAILED, as expected" if clean else f"NOT as expected {EXPECT_FAILED[name]}: exit {pcode}, {checks + killed}"
+        if loads != "ok" or (differ or onlyg or onlyp) or not clean:
             bad += 1
         rows.append((name, counts, loads, meshes, behav, chk))
     for r in rows:
