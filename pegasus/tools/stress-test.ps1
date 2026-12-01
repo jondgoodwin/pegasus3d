@@ -73,8 +73,12 @@ try {
   $env:PEGASUS_MESH_CACHE = $cacheDir
   $bmp = Join-Path $env:TEMP "stress-shot-$PID.bmp"
   function Run-Once([string]$save) {
-    $outsiders = Get-Outsiders
-    if ($outsiders) { Write-Output "a browser outside the lane worktrees is running ($($outsiders.Id -join ',')): not running" | Out-Host; exit 2 }
+    $waited = 0
+    while ($outsiders = Get-Outsiders) {
+      if ($waited % 60 -eq 0) { Write-Host "a browser outside the lane worktrees is running ($(@($outsiders | ForEach-Object { "$($_.Id) $($_.Path)" }) -join ', ')): waiting" }
+      if ($waited -ge 600) { Write-Host 'still running after 600 s: not running'; exit 2 }
+      Start-Sleep 5; $waited += 5
+    }
     $a = Get-Busy; Start-Sleep -Milliseconds 1500; $b = Get-Busy
     $before = [math]::Round(100.0 * ($b.busy - $a.busy) / [math]::Max(1, $b.total - $a.total), 1)
     $alongside = @(Get-Process pegasus, pegasus-server, browser, guidebrowser, conec, congo, ninja, cmake, link -ErrorAction SilentlyContinue | ForEach-Object { "$($_.ProcessName):$($_.Id)" }) -join ' '
