@@ -1,0 +1,528 @@
+// Reading a mesh file (glTF 2.0) as a part's shape: pegasus\doc\design\content-language.md, "A part whose shape is a
+// mesh file". The file is a stranger's. It is checked against the caps below from its JSON and image headers BEFORE
+// gltfimport builds anything from it, then read through gltfimport and joined under its node transforms into one mesh.
+//
+// NOT WIRED YET: no vocabulary row names this, so no world can ask for it.
+//
+// SELF-CONTAINED FILES ONLY, for now: a .glb, or a .gltf with everything in data: uris. A buffer or image that names a
+// file is refused, whatever it names; nothing here reads the disk (gltfimport is given no folder).
+//
+// MATERIAL SLOTS: slot i is the file's material i; slot materials.len() is the triangles with no material (glTF's
+// default). The mesh's groups are in slot order, one for each slot that has triangles.
+
+// The caps. The design's: size, triangles, nodes, materials, images and their side. The depth of the JSON is the 256 of
+// gltfimport's reader. The design names vertices but gives no number: three a triangle, FOR REVIEW.
+pub const MESHFILE_MAX_BYTES = 67108864usize;
+pub const MESHFILE_MAX_TRIANGLES = 2000000usize;
+pub const MESHFILE_MAX_VERTICES = 6000000usize;
+pub const MESHFILE_MAX_NODES = 10000usize;
+pub const MESHFILE_MAX_MATERIALS = 256usize;
+pub const MESHFILE_MAX_IMAGES = 64usize;
+pub const MESHFILE_MAX_IMAGE_SIDE = 8192u32;
+
+// A mesh file read: the one joined mesh, and the file's materials, textures and images. 'file.meshes' is emptied
+pub struct MeshFile {
+  pub mesh: Mesh;
+  pub file: Gltf;
+}
+
+// ---- the check before building ----
+
+// "WHAT N WHY", for a refusal
+fn meshFileSays(what: &str, n: usize, why: &str) String {
+  var s = String.from(what);
+  s.appendUInt(u64.from(n));
+  s.append(why);
+  s
+}
+
+// Whether the value of this key is an index, an offset or a count, which gltfimport converts to an integer
+fn indexKey(k: &str) bool {
+  k == "mesh" || k == "skin" || k == "camera" || k == "light" || k == "material" || k == "mode" || k == "indices"
+    || k == "bufferView" || k == "buffer" || k == "byteOffset" || k == "byteLength" || k == "byteStride" || k == "count"
+    || k == "componentType" || k == "source" || k == "sampler" || k == "index" || k == "texCoord" || k == "skeleton"
+    || k == "input" || k == "output" || k == "node" || k == "inverseBindMatrices" || k == "scene" || k == "magFilter"
+    || k == "minFilter" || k == "wrapS" || k == "wrapT" || k == "POSITION" || k == "NORMAL" || k == "TANGENT"
+    || k == "TEXCOORD_0" || k == "TEXCOORD_1" || k == "COLOR_0" || k == "JOINTS_0" || k == "WEIGHTS_0"
+    || k == "children" || k == "joints" || k == "nodes"
+}
+
+// A whole number from 0 to 2^31 - 1 (false for a NaN or an infinity)
+fn wholeNumber(v: f64) bool {
+  if !(v >= 0. && v <= 2147483647.) { return false; }
+  f64.from(i64.from(v)) == v
+}
+
+// Every index, offset and count under node 'n' is a whole number in range ("extras" is the author's own and is skipped).
+// The JSON's depth is at most 256, so is this
+fn indicesInRange(j: &Json, n: u32) bool {
+  if j.isArray(n) {
+    var i = 0usize;
+    while i < j.len(n) {
+      if !indicesInRange(j, j.at(n, i)) { return false; }
+      i += 1usize;
+    }
+  } else if j.isObject(n) {
+    var i = 0usize;
+    while i < j.len(n) {
+      let key = j.textView(j.keyAt(n, i));
+      let v = j.valueAt(n, i);
+      i += 1usize;
+      if key == "extras" { continue; }
+      if indexKey(key) {
+        if j.isNumber(v) && !wholeNumber(j.num(v, 0.)) { return false; }
+        if j.isArray(v) {
+          var k = 0usize;
+          while k < j.len(v) {
+            let e = j.at(v, k);
+            if j.isNumber(e) && !wholeNumber(j.num(e, 0.)) { return false; }
+            k += 1usize;
+          }
+        }
+      }
+      if !indicesInRange(j, v) { return false; }
+    }
+  }
+  true
+}
+
+// The count of the accessor numbered by node 'ref', 0 when it names none
+fn accessorCount(j: &Json, root: u32, ref: u32) usize {
+  let i = j.int(ref, -1i64);
+  if i < 0i64 { return 0usize; }
+  j.getSize(j.at(j.get(root, "accessors"), usize.from(i)), "count", 0i64)
+}
+
+// Triangles and vertices, as the file declares them: what each mesh holds, and what the nodes then draw; and the data
+// that is read and set aside (morph targets, skins, animations), which gltfimport decodes all the same
+fn checkGeometry(j: &Json, root: u32) String {
+  let accessors = j.get(root, "accessors");
+  var i = 0usize;
+  while i < j.len(accessors) {
+    if j.getSize(j.at(accessors, i), "count", 0i64) > MESHFILE_MAX_VERTICES {
+      return meshFileSays("accessor ", i, " holds more elements than a mesh file's cap of 6000000 vertices");
+    }
+    i += 1usize;
+  }
+  let overTriangles = "more than 2000000 triangles";
+  let overVertices = "more than 6000000 vertices";
+  let overAside = "more than 6000000 elements of morph, skin and animation data";
+  var triangles = 0usize;
+  var vertices = 0usize;
+  var aside = 0usize;
+  var meshTriangles = List[usize]();
+  var meshVertices = List[usize]();
+  let meshes = j.get(root, "meshes");
+  var m = 0usize;
+  while m < j.len(meshes) {
+    let prims = j.get(j.at(meshes, m), "primitives");
+    var ownTriangles = 0usize;
+    var ownVertices = 0usize;
+    var p = 0usize;
+    while p < j.len(prims) {
+      let prim = j.at(prims, p);
+      p += 1usize;
+      let mode = j.getInt(prim, "mode", 4i64);
+      if mode < 4i64 { continue; }
+      let count = accessorCount(j, root, j.get(j.get(prim, "attributes"), "POSITION"));
+      let indices = j.get(prim, "indices");
+      let corners = if j.isNumber(indices) { accessorCount(j, root, indices) } else { count };
+      let t = if mode == 4i64 { corners / 3usize } else if corners >= 3usize { corners - 2usize } else { 0usize };
+      ownTriangles += t;
+      ownVertices += count;
+      triangles += t;
+      vertices += count;
+      if triangles > MESHFILE_MAX_TRIANGLES { return String.from(overTriangles); }
+      if vertices > MESHFILE_MAX_VERTICES { return String.from(overVertices); }
+      let targets = j.get(prim, "targets");
+      var g = 0usize;
+      while g < j.len(targets) {
+        let target = j.at(targets, g);
+        aside += accessorCount(j, root, j.get(target, "POSITION"));
+        aside += accessorCount(j, root, j.get(target, "NORMAL"));
+        aside += accessorCount(j, root, j.get(target, "TANGENT"));
+        if aside > MESHFILE_MAX_VERTICES { return String.from(overAside); }
+        g += 1usize;
+      }
+    }
+    meshTriangles.push(ownTriangles);
+    meshVertices.push(ownVertices);
+    m += 1usize;
+  }
+  // As drawn: a mesh several nodes name is joined once for each
+  let nodes = j.get(root, "nodes");
+  triangles = 0usize;
+  vertices = 0usize;
+  var n = 0usize;
+  while n < j.len(nodes) {
+    let mesh = j.getInt(j.at(nodes, n), "mesh", -1i64);
+    n += 1usize;
+    if mesh < 0i64 || usize.from(mesh) >= meshTriangles.len() { continue; }
+    triangles += *meshTriangles[usize.from(mesh)];
+    vertices += *meshVertices[usize.from(mesh)];
+    if triangles > MESHFILE_MAX_TRIANGLES { return String.from(overTriangles); }
+    if vertices > MESHFILE_MAX_VERTICES { return String.from(overVertices); }
+  }
+  let skins = j.get(root, "skins");
+  var s = 0usize;
+  while s < j.len(skins) {
+    aside += accessorCount(j, root, j.get(j.at(skins, s), "inverseBindMatrices"));
+    if aside > MESHFILE_MAX_VERTICES { return String.from(overAside); }
+    s += 1usize;
+  }
+  let animations = j.get(root, "animations");
+  var a = 0usize;
+  while a < j.len(animations) {
+    let samplers = j.get(j.at(animations, a), "samplers");
+    var k = 0usize;
+    while k < j.len(samplers) {
+      aside += accessorCount(j, root, j.get(j.at(samplers, k), "input"));
+      aside += accessorCount(j, root, j.get(j.at(samplers, k), "output"));
+      if aside > MESHFILE_MAX_VERTICES { return String.from(overAside); }
+      k += 1usize;
+    }
+    a += 1usize;
+  }
+  String()
+}
+
+// A base64 character's value, -1 for none: the same alphabet gltfimport reads, so both see the same bytes
+fn sixBits(c: u8) i32 {
+  if c >= 'A' && c <= 'Z' { return i32.from(c - 'A'); }
+  if c >= 'a' && c <= 'z' { return i32.from(c - 'a') + 26i32; }
+  if c >= '0' && c <= '9' { return i32.from(c - '0') + 52i32; }
+  if c == '+' || c == '-' { return 62i32; }
+  if c == '/' || c == '_' { return 63i32; }
+  -1i32
+}
+
+// The bytes a base64 data: uri holds, as gltfimport decodes them; false for any other uri or bad base64
+fn dataBytes(uri: &str, out: &mut List[u8]) bool {
+  if !uri.startsWith("data:") { return false; }
+  var comma = 5usize;
+  while comma < uri.len() && uri[comma] != ',' { comma += 1usize; }
+  if comma >= uri.len() { return false; }
+  if !uri.slice(5usize, comma).endsWith(";base64") { return false; }
+  var acc = 0u32;
+  var bits = 0u32;
+  var i = comma + 1usize;
+  while i < uri.len() {
+    let c = uri[i];
+    i += 1usize;
+    if c == '=' { break; }
+    if c == ' ' || c == '\n' || c == '\r' || c == '\t' { continue; }
+    let v = sixBits(c);
+    if v < 0i32 { return false; }
+    acc = (acc << 6u32) | u32.from(v);
+    bits += 6u32;
+    if bits >= 8u32 {
+      bits -= 8u32;
+      out.push(u8.from((acc >> bits) & 255u32));
+    }
+  }
+  true
+}
+
+fn big16(d: &Array[u8], at: usize) u32 { (u32.from(d[at]) << 8u32) | u32.from(d[at + 1usize]) }
+
+// A PNG's or a JPEG's size from its header, nothing decoded: the JPEG walk is imagedecode's own, so the frame header
+// found is the one the decoder would take
+fn imageSize(d: &Array[u8], png: bool, width: &mut u32, height: &mut u32) bool {
+  if png {
+    if d.len < 24usize || d[12usize] != 'I' || d[13usize] != 'H' || d[14usize] != 'D' || d[15usize] != 'R' { return false; }
+    *width = (big16(d, 16usize) << 16u32) | big16(d, 18usize);
+    *height = (big16(d, 20usize) << 16u32) | big16(d, 22usize);
+    return true;
+  }
+  var pos = 2usize;
+  while true {
+    while pos + 1usize < d.len && !(d[pos] == 0xFFu8 && d[pos + 1usize] != 0u8 && d[pos + 1usize] != 0xFFu8) {
+      pos += 1usize;
+    }
+    if pos + 1usize >= d.len { return false; }
+    let m = d[pos + 1usize];
+    pos += 2usize;
+    if m == 0xD9u8 { return false; }
+    if m == 0x01u8 || (m >= 0xD0u8 && m <= 0xD8u8) { continue; }
+    if pos + 2usize > d.len { return false; }
+    let len = usize.from(big16(d, pos));
+    if len < 2usize || pos + len > d.len { return false; }
+    if m == 0xC0u8 || m == 0xC1u8 || m == 0xC2u8 {
+      if len < 8usize { return false; }
+      *height = big16(d, pos + 3usize);
+      *width = big16(d, pos + 5usize);
+      return true;
+    }
+    pos += len;
+  }
+  false
+}
+
+// One image's bytes against the side cap. Bytes that are neither PNG nor JPEG are not decoded by gltfimport (it warns)
+fn checkImageBytes(d: &Array[u8], n: usize) String {
+  let format = sniff(d);
+  if format != ImageFormat.Png && format != ImageFormat.Jpeg { return String(); }
+  var width = 0u32;
+  var height = 0u32;
+  if !imageSize(d, format == ImageFormat.Png, &mut width, &mut height) {
+    return meshFileSays("image ", n, "'s size cannot be read from its header");
+  }
+  if width > MESHFILE_MAX_IMAGE_SIDE || height > MESHFILE_MAX_IMAGE_SIDE {
+    return meshFileSays("image ", n, " is more than 8192 on a side");
+  }
+  String()
+}
+
+// Buffers and images: every uri is a data: uri, and no image is over the side cap
+fn checkBuffersAndImages(j: &Json, root: u32, bin: &Array[u8]) String {
+  let buffers = j.get(root, "buffers");
+  var first = List[u8]();     // the bytes of each buffer a data: uri holds, one after the other
+  var starts = List[usize]();
+  var lengths = List[usize]();
+  var fromBin = List[bool]();
+  var b = 0usize;
+  while b < j.len(buffers) {
+    let uri = j.get(j.at(buffers, b), "uri");
+    let start = first.len();
+    if uri != NoNode {
+      if !j.isText(uri) || !dataBytes(j.textView(uri), &mut first) {
+        return meshFileSays("buffer ", b, " is not a base64 data: uri; only a self-contained file is read for now");
+      }
+    }
+    starts.push(start);
+    lengths.push(first.len() - start);
+    fromBin.push(uri == NoNode && b == 0usize);
+    b += 1usize;
+  }
+  let views = j.get(root, "bufferViews");
+  let images = j.get(root, "images");
+  var i = 0usize;
+  while i < j.len(images) {
+    let image = j.at(images, i);
+    let uri = j.get(image, "uri");
+    var why = String();
+    if uri != NoNode {
+      var bytes = List[u8]();
+      if !j.isText(uri) || !dataBytes(j.textView(uri), &mut bytes) {
+        return meshFileSays("image ", i, " is not a base64 data: uri; only a self-contained file is read for now");
+      }
+      why = checkImageBytes(bytes.view(), i);
+    } else {
+      let vi = j.getInt(image, "bufferView", -1i64);
+      if vi >= 0i64 {
+        let v = j.at(views, usize.from(vi));
+        let buffer = j.getInt(v, "buffer", -1i64);
+        if buffer < 0i64 || usize.from(buffer) >= starts.len() {
+          return meshFileSays("image ", i, "'s buffer view names no buffer");
+        }
+        let k = usize.from(buffer);
+        let off = j.getSize(v, "byteOffset", 0i64);
+        let len = j.getSize(v, "byteLength", 0i64);
+        let have = if *fromBin[k] { bin.len } else { *lengths[k] };
+        if off + len > have { return meshFileSays("image ", i, " reaches past the end of its buffer"); }
+        if *fromBin[k] {
+          why = checkImageBytes(&bin[off..<off + len], i);
+        } else {
+          let at = *starts[k] + off;
+          why = checkImageBytes(&first.view()[at..<at + len], i);
+        }
+      }
+    }
+    if why.len() > 0usize { return why; }
+    i += 1usize;
+  }
+  String()
+}
+
+// A .glb's little-endian word
+fn glbWord(d: &Array[u8], at: usize) usize {
+  usize.from(u32.from(d[at]) | (u32.from(d[at + 1usize]) << 8u32) | (u32.from(d[at + 2usize]) << 16u32)
+    | (u32.from(d[at + 3usize]) << 24u32))
+}
+
+// Why the file is refused before anything is built from it, or "" when it is within the caps
+pub fn meshFileRefusal(data: &Array[u8]) String {
+  if data.len > MESHFILE_MAX_BYTES { return String.from("the file is more than 64 MB"); }
+  // A .glb's chunks, taken apart as gltfimport does
+  var jsonBytes = data;
+  var bin = &data[0usize..<0usize];
+  if data.len >= 12usize && data[0usize] == 'g' && data[1usize] == 'l' && data[2usize] == 'T' && data[3usize] == 'F' {
+    let total = glbWord(data, 8usize);
+    if total > data.len { return String.from("glb: the file is shorter than its header says"); }
+    var pos = 12usize;
+    var sawJson = false;
+    var sawBin = false;
+    while pos + 8usize <= total {
+      let len = glbWord(data, pos);
+      let tag = glbWord(data, pos + 4usize);
+      if pos + 8usize + len > total { return String.from("glb: a chunk runs past the end of the file"); }
+      if tag == 0x4E4F534Ausize && !sawJson {
+        sawJson = true;
+        jsonBytes = &data[pos + 8usize..<pos + 8usize + len];
+      } else if tag == 0x004E4942usize && !sawBin {
+        sawBin = true;
+        bin = &data[pos + 8usize..<pos + 8usize + len];
+      }
+      pos = pos + 8usize + ((len + 3usize) / 4usize) * 4usize;
+    }
+    if !sawJson { return String.from("glb: no JSON chunk"); }
+  }
+  match parseJson(jsonBytes) {
+    case var Ok(j) {
+      if j.nodes.len() == 0usize || !j.isObject(0u32) { return String.from("gltf: the JSON is not an object"); }
+      let root = 0u32;
+      if j.len(j.get(root, "nodes")) > MESHFILE_MAX_NODES { return String.from("more than 10000 nodes"); }
+      if j.len(j.get(root, "materials")) > MESHFILE_MAX_MATERIALS { return String.from("more than 256 materials"); }
+      if j.len(j.get(root, "images")) > MESHFILE_MAX_IMAGES { return String.from("more than 64 images"); }
+      if !indicesInRange(&j, root) { return String.from("gltf: an index, offset or count is not a whole number in range"); }
+      let why = checkGeometry(&j, root);
+      if why.len() > 0usize { return why; }
+      return checkBuffersAndImages(&j, root, bin);
+    }
+    case let Err(e) {
+      let why = String() <- e;
+      return why;
+    }
+  }
+  String()
+}
+
+// ---- the join ----
+
+// One primitive as one node draws it
+struct MeshPiece {
+  pub node: usize;
+  pub mesh: usize;
+  pub prim: usize;
+}
+
+fn finite(v: f32) bool { v - v == 0. }
+
+fn finite3(v: Vec3) bool { finite(v.x) && finite(v.y) && finite(v.z) }
+
+// 'prim' under 'world' added to 'out'; false when a number that comes of it is not finite
+fn addPiece(out: &mut Mesh, prim: &GltfPrimitive, world: Mat4, uvs: bool, colors: bool, tangents: bool) bool {
+  let base = u32.from(out.positions.len());
+  let turn = Mat3.fromMat4(world);
+  let normals = Mat3.normalMatrix(world);
+  let mirrored = turn.determinant() < 0.;
+  let count = prim.mesh.positions.len();
+  var i = 0usize;
+  while i < count {
+    let p = world * *prim.mesh.positions[i];
+    let n = (normals * *prim.mesh.normals[i]).normalize();
+    if !finite3(p) || !finite3(n) { return false; }
+    out.positions.push(p);
+    out.normals.push(n);
+    if uvs {
+      var uv = Vec2(0., 0.);
+      if prim.mesh.uvs.len() == count { uv = *prim.mesh.uvs[i]; }
+      if !finite(uv.x) || !finite(uv.y) { return false; }
+      out.uvs.push(uv);
+    }
+    if colors {
+      var c = Color(1., 1., 1., 1.);
+      if prim.mesh.colors.len() == count { c = *prim.mesh.colors[i]; }
+      if !finite(c.red) || !finite(c.green) || !finite(c.blue) || !finite(c.alpha) { return false; }
+      out.colors.push(c);
+    }
+    if tangents {
+      let t = *prim.mesh.tangents[i];
+      let along = (turn * Vec3(t.x, t.y, t.z)).normalize();
+      if !finite3(along) { return false; }
+      out.tangents.push(Vec4(along.x, along.y, along.z, if mirrored { 0. - t.w } else { t.w }));
+    }
+    i += 1usize;
+  }
+  // A mirroring transform turns the winding over
+  var k = 0usize;
+  while k + 2usize < prim.mesh.indices.len() {
+    out.indices.push(base + *prim.mesh.indices[k]);
+    out.indices.push(base + *prim.mesh.indices[if mirrored { k + 2usize } else { k + 1usize }]);
+    out.indices.push(base + *prim.mesh.indices[if mirrored { k + 1usize } else { k + 2usize }]);
+    k += 3usize;
+  }
+  true
+}
+
+// Every node's mesh under its transform in the model, joined, slot by slot; "" or why not
+fn joinMeshes(g: &Gltf, out: &mut Mesh) String {
+  // Each mesh's primitives that have triangles, listed once however many nodes draw it
+  var drawn = List[List[usize]]();
+  var m = 0usize;
+  while m < g.meshes.len() {
+    var own = List[usize]();
+    var p = 0usize;
+    while p < g.meshes[m].primitives.len() {
+      if g.meshes[m].primitives[p].mesh.indices.len() > 0usize { own.push(p); }
+      p += 1usize;
+    }
+    drawn.push(own);
+    m += 1usize;
+  }
+  var slots = List[List[MeshPiece]]();
+  var s = 0usize;
+  while s <= g.materials.len() { slots.push(List[MeshPiece]()); s += 1usize; }
+  var uvs = false;
+  var colors = false;
+  var tangents = true;
+  var pieces = 0usize;
+  var n = 0usize;
+  while n < g.nodes.len() {
+    let mesh = g.nodes[n].mesh;
+    if mesh >= 0i32 {
+      let mi = usize.from(mesh);
+      var k = 0usize;
+      while k < drawn[mi].len() {
+        let p = *drawn[mi][k];
+        let prim = &g.meshes[mi].primitives[p];
+        if prim.mesh.uvs.len() > 0usize { uvs = true; }
+        if prim.mesh.colors.len() > 0usize { colors = true; }
+        if prim.mesh.tangents.len() != prim.mesh.positions.len() { tangents = false; }
+        let slot = if prim.material < 0i32 { g.materials.len() } else { usize.from(prim.material) };
+        slots[slot].push(MeshPiece(n, mi, p));
+        pieces += 1usize;
+        k += 1usize;
+      }
+    }
+    n += 1usize;
+  }
+  if pieces == 0usize { return String.from("the file draws no triangles (no node has a mesh with any)"); }
+  let worlds = g.worldMatrices();
+  s = 0usize;
+  while s < slots.len() {
+    let start = u32.from(out.indices.len());
+    var k = 0usize;
+    while k < slots[s].len() {
+      let node = slots[s][k].node;
+      let prim = &g.meshes[slots[s][k].mesh].primitives[slots[s][k].prim];
+      if !addPiece(out, prim, *worlds[node], uvs, colors, tangents) {
+        return String.from("a vertex is not a finite number once its node's transform is applied");
+      }
+      k += 1usize;
+    }
+    if u32.from(out.indices.len()) > start { out.addGroup(start, u32.from(out.indices.len()) - start, u32.from(s)); }
+    s += 1usize;
+  }
+  String()
+}
+
+fn meshFileFail(why: &str) Result[MeshFile, GltfError] { Err[MeshFile, GltfError](GltfError(String.from(why))) }
+
+// The mesh file in 'data' (a .glb's bytes, or a .gltf's text), checked, read and joined. 'decodeImages' false (a
+// server) reads the geometry and decodes no image. The error's reason says why a file is refused
+pub fn readMeshFile(data: &Array[u8], decodeImages: bool) Result[MeshFile, GltfError] {
+  let why = meshFileRefusal(data);
+  if why.len() > 0usize { return meshFileFail(why.view()); }
+  match loadGltfBytes(data, decodeImages) {
+    case var Ok(g) {
+      var joined = Mesh();
+      let trouble = joinMeshes(&g, &mut joined);
+      if trouble.len() > 0usize { return meshFileFail(trouble.view()); }
+      g.meshes = List[GltfMesh]();
+      return Ok[MeshFile, GltfError](MeshFile(joined, g));
+    }
+    case let Err(e) { return meshFileFail(e.reason.view()); }
+  }
+  meshFileFail("the file was not read")
+}
