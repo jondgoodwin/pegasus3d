@@ -218,9 +218,7 @@ struct HeldRead {
 pub fn parse(src: &Array[u8], names: &mut Names, problems: &mut List[Problem]) List[PartDecl] {
   var table = Names.empty();
   table <-> *names;
-  var p = Parser(lexer(src, table), token(TokKind.End, Spot(1u32, 1u32, 0u32)), token(TokKind.End, Spot(1u32, 1u32, 0u32)), false, List[Expr]());
-  p.cur = p.lex.next();
-  p.ahead = p.lex.next();
+  var p = parserOn(lexer(src, table));
   let parts = p.top();
   *names <-> p.lex.names;
   var i = 0usize;
@@ -239,9 +237,7 @@ pub fn parseState(src: &Array[u8], names: &mut Names, problems: &mut List[Proble
   table <-> *names;
   var lx = lexer(src, table);
   lx.file = FILE_STATE;
-  var p = Parser(lx, token(TokKind.End, Spot(1u32, 1u32, FILE_STATE)), token(TokKind.End, Spot(1u32, 1u32, FILE_STATE)), false, List[Expr]());
-  p.cur = p.lex.next();
-  p.ahead = p.lex.next();
+  var p = parserOn(lx);
   var children = List[PartDecl]();
   var fields = List[FieldDecl]();
   var functions = List[FnDecl]();
@@ -264,6 +260,56 @@ struct Parser['a] {
   failedHere: bool;              // a step function's statement failed (W148): the mistake is told
   pending: List[Expr];           // an 'if' read where a statement could start that turned out to give a value (W210): the
                                  // next primary read
+  recording: bool;               // 'outline' asks for the marks of what is written (outline.cone); a world's reading does not
+  marks: List[Mark];             // each made as its construct ends, so what is inside comes first
+  lastEnd: Spot;                 // just past the last byte consumed
+  digitsEnd: Spot;               // just past the digits of the last number read
+  signed: bool;                  // the last '-' read stood before a number written as digits
+
+  // A mark from 'start' to the last byte consumed, or to 'end'; nothing unless recording
+  fn note(self: &mut, kind: MarkKind, name: u32, start: Spot) { self.noteTo(kind, name, start, self.lastEnd); }
+  fn noteTo(self: &mut, kind: MarkKind, name: u32, start: Spot, end: Spot) {
+    if self.recording { self.marks.push(Mark(kind, name, NO_MARK, start, end)); }
+  }
+
+  // The item begun at 'start', when 'from' marks had been made, was left out for a mistake: what was marked inside it is
+  // dropped, and one 'Bad' mark covers what was skipped
+  fn bad(self: &mut, from: usize, start: Spot) {
+    if !self.recording { return; }
+    self.marks.truncate(from);
+    if before(&start, &self.lastEnd) { self.note(MarkKind.Bad, N_NONE, start); }
+  }
+
+  // A name's number for what is written as more than one token (a path, an operator), when recording
+  fn word(self: &mut, text: &str) u32 { if self.recording { self.lex.names.intern(text) } else { N_NONE } }
+
+  fn pathName(self: &mut, names: &List[u32]) u32 {
+    if names.len() == 1usize { return *names[0usize]; }
+    if !self.recording { return N_NONE; }
+    var s = String();
+    var i = 0usize;
+    while i < names.len() {
+      if i > 0usize { s.append("."); }
+      s.append(self.lex.names.text(*names[i]));
+      i = i + 1usize;
+    }
+    self.lex.names.intern(s.view())
+  }
+
+  fn opName(self: &mut, op: u8) u32 {
+    var s = String();
+    if op == 'E' { s.append("=="); } else if op == 'N' { s.append("!="); } else if op == 'l' { s.append("<="); }
+    else if op == 'g' { s.append(">="); } else if op == 'A' { s.append("&&"); } else if op == 'O' { s.append("||"); }
+    else if op == 'R' { s.append("..="); } else if op == 'L' { s.append("..<"); }
+    else { s.appendByte(op); }
+    self.word(s.view())
+  }
+
+  // Where the value about to be read starts: at the one already read, if one is waiting
+  fn startSpot(self: &) Spot {
+    if self.pending.len() > 0usize { return self.pending[0usize].spot(); }
+    self.cur.at
+  }
 
   fn kind(self: &) TokKind { self.cur.kind }
   fn at(self: &) Spot { self.cur.at }
@@ -274,6 +320,7 @@ struct Parser['a] {
   }
   fn advance(self: &mut) {
     if self.cur.kind == TokKind.End { return; }
+    if self.cur.end.column != self.cur.at.column { self.lastEnd = self.cur.end; }
     self.cur = self.ahead;
     if self.ahead.kind != TokKind.End { self.ahead = self.lex.next(); }
   }
@@ -335,15 +382,18 @@ struct Parser['a] {
   fn top(self: &mut) List[PartDecl] {
     var parts = List[PartDecl]();
     while self.kind() != TokKind.End {
+      let from = self.marks.len();
+      let start = self.at();
       if self.isName(N_PART) {
         match self.part() {
           case let Some(d) { parts.push(d); }
-          case is None { self.lost(); }
+          case is None { self.lost(); self.bad(from, start); }
         }
       }
       else {
         self.fail("a world is made of parts: expected 'part'");
         self.skipLine();
+        self.bad(from, start);
       }
     }
     parts
@@ -373,17 +423,20 @@ struct Parser['a] {
     }
     var kind: Option[Expr] = None;
     if self.isSymbol(':') {
+      let colon = self.at();
       self.advance();
       match self.expr() {
         case let Some(e) { kind = Some[Expr](e); }
         case is None { self.skipLine(); return None; }
       }
+      self.note(MarkKind.PartKind, N_NONE, colon);
     }
     var options = List[Arg]();
     while self.isSymbol(',') {
       self.advance();
+      let oat = self.at();
       match self.labeled() {
-        case let Some(a) { options.push(a); }
+        case let Some(a) { self.note(MarkKind.PartOption, a.label, oat); options.push(a); }
         case is None { self.skipLine(); return None; }
       }
     }
@@ -392,6 +445,7 @@ struct Parser['a] {
       self.skipLine();
       return None;
     }
+    self.note(MarkKind.Head, name, at);
     self.advance();
 
     var children = List[PartDecl]();
@@ -400,6 +454,7 @@ struct Parser['a] {
     var behaviors = List[Expr]();
     var eaches = List[EachDecl]();
     self.block(&mut children, &mut fields, &mut functions, &mut behaviors, &mut eaches);
+    self.note(MarkKind.Part, name, at);
     Some[PartDecl](PartDecl(at, name, index, kind, options, children, fields, functions, behaviors, eaches))
   }
 
@@ -432,6 +487,7 @@ struct Parser['a] {
     }
     if !self.isSymbol('}') { self.fail("expected '}' on its own line, where the loop ends"); self.skipLine(); return None; }
     self.advance();
+    self.note(MarkKind.Each, name, at);
     if self.kind() == TokKind.Newline { self.advance(); }
     Some[EachDecl](EachDecl(at, name, over, children, eaches, behaviors))
   }
@@ -452,43 +508,52 @@ struct Parser['a] {
       behaviors: &mut List[Expr], eaches: &mut List[EachDecl]) {
     if true {
       while self.kind() != TokKind.Dedent && self.kind() != TokKind.End {
+        let from = self.marks.len();
+        let start = self.at();
         if self.isName(N_PART) {
           match self.part() {
             case let Some(d) { children.push(d); }
-            case is None { self.lost(); }
+            case is None { self.lost(); self.bad(from, start); }
           }
         }
         else if self.isName(N_EACH) {
           match self.loopDecl() {
             case let Some(l) { eaches.push(l); }
-            case is None { self.lost(); }
+            case is None { self.lost(); self.bad(from, start); }
           }
         }
         else if self.isName(N_FIELD) {
           match self.field() {
             case let Some(f) { fields.push(f); }
-            case is None {}
+            case is None { self.bad(from, start); }
           }
         }
         else if self.isName(N_FN) {
           match self.function() {
             case let Some(f) { functions.push(f); }
-            case is None {}
+            case is None { self.bad(from, start); }
           }
         }
         else {
           match self.expr() {
             case let Some(e) {
               if self.kind() == TokKind.Newline {
+                var callee = N_NONE;
+                match &e {
+                  case let Call(c) { if c.callee.len() == 1usize { callee = *c.callee[0usize]; } }
+                  else {}
+                }
+                self.note(MarkKind.Behavior, callee, start);
                 behaviors.push(e);
                 self.advance();
               }
               else {
                 self.fail("expected the line's end after the behavior");
                 self.skipLine();
+                self.bad(from, start);
               }
             }
-            case is None { self.skipLine(); }
+            case is None { self.skipLine(); self.bad(from, start); }
           }
         }
       }
@@ -544,6 +609,7 @@ struct Parser['a] {
     if !self.isSymbol('}') { self.fail("expected '}' after the function's result"); self.skipLine(); return None; }
     self.advance();
     if self.kind() != TokKind.Newline { self.fail("expected the line's end after the function"); self.skipLine(); return None; }
+    self.note(MarkKind.Function, name, at);
     self.advance();
     Some[FnDecl](FnDecl(at, name, ty, result, params, body))
   }
@@ -551,6 +617,18 @@ struct Parser['a] {
   // One statement of a step function (W148, for review), or None: at the result ('last' and no statement starts here,
   // the position left where it was), at a block's '}', or after a mistake (failedHere set, the mistake told)
   fn statement(self: &mut, last: bool) Option[Stmt] {
+    let start = self.at();
+    var read = self.statementRead(last);
+    if self.recording {
+      match &read {
+        case let Some(s) { self.note(if s.kind == STMT_EACH {MarkKind.Each} else {MarkKind.Statement}, s.name, start); }
+        case is None {}
+      }
+    }
+    read
+  }
+
+  fn statementRead(self: &mut, last: bool) Option[Stmt] {
     let at = self.at();
     if self.isSymbol('}') { return None; }
     if self.isName(N_LET) || self.isName(N_VAR) {
@@ -650,10 +728,12 @@ struct Parser['a] {
       }
       if self.pending.len() == 0usize && self.isSymbol('}') { break; }
       let at = self.at();
+      let start = self.startSpot();
       match self.expr() {
         case let Some(e) {
           if !self.isSymbol(';') { value.push(e); break; }
           self.advance();                             // an act, as in any block
+          self.note(MarkKind.Statement, N_NONE, start);
           var v = List[Expr]();
           v.push(e);
           block.push(Stmt(at, STMT_DO, N_NONE, v, List[Stmt](), List[Stmt]()));
@@ -731,8 +811,9 @@ struct Parser['a] {
     var options = List[Arg]();
     while self.isSymbol(',') {
       self.advance();
+      let oat = self.at();
       match self.labeled() {
-        case let Some(a) { options.push(a); }
+        case let Some(a) { self.note(MarkKind.PartOption, a.label, oat); options.push(a); }
         case is None { self.skipLine(); return None; }
       }
     }
@@ -741,6 +822,7 @@ struct Parser['a] {
       self.skipLine();
       return None;
     }
+    self.note(MarkKind.Field, name, at);
     self.advance();
     Some[FieldDecl](FieldDecl(at, name, ty, value, options))
   }
@@ -763,6 +845,7 @@ struct Parser['a] {
   // a ..= b, a ..< b, or a
   fn expr(self: &mut) Option[Expr] {
     let at = self.at();
+    let start = self.startSpot();
     var low: Expr;
     match self.binary(0u32) {
       case let Some(e) { low = e; }
@@ -773,6 +856,8 @@ struct Parser['a] {
     self.advance();
     match self.binary(0u32) {
       case let Some(high) {
+        let name = self.opName(if below {'L'} else {'R'});
+        self.note(MarkKind.Range, name, start);
         var ends = List[Expr]();
         ends.push(low);
         ends.push(high);
@@ -787,6 +872,7 @@ struct Parser['a] {
   fn binary(self: &mut, level: u32) Option[Expr] {
     if level > 4u32 { return self.unary(); }
     let at = self.at();
+    let start = self.startSpot();
     var left: Expr;
     match self.binary(level + 1u32) {
       case let Some(e) { left = e; }
@@ -797,6 +883,8 @@ struct Parser['a] {
       self.advance();
       match self.binary(level + 1u32) {
         case let Some(right) {
+          let name = self.opName(op);
+          self.note(MarkKind.Operation, name, start);
           var operands = List[Expr]();
           operands.push(left);
           operands.push(right);
@@ -816,6 +904,8 @@ struct Parser['a] {
       self.advance();
       match self.unary() {
         case let Some(e) {
+          let name = self.opName('!');
+          self.note(MarkKind.Operation, name, at);
           var one = List[Expr]();
           one.push(e);
           return Some[Expr](Expr.Not(at, one));
@@ -826,8 +916,14 @@ struct Parser['a] {
     if !self.isSymbol('-') { return self.postfix(); }
     let at = self.at();
     self.advance();
+    let digits = self.kind() == TokKind.Number;
+    let nested = self.isSymbol('-');
     match self.unary() {
       case let Some(e) {
+        // A signed number's mark ends at its digits, so that replacing it keeps its unit
+        let signed = digits || (nested && self.signed);
+        self.signed = signed;
+        self.noteTo(MarkKind.Negative, N_NONE, at, if signed {self.digitsEnd} else {self.lastEnd});
         var operand = e;
         match &mut operand {
           case var &mut Number(n) {
@@ -850,16 +946,21 @@ struct Parser['a] {
     if self.kind() == TokKind.Number {
       let value = self.cur.value;
       self.advance();
+      self.digitsEnd = self.lastEnd;
+      self.note(MarkKind.Number, N_NONE, at);
       var unit = N_NONE;
       if self.kind() == TokKind.Name {
         unit = self.cur.name;
+        let uat = self.at();
         self.advance();
+        self.note(MarkKind.Unit, unit, uat);
       }
       return Some[Expr](Expr.Number(at, value, unit));
     }
     if self.kind() == TokKind.Text {
       let text = self.cur.name;
       self.advance();
+      self.note(MarkKind.Text, text, at);
       return Some[Expr](Expr.Text(at, text));
     }
     if self.isSymbol('(') {
@@ -880,12 +981,13 @@ struct Parser['a] {
         var only: Option[Expr] = items.pop();
         return only;
       }
+      self.note(MarkKind.Tuple, N_NONE, at);
       return Some[Expr](Expr.Tuple(at, items));
     }
     if self.isSymbol('[') {
       self.advance();
       var items = List[Expr]();
-      if self.isSymbol(']') { self.advance(); return Some[Expr](Expr.Items(at, items)); }
+      if self.isSymbol(']') { self.advance(); self.note(MarkKind.Items, N_NONE, at); return Some[Expr](Expr.Items(at, items)); }
       while true {
         match self.expr() {
           case let Some(e) { items.push(e); }
@@ -895,6 +997,7 @@ struct Parser['a] {
         else if self.isSymbol(']') { self.advance(); break; }
         else { self.fail("expected ',' or ']'"); return None; }
       }
+      self.note(MarkKind.Items, N_NONE, at);
       return Some[Expr](Expr.Items(at, items));
     }
     if self.kind() != TokKind.Name {
@@ -905,6 +1008,7 @@ struct Parser['a] {
     if self.isName(N_TRUE) || self.isName(N_FALSE) {
       let value = self.isName(N_TRUE);
       self.advance();
+      self.note(MarkKind.Truth, if value {N_TRUE} else {N_FALSE}, at);
       return Some[Expr](Expr.Truth(at, value));
     }
     var names = List[u32]();
@@ -919,23 +1023,26 @@ struct Parser['a] {
       names.push(self.cur.name);
       self.advance();
     }
-    if !self.isSymbol('(') { return Some[Expr](Expr.Path(at, names)); }
+    let path = self.pathName(&names);
+    if !self.isSymbol('(') { self.note(MarkKind.Name, path, at); return Some[Expr](Expr.Path(at, names)); }
     self.advance();
     var args = List[Arg]();
     if self.isSymbol(')') {
       self.advance();
+      self.note(MarkKind.Call, path, at);
       return Some[Expr](Expr.Call(at, names, args));
     }
     while true {
+      let aat = self.at();
       if self.labelNext() {
         match self.labeled() {
-          case let Some(a) { args.push(a); }
+          case let Some(a) { self.note(MarkKind.Argument, a.label, aat); args.push(a); }
           case is None { return None; }
         }
       }
       else {
         match self.expr() {
-          case let Some(e) { args.push(Arg(N_NONE, e)); }
+          case let Some(e) { self.note(MarkKind.Argument, N_NONE, aat); args.push(Arg(N_NONE, e)); }
           case is None { return None; }
         }
       }
@@ -943,6 +1050,7 @@ struct Parser['a] {
       else if self.isSymbol(')') { self.advance(); break; }
       else { self.fail("expected ',' or ')' in the call"); return None; }
     }
+    self.note(MarkKind.Call, path, at);
     Some[Expr](Expr.Call(at, names, args))
   }
 
@@ -962,6 +1070,7 @@ struct Parser['a] {
     self.advance();                                   // '=>'
     match self.expr() {
       case let Some(e) {
+        self.note(MarkKind.Closure, N_NONE, at);
         var body = List[Expr]();
         body.push(e);
         Some[Expr](Expr.Closure(at, params, body))
@@ -1010,8 +1119,18 @@ struct Parser['a] {
       case let Some(e) { all.push(e); }
       case is None { return None; }
     }
+    self.note(MarkKind.If, N_NONE, at);
     Some[Expr](Expr.If(at, all))
   }
+}
+
+// A parser at the lexer's first token, recording nothing
+fn parserOn(lx: Lexer['a]) Parser['a] {
+  let none = Spot(1u32, 1u32, lx.file);
+  var p = Parser(lx, token(TokKind.End, none), token(TokKind.End, none), false, List[Expr](), false, List[Mark](), none, none, false);
+  p.cur = p.lex.next();
+  p.ahead = p.lex.next();
+  p
 }
 
 // An operator's level in 'binary' (5: not an operator)
