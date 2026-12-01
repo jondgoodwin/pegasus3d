@@ -20,13 +20,25 @@ part w
 '@
 $out = (& $exe --world $world --steps 900 --no-audio 2>&1 | Out-String)
 $code = $LASTEXITCODE
+# a warning is a problem too, but no part left out: it is not counted and does not fail the run
+$warned = Join-Path $dir 'warned.ddd'
+Set-Content -Path $warned -Value @'
+part w
+  part d
+    part body: box(x: -1 ..= 1, y: 0 ..= 1, z: -1 ..= 1), material: plain(color(0.5, 0.5, 0.5))
+  part x: d, at: (3, 0, 0)
+'@
+$out2 = (& $exe --world $warned --steps 900 --no-audio 2>&1 | Out-String)
+$code2 = $LASTEXITCODE
 Remove-Item -Recurse -Force $dir
+$uncounted = $out2 -match 'also stands at the origin' -and $out2 -notmatch 'after the builds: [1-9]\d* parts left out' -and $code2 -eq 0 -and $out2 -match 'pegasus: ok'
 $told = $out -match "'bench' has no value for 'mat'; write 'inWorld: false' if it is only copied"
 $built = $out -match '(?m)^meshhash seat ' -and $out -match '2 parts, 1 distinct mesh keys'
 $counted = $out -match 'after the builds: 1 parts left out, 0 refusals'
 $failed = $code -ne 0 -and $out -match 'pegasus: FAILED' -and -not ($out -match 'pegasus: ok')
-Write-Output "told: $told; copies built: $built; counted 1: $counted; run FAILED (exit $code): $failed"
-if ($told -and $built -and $counted -and $failed) { Write-Output 'unbuilt-test: ok'; exit 0 }
+Write-Output "told: $told; copies built: $built; counted 1: $counted; run FAILED (exit $code): $failed; a warning not counted (exit $code2): $uncounted"
+if ($told -and $built -and $counted -and $failed -and $uncounted) { Write-Output 'unbuilt-test: ok'; exit 0 }
 Write-Output $out
+Write-Output $out2
 Write-Output 'unbuilt-test: FAILED'
 exit 1
