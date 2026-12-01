@@ -220,7 +220,10 @@ actor Worker {
         }
         else {}
       }
-      return Built(plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.)), 0u32, List[u8]());
+      // no builder (the world's code was refused whole): the part is left out, and counted as one
+      var none = plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.));
+      none.made = false;
+      return Built(none, 0u32, List[u8]());
     }
     if job.recipe.shape.view() == HANG_SHAPE {
       // a build that never answers (the check of the bound): the worker waits an hour, and other messages go on
@@ -319,6 +322,11 @@ pub actor Loader {
   ticking: bool;                    // a `tick` is waiting to look for builds that have not answered
   boundUs: i64;                     // how long a build may run before it is finished as failed (`buildBound`)
   noBound: bool;                    // the check's mutant: no bound, as before W186
+  // What the builds left out (W236b). A left-out part or a refusal is never kept in the mesh cache (`cacheable`), so a warm run
+  // builds it again and counts it again
+  leftKeys: List[ContentKey];       // the mesh keys that came to no mesh: their parts are left out
+  refusals: u64;                    // builds that refused: those mesh keys, and materials left grey
+  saidRefusals: u64;                // 'refusals' when the line was last printed (all ones: not printed yet)
 
   pub fn init(self: &new, render: RenderSink, report: Sender[bool], expectBuilds: u64, retire: bool, offByOne: bool, simOnly: bool, web: WebFetch) {
     var ws = List[Worker]();
@@ -341,7 +349,7 @@ pub actor Loader {
       MeshCache.make(Path.from(cacheFolder().view()), buildStamp(), CACHE_CAP_BYTES), 0u64, 0u64, 0u64, Instant.now(), false,
       Fetcher(web), String(), List[String](), Reader(), FileArrival.make(0usize, false), List[u32](), List[ContentKey](), false, String(), 0usize,
       cov, 0u64, 0u64, 0u64, List[ManifestEntry](), List[bool](), None[BrowserSink], 0u32, false, Writer(), lost, false, buildBound(),
-      mutantIs("no-build-bound"));
+      mutantIs("no-build-bound"), List[ContentKey](), 0u64, 0xFFFFFFFFFFFFFFFFu64);
   }
 
   // Player -> Loader (event): tell 'browser' (as zone 'zone') when every build within READY_RADIUS metres of the arrival is delivered
@@ -847,6 +855,7 @@ pub actor Loader {
     line <- "loader: "; line <- (if isMaterial { "material" } else { "mesh" }); line <- " key "; line <- key; line <- " ("; line.append(shape.view());
     line <- "): "; line.append(why); line <- ". Dropped: its parts are left without it and the world goes on\n";
     printStr(line.view());
+    self.countRefusal(key, isMaterial);
     self.deliver(DONE_DELIVER, key, isMaterial, plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.)), shader, false, Island.empty(),
       0u64, TerrainContent(List[f32](), List[f32](), List[u8]()));
   }
@@ -922,7 +931,28 @@ pub actor Loader {
     self.cached(key, isMaterial, outcome, &p);
     mark(" cache bookkeeping ends\n", u64.from(outcome));
     let verdict = core.done(key);
+    if verdict == DONE_DELIVER && (if isMaterial { p.notes.len() > 0usize } else { !p.made }) { self.countRefusal(key, isMaterial); }
     self.deliver(verdict, key, isMaterial, p, shader, isLand, island, landSumOf, terrain);
+  }
+
+  // A build refused: a material left grey, or a mesh not made, whose parts are left out
+  fn countRefusal(self: &mut, key: ContentKey, isMaterial: bool) {
+    refusals = refusals + 1u64;
+    if !isMaterial { leftKeys.push(key); }
+  }
+
+  // What the builds left out, said when none is queued or running (the summary printed as the world is read comes before any build).
+  // The parts are those using a left-out mesh key now; a key every part has since let go of counts as one
+  fn sayLeftOut(self: &mut) {
+    var parts = 0u64;
+    each k in &leftKeys {
+      let users = core.userCount(*k);
+      parts = parts + (if users == 0usize { 1u64 } else { u64.from(users) });
+    }
+    saidRefusals = refusals;
+    print <- "loader: ";
+    if pendingWorld.len() > 0usize { print <- "world "; printStr(pendingWorld.view()); print <- ": "; }
+    print <- "after the builds: "; print <- parts; print <- " parts left out, "; print <- refusals; print <- " refusals\n";
   }
 
   // What a finished build comes to: its products go to Render and Sim if `verdict` says deliver (a build every user let go of, or one
@@ -965,6 +995,11 @@ pub actor Loader {
       print <- "loader: all "; print <- core.started; print <- " keys landed "; print <- (Instant.now() - opened).micros() / 1000i64;
       print <- " ms after the world was opened; mesh cache: "; print <- hits; print <- " hits, "; print <- built; print <- " built, ";
       print <- damaged; print <- " damaged\n";
+      self.sayLeftOut();
+    }
+    // a refusal after that line, or in a world whose key count is not known (no such line): said when the builds are next done
+    if refusals > 0u64 && refusals != saidRefusals && (arrived || expectBuilds == 0u64) && core.inFlight() == 0usize && core.queued() == 0usize {
+      self.sayLeftOut();
     }
     if retire && !retired && core.started - core.discarded == expectBuilds && core.inFlight() == 0usize && core.queued() == 0usize {
       retired = true;
@@ -1021,8 +1056,12 @@ pub actor Loader {
     let ordered =core.startedNearestFirst();
     var wantFreed = 0u64;
     if retire { wantFreed = 1u64; }
-    // expectBuilds 0: the count is not known (a client that took its world's address from the server and has no copy to count from)
-    let ok = (expectBuilds == 0u64 || core.started - core.discarded == expectBuilds) && core.freed == wantFreed && ordered && core.unknown == 0u64;
+    // not said yet (the key count not known, or not reached): said now, unless a build is still unfinished
+    if core.started > 0u64 && refusals != saidRefusals && core.inFlight() == 0usize && core.queued() == 0usize { self.sayLeftOut(); }
+    // expectBuilds 0: the count is not known (a client that took its world's address from the server and has no copy to count from).
+    // A part left out by its build fails the run (W236b)
+    let ok = (expectBuilds == 0u64 || core.started - core.discarded == expectBuilds) && core.freed == wantFreed && ordered && core.unknown == 0u64
+      && leftKeys.len() == 0usize;
     print <- "loader: "; print <- core.started; print <- " keys built (want "; print <- expectBuilds; print <- "), ";
     print <- core.shared; print <- " asks shared a built key, "; print <- core.freed; print <- " freed, ";
     print <- core.discarded; print <- " discarded; jobs started nearest first: ";

@@ -1,5 +1,6 @@
 # The Loader's bound on a build, end to end (W186): the mock world plus a part whose build never answers (--stall-build), headless, with a
-# short bound (PEGASUS_BUILD_BOUND_MS). It must say the build was dropped, say all 9 keys landed, and end "pegasus: ok".
+# short bound (PEGASUS_BUILD_BOUND_MS). It must say the build was dropped, say all 9 keys landed, count 1 part left out, and end
+# "pegasus: FAILED" (a part left out fails a run, W236b).
 # With the mutant `no-build-bound` the bound is not kept: the world does not complete (no landed line, the run not ok).
 #   pwsh tools\stall-test.ps1
 # The headset check first: it does not run while a browser outside the lane worktrees is running.
@@ -19,9 +20,10 @@ function Run-Stall([string]$mutant) {
 $out = Run-Stall ''
 $dropped = $out -match 'mock\.hang\): its build did not answer within the bound\. Dropped'
 $landed = $out -match 'loader: all 9 keys landed'
-$ended = $out -match 'pegasus: ok'
-Write-Output "bound kept: dropped line $dropped, all 9 keys landed line $landed, pegasus: ok $ended"
-if (-not ($dropped -and $landed -and $ended)) { $ok = $false }
+$counted = $out -match 'after the builds: 1 parts left out, 1 refusals'
+$ended = $out -match 'pegasus: FAILED'       # the dropped part fails the run (W236b), and the run still ends
+Write-Output "bound kept: dropped line $dropped, all 9 keys landed line $landed, 1 part counted left out $counted, run ends FAILED $ended"
+if (-not ($dropped -and $landed -and $counted -and $ended)) { $ok = $false }
 $out = Run-Stall 'no-build-bound'
 $stuck = (-not ($out -match 'loader: all 9 keys landed')) -and (-not ($out -match 'pegasus: ok'))
 Write-Output "mutant no-build-bound: the world does not complete (no landed line, not ok): $stuck"

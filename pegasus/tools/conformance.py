@@ -196,6 +196,10 @@ def main() -> int:
         loader = next((l for l in plines if l.startswith("loader: world")), "")
         m = re.search(r": (\d+) parts, (\d+) distinct mesh keys, (\d+) distinct material keys, (\d+) problems", loader)
         counts = f"{m.group(1)} parts, {m.group(4)} problems" if m else "no loader line"
+        # what the builds left out (W236b): the last such line counts; none at all is a fault, as is a part left out
+        built = [b for l in plines if (b := re.search(r"after the builds: (\d+) parts left out, (\d+) refusals", l))]
+        leftout = int(built[-1].group(1)) if built else None
+        counts += f", {leftout} left out, {built[-1].group(2)} refusals" if built else ", no after-build line"
         base = TOOLS / "mesh-hashes" / (name + ".txt")
         want = hashes(base.read_text(encoding="utf-8").splitlines()) if base.exists() else []
         got = hashes(plines, "meshhash ")
@@ -231,7 +235,7 @@ def main() -> int:
         okline = any(l == "pegasus: ok" for l in plines)
         killed = [l for l in plines if l.startswith("KILLED: ")]
         chk = "ok" if okline and not checks and not killed else f"FAILED exit {pcode}: {checks + killed}"
-        if loads != "ok" or (differ or onlyg or onlyp) or chk != "ok":
+        if loads != "ok" or (differ or onlyg or onlyp) or chk != "ok" or leftout != 0:
             bad += 1
         rows.append((name, counts, loads, meshes, behav, chk))
     for r in rows:
