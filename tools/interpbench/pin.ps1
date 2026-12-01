@@ -1,11 +1,11 @@
 # pin.ps1 NAME EXE [ARGS...]   (NB6)
 # Runs EXE pinned to one logical CPU of a P-core (the one, of CPUs 0-15, whose core -- itself and its hyper-thread sibling --
 # is least busy over a 3 s sample), writes C:\src\native-bench\idle\NAME.txt with the machine load before and after, and the output.
-# Extra environment goes in $env: before the call. Refuses to run while a pegasus/browser/guidebrowser runs from outside
-# C:\src\pegasus3d-wt-*.
+# Extra environment goes in $env: before the call. Refuses to run while Jon's pegasus runs: a pegasus.exe from either of
+# the two paths below (other copies are build lanes').
 param([string]$Name, [string]$Exe, [Parameter(ValueFromRemainingArguments = $true)]$Rest)
 $out = "C:\src\native-bench\idle\$Name.txt"
-$jon = Get-CimInstance Win32_Process | Where-Object { $_.Name -in 'pegasus.exe','browser.exe','guidebrowser.exe' -and $_.ExecutablePath -notlike 'C:\src\pegasus3d-wt-*' }
+$jon = Get-CimInstance Win32_Process -Filter "Name='pegasus.exe'" | Where-Object { $_.ExecutablePath -in 'C:\src\pegasus3d\pegasus\build\release\pegasus.exe','C:\src\pegasus-hub\pegasus.exe' }
 if ($jon) { "Jon's browser is running: not timing"; exit 3 }
 function Sample($sec) {
   $c = Get-Counter '\Processor(*)\% Processor Time' -SampleInterval 1 -MaxSamples $sec
