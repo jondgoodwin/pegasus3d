@@ -69,10 +69,11 @@ actor Worker {
     *self = Self(None[PartBuilder], List[String](), (e as usize) != 0usize, Path.from(""), 0u64, cacheLax());
   }
 
-  // Loader -> Worker: the world's text, or the part of it that has arrived (a part builder made from the text builds any part the
-  // text has: slots are the same in any longer text). 'index' is this worker's number: the first one reports a refusal, for all, and
-  // only when 'whole' says the text is every file's
-  pub async fn open(self, index: usize, file: String, text: String, cacheDir: String, stamp: u64, whole: bool) {
+  // Loader -> Worker: the world's text, or the part of it that has arrived. A job's slot means a part only in a builder made from
+  // a text that numbers it as the reading which gave the job did: a longer text may number the parts differently (W239).
+  // 'index' is this worker's number: the first one reports a refusal, for all, and only when 'whole' says the text is every
+  // file's. 'keep' false: the builder is made only for that report, and the one the worker has stays
+  pub async fn open(self, index: usize, file: String, text: String, cacheDir: String, stamp: u64, whole: bool, keep: bool) {
     mark(" worker open begins\n", u64.from(index));
     self.cacheDir = Path.from(cacheDir.view());
     self.stamp = stamp;
@@ -99,13 +100,16 @@ actor Worker {
             r = r + 1usize;
           }
         }
-        self.builder = Some[PartBuilder](bld);
-        leaf = List[String]();
-        i = 0usize;
-        while i < w.nodes.len() { leaf.push(String.from(w.names.text(w.nodes[i].name))); i = i + 1usize; }
+        if keep {
+          self.builder = Some[PartBuilder](bld);
+          leaf = List[String]();
+          i = 0usize;
+          while i < w.nodes.len() { leaf.push(String.from(w.names.text(w.nodes[i].name))); i = i + 1usize; }
+        }
         mark(" worker open ends\n", u64.from(index));
       }
       case let Err(problems) {
+        if keep { self.builder = None[PartBuilder]; }     // an older text's builder numbers its parts otherwise: not used
         // Only a fault in the code's shared tables (its version or types) refuses the world's code whole; no part is
         // built. Each problem names a unit.
         if index == 0usize && whole {
@@ -203,6 +207,11 @@ actor Worker {
             print <- "build: part "; print <- job.recipe.slot; print <- " '"; printStr(leaf[usize.from(job.recipe.slot)].view());
             print <- if p.made { "': " } else { "' left out: " }; printStr(note.view()); print <- "\n";
           }
+          // a part left out always says so on a line of its own (W239): a refused unit and a slot with no shape give no note
+          if !p.made && p.notes.len() == 0usize {
+            print <- "build: part "; print <- job.recipe.slot; print <- " '"; printStr(leaf[usize.from(job.recipe.slot)].view());
+            print <- "' left out: its code was refused (said above), or it makes no shape\n";
+          }
           if hashes && p.made {
             printStr(meshHashLine(leaf[usize.from(job.recipe.slot)].view(), meshHash(&p.mesh)).view());
             // with the hashes on and the builder native: how many units this worker's builder has run as machine code so far (a
@@ -221,6 +230,7 @@ actor Worker {
         else {}
       }
       // no builder (the world's code was refused whole): the part is left out, and counted as one
+      print <- "build: part "; print <- job.recipe.slot; print <- " left out: no builder (the world's code was refused)\n";
       var none = plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.));
       none.made = false;
       return Built(none, 0u32, List[u8]());
@@ -305,10 +315,16 @@ pub actor Loader {
   arrival: FileArrival;             // which files are in, and which read to start next (worldfetch.cone)
   earlySlots: List[u32];            // the parts declared to Sim before every file was in: each one's slot,
   earlyKeys: List[ContentKey];      // ... and mesh key, to check against the whole world's parts when it is read
+  earlyMaterials: List[ContentKey]; // ... and material key
   earlyBroken: bool;                // a longer text disagreed with a part already declared: no more are declared early
-  latest: String;                   // the text the latest read covered: what a worker that has not seen the newest parts is opened with
-  latestSlots: usize;               // the number of parts that text has: a worker opened with it can build any slot below
-  covers: List[usize];              // for each worker, the number of parts of the text it was opened with
+  // The workers' builders (W239). A recipe's slot means a part only in the text its reading numbered, so each text parts were
+  // declared from has a number, and a worker is opened with a job's text before the job unless it was last opened with it
+  latest: String;                   // the newest such text: the whole world's once it is read
+  textGen: u64;                     // its number (0: none: the workers were given the one text there is when it came)
+  earlyText: String;                // when the whole world is read: the last such text before it ...
+  earlyGen: u64;                    // ... its number ...
+  earlyOnly: List[ContentKey];      // ... and the keys only it has (declared early, not in the whole world: built from it, then dropped)
+  has: List[u64];                   // for each worker, the number of the text it was last opened with
   filesKept: u64;                   // of those, files the cache had by content hash (not fetched)
   filesFetched: u64;                // files fetched and found as the manifest said
   filesLeftOut: u64;                // files left out: not fetched, or the wrong size or hash, or a bad manifest line
@@ -334,13 +350,13 @@ pub actor Loader {
       leftOutFails: bool, leftOutOnly: bool) {
     var ws = List[Worker]();
     var b = List[bool]();
-    var cov = List[usize]();
+    var has = List[u64]();
     var lost = List[bool]();
     let oneAtATime = (libc.getenv("PEGASUS_MESH_HASHES") as usize) != 0usize;
     var i = 0usize;
     while i < WORKERS {
       ws.push(Worker());
-      cov.push(0usize);
+      has.push(0u64);
       lost.push(false);
       b.push(oneAtATime && i > 0usize);   // PEGASUS_MESH_HASHES: only worker 0 takes jobs, so the hash lines of two workers cannot tear into each other
       i = i + 1usize;
@@ -350,8 +366,8 @@ pub actor Loader {
     catalog.learn(browserAvatarMaterialKey(), browserAvatarMaterialRecipe());
     *self = Self(render, None[Sim], catalog, ws, b, false, report, expectBuilds, retire, false, simOnly,
       MeshCache.make(Path.from(cacheFolder().view()), buildStamp(), CACHE_CAP_BYTES), 0u64, 0u64, 0u64, Instant.now(), false,
-      Fetcher(web), String(), List[String](), Reader(), FileArrival.make(0usize, false), List[u32](), List[ContentKey](), false, String(), 0usize,
-      cov, 0u64, 0u64, 0u64, List[ManifestEntry](), List[bool](), None[BrowserSink], 0u32, false, Writer(), lost, false, buildBound(),
+      Fetcher(web), String(), List[String](), Reader(), FileArrival.make(0usize, false), List[u32](), List[ContentKey](), List[ContentKey](), false,
+      String(), 0u64, String(), 0u64, List[ContentKey](), has, 0u64, 0u64, 0u64, List[ManifestEntry](), List[bool](), None[BrowserSink], 0u32, false, Writer(), lost, false, buildBound(),
       mutantIs("no-build-bound"), List[ContentKey](), 0u64, 0xFFFFFFFFFFFFFFFFu64, leftOutFails, leftOutOnly);
   }
 
@@ -440,6 +456,7 @@ pub actor Loader {
       if !simOnly { render.partsAwaited(PARTS_NOT_KNOWN); }
       earlySlots = List[u32]();
       earlyKeys = List[ContentKey]();
+      earlyMaterials = List[ContentKey]();
       earlyBroken = false;
       filesKept = 0u64;
       filesFetched = 0u64;
@@ -633,16 +650,15 @@ pub actor Loader {
 
   // The parts the first files give that will be the same in the whole world: those before the first the reader left out (a part
   // naming one in a file not in yet is among the left-out), as far as the order the whole world gives them. They go to Sim now, each
-  // key taught its recipe; a worker that is asked for one is opened with this text
+  // key taught its recipe; a worker that is asked for one is opened with this text. A text that reads an early part otherwise is
+  // not kept: the slots of the parts already declared are the last kept text's
   fn takePrefix(self: &mut, text: String, img: &mut ImageWorld) {
-    latest = text;
-    latestSlots = usize.from(img.slots);
     var k = 0usize;
     while k < img.parts.len() && img.parts[k].slot < img.firstDropped { k = k + 1usize; }
     var i = 0usize;
     var same = true;
     while i < earlySlots.len() {
-      if i >= k || img.parts[i].slot != *earlySlots[i] || img.parts[i].key != *earlyKeys[i] { same = false; }
+      if i >= k || !self.readsAsEarly(img, i) { same = false; }
       i = i + 1usize;
     }
     if !same && !earlyBroken {
@@ -650,6 +666,8 @@ pub actor Loader {
       printStr(numberLine("loader: a longer text read differently a part already declared (", u64.from(earlySlots.len()), " declared early): no more are declared early\n").view());
     }
     if earlyBroken || k <= earlySlots.len() { return; }
+    latest = text;
+    textGen = textGen + 1u64;
     var decls = PartDecls();
     var j = earlySlots.len();
     while j < k {
@@ -660,6 +678,7 @@ pub actor Loader {
       decls.push(PartDecl(p.path.clone(), p.key, p.material, noLook(), p.placement, p.slot));
       earlySlots.push(p.slot);
       earlyKeys.push(p.key);
+      earlyMaterials.push(p.material);
       j = j + 1usize;
     }
     match &sim {
@@ -670,18 +689,43 @@ pub actor Loader {
       numberLine(" of ", u64.from(arrival.files()), numberLine(" files) at +", self.sinceOpenedMs(), " ms\n").view()).view()).view()).view());
   }
 
+  // Whether the reading 'img' has the part declared early at place 'i' as it was declared: its slot and its two keys
+  fn readsAsEarly(self: &, img: &ImageWorld, i: usize) bool {
+    img.parts[i].slot == *earlySlots[i] && img.parts[i].key == *earlyKeys[i] && img.parts[i].material == *earlyMaterials[i]
+  }
+
+  // Whether any part of the reading 'img' is made from 'key'
+  fn inReading(self: &, img: &ImageWorld, key: ContentKey) bool {
+    var i = 0usize;
+    while i < img.parts.len() {
+      if img.parts[i].key == key || img.parts[i].material == key { return true; }
+      i = i + 1usize;
+    }
+    false
+  }
+
   // The whole world is read: the part of it that was not declared early goes to Sim with its rules, derives and looks
   fn finish(self: &mut, text: String, img: &mut ImageWorld) {
+    // the keys only the early reading has are still built from its text, if asked for before Sim drops them (W239)
+    var e = 0usize;
+    while e < earlyKeys.len() {
+      if !self.inReading(img, *earlyKeys[e]) { earlyOnly.push(*earlyKeys[e]); }
+      if !self.inReading(img, *earlyMaterials[e]) { earlyOnly.push(*earlyMaterials[e]); }
+      e = e + 1usize;
+    }
+    earlyText <-> latest;
+    earlyGen = textGen;
     latest = text;
-    latestSlots = usize.from(img.slots);
-    // worker 0 reads the whole world to report what the verifier refuses; the others are opened when asked for a part the text
-    // they have lacks
-    workers[0usize].open(0usize, pendingWorld.clone(), String.from(latest.view()), String.from(cache.dir.view()), cache.stamp, true);
-    covers.set(0usize, latestSlots);
+    textGen = textGen + 1u64;
+    // worker 0 reads the whole world to report what the verifier refuses. It keeps that builder only if it has no job: a job
+    // handed out before may not be sent yet, and its slot is the earlier text's. The others are opened before their next job
+    let idle = !busy[0usize];
+    workers[0usize].open(0usize, pendingWorld.clone(), String.from(latest.view()), String.from(cache.dir.view()), cache.stamp, true, idle);
+    if idle { has.set(0usize, textGen); }
     var same = !earlyBroken && earlySlots.len() <= img.parts.len();
     var i = 0usize;
     while same && i < earlySlots.len() {
-      if img.parts[i].slot != *earlySlots[i] || img.parts[i].key != *earlyKeys[i] { same = false; }
+      if !self.readsAsEarly(img, i) { same = false; }
       i = i + 1usize;
     }
     if !same {
@@ -689,7 +733,7 @@ pub actor Loader {
       var d = 0usize;
       var wrong = 0u64;
       while d < earlySlots.len() {
-        if d >= img.parts.len() || img.parts[d].slot != *earlySlots[d] || img.parts[d].key != *earlyKeys[d] { wrong = wrong + 1u64; }
+        if d >= img.parts.len() || !self.readsAsEarly(img, d) { wrong = wrong + 1u64; }
         d = d + 1usize;
       }
       printStr(numberLine("loader: ", wrong, " of them differ: Sim is given the whole world's version of each, and the keys built for the early ones are dropped\n").view());
@@ -716,8 +760,7 @@ pub actor Loader {
     printStr(numberLine("arrival: ", u64.from(text.len()), numberLine(" bytes of world in at +", self.sinceOpenedMs(), " ms\n").view()).view());
     var w = 0usize;
     while w < WORKERS {
-      workers[w].open(w, pendingWorld.clone(), String.from(text.view()), String.from(cache.dir.view()), cache.stamp, true);
-      covers.set(w, 0xFFFFFFFFusize);
+      workers[w].open(w, pendingWorld.clone(), String.from(text.view()), String.from(cache.dir.view()), cache.stamp, true, true);
       w = w + 1usize;
     }
     let worldName = pendingWorld.clone();          // a copy: self changes while it reads the name
@@ -806,12 +849,17 @@ pub actor Loader {
             busy.set(w, true);
             core.assign(job.key, w);
             if !ticking && !noBound { ticking = true; selfactor.tick(); }
-            // a part of a world still arriving: this worker's text may lack it, so it is opened with the newest first (the
-            // worker takes its messages in order, so the job finds the builder made)
+            // a part of a world that arrived in files: the worker is opened first with the text the job's slot is numbered in,
+            // unless it was last opened with it (it takes its messages in order, so the job finds that builder)
             let shape = job.recipe.shape.view();
-            if (shape == MATERIAL_SHAPE || shape.startsWith("cs.")) && usize.from(job.recipe.slot) >= covers[w] && latestSlots > 0usize {
-              workers[w].open(w, pendingWorld.clone(), String.from(latest.view()), String.from(cache.dir.view()), cache.stamp, false);
-              covers.set(w, latestSlots);
+            if (shape == MATERIAL_SHAPE || shape.startsWith("cs.")) && textGen > 0u64 {
+              let early = earlyOnly.contains(&job.key);
+              let gen = if early { earlyGen } else { textGen };
+              if *has[w] != gen {
+                let text = if early { String.from(earlyText.view()) } else { String.from(latest.view()) };
+                workers[w].open(w, pendingWorld.clone(), text, String.from(cache.dir.view()), cache.stamp, false, true);
+                has.set(w, gen);
+              }
             }
             selfactor.run(w, job);
           }
