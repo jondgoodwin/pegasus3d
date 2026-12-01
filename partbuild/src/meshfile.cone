@@ -1,6 +1,9 @@
 // Reading a mesh file (glTF 2.0) as a part's shape: pegasus\doc\design\content-language.md, "A part whose shape is a
 // mesh file". The file is a stranger's. It is checked against the caps below from its JSON and image headers BEFORE
 // gltfimport builds anything from it, then read through gltfimport and joined under its node transforms into one mesh.
+// What is joined is what the default scene reaches (`scene`, else scene 0; a file with no scene draws nothing). A
+// skinned mesh's node transform is ignored, as glTF says. A second uv set and KHR_texture_transform stay in the
+// materials and are not applied to the mesh: the file's warnings say so in one line.
 //
 // NOT WIRED YET: no vocabulary row names this, so no world can ask for it.
 //
@@ -19,6 +22,7 @@ pub const MESHFILE_MAX_NODES = 10000usize;
 pub const MESHFILE_MAX_MATERIALS = 256usize;
 pub const MESHFILE_MAX_IMAGES = 64usize;
 pub const MESHFILE_MAX_IMAGE_SIDE = 8192u32;
+pub const MESHFILE_MAX_PIXELS = 67108864u64;     // of all the file's images together, as they would decode
 
 // A mesh file read: the one joined mesh, and the file's materials, textures and images. 'file.meshes' is emptied
 pub struct MeshFile {
@@ -93,6 +97,32 @@ fn accessorCount(j: &Json, root: u32, ref: u32) usize {
   j.getSize(j.at(j.get(root, "accessors"), usize.from(i)), "count", 0i64)
 }
 
+// The nodes the default scene reaches: true for each. Safe on a cycle or a node named twice
+fn reachedNodes(j: &Json, root: u32) List[bool] {
+  let nodes = j.get(root, "nodes");
+  var reached = List[bool]();
+  var i = 0usize;
+  while i < j.len(nodes) { reached.push(false); i += 1usize; }
+  let scene = j.at(j.get(root, "scenes"), usize.from(j.getInt(root, "scene", 0i64)));
+  var next = List[u32]();     // lists of node numbers still to walk (JSON arrays)
+  next.push(j.get(scene, "nodes"));
+  var k = 0usize;
+  while k < next.len() {
+    let list = *next[k];
+    k += 1usize;
+    var e = 0usize;
+    while e < j.len(list) {
+      let n = j.int(j.at(list, e), -1i64);
+      e += 1usize;
+      if n < 0i64 || usize.from(n) >= reached.len() { continue; }
+      if *reached[usize.from(n)] { continue; }
+      reached.set(usize.from(n), true);
+      next.push(j.get(j.at(nodes, usize.from(n)), "children"));
+    }
+  }
+  reached
+}
+
 // Triangles and vertices, as the file declares them: what each mesh holds, and what the nodes then draw; and the data
 // that is read and set aside (morph targets, skins, animations), which gltfimport decodes all the same
 fn checkGeometry(j: &Json, root: u32) String {
@@ -151,12 +181,15 @@ fn checkGeometry(j: &Json, root: u32) String {
   }
   // As drawn: a mesh several nodes name is joined once for each
   let nodes = j.get(root, "nodes");
+  let reached = reachedNodes(j, root);
   triangles = 0usize;
   vertices = 0usize;
   var n = 0usize;
   while n < j.len(nodes) {
     let mesh = j.getInt(j.at(nodes, n), "mesh", -1i64);
+    let named = *reached[n];
     n += 1usize;
+    if !named { continue; }
     if mesh < 0i64 || usize.from(mesh) >= meshTriangles.len() { continue; }
     triangles += *meshTriangles[usize.from(mesh)];
     vertices += *meshVertices[usize.from(mesh)];
@@ -258,8 +291,9 @@ fn imageSize(d: &Array[u8], png: bool, width: &mut u32, height: &mut u32) bool {
   false
 }
 
-// One image's bytes against the side cap. Bytes that are neither PNG nor JPEG are not decoded by gltfimport (it warns)
-fn checkImageBytes(d: &Array[u8], n: usize) String {
+// One image's bytes against the side cap, and its pixels added to 'pixels', which has its own cap. Bytes that are
+// neither PNG nor JPEG are not decoded by gltfimport (it warns)
+fn checkImageBytes(d: &Array[u8], n: usize, pixels: &mut u64) String {
   let format = sniff(d);
   if format != ImageFormat.Png && format != ImageFormat.Jpeg { return String(); }
   var width = 0u32;
@@ -270,6 +304,8 @@ fn checkImageBytes(d: &Array[u8], n: usize) String {
   if width > MESHFILE_MAX_IMAGE_SIDE || height > MESHFILE_MAX_IMAGE_SIDE {
     return meshFileSays("image ", n, " is more than 8192 on a side");
   }
+  *pixels = *pixels + u64.from(width) * u64.from(height);
+  if *pixels > MESHFILE_MAX_PIXELS { return String.from("the images hold more than 67108864 pixels together"); }
   String()
 }
 
@@ -296,6 +332,7 @@ fn checkBuffersAndImages(j: &Json, root: u32, bin: &Array[u8]) String {
   }
   let views = j.get(root, "bufferViews");
   let images = j.get(root, "images");
+  var pixels = 0u64;
   var i = 0usize;
   while i < j.len(images) {
     let image = j.at(images, i);
@@ -306,7 +343,7 @@ fn checkBuffersAndImages(j: &Json, root: u32, bin: &Array[u8]) String {
       if !j.isText(uri) || !dataBytes(j.textView(uri), &mut bytes) {
         return meshFileSays("image ", i, " is not a base64 data: uri; only a self-contained file is read for now");
       }
-      why = checkImageBytes(bytes.view(), i);
+      why = checkImageBytes(bytes.view(), i, &mut pixels);
     } else {
       let vi = j.getInt(image, "bufferView", -1i64);
       if vi >= 0i64 {
@@ -321,10 +358,10 @@ fn checkBuffersAndImages(j: &Json, root: u32, bin: &Array[u8]) String {
         let have = if *fromBin[k] { bin.len } else { *lengths[k] };
         if off + len > have { return meshFileSays("image ", i, " reaches past the end of its buffer"); }
         if *fromBin[k] {
-          why = checkImageBytes(&bin[off..<off + len], i);
+          why = checkImageBytes(&bin[off..<off + len], i, &mut pixels);
         } else {
           let at = *starts[k] + off;
-          why = checkImageBytes(&first.view()[at..<at + len], i);
+          why = checkImageBytes(&first.view()[at..<at + len], i, &mut pixels);
         }
       }
     }
@@ -375,6 +412,10 @@ pub fn meshFileRefusal(data: &Array[u8]) String {
       if j.len(j.get(root, "materials")) > MESHFILE_MAX_MATERIALS { return String.from("more than 256 materials"); }
       if j.len(j.get(root, "images")) > MESHFILE_MAX_IMAGES { return String.from("more than 64 images"); }
       if !indicesInRange(&j, root) { return String.from("gltf: an index, offset or count is not a whole number in range"); }
+      let scene = j.get(root, "scene");
+      if scene != NoNode && usize.from(j.int(scene, 0i64)) >= j.len(j.get(root, "scenes")) {
+        return String.from("gltf: the default scene does not exist");
+      }
       let why = checkGeometry(&j, root);
       if why.len() > 0usize { return why; }
       return checkBuffersAndImages(&j, root, bin);
@@ -445,7 +486,67 @@ fn addPiece(out: &mut Mesh, prim: &GltfPrimitive, world: Mat4, uvs: bool, colors
   true
 }
 
-// Every node's mesh under its transform in the model, joined, slot by slot; "" or why not
+// The nodes the default scene reaches, as `reachedNodes` finds them in the JSON
+fn sceneNodes(g: &Gltf) List[bool] {
+  var reached = List[bool]();
+  var i = 0usize;
+  while i < g.nodes.len() { reached.push(false); i += 1usize; }
+  if g.scene < 0i32 || usize.from(g.scene) >= g.scenes.len() { return reached; }
+  let s = usize.from(g.scene);
+  var next = List[u32]();
+  var r = 0usize;
+  while r < g.scenes[s].nodes.len() { next.push(*g.scenes[s].nodes[r]); r += 1usize; }
+  var k = 0usize;
+  while k < next.len() {
+    let n = usize.from(*next[k]);
+    k += 1usize;
+    if *reached[n] { continue; }
+    reached.set(n, true);
+    var c = 0usize;
+    while c < g.nodes[n].children.len() { next.push(*g.nodes[n].children[c]); c += 1usize; }
+  }
+  reached
+}
+
+fn noteTexture(t: &TextureRef, second: &mut bool, moved: &mut bool) {
+  if t.texture < 0i32 { return; }
+  if t.texCoord > 0u32 { *second = true; }
+  if t.hasTransform { *moved = true; }
+}
+
+// One warning line when the file uses what the joined mesh does not carry
+fn warnNotCarried(g: &mut Gltf) {
+  var second = false;
+  var moved = false;
+  var m = 0usize;
+  while m < g.meshes.len() {
+    var p = 0usize;
+    while p < g.meshes[m].primitives.len() {
+      if g.meshes[m].primitives[p].uvs1.len() > 0usize { second = true; }
+      p += 1usize;
+    }
+    m += 1usize;
+  }
+  var i = 0usize;
+  while i < g.materials.len() {
+    let mat = &g.materials[i];
+    noteTexture(&mat.baseColorTexture, &mut second, &mut moved);
+    noteTexture(&mat.metallicRoughnessTexture, &mut second, &mut moved);
+    noteTexture(&mat.normalTexture, &mut second, &mut moved);
+    noteTexture(&mat.occlusionTexture, &mut second, &mut moved);
+    noteTexture(&mat.emissiveTexture, &mut second, &mut moved);
+    i += 1usize;
+  }
+  if second && moved {
+    g.warnings.push(String.from("a second uv set is not carried into the mesh, and KHR_texture_transform is not applied to it"));
+  } else if second {
+    g.warnings.push(String.from("a second uv set is not carried into the mesh"));
+  } else if moved {
+    g.warnings.push(String.from("KHR_texture_transform is not applied to the mesh"));
+  }
+}
+
+// The default scene's meshes under their nodes' transforms in the model, joined, slot by slot; "" or why not
 fn joinMeshes(g: &Gltf, out: &mut Mesh) String {
   // Each mesh's primitives that have triangles, listed once however many nodes draw it
   var drawn = List[List[usize]]();
@@ -467,10 +568,11 @@ fn joinMeshes(g: &Gltf, out: &mut Mesh) String {
   var colors = false;
   var tangents = true;
   var pieces = 0usize;
+  let reached = sceneNodes(g);
   var n = 0usize;
   while n < g.nodes.len() {
     let mesh = g.nodes[n].mesh;
-    if mesh >= 0i32 {
+    if mesh >= 0i32 && *reached[n] {
       let mi = usize.from(mesh);
       var k = 0usize;
       while k < drawn[mi].len() {
@@ -487,7 +589,7 @@ fn joinMeshes(g: &Gltf, out: &mut Mesh) String {
     }
     n += 1usize;
   }
-  if pieces == 0usize { return String.from("the file draws no triangles (no node has a mesh with any)"); }
+  if pieces == 0usize { return String.from("the file draws no triangles (no node of its default scene has a mesh with any)"); }
   let worlds = g.worldMatrices();
   s = 0usize;
   while s < slots.len() {
@@ -496,7 +598,9 @@ fn joinMeshes(g: &Gltf, out: &mut Mesh) String {
     while k < slots[s].len() {
       let node = slots[s][k].node;
       let prim = &g.meshes[slots[s][k].mesh].primitives[slots[s][k].prim];
-      if !addPiece(out, prim, *worlds[node], uvs, colors, tangents) {
+      // glTF: only the joints place a skinned mesh, so its node's transform is not applied
+      let world = if g.nodes[node].skin >= 0i32 { Mat4.identity() } else { *worlds[node] };
+      if !addPiece(out, prim, world, uvs, colors, tangents) {
         return String.from("a vertex is not a finite number once its node's transform is applied");
       }
       k += 1usize;
@@ -519,6 +623,7 @@ pub fn readMeshFile(data: &Array[u8], decodeImages: bool) Result[MeshFile, GltfE
       var joined = Mesh();
       let trouble = joinMeshes(&g, &mut joined);
       if trouble.len() > 0usize { return meshFileFail(trouble.view()); }
+      warnNotCarried(&mut g);
       g.meshes = List[GltfMesh]();
       return Ok[MeshFile, GltfError](MeshFile(joined, g));
     }
