@@ -20,8 +20,16 @@
 //    label, or by position in d's order) or d's default, and its own options
 //    (at:, rotation:) and parts after. A field's name in d's parts stands for
 //    the copy's value, so 'material: wood' in the design is the copy's wood.
-//    The path is looked for outward from the copy, as every path is. A design
-//    something copies is not itself in the world.
+//    The path is looked for outward from the copy, as every path is, among the
+//    parts WRITTEN ABOVE the copy only (the nearest such wins), so a world read
+//    a file at a time copies as the whole does; a copy above its design is
+//    refused. The parts of a used file (worldUses) are seen from anywhere.
+//
+// 4. Every part written is in the world, unless it or a holder says
+//    'inWorld: false' (W240): such a part is left out here, after the copies are
+//    made. Copying never changes it, and a copy takes neither the frame nor
+//    'inWorld:' of its design. So which parts a text has, and their order, follow
+//    from what is written above.
 //
 // Names of functions are not parts, so 'pawn()' is a copy only where a part
 // named pawn is in reach; a design's own shape function is best not named for
@@ -44,7 +52,13 @@ struct Entry {
 pub fn expand(decls: &List[PartDecl], names: &mut Names, problems: &mut List[Problem]) List[PartDecl] {
   var env = List[Bound]();
   var looped = List[PartDecl]();
+  let mark = names.intern("inWorld");
   var i = 0usize;
+  while i < decls.len() {
+    checkMarks(&decls[i], mark, true, false, names, problems);   // on the text as written: a value is a literal
+    i = i + 1usize;
+  }
+  i = 0usize;
   while i < decls.len() {
     let d = cloneDecl(&decls[i]);
     expandPart(&d, &mut env, names, problems, &mut looped);
@@ -58,29 +72,285 @@ pub fn expand(decls: &List[PartDecl], names: &mut Names, problems: &mut List[Pro
     enter(&looped[i], &mut at, &mut table);
     i = i + 1usize;
   }
+  var libs = List[u32]();
+  if looped.len() > 0usize { usedFiles(&looped[0], mark, names, &mut libs); }
   var used = List[List[u32]]();
   var out = List[PartDecl]();
   i = 0usize;
   while i < looped.len() {
     var here = List[u32]();
-    match copied(&looped[i], &mut here, &table, &mut used, problems, 0u32) {
+    match copied(&looped[i], &mut here, &table, &libs, &mut used, names, problems, 0u32) {
       case let Some(d) { out.push(d); }
       case is None {}
     }
     i = i + 1usize;
   }
-  // A design that was copied is not in the world itself
+  // Told, not refused: a part that is copied and, having no place of its own or above it, also stands at the origin
+  if looped.len() > 0usize { tellAtOrigin(&looped[0], &used, mark, names, problems); }
+  // The parts marked 'inWorld: false', and all they hold, are not in the world
   var trimmed = List[PartDecl]();
   i = 0usize;
   while i < out.len() {
-    var here = List[u32]();
-    match withoutDesigns(&out[i], &mut here, &used) {
+    match inWorldOnly(&out[i], mark, names) {
       case let Some(d) { trimmed.push(d); }
       case is None {}
     }
     i = i + 1usize;
   }
   trimmed
+}
+
+// -------- a design's material and shape fields in a part that is in the world --------
+
+// A material or a shape a field holds is put in where it is used (a copy does that with the value it gives, or the default).
+// A part that is in the world as written has the defaults put in the same way; one with no default has no value to draw with
+fn putIn(ty: u32, names: &Names) bool { names.text(ty) == "material" || names.text(ty) == "shape" }
+
+// The first such field the part writes with no value
+fn unsetField(d: &PartDecl, names: &Names) Option[u32] {
+  var i = 0usize;
+  while i < d.fields.len() {
+    if putIn(d.fields[i].ty, names) && d.fields[i].value is None { return Some[u32](d.fields[i].name); }
+    i = i + 1usize;
+  }
+  None
+}
+
+// The part and the parts it holds with their names only, so each keeps its slot
+fn namesOnly(d: &PartDecl, mark: u32, kind: Option[Expr]) PartDecl {
+  var children = List[PartDecl]();
+  var i = 0usize;
+  while i < d.children.len() {
+    if !marked(&d.children[i], mark) { children.push(namesOnly(&d.children[i], mark, None)); }
+    i = i + 1usize;
+  }
+  PartDecl(d.at, d.name, None, kind, List[Arg](), children, List[FieldDecl](), List[FnDecl](), List[Expr](), List[EachDecl]())
+}
+
+// A part in the world with a field of no value is a mistake of its own, and only of its own: it and what it holds are left out
+// (understand takes this marker for its kind, with no mistake reported at its lines, which its copies' parts carry too)
+fn unbuilt(d: &PartDecl, field: u32, mark: u32, names: &mut Names) PartDecl {
+  var m = String.from("'");
+  m.append(names.text(d.name));
+  m.append("' has no value for '");
+  m.append(names.text(field));
+  m.append("'; write 'inWorld: false' if it is only copied");
+  var none = List[u32]();
+  none.push(N_NONE);
+  var said = List[Arg]();
+  said.push(Arg(N_NONE, Expr.Text(d.at, names.intern(m.view()))));
+  said.push(Arg(N_NONE, Expr.Truth(d.at, true)));
+  namesOnly(d, mark, Some[Expr](Expr.Call(d.at, none, said)))
+}
+
+// The part with each material or shape field's default put in where it is used, and those fields done with
+fn withDefaults(d: &PartDecl, names: &Names) PartDecl {
+  let none = List[Bound]();
+  var env = List[Bound]();
+  var fields = List[FieldDecl]();
+  var i = 0usize;
+  while i < d.fields.len() {
+    let f = &d.fields[i];
+    if putIn(f.ty, names) {
+      match &f.value {
+        case let Some(v) { env.push(Bound(f.name, fold(v, &none))); }
+        case is None {}
+      }
+    }
+    else {
+      var value: Option[Expr] = None;
+      match &f.value {
+        case let Some(v) { value = Some[Expr](fold(v, &none)); }
+        case is None {}
+      }
+      fields.push(FieldDecl(f.at, f.name, f.ty, value, foldArgs(&f.options, &none)));
+    }
+    i = i + 1usize;
+  }
+  var kind: Option[Expr] = None;
+  match &d.kind {
+    case let Some(e) { kind = Some[Expr](fold(e, &none)); }
+    case is None {}
+  }
+  var children = List[PartDecl].withCapacity(d.children.len());
+  i = 0usize;
+  while i < d.children.len() { children.push(copyPart(&d.children[i])); i = i + 1usize; }
+  let kept = PartDecl(d.at, d.name, None, kind, foldArgs(&d.options, &none), children, fields,
+    foldFns(&d.functions, &none), foldList(&d.behaviors, &none), List[EachDecl]());
+  withFields(&kept, &env)
+}
+
+// -------- which parts are in the world --------
+
+// Does the part say 'inWorld: false' itself?
+fn marked(d: &PartDecl, mark: u32) bool {
+  var i = 0usize;
+  while i < d.options.len() {
+    if d.options[i].label == mark { match &d.options[i].value { case let Truth(t) { if !t.value { return true; } } else {} } }
+    i = i + 1usize;
+  }
+  false
+}
+
+fn hasOption(d: &PartDecl, label: u32) bool {
+  var i = 0usize;
+  while i < d.options.len() { if d.options[i].label == label { return true; } i = i + 1usize; }
+  false
+}
+
+// The mistakes in how parts are marked, in the text as written: 'under' says a holder is not in the world
+fn checkMarks(d: &PartDecl, mark: u32, root: bool, under: bool, names: &mut Names, problems: &mut List[Problem]) {
+  var given = 0u32;
+  var out = false;
+  var i = 0usize;
+  while i < d.options.len() {
+    if d.options[i].label == mark {
+      given = given + 1u32;
+      if given > 1u32 { problems.push(problem(d.options[i].value.spot(), "the option 'inWorld' is given twice")); }
+      match &d.options[i].value {
+        case let Truth(t) {
+          if !t.value { out = true; }
+          else if under { problems.push(problem(t.at, "a part under one not in the world is not in it, and cannot say 'inWorld: true'")); }
+        }
+        else { problems.push(problem(d.options[i].value.spot(), "'inWorld' is written true or false")); }
+      }
+    }
+    i = i + 1usize;
+  }
+  if out && root { problems.push(problem(d.at, "the world's own part is the world: it cannot say 'inWorld: false'")); }
+  if out && !root {
+    i = 0usize;
+    while i < d.options.len() {
+      let label = d.options[i].label;
+      if label == N_AT || label == N_ROTATION || names.text(label) == "scale" {
+        problems.push(problem(d.options[i].value.spot(), "a part not in the world has no place"));
+      }
+      i = i + 1usize;
+    }
+  }
+  i = 0usize;
+  while i < d.children.len() { checkMarks(&d.children[i], mark, false, under || out, names, problems); i = i + 1usize; }
+  i = 0usize;
+  while i < d.eaches.len() { checkMarksIn(&d.eaches[i], mark, under || out, names, problems); i = i + 1usize; }
+}
+
+fn checkMarksIn(l: &EachDecl, mark: u32, under: bool, names: &mut Names, problems: &mut List[Problem]) {
+  var i = 0usize;
+  while i < l.children.len() { checkMarks(&l.children[i], mark, false, under, names, problems); i = i + 1usize; }
+  i = 0usize;
+  while i < l.eaches.len() { checkMarksIn(&l.eaches[i], mark, under, names, problems); i = i + 1usize; }
+}
+
+// The part, less every part under it that is marked, and less the mark itself (the root's is never honoured); None if the part
+// is marked. Its material and shape fields are put in (a copy's are already), or it is left out for one with no value
+fn inWorldOnly(d: &PartDecl, mark: u32, names: &mut Names) Option[PartDecl] {
+  match unsetField(d, names) {
+    case let Some(f) { return Some[PartDecl](unbuilt(d, f, mark, names)); }
+    case is None {}
+  }
+  var held = false;
+  var h = 0usize;
+  while h < d.fields.len() { if putIn(d.fields[h].ty, names) { held = true; } h = h + 1usize; }
+  if held { return worldPart(&withDefaults(d, names), mark, names); }
+  worldPart(d, mark, names)
+}
+
+fn worldPart(d: &PartDecl, mark: u32, names: &mut Names) Option[PartDecl] {
+  var children = List[PartDecl]();
+  var i = 0usize;
+  while i < d.children.len() {
+    if !marked(&d.children[i], mark) {
+      match inWorldOnly(&d.children[i], mark, names) {
+        case let Some(x) { children.push(x); }
+        case is None {}
+      }
+    }
+    i = i + 1usize;
+  }
+  let none = List[Bound]();
+  var kind: Option[Expr] = None;
+  match &d.kind {
+    case let Some(e) { kind = Some[Expr](fold(e, &none)); }
+    case is None {}
+  }
+  var options = List[Arg]();
+  i = 0usize;
+  while i < d.options.len() {
+    if d.options[i].label != mark { options.push(Arg(d.options[i].label, fold(&d.options[i].value, &none))); }
+    i = i + 1usize;
+  }
+  Some[PartDecl](PartDecl(d.at, d.name, None, kind, options, children, foldFields(&d.fields, &none),
+    foldFns(&d.functions, &none), foldList(&d.behaviors, &none), List[EachDecl]()))
+}
+
+// The names of the world's children that hold a used file's parts: each `worldUses(file: "x.ddd")` of the world's own part,
+// whose file the reader of the world has added as a part 'x' not in the world (pegasuscore's `withDesign`)
+fn usedFiles(root: &PartDecl, mark: u32, names: &mut Names, libs: &mut List[u32]) {
+  var b = 0usize;
+  while b < root.behaviors.len() {
+    var file = String();
+    match &root.behaviors[b] {
+      case let Call(c) {
+        if c.callee.len() == 1usize && *c.callee[0] == N_WORLDUSES && c.args.len() == 1usize && c.args[0].label == N_FILE {
+          match &c.args[0].value { case let Text(t) { file.append(names.text(t.text)); } else {} }
+        }
+      }
+      else {}
+    }
+    if file.len() > 4usize {
+      file.truncate(file.len() - 4usize);
+      let stem = names.intern(file.view());
+      var i = 0usize;
+      while i < root.children.len() {
+        if root.children[i].name == stem && marked(&root.children[i], mark) { libs.push(stem); }
+        i = i + 1usize;
+      }
+    }
+    b = b + 1usize;
+  }
+}
+
+// A copied part that is in the world with no 'at:' of its own or above it (the root aside) is said, once
+fn tellAtOrigin(root: &PartDecl, used: &List[List[u32]], mark: u32, names: &mut Names, problems: &mut List[Problem]) {
+  var i = 0usize;
+  while i < used.len() {
+    var before = false;
+    var j = 0usize;
+    while j < i && !before { before = samePath(&used[j], &used[i]); j = j + 1usize; }
+    if !before { tellOne(root, &used[i], 1usize, String(), mark, names, problems); }
+    i = i + 1usize;
+  }
+}
+
+fn samePath(a: &List[u32], b: &List[u32]) bool {
+  if a.len() != b.len() { return false; }
+  var i = 0usize;
+  while i < a.len() { if *a[i] != *b[i] { return false; } i = i + 1usize; }
+  true
+}
+
+// Down the path to the copied part: 'd' holds path[k]; 'said' is the path so far, below the root
+fn tellOne(d: &PartDecl, path: &List[u32], k: usize, said: String, mark: u32, names: &mut Names, problems: &mut List[Problem]) {
+  if k >= path.len() { return; }
+  var i = 0usize;
+  while i < d.children.len() {
+    let c = &d.children[i];
+    if c.name == *path[k] {
+      if marked(c, mark) || hasOption(c, N_AT) || unsetField(c, names) is Some { return; }    // (the last says its own)
+      var name = said.clone();
+      if name.len() > 0usize { name.append("."); }
+      name.append(names.text(c.name));
+      if k + 1usize == path.len() {
+        var m = String.from("'");
+        m.append(name.view());
+        m.append("' is copied and also stands at the origin; write 'inWorld: false' if it is only copied, or give it an 'at:'");
+        problems.push(Problem(c.at, m));
+      }
+      else { tellOne(c, path, k + 1usize, name, mark, names, problems); }
+      return;
+    }
+    i = i + 1usize;
+  }
 }
 
 // -------- 1, 2: loops unrolled, numbers worked out --------
@@ -612,9 +882,19 @@ fn enter(d: &PartDecl, at: &mut List[u32], table: &mut List[Entry]) {
   at.pop();
 }
 
+// Is the design seen from a copy written at 'at'? One written there or above is, and a used file's from anywhere
+fn seen(e: &Entry, at: Spot, libs: &List[u32]) bool {
+  if e.decl.at.line < at.line || (e.decl.at.line == at.line && e.decl.at.column <= at.column) { return true; }
+  if e.path.len() < 2usize { return false; }
+  var i = 0usize;
+  while i < libs.len() { if *libs[i] == *e.path[1usize] { return true; } i = i + 1usize; }
+  false
+}
+
 // The path from the top of the design a kind names, looked for outward from
-// 'here' (the path of the part the kind is written in); None if it names none
-fn findDesign(callee: &List[u32], here: &List[u32], table: &List[Entry]) Option[usize] {
+// 'here' (the path of the part the kind is written in); None if it names none.
+// Only what is seen from the copy counts; 'anywhere' takes what is written below too, to say so
+fn findDesign(callee: &List[u32], here: &List[u32], table: &List[Entry], at: Spot, libs: &List[u32], anywhere: bool) Option[usize] {
   var k = here.len();
   while true {
     // here[0 ..< k] + callee
@@ -627,7 +907,7 @@ fn findDesign(callee: &List[u32], here: &List[u32], table: &List[Entry]) Option[
         while j < k && same { if *p[j] != *here[j] { same = false; } j = j + 1usize; }
         j = 0usize;
         while j < callee.len() && same { if *p[k + j] != *callee[j] { same = false; } j = j + 1usize; }
-        if same { return Some[usize](i); }
+        if same && (anywhere || seen(&table[i], at, libs)) { return Some[usize](i); }
       }
       i = i + 1usize;
     }
@@ -661,8 +941,8 @@ fn fnInReach(name: u32, here: &List[u32], table: &List[Entry]) bool {
   false
 }
 
-fn copied(d: &PartDecl, here: &mut List[u32], table: &List[Entry], used: &mut List[List[u32]],
-    problems: &mut List[Problem], depth: u32) Option[PartDecl] {
+fn copied(d: &PartDecl, here: &mut List[u32], table: &List[Entry], libs: &List[u32], used: &mut List[List[u32]],
+    names: &mut Names, problems: &mut List[Problem], depth: u32) Option[PartDecl] {
   if depth > 16u32 {
     problems.push(problem(d.at, "copies inside copies more than 16 deep: does a design copy itself?"));
     return None;
@@ -689,10 +969,11 @@ fn copied(d: &PartDecl, here: &mut List[u32], table: &List[Entry], used: &mut Li
     case is None {}
   }
   var design = 0usize;
+  var refused: Option[Expr] = None;
   if callee.len() > 0usize && !(callee.len() == 1usize && fnInReach(*callee[0], here, table)) {
     // Outward from the part holding it; a function of the name in reach is
     // called, and a part never copies itself or a part that holds it
-    match findDesign(&callee, here, table) {
+    match findDesign(&callee, here, table, d.at, libs, false) {
       case let Some(t) {
         let p = &table[t].path;
         var holds = p.len() <= here.len() + 1usize;
@@ -704,7 +985,24 @@ fn copied(d: &PartDecl, here: &mut List[u32], table: &List[Entry], used: &mut Li
         }
         if !holds { design = t; isCopy = true; }
       }
-      case is None {}
+      case is None {
+        // the design is written below: the part is left out and told (understand takes this marker for its kind)
+        if findDesign(&callee, here, table, d.at, libs, true) is Some {
+          var m = String.from("'");
+          var j = 0usize;
+          while j < callee.len() {
+            if j > 0usize { m.append("."); }
+            m.append(names.text(*callee[j]));
+            j = j + 1usize;
+          }
+          m.append("' is written below this copy; a design must be written above the copies of it");
+          var none = List[u32]();
+          none.push(N_NONE);
+          var said = List[Arg]();
+          said.push(Arg(N_NONE, Expr.Text(d.at, names.intern(m.view()))));
+          refused = Some[Expr](Expr.Call(d.at, none, said));
+        }
+      }
     }
   }
   here.push(d.name);
@@ -758,7 +1056,7 @@ fn copied(d: &PartDecl, here: &mut List[u32], table: &List[Entry], used: &mut Li
     i = 0usize;
     while i < dd.children.len() {
       let c = withFields(&dd.children[i], &env);
-      match copied(&c, here, table, used, problems, depth + 1u32) {
+      match copied(&c, here, table, libs, used, names, problems, depth + 1u32) {
         case let Some(x) { children.push(x); }
         case is None {}
       }
@@ -766,7 +1064,7 @@ fn copied(d: &PartDecl, here: &mut List[u32], table: &List[Entry], used: &mut Li
     }
     i = 0usize;
     while i < d.children.len() {
-      match copied(&d.children[i], here, table, used, problems, depth) {
+      match copied(&d.children[i], here, table, libs, used, names, problems, depth) {
         case let Some(x) { children.push(x); }
         case is None {}
       }
@@ -782,7 +1080,7 @@ fn copied(d: &PartDecl, here: &mut List[u32], table: &List[Entry], used: &mut Li
     var children = List[PartDecl]();
     var i = 0usize;
     while i < d.children.len() {
-      match copied(&d.children[i], here, table, used, problems, depth) {
+      match copied(&d.children[i], here, table, libs, used, names, problems, depth) {
         case let Some(x) { children.push(x); }
         case is None {}
       }
@@ -791,6 +1089,10 @@ fn copied(d: &PartDecl, here: &mut List[u32], table: &List[Entry], used: &mut Li
     let none = List[Bound]();
     var kind: Option[Expr] = None;
     match &d.kind {
+      case let Some(e) { kind = Some[Expr](fold(e, &none)); }
+      case is None {}
+    }
+    match &refused {
       case let Some(e) { kind = Some[Expr](fold(e, &none)); }
       case is None {}
     }
@@ -813,39 +1115,6 @@ fn withFields(d: &PartDecl, env: &List[Bound]) PartDecl {
   while i < d.children.len() { children.push(withFields(&d.children[i], env)); i = i + 1usize; }
   PartDecl(d.at, d.name, None, kind, foldArgs(&d.options, env), children, foldFields(&d.fields, env),
     foldFns(&d.functions, env), foldList(&d.behaviors, env), List[EachDecl]())
-}
-
-fn withoutDesigns(d: &PartDecl, here: &mut List[u32], used: &List[List[u32]]) Option[PartDecl] {
-  here.push(d.name);
-  var i = 0usize;
-  while i < used.len() {
-    let u = &used[i];
-    if u.len() == here.len() {
-      var same = true;
-      var j = 0usize;
-      while j < u.len() && same { if *u[j] != *here[j] { same = false; } j = j + 1usize; }
-      if same { here.pop(); return None; }
-    }
-    i = i + 1usize;
-  }
-  var children = List[PartDecl]();
-  i = 0usize;
-  while i < d.children.len() {
-    match withoutDesigns(&d.children[i], here, used) {
-      case let Some(x) { children.push(x); }
-      case is None {}
-    }
-    i = i + 1usize;
-  }
-  here.pop();
-  let none = List[Bound]();
-  var kind: Option[Expr] = None;
-  match &d.kind {
-    case let Some(e) { kind = Some[Expr](fold(e, &none)); }
-    case is None {}
-  }
-  Some[PartDecl](PartDecl(d.at, d.name, None, kind, foldArgs(&d.options, &none), children, foldFields(&d.fields, &none),
-    foldFns(&d.functions, &none), foldList(&d.behaviors, &none), List[EachDecl]()))
 }
 
 // What 'env' binds, less the names in 'hide': a function's own names (parameters, lets, loops) are read as it runs, so a
