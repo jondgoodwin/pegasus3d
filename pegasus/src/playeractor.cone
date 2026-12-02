@@ -30,8 +30,9 @@ pub struct InputSample {
   pub down: bool;                   // W198: the pointer's button is down now (the mouse's left, the pad's south): going down on a card clicks it
   pub flyToggle: bool;              // W200: F (the pad's west button) went down since the last sample: the visitor's flight choice flips
   pub rise: f32;                    // the pad's shoulders: climb (+) and descend (-), -1 to 1
-  pub text: String;                 // W262: the characters typed since the last sample (the browser's panel takes them when its field has the keys)
+  pub text: String;                // W262: the characters typed since the last sample (the browser's panel takes them when its field has the keys)
   pub chromeKeys: u32;              // CK_...: Tab, Escape, Enter, Backspace went down
+  pub levels: u64;                  // W265: the buttons held now, as bits of inputmap.cone's deviceLevelName (keys, the mouse's left, the pad's buttons)
 }
 
 // The way the person walks and faces (the yaw Sim takes): on the desktop the mouse look's; in the headset (--xr) the head's,
@@ -165,6 +166,12 @@ actor Player {
   probe: ChromeProbe;               // PEGASUS_CHROME_AT: a headless run opens the panel
   chromeStamp: u64;                 // what Render was last told of the panel (so it is told only what changed)
   chromeTold: bool;                 // Render has been told the panel open
+  // The input map (W265; inputmap.cone, data\input-bindings.map): the keys, buttons and sticks become actions, and the actions are carried out below
+  inputMap: InputMap;
+  mapped: bool;                     // the table was found and read (else the legacy key math stays)
+  mapSeq: u64;                      // the actions already shown in the readout
+  mapStack: String;                 // the stack text last shown
+  mapClockNs: u64;                  // when the first input came (the map's clock is milliseconds from it)
 
   fn init(self: &new, render: Render, loader: Loader, audio: Audio, moves: StateWriter[MoveIntent],
       looks: StateWriter[LookIntent], drawn: StateReader[DrawnFrame], rays: StateReader[HandRay], finished: Sender[i32], mutant: bool, xr: bool) {
@@ -174,12 +181,20 @@ actor Player {
     var flyStep = 0u64;
     let fe = libc.getenv("PEGASUS_FLY_AT");
     if (fe as usize) != 0usize { flyStep = argNumber(fe); }
+    var im = loadInputMap(0u32);
+    let ok = im.problem.len() == 0usize;
+    if !ok { print <- "input: the map is off (the legacy keys stay): ", im.problem.view(), "\n"; }
+    else {
+      let we = libc.getenv("PEGASUS_INPUT_WORLD");
+      if (we as usize) != 0usize { _ = applyWorldSpec(&mut im, argString(we).view()); }
+    }
     *self = Self(render, loader, audio, moves, looks, drawn, None[Sim], 0., -0.15, 0., true, false, mutant, ScriptPresses(), 0usize, false,
       rays, 0u64, xr, Zones(), 0u32, 1u32, finished, 0u64, String(),Crossing.idle(mutantIs("release-before-admit")), 0u32, 0u32, 0u64, 0u64,
       List[Receiver[bool]](), false, 0u64, 0u64, false, limit, 0u64,
       CardDecls(), 0u32, Click.idle(mutantIs("card-needs-hold")), NO_CARD, NO_CARD,List[String](), List[Back](), String(), Vec3(0., 0., 0.), 0.,
       List[CardPress](), 0usize, 0u64, 0u32, List[String](), NO_CARD, false, 0u64, flyStep,
-      Chrome.make(chromeStorePath(), mutantIs("chrome-forward-kept")), ChromeProbe.fromEnv(), 0u64, false);
+      Chrome.make(chromeStorePath(), mutantIs("chrome-forward-kept")), ChromeProbe.fromEnv(), 0u64, false,
+      im, ok, 0u64, String(), 0u64);
   }
 
   // Scripted card presses for a headless run
@@ -682,6 +697,16 @@ actor Player {
     selfactor.enter(current, c.to.clone(), c.arrival.clone(), nowNs);
   }
 
+  // W265's readout: one line when the last action resolved, or the stack of bands, changes (never for a stick's axis)
+  fn showInput(self: &mut) {
+    let stack = inputMap.stackText();
+    if inputMap.lastSeq != mapSeq || stack.view() != mapStack.view() {
+      mapSeq = inputMap.lastSeq;
+      mapStack = String.from(stack.view());
+      print <- "input: ", stack.view(), " | last: ", if inputMap.last.len() > 0usize { inputMap.last.view() } else { "(none)" }, "\n";
+    }
+  }
+
   fn sayFlight(self: &) {
     printStr(if flying { "player: flight on\n" } else { "player: flight off (the person comes down)\n" });
   }
@@ -694,53 +719,48 @@ actor Player {
     let panel = self.chromeStep(&i, &ray);
     let off = (panel & 1u32) != 0u32;
     let aimed = (panel & 2u32) != 0u32;
-    let dx = if off { 0. } else { i.dx };
-    let dy = if off { 0. } else { i.dy };
-    let keys = if off { 0u32 } else { i.keys };
-    let walkIn = if off { 0. } else { i.walk };
-    let strafeIn = if off { 0. } else { i.strafe };
-    let pressedIn = i.pressed && !off;
-    let downIn = i.down && !off;
-    yaw = yaw - dx * LOOK_PER_PIXEL;
-    pitch = pitch - dy * LOOK_PER_PIXEL;
+    let pulled = ray.pulls != seenPulls;
+    let nowNs = u64.from(Instant.now().nanos());
+    // W265: what the devices ask. The input map makes it from the signals (data\input-bindings.map); unmapped, the legacy sums
+    // (legacyIntents) stand. While the panel is open it takes the desktop's mouse, keys and pad, so the map and the sums see none of them
+    let g = InputSample(if off { 0u32 } else { i.keys }, if off { 0. } else { i.dx }, if off { 0. } else { i.dy }, i.pressed && !off, if off { 0. } else { i.walk },
+      if off { 0. } else { i.strafe }, i.down && !off, i.flyToggle && !off, if off { 0. } else { i.rise }, String(), 0u32, if off { 0u64 } else { i.levels });
+    var t = legacyIntents(g.keys, g.dx, g.dy, g.walk, g.strafe, g.rise, ray.walk, ray.strafe, ray.rise, g.flyToggle, g.pressed);
+    if mapped {
+      feedDevices(&mut inputMap, &g, &ray, pulled);
+      inputMap.step(nowNs / 1000000u64);
+      t = intentsOf(&inputMap.out);
+      self.showInput();
+    }
+    yaw = yaw - t.lookX * LOOK_PER_PIXEL;
+    pitch = pitch - t.lookY * LOOK_PER_PIXEL;
     if pitch > MOST_PITCH { pitch = MOST_PITCH; }
     if pitch < 0. - MOST_PITCH { pitch = 0. - MOST_PITCH; }
     if xr {
       // the head's turn steers the walk, every poll (the mouse look is not read in a headset)
       looks.put(&LookIntent(steerYaw(xr, yaw, drawn.newest().yaw), pitch, eyeHeight));
-    } else if dx != 0. || dy != 0. { looks.put(&LookIntent(yaw, pitch, eyeHeight)); }
-    var f: f32 = 0.;
-    var r: f32 = 0.;
-    if (keys & HOLD_W) != 0u32 { f = f + 1.; }
-    if (keys & HOLD_S) != 0u32 { f = f - 1.; }
-    if (keys & HOLD_D) != 0u32 { r = r + 1.; }
-    if (keys & HOLD_A) != 0u32 { r = r - 1.; }
-    // a gamepad's left stick, and in the headset the left controller's (both walk where the look, or the head, faces)
-    f = clampUnit(f + walkIn + ray.walk);
-    r = clampUnit(r + strafeIn + ray.strafe);
+    } else if t.lookX != 0. || t.lookY != 0. { looks.put(&LookIntent(yaw, pitch, eyeHeight)); }
+    let f = t.forward;
+    let r = t.strafe;
     // flight (W200): F, the pad's west button or (headset) the left X flips the choice; Space and C, the pad's shoulders or (headset) the
     // right stick's up and down climb and descend. Sim eases these into the samples (Flier); with flight off they change nothing
-    if i.flyToggle && !off { flying = !flying; self.sayFlight(); }
+    if t.flight { flying = !flying; self.sayFlight(); }
     if ray.flyToggles != seenFlyToggles {
       if ((ray.flyToggles - seenFlyToggles) & 1u64) == 1u64 { flying = !flying; self.sayFlight(); }
       seenFlyToggles = ray.flyToggles;
     }
-    var up: f32 = 0.;
-    if (keys & HOLD_UP) != 0u32 { up = up + 1.; }
-    if (keys & HOLD_DOWN) != 0u32 { up = up - 1.; }
-    up = clampUnit(up + (if off { 0. } else { i.rise }) + ray.rise);
+    let up = t.rise;
     moves.put(&MoveIntent(f, r, flying, up));
     // A person's press acts on what they see (W218): a frame, or a headset ray, drawn from another zone than the one they are in (about a
     // frame after a crossing) points at nothing, for the world and for a card (Click.offFrame)
     let anyFrame = mutantIs("card-aim-any-frame");
-    if pressedIn {
+    if t.usePress {
       let d = drawn.newest();
       let along = Vec3(0. - sin(d.yaw) * cos(d.pitch), sin(d.pitch), 0. - cos(d.yaw) * cos(d.pitch));
       if anyFrame || d.zone == current { self.press(d.eye, along, d.displayNs); }
     }
     // In the headset: the trigger's pulls Render counted since the last look become presses along the controller's ray
     // (the ray is the one Render drew, the same pointer action as a mouse press; on the desktop the count stays 0)
-    let pulled = ray.pulls != seenPulls;
     if pulled {
       seenPulls = ray.pulls;
       if !aimed && ray.valid && (anyFrame || ray.zone == current) { self.press(ray.from, ray.along, ray.atNs); }
@@ -748,7 +768,6 @@ actor Player {
     // the pointer on a portal card (W198): the headset's controller ray, or the desktop's look; the button or trigger down (a press that
     // went down and up between two looks counts too). A look off the zone's own frame only records the button, whether or not the zone's
     // cards are known yet or a crossing is still ending
-    let nowNs = u64.from(Instant.now().nanos());
     if xr {
       let down = ray.valid && (ray.held || pulled);
       if click.offFrame(ray.zone, current, down, nowNs, anyFrame) {}
@@ -758,7 +777,7 @@ actor Player {
       }
     } else {
       let d = drawn.newest();
-      let down = downIn || pressedIn;
+      let down = g.down || g.pressed;
       if click.offFrame(d.zone, current, down, nowNs, anyFrame) {}
       else if cards.len() > 0usize {
         let along = Vec3(0. - sin(d.yaw) * cos(d.pitch), sin(d.pitch), 0. - cos(d.yaw) * cos(d.pitch));
