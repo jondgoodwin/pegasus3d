@@ -107,8 +107,19 @@ def rows():
         for p in split_top(params):
             head, _, default = p.partition(" = ")
             pname, _, rest = head.partition(":")
+            # a choice among words: Pure as u32 words(both, lower, raise); a call writes one bare and the tool gets its place
+            wm = re.search(r"\s+words\(([^)]*)\)\s*$", rest)
+            words = [w.strip() for w in wm.group(1).split(",")] if wm else []
+            if wm:
+                rest = rest[:wm.start()]
+                if not all(re.fullmatch(r"[A-Za-z]\w*", w) for w in words) or len(set(words)) != len(words):
+                    sys.exit(f"{where}: the words of {pname.strip()} must be distinct names")
             ty, _, cast = rest.strip().partition(" as ")
             pname, ty, cast = pname.strip(), ty.strip(), cast.strip()
+            if words and ty != "Pure":
+                sys.exit(f"{where}: {pname} takes words, so it is Pure")
+            if words and default.strip() in words:
+                default = repr(float(words.index(default.strip())))
             # a function the tool calls: Fn(Pure, Pure) Pure, so many numbers in and one out
             arity = 0
             fn = re.fullmatch(r"Fn\((Pure(?:, *Pure)*)\) Pure", ty)
@@ -116,7 +127,7 @@ def rows():
                 ty, arity = "Function", len(fn.group(1).split(","))
             elif ty not in NUMBERS and ty not in SLOTS and ty not in HANDLES:
                 sys.exit(f"{where}: unknown parameter type {ty} for {pname}")
-            plist.append({"name": pname, "ty": ty, "cast": cast, "arity": arity,
+            plist.append({"name": pname, "ty": ty, "cast": cast, "arity": arity, "words": words,
                           "default": parse_default(default, ty, where) if default.strip() else None})
         names = {p["name"] for p in plist}
         for used in re.findall(r"\{(\w+)\}", expr):
@@ -195,7 +206,12 @@ def generate():
             if p["default"] is not None:
                 for w in p["default"]:
                     out.append(f"  fallback{k}.push(0x{w:016X}u64);")
-            out.append(f'  params.push(ToolParam(names.intern("{p["name"]}"), Ty.{p["ty"]}, {"true" if p["default"] is None else "false"}, fallback{k}, {p["arity"]}u32));')
+            if p["words"]:
+                out.append(f"  var words{k} = List[u32]();")
+            for w in p["words"]:
+                out.append(f'  words{k}.push(names.intern("{w}"));')
+            wl = f"words{k}" if p["words"] else "List[u32]()"
+            out.append(f'  params.push(ToolParam(names.intern("{p["name"]}"), Ty.{p["ty"]}, {"true" if p["default"] is None else "false"}, fallback{k}, {p["arity"]}u32, {wl}));')
         form = r["name"].partition(":")[2]
         form_id = f'names.intern("{form}")' if form else "N_NONE"
         out.append(f"  ToolSignature(path, params, Ty.{r['makes']}, {slots_of(r['makes'])}u32, 1u32, {form_id})")
