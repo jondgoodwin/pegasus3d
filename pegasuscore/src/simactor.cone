@@ -687,7 +687,7 @@ pub actor Sim {
         case is None[BrowserSink] {}
       }
     }
-    if role == SIM_SERVER { self.serveJoins(); }
+    if role == SIM_SERVER { self.statementTimeouts(); self.serveJoins(); }
     if aimed.len() > 0usize { self.aimPresses(); }
     if role == SIM_CLIENT { self.admitClient(); } else { self.admit(); }
     if role == SIM_CLIENT { self.moveClient(); self.mergeParts(); }
@@ -910,6 +910,14 @@ pub actor Sim {
   }
 
   // netmsg -> Sim (event): a connection joined or left, a message came, a stream's newest value came
+  // W274, client: the statement `Statements` made for the server's challenge goes to the server
+  pub async fn statementReady(self, text: String) {
+    match &mut net.link {
+      case var &mut Some(c) { sendReliable(c, &encodeStatement(text.view())); }
+      else {}
+    }
+  }
+
   pub async fn onNet(self, ev: NetEvent) {
     if role == SIM_SERVER { self.serverEvent(ev); }
     else if role == SIM_CLIENT { self.clientEvent(ev); }
@@ -956,10 +964,16 @@ pub actor Sim {
       // (the world's name is checked once the zone is loaded: serveJoins)
       net.clients[k].world = says.world.clone();
       net.clients[k].helloed = true;
+      self.challenge(k);
     } else if says.tag == C_PREPARED {
       // before its Hello: this connection is only prepared (no person, no slot until C_ADMIT)
       if net.clients[k].helloed { net.malformed = net.malformed + 1u64; return; }
       net.clients[k].prepared = true;
+      self.challenge(k);
+    } else if says.tag == C_STATEMENT {
+      // W274: the answer to the challenge. Nothing is admitted until it verifies
+      if net.clients[k].nonce.len() == 0usize || net.clients[k].verified { net.malformed = net.malformed + 1u64; return; }
+      self.judgeStatement(k, says.text.view());
     } else if says.tag == C_ADMIT {
       if !net.clients[k].staged || net.clients[k].declared { net.malformed = net.malformed + 1u64; return; }
       self.admitStaged(k, says.world.view());
@@ -998,6 +1012,71 @@ pub actor Sim {
     if ack > net.clients[k].partsAck { net.clients[k].partsAck = ack; }
   }
 
+  // W274: does this server want a signed statement of every person (it was given the account service's keys)?
+  fn needsStatement(self: &) bool {
+    match &io.net.keys {
+      case let Some(k) { true }
+      case is None[Keyset] { false }
+    }
+  }
+
+  // Ask the connection who the person is: a fresh nonce its statement must carry (once per connection)
+  fn challenge(self: &mut, k: usize) {
+    if !self.needsStatement() || net.clients[k].nonce.len() > 0usize { return; }
+    let raw = randomBytes(16usize);
+    let nonce = b64u(raw.view());
+    let r = &mut net.clients[k];
+    sendReliable(&mut r.conn, &encodeChallenge(nonce.view()));
+    r.nonce = nonce;
+    r.challengedAt = step;
+  }
+
+  // The statement a connection sent: checked against the account service's keys, this world's id and the nonce given it
+  fn judgeStatement(self: &mut, k: usize, text: &str) {
+    var why = String();
+    var good = false;
+    var who = String();
+    var name = String();
+    var guest = false;
+    match &io.net.keys {
+      case let Some(keys) {
+        match checkStatement(text, keys, io.net.worldId.view(), net.clients[k].nonce.view(), nowSeconds()) {
+          case let Ok(st) {
+            good = true; who = st.sub.clone(); name = st.name.clone(); guest = st.guest;
+          }
+          case let Err(e) { e.toText(&uni why.textOut()); }
+        }
+      }
+      case is None[Keyset] { why = String.from("this server takes no statements"); }
+    }
+    if !good {
+      print <- "sim: person "; print <- net.clients[k].id; print <- " refused: its statement is bad ("; printStr(why.view()); print <- ")\n";
+      self.refuse(k, "the signed statement was refused");
+      return;
+    }
+    if guest {
+      name = String.from("guest ");
+      var j = 0usize;
+      while j < 4usize && j < who.len() { name.appendByte(who.view()[j]); j = j + 1usize; }
+    }
+    let r = &mut net.clients[k];
+    r.verified = true; r.who = who; r.name = name; r.guest = guest;
+  }
+
+  // Held for a statement: a connection that was challenged and has said nothing good in 900 steps (15 s) is refused
+  fn statementTimeouts(self: &mut) {
+    if !self.needsStatement() { return; }
+    var i = 0usize;
+    while i < net.clients.len() {
+      let r = &net.clients[i];
+      if r.nonce.len() > 0usize && !r.verified && r.hangUpAt == 0u64 && step >= r.challengedAt + 900u64 {
+        print <- "sim: person "; print <- r.id; print <- " refused: no statement\n";
+        self.refuse(i, "no signed statement came");
+      }
+      i = i + 1usize;
+    }
+  }
+
   fn refuse(self: &mut, k: usize, why: &str) {
     let r = &mut net.clients[k];
     sendReliable(&mut r.conn, &encodeRefused(why));
@@ -1006,13 +1085,21 @@ pub actor Sim {
     print <- "sim: connection "; print <- r.id; print <- " refused: "; printStr(why); print <- "\n";
   }
 
+  // W274, the admission hold: when statements are wanted, a row is let in only after its statement verified
+  // (the mutant "admit-unverified" lets it in without)
+  fn mayAdmit(self: &, i: usize) bool {
+    if !self.needsStatement() || net.clients[i].verified { return true; }
+    mutantIs("admit-unverified")
+  }
+
   // The clients that said Hello are let in once the zone is ready: its shapes
   // are all built. The declarations go as bulk (reliable, in order)
   fn serveJoins(self: &mut) {
     if !haveImage || heldShapes.len() < zoneKeys { return; }
     var i = 0usize;
     while i < net.clients.len() {
-      if net.clients[i].helloed && !net.clients[i].declared && !net.clients[i].staged && net.clients[i].hangUpAt == 0u64 {
+      if net.clients[i].helloed && !net.clients[i].declared && !net.clients[i].staged && net.clients[i].hangUpAt == 0u64
+         && self.mayAdmit(i) {
         var live = 0usize;
         each q in &net.clients { if q.declared { live = live + 1usize; } }
         // a client that names no world has none: it is told this one's address in the Welcome, and gets the world from there
@@ -1046,13 +1133,16 @@ pub actor Sim {
     var live = 0usize;
     each q in &net.clients { if q.declared { live = live + 1usize; } }
     if live >= MOST_PEOPLE { self.refuse(k, "the zone is full"); return; }
+    if !self.mayAdmit(k) { self.refuse(k, "a signed statement is required"); return; }
     let r = &mut net.clients[k];
     r.person = PersonState(person.feet, 0.);
     r.declared = true;
     net.joins = net.joins + 1u64;
     net.everJoined = true;
     sendReliable(&mut r.conn, &encodeAdmitted());
-    print <- "sim: person "; print <- r.id; print <- " admitted at step "; print <- step; print <- " (name "; printStr(name); print <- ")\n";
+    print <- "sim: person "; print <- r.id; print <- " admitted at step "; print <- step; print <- " (name "; printStr(name); print <- ")";
+    if r.verified { print <- " signed in as "; printStr(r.who.view()); print <- " ("; printStr(r.name.view()); print <- if r.guest { ", guest)" } else { ")" }; }
+    print <- "\n";
   }
 
   // Row 'i' is let in: its welcome, the declarations as bulk, and Joined
@@ -1067,7 +1157,9 @@ pub actor Sim {
     net.joins = net.joins + 1u64;
     net.everJoined = true;
     print <- "sim: person "; print <- r.id; print <- " joined at step "; print <- step; print <- ": "; print <- u64.from(sh.len() + 2usize);
-    print <- " declaration messages\n";
+    print <- " declaration messages";
+    if r.verified { print <- ", signed in as "; printStr(r.who.view()); print <- " ("; printStr(r.name.view()); print <- if r.guest { ", guest)" } else { ")" }; }
+    print <- "\n";
   }
 
   // Move, on the server: every client's body, from the samples it sent
@@ -1220,6 +1312,12 @@ pub actor Sim {
         worldAsked = true;
         print <- "sim: the server runs the world at "; printStr(says.world.view()); print <- ": fetching it from there\n";
         loader.openWorld(says.world.clone(), selfactor, SIM_CLIENT);
+      }
+    } else if says.tag == S_CHALLENGE {
+      // the server wants a signed statement of who this person is, for this nonce and the world it believes it is joining
+      match &io.net.statements {
+        case let Some(st) { st.statementFor(says.nonce.clone(), io.net.worldId.clone(), selfactor); }
+        case is None[Statements] { print <- "sim: the server asks for a signed statement and this client has none to give\n"; }
       }
     } else if says.tag == S_SHAPES {
       each s in &says.shapes { net.shapesGot.push(*s); }

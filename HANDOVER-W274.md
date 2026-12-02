@@ -84,3 +84,19 @@ flag (lists above plus the new ones); what stage 1 still lacks (Google sign-in, 
 export/deletion, age band, OS secret store for the token, fetching the key set over http). Then Edit only the Status cell of row W274 in
 `C:\Users\jondg\MyDrive\Incubator\3D Web\lane-queue.md`, starting `review — `.
 Before the report: stop every process you started (accountservice, pegasus-server, clients).
+
+## STATE AT HANDOVER 2 (second W274c agent; read this first, it supersedes "Still to do")
+Written, committed, NOT yet all compiled:
+- Step 3 DONE and compiles (`build-w274.ps1 pegasuscore build`; pegasus-server built release OK with it): netplay.cone (S_CHALLENGE=C_STATEMENT=7, MOST_STATEMENT, putLong/rlong, encodeChallenge/encodeStatement, ClientRow fields nonce/challengedAt/verified/who/name/guest,
+  NetStart fields keys/worldId/statements, `pub actor trait Statements {statementFor(nonce, worldId, sim)}`, mutant "statement-short" in putLong), simactor.cone (needsStatement, challenge, judgeStatement, statementTimeouts (900 steps), mayAdmit with mutant "admit-unverified",
+  admitStaged hold, log lines "signed in as WHO (NAME[, guest])", client S_CHALLENGE branch, `statementReady` behaviour), netcheck.cone `checkStatementWire` (g in checkConnected) - NOT yet run (`pegasus-server --checks`; also try PEGASUS_MUTANT=statement-short must fail).
+- Step 5 DONE: pegasusserver.cone flags `--account-keys FILE` `--world-id ID` (release build compiled). Default world id = --world-url; with `--world FILE` give --world-id explicitly.
+- Step 4 WRITTEN, UNCOMPILED: pegasus/src/signin.cone (actors Poster, Signer; flags in pegasus.cone: --signin EMAIL, --signin-code, --account-url, --signin-dir, --guest, --no-statement, --world-id; runSignin; imports json/stdinput/jose added to pegasus.cone).
+  A release build of pegasus was started in background writing /c/src/zz-w274/peg-build.log (check it; else run `powershell -File build-w274.ps1 pegasus build --release` and read errors). Likely fixes needed: Request.headers.add, `e` printing, Path.from(&str), Duration/Instant imports, `String.trim`, stdinput.readLine signature (`readLine(line: &mut String) Result[bool, IoErrorKind]`).
+- Step 6 NOT STARTED: pegasus/tools/signin-test.ps1. Plan: accountservice exe `accountservice\build\debug\accountservice.exe PORT DB` hidden, stdout to file (set PATH with C:\src\cone\deps\openssl); run `pegasus.exe --signin EMAIL --account-url http://127.0.0.1:PORT --signin-dir DIR` as a .NET Process with redirected stdin, wait for the "the code for E is NNNNNN" line in the service log, write the code to its stdin;
+  GET /jwks.json to a file; server `pegasus-server --port P --loopback --world worlds\first.ddd --world-id test-world --account-keys JWKS --steps 1800`; clients (cwd pegasus\, `--no-audio --join 127.0.0.1:P --world worlds\first.ddd --world-id test-world --steps 200 --stand --signin-dir DIR`):
+  A signed in (its own dir with the token), B `--guest` (own dir), C `--world-id other-world` (server log "refused: its statement is bad"; no "joined"), D `--no-statement` (server log "refused: no statement" after 900 steps; no "joined"). Expect exactly 2 "sim: person N joined" lines, A's with "signed in as ... (NAME)", B's with "(guest NNNN, guest)".
+  Mutant: PEGASUS_MUTANT=admit-unverified on the server must make D joined (3 joined lines) so the test fails. Also run the old path (no --account-keys) once via net-test.ps1 loop to show it still works.
+- Step 7: `pegasus.exe --checks` and `pegasus-server --checks` exit 0 (release builds; PATH needs SDL3 and openssl dirs).
+- Step 8: report + queue Status cell (see "The report" above).
+Note: `R` is a PowerShell alias (Invoke-History): don't name helper functions R. `python -` with no stdin hangs: don't.

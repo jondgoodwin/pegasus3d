@@ -40,6 +40,11 @@ pub const C_DEFINES = 4u32;         // a client's world's definition: its part c
 pub const C_PREPARED = 5u32;
 pub const C_ADMIT = 6u32;
 pub const S_ADMITTED = 6u32;
+// W274, signing in: with a key set the server asks each connection for a signed statement of who the person is, naming a nonce;
+// the client's answer carries the statement's text (about 600 bytes: a long string, with a 32-bit length)
+pub const S_CHALLENGE = 7u32;
+pub const C_STATEMENT = 7u32;
+pub const MOST_STATEMENT = 1000usize;
 pub const S_REFUSED = 1u32;
 pub const S_WELCOME = 2u32;
 pub const S_SHAPES = 4u32;
@@ -74,6 +79,18 @@ fn putU64(out: &mut List[u8], v: u64) {
 fn putF32(out: &mut List[u8], f: f32) { putU32(out, f.bits()); }
 
 fn putVec3(out: &mut List[u8], v: Vec3) { putF32(out, v.x); putF32(out, v.y); putF32(out, v.z); }
+
+// A string up to MOST_STATEMENT bytes, its length a 32-bit number (a statement is too long for putStr's one byte)
+fn putLong(out: &mut List[u8], s: &str) {
+  let b: &Array[u8] = s;
+  var n = b.len();
+  if n > MOST_STATEMENT { n = MOST_STATEMENT; }
+  // (the mutant statement-short: a statement is cut at putStr's 200 bytes, so its signature cannot verify)
+  if mutantIs("statement-short") && n > 200usize { n = 200usize; }
+  putU32(out, u32.from(n));
+  var i = 0usize;
+  while i < n { out.push(b[i]); i = i + 1usize; }
+}
 
 fn putStr(out: &mut List[u8], s: &str) {
   let b: &Array[u8] = s;
@@ -125,6 +142,15 @@ struct Take {
     let y = self.rf32();
     let z = self.rf32();
     Vec3(x, y, z)
+  }
+
+  fn rlong(self: &mut) String {
+    var s = String();
+    let n = self.r32();
+    if usize.from(n) > MOST_STATEMENT { ok = false; return s; }
+    var i = 0u32;
+    while i < n && ok { s.appendByte(u8.from(self.r8())); i = i + 1u32; }
+    s
   }
 
   fn rstr(self: &mut) String {
@@ -555,10 +581,16 @@ pub struct ClientRow {
   pub prepared: bool;               // its connection is only prepared (C_PREPARED): joined up to admission, no person, no slot
   pub staged: bool;                 // the declarations were sent to a prepared row: it waits for C_ADMIT
   pub stagedAt: u64;                // the step they were sent at
+  pub nonce: String;                // W274: the challenge sent it (empty: none yet)
+  pub challengedAt: u64;            // the step it was sent at
+  pub verified: bool;               // its statement was checked and good
+  pub who: String;                  // the statement's person id for this world
+  pub name: String;                 // the statement's display name
+  pub guest: bool;                  // the statement was a guest's (its device key's)
 
   pub fn make(id: u32, conn: Connection) ClientRow {
     ClientRow(id, conn, PersonState(Vec3(0., 0., 0.), 0.), 0u32, BodySamples(), false, String(), false, 0u64, 0u64, 0u64, 0i64, 0u64, 0u64, 0usize, false, 0u64,
-      false, false, 0u64)
+      false, false, 0u64, String(), 0u64, false, String(), String(), false)
   }
 
   // The samples a packet carried: those newer than any held are kept
@@ -617,6 +649,20 @@ pub fn encodePress(a: &Action) List[u8] {
   out
 }
 
+// The answer to a challenge: the signed statement's text
+pub fn encodeStatement(text: &str) List[u8] {
+  var out = List[u8]();
+  putU8(&mut out, C_STATEMENT); putLong(&mut out, text);
+  out
+}
+
+// The server's challenge: a nonce the statement must carry
+pub fn encodeChallenge(nonce: &str) List[u8] {
+  var out = List[u8]();
+  putU8(&mut out, S_CHALLENGE); putStr(&mut out, nonce);
+  out
+}
+
 pub fn encodePrepared() List[u8] {
   var out = List[u8]();
   putU8(&mut out, C_PREPARED);
@@ -650,12 +696,13 @@ pub struct ClientSays {
   pub action: Action;
   pub parts: u32;                   // C_DEFINES: the client's part count
   pub sum: u64;                     // C_DEFINES: the client's definition sum
+  pub text: String;                 // C_STATEMENT: the signed statement
 }
 
 pub fn decodeClientSays(data: Bytes) ClientSays {
   var t = Take.make(data);
   let tag = t.r8();
-  var out = ClientSays(0u32, 0u32, String(), Action(0u32, NO_PART, Vec3(0., 0., 0.), Vec3(0., 0., 0.), 0u64, 0u32), 0u32, 0u64);
+  var out = ClientSays(0u32, 0u32, String(), Action(0u32, NO_PART, Vec3(0., 0., 0.), Vec3(0., 0., 0.), 0u64, 0u32), 0u32, 0u64, String());
   if tag == C_DEFINES {
     out.parts = t.r32();
     out.sum = t.r64();
@@ -671,6 +718,8 @@ pub fn decodeClientSays(data: Bytes) ClientSays {
     out.action = Action(verb, receiver, from, along, made, ORIGIN_PERSON);
   } else if tag == C_RESYNC {
   } else if tag == C_PREPARED {
+  } else if tag == C_STATEMENT {
+    out.text = t.rlong();
   } else if tag == C_ADMIT {
     out.world = t.rstr();            // the visitor's name
   } else {
@@ -818,12 +867,13 @@ pub struct ServerSays {
   pub sum: u64;
   pub keys: u32;
   pub shapes: ShapeTable;           // S_SHAPES
+  pub nonce: String;                // S_CHALLENGE
 }
 
 pub fn decodeServerSays(data: Bytes) ServerSays {
   var t = Take.make(data);
   let tag = t.r8();
-  var out = ServerSays(0u32, String(), 0u32, 0u32, String(), Vec3(0., 0., 0.), 0u32, 0u64, 0u32, ShapeTable());
+  var out = ServerSays(0u32, String(), 0u32, 0u32, String(), Vec3(0., 0., 0.), 0u32, 0u64, 0u32, ShapeTable(), String());
   if tag == S_REFUSED {
     out.why = t.rstr();
   } else if tag == S_WELCOME {
@@ -840,6 +890,8 @@ pub fn decodeServerSays(data: Bytes) ServerSays {
       out.shapes.push(ContentShapes(key, BoxShape(ch, cc), BoxShape(ph, pc)));
       i = i + 1u32;
     }
+  } else if tag == S_CHALLENGE {
+    out.nonce = t.rstr();
   } else if tag != S_JOINED && tag != S_ADMITTED {
     return out;
   }
@@ -945,6 +997,12 @@ pub const PHASE_JOINED = 2u32;      // client: in
 pub const PHASE_REFUSED = 3u32;     // client: the server said no
 pub const PHASE_GONE = 4u32;        // client: the connection ended
 
+// What a client asks for a signed statement (W274): the browser's actor, which signs in as the person (the account service) or as a
+// guest (a device key). It answers by sending the Sim `statementReady`.
+pub actor trait Statements {
+  pub async fn statementFor(self, nonce: String, worldId: String, sim: Sim);
+}
+
 // How a Sim is started for connected play (SimStart.net)
 pub struct NetStart {
   pub role: u32;                    // SIM_WHOLE, SIM_SERVER or SIM_CLIENT
@@ -960,8 +1018,11 @@ pub struct NetStart {
   pub worldUrl: String;             // server: the address clients fetch the world from, when the server reads it from a folder (--world-url); else empty
   pub journal: String;              // server: the folder of the world's journal (--journal DIR; W278); empty: none, the world is lost with the process
   pub journalEvery: u32;            // server: a snapshot every this many committed steps (--journal-snapshot-every N)
+  pub keys: Option[Keyset];         // server: the account service's public keys (--account-keys): each person must send a signed statement to be admitted; none: the old name-at-join way
+  pub worldId: String;              // server: the audience a statement must name (--world-id); client: the audience it asks the statement for
+  pub statements: Option[Statements]; // client: who answers the server's challenge with a statement; none: it answers nothing
 
-  pub fn whole() NetStart { NetStart(SIM_WHOLE, String(), 0u32, false, 0u32, 0u32, 0u32, false, true, false, String(), String(), 25u32) }
+  pub fn whole() NetStart { NetStart(SIM_WHOLE, String(), 0u32, false, 0u32, 0u32, 0u32, false, true, false, String(), String(), 25u32, None[Keyset], String(), None[Statements]) }
 }
 
 pub struct NetState {

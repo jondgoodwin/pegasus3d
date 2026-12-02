@@ -1,0 +1,193 @@
+// W274: the browser's side of signing in (a proof of concept, stage 1; the design is `Browser\doc\...`, the report names what it lacks).
+//
+// `pegasus --signin EMAIL` asks the account service for a code (which the service prints on ITS console: a stand-in for mail), reads
+// the code from this program's standard input (or `--signin-code CODE`), and keeps the refresh token it is given in a file,
+// `%LOCALAPPDATA%\Pegasus\signin\refresh.txt` (`--signin-dir DIR` names another folder). The file is a STAND-IN for the operating
+// system's secret store: anyone who can read it is the person.
+//
+// A client of a server that wants a signed statement (`--account-keys`) answers the server's challenge through `Signer`:
+//   - signed in (the token file is there): the refresh token is exchanged (the new one is written back at once; a spent one ends the
+//     whole family at the service), then the service signs a statement for this world and this nonce;
+//   - otherwise, or with `--guest`: a guest statement, signed by a device key made on first use (`device.key`), whose person id for
+//     the world is made from a device secret (`device.secret`) and the world's id, so a guest is the same guest in one world only.
+// Plain http to the service, on this machine: the account service speaks no TLS yet (stage 1).
+
+// What a request to the account service came back with
+struct Answer {
+  status: u32;                      // 0: no answer at all
+  text: String;
+}
+
+// The one place the account service is asked: an actor of its own, so a wait for the service holds nothing else
+actor Poster {
+  client: HttpClient;
+
+  fn init(self: &new) { *self = Self(HttpClient.standard()); }
+
+  pub async fn post(self, url: String, body: String, bearer: String) Answer {
+    var req = httpclient.Request.make("POST", url.view());
+    req.body = body;
+    if bearer.len() > 0usize {
+      var auth = String.from("Bearer ");
+      auth.append(bearer.view());
+      _ = req.headers.add("Authorization", auth.view());
+    }
+    let r = await client.sendIn(req, IoLimits.until(Instant.now() + Duration.fromSeconds(FETCH_LIMIT_SECONDS)));
+    match r {
+      case let Ok(res) { Answer(u32.from(res.status), String.from(res.body.view())) }
+      case let Err(e) { print <- "signin: the account service did not answer: "; print <- e; print <- "\n"; Answer(0u32, String()) }
+    }
+  }
+}
+
+// Text for a JSON string's inside: quotes and backslashes escaped (an email, a nonce and a world id hold nothing else odd)
+fn jsonInside(s: &str) String {
+  var out = String();
+  let b: &Array[u8] = s;
+  var i = 0usize;
+  while i < b.len() {
+    if b[i] == '"' || b[i] == '\\' { out.appendByte('\\'); }
+    out.appendByte(b[i]);
+    i = i + 1usize;
+  }
+  out
+}
+
+fn textField(text: &str, key: &str) String {
+  let bytes: &Array[u8] = text;
+  match json.parse(bytes) {
+    case let Ok(j) { match j.getText(key) { case let Some(v) { String.from(v) } case is None[&str] { String() } } }
+    case let Err(e) { String() }
+  }
+}
+
+fn joinPath(dir: &str, name: &str) String {
+  var s = String.from(dir);
+  s.appendByte('\\');
+  s.append(name);
+  s
+}
+
+fn readText(path: &str) String {
+  match fs.readFile(&Path.from(path)) {
+    case let Ok(t) { t }
+    case let Err(e) { String() }
+  }
+}
+
+fn writeText(path: &str, text: &str) bool {
+  let b: &Array[u8] = text;
+  match fs.writeFile(&Path.from(path), b) {
+    case let Ok(v) { true }
+    case let Err(e) { false }
+  }
+}
+
+// `%LOCALAPPDATA%\Pegasus\signin` (the folder is made when something is first kept in it)
+fn defaultSigninDir() String {
+  let base = libc.getenv("LOCALAPPDATA");
+  if (base as usize) == 0usize { return String.from("signin"); }
+  joinPath(joinPath(String.fromCStr(cstr.fromPtr(base)).view(), "Pegasus").view(), "signin")
+}
+
+// A secret of 32 random bytes kept in a file (as base64url text), made on first use
+fn keptSecret(dir: &str, name: &str) List[u8] {
+  let path = joinPath(dir, name);
+  let have = readText(path.view());
+  if have.len() > 0usize {
+    match unb64u(have.view()) {
+      case let Some(v) { if v.len() == 32usize { return v; } }
+      case is None[List[u8]] {}
+    }
+  }
+  let made = randomBytes(32usize);
+  _ = fs.makeDirAll(&Path.from(dir));
+  if !writeText(path.view(), b64u(made.view()).view()) { print <- "signin: cannot keep "; printStr(path.view()); print <- "\n"; }
+  made
+}
+
+actor Signer {
+  poster: Poster;
+  accountUrl: String;               // the service's address, http://HOST:PORT
+  dir: String;                      // where the token and the device's secrets are kept
+  guest: bool;                      // never use a token: always a guest
+
+  fn init(self: &new, accountUrl: String, dir: String, guest: bool) { *self = Self(Poster(), accountUrl, dir, guest); }
+
+  fn tokenPath(self: &) String { joinPath(dir.view(), "refresh.txt") }
+
+  fn endpoint(self: &, path: &str) String { var u = accountUrl.clone(); u.append(path); u }
+
+  // Ask the service for a code for 'email'; it is printed on the service's console
+  pub async fn askCode(self, email: String, done: Sender[bool]) {
+    var body = String.from("{\"email\":\"");
+    body.append(jsonInside(email.view()).view());
+    body.append("\"}");
+    let a = await poster.post(self.endpoint("/code"), body, String());
+    if a.status == 200u32 { print <- "signin: a code was asked for; the account service printed it on its own console (a stand-in for mailing it)\n"; }
+    else { print <- "signin: the service refused a code: "; printStr(a.text.view()); print <- "\n"; }
+    _ = done.send(a.status == 200u32);
+  }
+
+  // Give the code: on success the refresh token is kept in the token file
+  pub async fn verify(self, email: String, code: String, done: Sender[bool]) {
+    var body = String.from("{\"email\":\"");
+    body.append(jsonInside(email.view()).view());
+    body.append("\",\"code\":\"");
+    body.append(jsonInside(code.view()).view());
+    body.append("\"}");
+    let a = await poster.post(self.endpoint("/verify"), body, String());
+    var ok = false;
+    if a.status == 200u32 {
+      let token = textField(a.text.view(), "refresh");
+      if token.len() > 0usize {
+        _ = fs.makeDirAll(&Path.from(dir.view()));
+        if writeText(self.tokenPath().view(), token.view()) {
+          ok = true;
+          print <- "signin: signed in as "; printStr(textField(a.text.view(), "name").view()); print <- "; the refresh token is kept in ";
+          printStr(self.tokenPath().view()); print <- " (a stand-in for the operating system's secret store)\n";
+        }
+      }
+    } else { print <- "signin: the code was refused: "; printStr(a.text.view()); print <- "\n"; }
+    _ = done.send(ok);
+  }
+
+  // A guest's statement: signed by the device key, which it carries; the person id is this device's for this world
+  fn guestStatement(self: &, nonce: &str, worldId: &str) String {
+    let seed = keptSecret(dir.view(), "device.key");
+    let secret = keptSecret(dir.view(), "device.secret");
+    var key = SigningKey.fromSeed(seed.view()).unwrap();
+    let sub = worldPersonId(secret.view(), worldId);
+    let text = makeStatement(&key, "", true, &Statement(String.from(worldId), sub, String(), String.from(nonce), nowSeconds() + 300i64, true));
+    key.free();
+    text
+  }
+
+  // The server's challenge: a statement for 'nonce' and 'worldId', and the Sim is given it
+  pub async fn statementFor(self, nonce: String, worldId: String, sim: Sim) {
+    var text = String();
+    let token = if guest { String() } else { readText(self.tokenPath().view()) };
+    if token.len() > 0usize {
+      var rb = String.from("{\"refresh\":\"");
+      rb.append(jsonInside(token.view()).view());
+      rb.append("\"}");
+      let r = await poster.post(self.endpoint("/refresh"), rb, String());
+      let fresh = textField(r.text.view(), "refresh");
+      let access = textField(r.text.view(), "access");
+      if r.status == 200u32 && fresh.len() > 0usize && access.len() > 0usize {
+        _ = writeText(self.tokenPath().view(), fresh.view());      // the old one is spent: the new one is kept before anything else is done
+        var sb = String.from("{\"world\":\"");
+        sb.append(jsonInside(worldId.view()).view());
+        sb.append("\",\"nonce\":\"");
+        sb.append(jsonInside(nonce.view()).view());
+        sb.append("\"}");
+        let s = await poster.post(self.endpoint("/statement"), sb, access);
+        if s.status == 200u32 { text = textField(s.text.view(), "statement"); }
+        else { print <- "signin: the service would not sign a statement: "; printStr(s.text.view()); print <- "\n"; }
+      } else { print <- "signin: the token was not accepted ("; printStr(r.text.view()); print <- "); this client is a guest\n"; }
+    }
+    if text.len() == 0usize { text = self.guestStatement(nonce.view(), worldId.view()); print <- "signin: answering the server as a guest\n"; }
+    else { print <- "signin: answering the server as the signed-in person\n"; }
+    sim.statementReady(text);
+  }
+}
