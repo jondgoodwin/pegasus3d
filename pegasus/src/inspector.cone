@@ -1,0 +1,845 @@
+// THE KNIGHT INSPECTOR (W261c): a Render-local, comparison-only way to look at the stages the knight is built in.
+// `pegasus --inspect FOLDER` reads the stage dumps FOLDER\s_<stage>.poly (written by PEGASUS_DUMP_POLY, meshhash.cone `dumpPoly`),
+// FOLDER\stages.txt (their names, in build order) and FOLDER\origins.txt (`STAGE START COUNT exact|approx NAME`: which vertex
+// range of a stage came from which named part), and draws one stage in the room: the surface, a wireframe, the cage as spheres,
+// the pieces in flat colours, the seams. It names what the eye (or the right controller) points at, lets a person draw marks on
+// the model (saved as JSON with the elements crossed), and steps between stages. Like referencestl.cone it is named on the
+// command line, local to Render, in no snapshot, never sent, picked or published.
+//
+//   keys: 1 surface, 2 wireframe, 3 cage spheres, 4 pieces, 5 seams, 6 label, ] or Right or N next stage, [ or Left or B previous,
+//         Z undo the last mark, P report the pick on the console; the left mouse button held draws a mark
+//   headset: right A next stage, right B previous, left Y toggles the layer at the cursor, left menu moves the cursor,
+//         right trigger held draws, right squeeze toggles the label, right stick click undoes the last mark
+
+const INSPECT_COUNTS = 12usize;
+const IN_LAYER0 = 0usize;      // counts 0..4: layers 1..5
+const IN_LABEL = 5usize;
+const IN_NEXT = 6usize;
+const IN_PREV = 7usize;
+const IN_UNDO = 8usize;
+const IN_REPORT = 9usize;
+
+const LAYER_SURFACE = 1u32;
+const LAYER_WIRE = 2u32;
+const LAYER_CAGE = 4u32;
+const LAYER_PIECES = 8u32;
+const LAYER_SEAMS = 16u32;
+const NO_ORIGIN = 4294967295u32;
+
+// What the command line said (set false: no inspector)
+pub struct InspectSpec {
+  pub set: bool;
+  pub dir: String;
+  pub stage: String;          // the stage first shown ("" : final, else the first)
+  pub layers: u32;            // the layers first on (0: the surface)
+  pub marks: String;          // where marks are written ("" : DIR\marks)
+  pub demo: bool;             // a scripted stroke, so a headless run can test marks
+  pub fn none() InspectSpec { InspectSpec(false, String(), String(), 0u32, String(), false) }
+}
+
+// The keys and the mouse, from the main thread to Render: a count per command, so no press is lost between frames
+pub struct InspectInput {
+  pub counts: Array[u32, 12];
+  pub drawing: bool;
+  pub fn none() InspectInput { InspectInput([0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], false) }
+}
+
+// A vertex range of a stage and the part it came from
+struct OriginRange {
+  start: u32;
+  end: u32;
+  exact: bool;
+  name: String;
+}
+
+// One stage's polygons, merged into one mesh (vertices of piece k after those of piece k-1), with its triangles for picking
+struct StageModel {
+  name: String;
+  pos: List[Vec3];
+  fstart: List[u32];       // faces + 1: face f's vertices are fidx[fstart[f]..fstart[f+1]]
+  fidx: List[u32];
+  ranges: List[OriginRange];
+  tris: List[u32];         // the faces fanned from their first vertex, three indices a triangle
+  triFace: List[u32];
+  normals: List[Vec3];
+  lo: Vec3;
+  hi: Vec3;
+}
+
+// What a ray meets
+struct InspectPick {
+  hit: bool;
+  t: f32;
+  face: u32;
+  vertex: u32;             // the face's vertex nearest the point
+  point: Vec3;             // in the model's own units
+}
+
+struct MarkPoint {
+  p: Vec3;                 // the model's units
+  tMs: u64;
+  face: u32;
+  vertex: u32;
+  element: String;
+}
+
+struct MarkStroke {
+  stage: String;
+  started: String;
+  startedAt: Instant;
+  points: List[MarkPoint];
+  file: String;
+}
+
+// A reader of the text: words and whole numbers
+struct Tok {
+  at: usize;
+
+  fn skipSpace(self: &mut, b: &str) {
+    while at < b.len() && b[at] <= 32u8 { at = at + 1usize; }
+  }
+
+  // The next word's first two bytes (first * 256 + second, second 0 if it has none); 0 at the end
+  fn code(self: &mut, b: &str) u32 {
+    self.skipSpace(b);
+    if at >= b.len() { return 0u32; }
+    let first = u32.from(b[at]);
+    var second = 0u32;
+    if at + 1usize < b.len() && b[at + 1usize] > 32u8 { second = u32.from(b[at + 1usize]); }
+    while at < b.len() && b[at] > 32u8 { at = at + 1usize; }
+    first * 256u32 + second
+  }
+
+  fn text(self: &mut, b: &str) String {
+    self.skipSpace(b);
+    var s = String();
+    while at < b.len() && b[at] > 32u8 { s.appendByte(b[at]); at = at + 1usize; }
+    s
+  }
+
+  fn uint(self: &mut, b: &str) u64 {
+    self.skipSpace(b);
+    var n = 0u64;
+    while at < b.len() && b[at] >= '0' && b[at] <= '9' { n = n * 10u64 + u64.from(b[at] - '0'); at = at + 1usize; }
+    n
+  }
+}
+
+fn insMin(a: f32, b: f32) f32 { if a < b { a } else { b } }
+fn insMax(a: f32, b: f32) f32 { if a > b { a } else { b } }
+fn insAbs(a: f32) f32 { if a < 0. { 0. - a } else { a } }
+
+fn endsWith(s: &str, tail: &str) bool {
+  if tail.len() > s.len() { return false; }
+  var i = 0usize;
+  while i < tail.len() { if s[s.len() - tail.len() + i] != tail[i] { return false; } i = i + 1usize; }
+  true
+}
+
+// The stage's names, in order, from stages.txt (a word that ends in a colon or is all digits is not a name)
+fn stageNames(text: &str) List[String] {
+  var names = List[String]();
+  var t = Tok(0usize);
+  while true {
+    let w = t.text(text);
+    if w.len() == 0usize { break; }
+    var skip = endsWith(w.view(), ":");
+    if w.view()[0usize] >= '0' && w.view()[0usize] <= '9' { skip = true; }
+    if !skip { names.push(w); }
+  }
+  names
+}
+
+// The polygons of a .poly text (vertices as IEEE bit integers), merged into one model; None if there is no vertex or face
+fn parsePoly(name: &str, text: &str) Option[StageModel] {
+  var m = StageModel(String.from(name), List[Vec3](), List[u32](), List[u32](), List[OriginRange](), List[u32](), List[u32](), List[Vec3](), Vec3(0., 0., 0.), Vec3(0., 0., 0.));
+  m.fstart.push(0u32);
+  var t = Tok(0usize);
+  var base = 0u32;               // the first vertex of the piece being read
+  var pieces = 0u32;
+  var pieceStart = 0u32;
+  while true {
+    let c = t.code(text);
+    if c == 0u32 { break; }
+    if c == 28783u32 { _ = t.uint(text); }                       // "po": poly 1
+    else if c == 28777u32 {                                       // "pi": piece N V F
+      if pieces > 0u32 { m.ranges.push(OriginRange(pieceStart, u32.from(m.pos.len()), true, pieceName(pieces - 1u32))); }
+      pieceStart = u32.from(m.pos.len());
+      pieces = pieces + 1u32;
+      _ = t.uint(text); _ = t.uint(text); _ = t.uint(text);
+      base = u32.from(m.pos.len());
+    } else if c == 30208u32 {                                     // "v": x y z as bits
+      let x = f32.fromBits(u32.from(t.uint(text)));
+      let y = f32.fromBits(u32.from(t.uint(text)));
+      let z = f32.fromBits(u32.from(t.uint(text)));
+      m.pos.push(Vec3(x, y, z));
+    } else if c == 26112u32 {                                     // "f": d i0 .. id-1
+      let d = usize.from(t.uint(text));
+      var k = 0usize;
+      while k < d { m.fidx.push(base + u32.from(t.uint(text))); k = k + 1usize; }
+      m.fstart.push(u32.from(m.fidx.len()));
+    } else { _ = t.text(text); }
+  }
+  if pieces > 0u32 { m.ranges.push(OriginRange(pieceStart, u32.from(m.pos.len()), true, pieceName(pieces - 1u32))); }
+  if m.pos.len() == 0usize || m.fstart.len() < 2usize { return None[StageModel]; }
+  Some[StageModel](m)
+}
+
+fn pieceName(n: u32) String {
+  var s = String();
+  s.append("piece "); s.appendUInt(u64.from(n));
+  s
+}
+
+// Triangles, vertex normals and the box, once the polygons are in
+fn finishModel(m: &mut StageModel) {
+  m.lo = *m.pos[0usize];
+  m.hi = *m.pos[0usize];
+  var i = 1usize;
+  while i < m.pos.len() {
+    let p = *m.pos[i];
+    m.lo = Vec3(insMin(m.lo.x, p.x), insMin(m.lo.y, p.y), insMin(m.lo.z, p.z));
+    m.hi = Vec3(insMax(m.hi.x, p.x), insMax(m.hi.y, p.y), insMax(m.hi.z, p.z));
+    i = i + 1usize;
+  }
+  var acc = List[Vec3]();
+  i = 0usize;
+  while i < m.pos.len() { acc.push(Vec3(0., 0., 0.)); i = i + 1usize; }
+  var f = 0usize;
+  while f + 1usize < m.fstart.len() {
+    let a = usize.from(*m.fstart[f]);
+    let b = usize.from(*m.fstart[f + 1usize]);
+    var k = a + 1usize;
+    while k + 1usize < b {
+      let i0 = *m.fidx[a];
+      let i1 = *m.fidx[k];
+      let i2 = *m.fidx[k + 1usize];
+      m.tris.push(i0); m.tris.push(i1); m.tris.push(i2);
+      m.triFace.push(u32.from(f));
+      let p0 = *m.pos[usize.from(i0)];
+      let n = (*m.pos[usize.from(i1)] - p0).cross(*m.pos[usize.from(i2)] - p0);
+      acc.set(usize.from(i0), *acc[usize.from(i0)] + n);
+      acc.set(usize.from(i1), *acc[usize.from(i1)] + n);
+      acc.set(usize.from(i2), *acc[usize.from(i2)] + n);
+      k = k + 1usize;
+    }
+    f = f + 1usize;
+  }
+  i = 0usize;
+  while i < acc.len() {
+    let n = *acc[i];
+    let l = n.length();
+    m.normals.push(if l > 0.000000001 { n * (1. / l) } else { Vec3(0., 1., 0.) });
+    i = i + 1usize;
+  }
+}
+
+// The ranges origins.txt gives this stage (if any replace the pieces')
+fn applyOrigins(m: &mut StageModel, text: &str) {
+  var mine = List[OriginRange]();
+  var t = Tok(0usize);
+  while true {
+    let stage = t.text(text);
+    if stage.len() == 0usize { break; }
+    let start = u32.from(t.uint(text));
+    let count = u32.from(t.uint(text));
+    let kind = t.text(text);
+    let nm = t.text(text);
+    if stage.view() == m.name.view() { mine.push(OriginRange(start, start + count, kind.view() == "exact", nm)); }
+  }
+  if mine.len() > 0usize { m.ranges = mine; }
+}
+
+// The index of the range holding vertex v (NO_ORIGIN: none)
+fn originOf(m: &StageModel, v: u32) u32 {
+  var i = 0usize;
+  while i < m.ranges.len() {
+    let r = &m.ranges[i];
+    if v >= r.start && v < r.end { return u32.from(i); }
+    i = i + 1usize;
+  }
+  NO_ORIGIN
+}
+
+fn originName(m: &StageModel, v: u32) String {
+  let o = originOf(m, v);
+  if o == NO_ORIGIN { return String.from("OTHER"); }
+  let r = &m.ranges[usize.from(o)];
+  var s = r.name.clone();
+  if !r.exact { s.append(" ~"); }
+  s
+}
+
+// A ray (model units) against the model's triangles, both sides; the box first
+fn rayPick(m: &StageModel, o: Vec3, d: Vec3) InspectPick {
+  var best = InspectPick(false, 0., 0u32, 0u32, Vec3(0., 0., 0.));
+  // slab test
+  var t0: f32 = 0.;
+  var t1: f32 = 1000000.;
+  var axis = 0usize;
+  while axis < 3usize {
+    let oo = if axis == 0usize { o.x } else if axis == 1usize { o.y } else { o.z };
+    let dd = if axis == 0usize { d.x } else if axis == 1usize { d.y } else { d.z };
+    let lo = if axis == 0usize { m.lo.x } else if axis == 1usize { m.lo.y } else { m.lo.z };
+    let hi = if axis == 0usize { m.hi.x } else if axis == 1usize { m.hi.y } else { m.hi.z };
+    if insAbs(dd) < 0.0000001 {
+      if oo < lo || oo > hi { return best; }
+    } else {
+      var a = (lo - oo) / dd;
+      var b = (hi - oo) / dd;
+      if a > b { let c = a; a = b; b = c; }
+      t0 = insMax(t0, a);
+      t1 = insMin(t1, b);
+      if t0 > t1 { return best; }
+    }
+    axis = axis + 1usize;
+  }
+  var bestT: f32 = 1000000.;
+  var bestTri = 0usize;
+  var k = 0usize;
+  while k + 2usize < m.tris.len() {
+    let p0 = *m.pos[usize.from(*m.tris[k])];
+    let e1 = *m.pos[usize.from(*m.tris[k + 1usize])] - p0;
+    let e2 = *m.pos[usize.from(*m.tris[k + 2usize])] - p0;
+    let h = d.cross(e2);
+    let det = e1.dot(h);
+    if insAbs(det) > 0.0000000001 {
+      let inv = 1. / det;
+      let s = o - p0;
+      let u = s.dot(h) * inv;
+      if u >= 0. && u <= 1. {
+        let q = s.cross(e1);
+        let v = d.dot(q) * inv;
+        if v >= 0. && u + v <= 1. {
+          let t = e2.dot(q) * inv;
+          if t > 0.0000001 && t < bestT { bestT = t; bestTri = k / 3usize; }
+        }
+      }
+    }
+    k = k + 3usize;
+  }
+  if bestT < 1000000. {
+    best.hit = true;
+    best.t = bestT;
+    best.point = o + d * bestT;
+    best.face = *m.triFace[bestTri];
+    let a = usize.from(*m.fstart[usize.from(best.face)]);
+    let b = usize.from(*m.fstart[usize.from(best.face) + 1usize]);
+    var near: f32 = 1000000000.;
+    var j = a;
+    while j < b {
+      let v = *m.fidx[j];
+      let dist = (*m.pos[usize.from(v)] - best.point).lengthSquared();
+      if dist < near { near = dist; best.vertex = v; }
+      j = j + 1usize;
+    }
+  }
+  best
+}
+
+fn makeTriMesh(pos: &List[Vec3], nor: &List[Vec3], idx: List[u32]) Mesh {
+  var mesh = Mesh(List[Vec3](), List[Vec3](), List[Vec2](), List[Color](), List[Vec4](), idx, List[Group]());
+  var i = 0usize;
+  while i < pos.len() { mesh.positions.push(*pos[i]); mesh.normals.push(*nor[i]); i = i + 1usize; }
+  mesh
+}
+
+fn pieceColor(i: usize) Color {
+  let r = [0.85, 0.35, 0.25, 0.9, 0.55, 0.2, 0.9, 0.6, 0.3, 0.8];
+  let g = [0.3, 0.7, 0.45, 0.8, 0.3, 0.8, 0.5, 0.6, 0.9, 0.65];
+  let b = [0.3, 0.9, 0.85, 0.25, 0.85, 0.3, 0.7, 0.25, 0.5, 0.4];
+  let k = i % 10usize;
+  Color(r[k] * r[k], g[k] * g[k], b[k] * b[k], 1.)
+}
+
+fn cageLike(name: &str, verts: usize) bool {
+  verts <= 1200usize || endsWith(name, "Half") || endsWith(name, "Raw") || endsWith(name, "Cage")
+}
+
+// The inspector inside Render
+pub struct Inspector {
+  pub spec: InspectSpec;
+  inputs: Option[StateReader[InspectInput]];
+  seen: Array[u32, 12];
+  names: List[String];
+  originText: String;
+  at: usize;                   // index of the stage shown
+  loaded: bool;
+  failed: bool;
+  model: StageModel;
+  centre: Vec3;                // fixed by the first stage loaded: stepping compares in place
+  scale: f32;
+  sized: bool;
+  layers: u32;
+  label: bool;
+  cursor: usize;
+  hSurface: MeshHandle;        // GPU, per stage; none until the layer is first on
+  hWire: MeshHandle;
+  hBound: MeshHandle;
+  hSeam: MeshHandle;
+  hPieces: List[MeshHandle];
+  hSphere: MeshHandle;
+  mSurface: MaterialHandle;
+  mCage: MaterialHandle;
+  mMark: MaterialHandle;
+  mPieces: List[MaterialHandle];
+  made: bool;
+  edgesMade: bool;
+  hPlane: MeshHandle;
+  mouseDown: bool;
+  pick: InspectPick;
+  pickFrom: Vec3;
+  pickDir: Vec3;
+  pickAt: u64;
+  near: List[u32];             // vertices within reach of the pick, for the cage layer on a big stage
+  stroke: Option[MarkStroke];
+  strokes: List[MarkStroke];
+  lastSample: Vec3;
+  markNo: u32;
+  frames: u64;
+  labelText: String;
+  labelTex: TextureHandle;
+  labelMat: MaterialHandle;
+  hasLabel: bool;
+  xrOn: bool;
+  xrFrom: Vec3;
+  xrDir: Vec3;
+  xrDrawing: bool;
+  anchor: Vec3;
+
+  pub fn none() Inspector {
+    Inspector(InspectSpec.none(), None[StateReader[InspectInput]], [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+      List[String](), String(), 0usize, false, false,
+      StageModel(String(), List[Vec3](), List[u32](), List[u32](), List[OriginRange](), List[u32](), List[u32](), List[Vec3](), Vec3(0., 0., 0.), Vec3(0., 0., 0.)),
+      Vec3(0., 0., 0.), 1., false, 1u32, true, 0usize,
+      MeshHandle.none(), MeshHandle.none(), MeshHandle.none(), MeshHandle.none(), List[MeshHandle](), MeshHandle.none(),
+      MaterialHandle.none(), MaterialHandle.none(), MaterialHandle.none(), List[MaterialHandle](), false, false, MeshHandle.none(), false,
+      InspectPick(false, 0., 0u32, 0u32, Vec3(0., 0., 0.)), Vec3(0., 0., 0.), Vec3(0., 0., 0.), 0u64, List[u32](),
+      None[MarkStroke], List[MarkStroke](), Vec3(0., 0., 0.), 0u32, 0u64, String(), TextureHandle.none(), MaterialHandle.none(), false,
+      false, Vec3(0., 0., 0.), Vec3(0., 0., 0.), false, Vec3(0., 1.3, -1.2))
+  }
+
+  pub fn attach(self: &mut, s: InspectSpec, input: StateReader[InspectInput]) {
+    spec = s;
+    layers = if spec.layers == 0u32 { LAYER_SURFACE } else { spec.layers };
+    inputs = Some[StateReader[InspectInput]](input);
+  }
+
+  // From the headset (Render's finish): the right controller's ray and the buttons, as edges of this frame
+  pub fn xrFrame(self: &mut, hand: &HandRay, feet: Vec3, hands: &Array[HeadsetHand, 2]) {
+    if !spec.set { return; }
+    xrOn = hand.valid;
+    xrFrom = hand.from + feet;
+    xrDir = hand.along;
+    xrDrawing = hand.held;
+    var n = 0usize;
+    if hands[1usize].primary.pressed { n = IN_NEXT; }
+    if hands[1usize].secondary.pressed { n = IN_PREV; }
+    if hands[1usize].stickClick.pressed { n = IN_UNDO; }
+    if hands[1usize].squeeze.pressed { n = IN_LABEL; }
+    if hands[0usize].menu.pressed { cursor = (cursor + 1usize) % 5usize; }
+    if hands[0usize].secondary.pressed { n = IN_LAYER0 + cursor; }
+    if n != 0usize || hands[0usize].secondary.pressed { self.command(n, 1u32); }
+  }
+
+  fn command(self: &mut, which: usize, times: u32) {
+    var k = 0u32;
+    while k < times {
+      if which < 5usize { layers = layers ^ (1u32 << u32.from(which)); }
+      else if which == IN_LABEL { label = !label; }
+      else if which == IN_NEXT { if at + 1usize < names.len() { at = at + 1usize; loaded = false; } }
+      else if which == IN_PREV { if at > 0usize { at = at - 1usize; loaded = false; } }
+      else if which == IN_UNDO { self.undo(); }
+      else if which == IN_REPORT { self.report("report"); }
+      k = k + 1u32;
+    }
+  }
+
+  fn undo(self: &mut) {
+    if strokes.len() == 0usize { return; }
+    match strokes.pop() {
+      case let Some(s) {
+        if s.file.len() > 0usize { _ = fs.removeFile(&Path.from(s.file.view())); }
+        print <- "inspect: undo mark "; print <- s.file; print <- "\n";
+      }
+      else {}
+    }
+  }
+
+  fn report(self: &, why: &str) {
+    print <- "inspect: "; print <- why; print <- " stage="; print <- model.name;
+    if pick.hit {
+      print <- " face="; print <- u64.from(pick.face); print <- " element="; print <- originName(&model, pick.vertex);
+      print <- " vertex="; print <- u64.from(pick.vertex);
+    } else { print <- " (nothing pointed at)"; }
+    print <- "\n";
+  }
+
+  fn release(self: &mut, g: &mut Gfx) {
+    if !hSurface.isNone() { _ = g.renderer.removeMesh(&mut g.device, hSurface); hSurface = MeshHandle.none(); }
+    if !hWire.isNone() { _ = g.renderer.removeMesh(&mut g.device, hWire); hWire = MeshHandle.none(); }
+    if !hBound.isNone() { _ = g.renderer.removeMesh(&mut g.device, hBound); hBound = MeshHandle.none(); }
+    if !hSeam.isNone() { _ = g.renderer.removeMesh(&mut g.device, hSeam); hSeam = MeshHandle.none(); }
+    each h in &hPieces { if !h.isNone() { _ = g.renderer.removeMesh(&mut g.device, *h); } }
+    hPieces.clear();
+    edgesMade = false;
+  }
+
+  fn path(self: &, tail: &str) String {
+    var p = spec.dir.clone();
+    p.append("\\"); p.append(tail);
+    p
+  }
+
+  fn load(self: &mut, g: &mut Gfx) {
+    self.release(g);
+    loaded = true;
+    pick.hit = false;
+    pickAt = 0u64;
+    near.clear();
+    var file = String();
+    file.append("s_"); file.append(names[at].view()); file.append(".poly");
+    match fs.readFile(&Path.from(self.path(file.view()).view())) {
+      case let Ok(text) {
+        match parsePoly(names[at].view(), text.view()) {
+          case let Some(m) {
+            var mm = m;
+            finishModel(&mut mm);
+            applyOrigins(&mut mm, originText.view());
+            model = mm;
+            if !sized {
+              sized = true;
+              centre = (model.lo + model.hi) * 0.5;
+              let ext = insMax(model.hi.x - model.lo.x, insMax(model.hi.y - model.lo.y, model.hi.z - model.lo.z));
+              scale = if ext > 0.000001 { 1.2 / ext } else { 1. };
+            }
+            print <- "inspect: stage "; print <- model.name; print <- ": "; print <- u64.from(model.pos.len()); print <- " vertices, ";
+            print <- u64.from(model.fstart.len() - 1usize); print <- " faces, "; print <- u64.from(model.ranges.len()); print <- " ranges\n";
+            failed = false;
+          }
+          case is None[StageModel] { print <- "inspect: no polygons in "; print <- file; print <- "\n"; failed = true; }
+        }
+      }
+      else { print <- "inspect: cannot read "; print <- file; print <- "\n"; failed = true; }
+    }
+  }
+
+  fn first(self: &mut) {
+    match fs.readFile(&Path.from(self.path("stages.txt").view())) {
+      case let Ok(text) { names = stageNames(text.view()); }
+      else { print <- "inspect: cannot read stages.txt in "; print <- spec.dir; print <- "\n"; }
+    }
+    match fs.readFile(&Path.from(self.path("origins.txt").view())) {
+      case let Ok(text) { originText = text; }
+      else {}
+    }
+    var want = spec.stage.clone();
+    if want.len() == 0usize { want = String.from("final"); }
+    var i = 0usize;
+    while i < names.len() { if names[i].view() == want.view() { at = i; } i = i + 1usize; }
+    if names.len() == 0usize { failed = true; }
+  }
+
+  fn makeAssets(self: &mut, g: &mut Gfx) {
+    made = true;
+    hSphere = g.renderer.addMesh(&mut g.device, &Mesh.sphere(1., 8));
+    hPlane = g.renderer.addMesh(&mut g.device, &Mesh.plane(1, 1.));
+    mSurface = g.renderer.addMaterial(&mut g.device, &Material.shiny(Color(0.4, 0.42, 0.48, 1.), 0.25, 24.));
+    mCage = g.renderer.addMaterial(&mut g.device, &Material.plain(Color(1., 0.8, 0.1, 1.)).glowing(Color(1., 0.8, 0.1, 1.), 3.));
+    mMark = g.renderer.addMaterial(&mut g.device, &Material.plain(Color(1., 0.1, 0.05, 1.)).glowing(Color(1., 0.1, 0.05, 1.), 6.));
+    var i = 0usize;
+    while i < 11usize {
+      mPieces.push(g.renderer.addMaterial(&mut g.device, &Material.plain(pieceColor(i))));
+      i = i + 1usize;
+    }
+  }
+
+  // The layers' GPU parts, made when first wanted
+  fn ensureLayers(self: &mut, g: &mut Gfx) {
+    if (layers & LAYER_SURFACE) != 0u32 && hSurface.isNone() {
+      hSurface = g.renderer.addMesh(&mut g.device, &makeTriMesh(&model.pos, &model.normals, model.tris.clone()));
+    }
+    if (layers & LAYER_PIECES) != 0u32 && hPieces.len() == 0usize {
+      var o = 0usize;
+      while o <= model.ranges.len() {
+        var l = List[u32]();
+        var k = 0usize;
+        while k + 2usize < model.tris.len() {
+          var oo = originOf(&model, *model.tris[k]);
+          if oo == NO_ORIGIN { oo = u32.from(model.ranges.len()); }
+          if usize.from(oo) == o { l.push(*model.tris[k]); l.push(*model.tris[k + 1usize]); l.push(*model.tris[k + 2usize]); }
+          k = k + 3usize;
+        }
+        if l.len() == 0usize { hPieces.push(MeshHandle.none()); }
+        else { hPieces.push(g.renderer.addMesh(&mut g.device, &makeTriMesh(&model.pos, &model.normals, l))); }
+        o = o + 1usize;
+      }
+    }
+    if !edgesMade && ((layers & (LAYER_WIRE | LAYER_SEAMS)) != 0u32) {
+      self.makeEdges(g);
+    }
+  }
+
+  // Every edge once (the wireframe), the edges of one face (the boundary), and the edges between faces of different origins (seams)
+  fn makeEdges(self: &mut, g: &mut Gfx) {
+    var keys = List[u64]();
+    var f = 0usize;
+    while f + 1usize < model.fstart.len() {
+      let a = usize.from(*model.fstart[f]);
+      let b = usize.from(*model.fstart[f + 1usize]);
+      var k = a;
+      while k < b {
+        let v0 = *model.fidx[k];
+        let v1 = *model.fidx[if k + 1usize < b { k + 1usize } else { a }];
+        let lo = if v0 < v1 { v0 } else { v1 };
+        let hi = if v0 < v1 { v1 } else { v0 };
+        keys.push((u64.from(lo) << 44u64) | (u64.from(hi) << 24u64) | u64.from(u32.from(f)));
+        k = k + 1usize;
+      }
+      f = f + 1usize;
+    }
+    keys.sort();
+    var wire = List[u32]();
+    var bound = List[u32]();
+    var seam = List[u32]();
+    var i = 0usize;
+    while i < keys.len() {
+      let edge = *keys[i] >> 24u64;
+      var j = i + 1usize;
+      while j < keys.len() && (*keys[j] >> 24u64) == edge { j = j + 1usize; }
+      let lo = u32.from(edge >> 20u64);
+      let hi = u32.from(edge & 1048575u64);
+      wire.push(lo); wire.push(hi);
+      if j - i == 1usize { bound.push(lo); bound.push(hi); }
+      else {
+        let fa = usize.from(u32.from(*keys[i] & 16777215u64));
+        let fb = usize.from(u32.from(*keys[i + 1usize] & 16777215u64));
+        let oa = originOf(&model, *model.fidx[usize.from(*model.fstart[fa])]);
+        let ob = originOf(&model, *model.fidx[usize.from(*model.fstart[fb])]);
+        if oa != ob { seam.push(lo); seam.push(hi); }
+      }
+      i = j;
+    }
+    if wire.len() > 0usize { hWire = g.renderer.addLines(&mut g.device, model.pos.view(), wire.view()); }
+    if bound.len() > 0usize { hBound = g.renderer.addLines(&mut g.device, model.pos.view(), bound.view()); }
+    if seam.len() > 0usize { hSeam = g.renderer.addLines(&mut g.device, model.pos.view(), seam.view()); }
+    print <- "inspect: edges "; print <- u64.from(wire.len() / 2usize); print <- ", boundary "; print <- u64.from(bound.len() / 2usize);
+    print <- ", seams "; print <- u64.from(seam.len() / 2usize); print <- "\n";
+    edgesMade = true;
+  }
+
+  fn toWorld(self: &, p: Vec3) Vec3 { anchor + (p - centre) * scale }
+
+  fn writeStroke(self: &mut, s: &MarkStroke) String {
+    var j = String();
+    j.append("{\n  \"stage\": \""); j.append(s.stage.view());
+    j.append("\",\n  \"space\": \"model units of the stage dump\",\n  \"started\": \""); j.append(s.started.view());
+    j.append("\",\n  \"ended\": \""); j.append(rfc3339(Timestamp.now()).view());
+    j.append("\",\n  \"points\": [\n");
+    var seen = List[String]();
+    var faces = List[u32]();
+    var i = 0usize;
+    while i < s.points.len() {
+      let p = &s.points[i];
+      j.append("    {\"x\": "); j.appendF32(p.p.x); j.append(", \"y\": "); j.appendF32(p.p.y); j.append(", \"z\": "); j.appendF32(p.p.z);
+      j.append(", \"tMs\": "); j.appendUInt(p.tMs); j.append(", \"face\": "); j.appendUInt(u64.from(p.face));
+      j.append(", \"vertex\": "); j.appendUInt(u64.from(p.vertex)); j.append(", \"element\": \""); j.append(p.element.view());
+      j.append(if i + 1usize < s.points.len() { "\"},\n" } else { "\"}\n" });
+      var have = false;
+      each e in &seen { if e.view() == p.element.view() { have = true; } }
+      if !have { seen.push(p.element.clone()); }
+      var hf = false;
+      each f in &faces { if *f == p.face { hf = true; } }
+      if !hf { faces.push(p.face); }
+      i = i + 1usize;
+    }
+    j.append("  ],\n  \"elementsCrossed\": [");
+    i = 0usize;
+    while i < seen.len() { if i > 0usize { j.append(", "); } j.append("\""); j.append(seen[i].view()); j.append("\""); i = i + 1usize; }
+    j.append("],\n  \"facesCrossed\": [");
+    i = 0usize;
+    while i < faces.len() { if i > 0usize { j.append(", "); } j.appendUInt(u64.from(*faces[i])); i = i + 1usize; }
+    j.append("]\n}\n");
+    j
+  }
+
+  fn endStroke(self: &mut) {
+    var taken = None[MarkStroke];
+    taken <-> stroke;
+    match taken {
+      case let Some(s) {
+        var st = s;
+        if st.points.len() == 0usize { return; }
+        var dir = if spec.marks.len() > 0usize { spec.marks.clone() } else { self.path("marks") };
+        _ = fs.makeDirAll(&Path.from(dir.view()));
+        markNo = markNo + 1u32;
+        var f = dir.clone();
+        f.append("\\mark-"); f.appendInt(Timestamp.now().unixSeconds()); f.append("-"); f.appendUInt(u64.from(markNo)); f.append(".json");
+        let json = self.writeStroke(&st);
+        match fs.writeFile(&Path.from(f.view()), json.view()) {
+          case is Ok { st.file = f.clone(); print <- "inspect: mark saved "; print <- f; print <- " ("; print <- u64.from(st.points.len()); print <- " points)\n"; }
+          else { print <- "inspect: could not write "; print <- f; print <- "\n"; }
+        }
+        strokes.push(st);
+      }
+      else {}
+    }
+  }
+
+  fn addSample(self: &mut) {
+    if !pick.hit { return; }
+    let w = self.toWorld(pick.point);
+    var started = false;
+    match &stroke { case is Some { started = true; } else {} }
+    if !started {
+      stroke = Some[MarkStroke](MarkStroke(model.name.clone(), rfc3339(Timestamp.now()), Instant.now(), List[MarkPoint](), String()));
+      lastSample = w + Vec3(1., 1., 1.);
+    }
+    if (w - lastSample).length() < 0.0015 { return; }
+    lastSample = w;
+    match &mut stroke {
+      case var &mut Some(s) {
+        let ms = u64.from((Instant.now() - s.startedAt).nanos()) / 1000000u64;
+        s.points.push(MarkPoint(pick.point, ms, pick.face, pick.vertex, originName(&model, pick.vertex)));
+      }
+      else {}
+    }
+  }
+
+  fn updateLabel(self: &mut, g: &mut Gfx) {
+    var t = String();
+    if pick.hit {
+      t.append(model.name.view()); t.append("|"); t.append(originName(&model, pick.vertex).view()); t.append("|");
+      t.append("FACE "); t.appendUInt(u64.from(pick.face)); t.append(" V "); t.appendUInt(u64.from(pick.vertex));
+    }
+    if t.view() == labelText.view() { return; }
+    labelText = t.clone();
+    if hasLabel { _ = g.renderer.removeMaterial(&mut g.device, labelMat); _ = g.renderer.removeTexture(&mut g.device, labelTex); hasLabel = false; }
+    if !pick.hit { return; }
+    var c = FaceCanvas.make(14u8, 18u8, 34u8);
+    var line = 0usize;
+    var part = String();
+    var i = 0usize;
+    while i <= t.len() {
+      if i == t.len() || t.view()[i] == '|' {
+        c.text(part.view(), 6usize, 8usize + line * 28usize, 2usize, 244usize, if line == 1usize { 255u8 } else { 235u8 }, if line == 1usize { 220u8 } else { 235u8 }, if line == 1usize { 80u8 } else { 235u8 });
+        line = line + 1usize;
+        part = String();
+      } else { part.appendByte(t.view()[i]); }
+      i = i + 1usize;
+    }
+    let img = c.image();
+    labelTex = g.renderer.addTexture(&mut g.device, &img);
+    labelMat = g.renderer.addMaterial(&mut g.device, &Material.textured(Color(1.6, 1.6, 1.6, 1.), labelTex));
+    hasLabel = true;
+  }
+
+  // Called by Render each frame, after the world is in the draw list. 'from' and 'dir': the eye and where it looks.
+  pub fn frame(self: &mut, g: &mut Gfx, eyeFrom: Vec3, eyeDir: Vec3) {
+    if !spec.set || failed { return; }
+    frames = frames + 1u64;
+    if names.len() == 0usize && !failed { self.first(); if failed { return; } }
+    if !made { self.makeAssets(g); }
+    if !loaded { self.load(g); if failed { return; } }
+    // commands from the keys
+    var inp = InspectInput.none();
+    var have = false;
+    match &mut inputs {
+      case var &mut Some(r) { inp = r.newest(); have = true; }
+      else {}
+    }
+    if have {
+      mouseDown = inp.drawing;
+      var i = 0usize;
+      while i < INSPECT_COUNTS {
+        let had = seen[i];
+        if inp.counts[i] != had { seen[i] = inp.counts[i]; self.command(i, inp.counts[i] - had); }
+        i = i + 1usize;
+      }
+    }
+    if !loaded { self.load(g); if failed { return; } }
+    self.ensureLayers(g);
+    var from = eyeFrom;
+    var dir = eyeDir;
+    if xrOn { from = xrFrom; dir = xrDir; }
+    var drawing = xrDrawing || mouseDown;
+    if spec.demo && frames >= 20u64 && frames < 60u64 {          // a scripted stroke across the model
+      let a = (f32.from(frames - 20u64) - 20.) * 0.006;
+      dir = Vec3(eyeDir.x * cos(a) - eyeDir.z * sin(a), eyeDir.y, eyeDir.x * sin(a) + eyeDir.z * cos(a));
+      drawing = true;
+    }
+    if spec.demo && frames == 60u64 { drawing = false; }
+    // the pick, as the ray changed
+    let mo = (from - anchor) * (1. / scale) + centre;
+    if pickAt == 0u64 || (mo - pickFrom).lengthSquared() > 0. || (dir - pickDir).lengthSquared() > 0. {
+      pickFrom = mo;
+      pickDir = dir;
+      pickAt = frames;
+      pick = rayPick(&model, mo, dir);
+      near.clear();
+      if pick.hit && !cageLike(model.name.view(), model.pos.len()) {
+        let reach = 0.04 / scale;
+        var v = 0usize;
+        while v < model.pos.len() && near.len() < 800usize {
+          if (*model.pos[v] - pick.point).length() < reach { near.push(u32.from(v)); }
+          v = v + 1usize;
+        }
+      }
+    }
+    if drawing { self.addSample(); }
+    else { match &stroke { case is Some { self.endStroke(); } else {} } }
+    // drawing the layers
+    let m = Mat4.fromTrs(anchor - centre * scale, Quat.identity(), Vec3(scale, scale, scale));
+    if (layers & LAYER_PIECES) != 0u32 {
+      var i = 0usize;
+      while i < hPieces.len() {
+        if !hPieces[i].isNone() { g.list.add(*hPieces[i], *mPieces[i % 10usize], m); }
+        i = i + 1usize;
+      }
+    } else if (layers & LAYER_SURFACE) != 0u32 && !hSurface.isNone() {
+      g.list.add(hSurface, mSurface, m);
+    }
+    if (layers & LAYER_WIRE) != 0u32 && !hWire.isNone() { g.list.addLines(hWire, m, Color(0.9, 0.95, 1., 1.)); }
+    if (layers & LAYER_SEAMS) != 0u32 {
+      if !hBound.isNone() { g.list.addLines(hBound, m, Color(0.1, 1., 1., 1.)); }
+      if !hSeam.isNone() { g.list.addLines(hSeam, m, Color(1., 0.2, 1., 1.)); }
+    }
+    if (layers & LAYER_CAGE) != 0u32 {
+      let r = 0.005;
+      if cageLike(model.name.view(), model.pos.len()) {
+        var v = 0usize;
+        while v < model.pos.len() && v < 4000usize {
+          g.list.add(hSphere, mCage, Mat4.fromTrs(self.toWorld(*model.pos[v]), Quat.identity(), Vec3(r, r, r)));
+          v = v + 1usize;
+        }
+      } else {
+        each v in &near { g.list.add(hSphere, mCage, Mat4.fromTrs(self.toWorld(*model.pos[usize.from(*v)]), Quat.identity(), Vec3(r, r, r))); }
+      }
+    }
+    // the marks of this stage
+    each s in &strokes { if s.stage.view() == model.name.view() { self.drawStroke(g, s); } }
+    match &stroke { case let Some(s) { self.drawStroke(g, s); } else {} }
+    // the label
+    if label {
+      self.updateLabel(g);
+      if hasLabel && pick.hit {
+        let w = self.toWorld(pick.point);
+        let n = Vec3(0. - dir.x, 0. - dir.y, 0. - dir.z);
+        let right0 = Vec3(0., 1., 0.).cross(n);
+        let rl = right0.length();
+        let right = if rl > 0.0001 { right0 * (1. / rl) } else { Vec3(1., 0., 0.) };
+        let up = n.cross(right);
+        let at3 = w + n * 0.03 + up * 0.09;
+        g.list.add(hPlane, labelMat, CardArt.place(right, up, n, at3, 0.10, 0.07));
+        g.list.dontCastShadow();
+      }
+    }
+  }
+
+  fn drawStroke(self: &, g: &mut Gfx, s: &MarkStroke) {
+    let r = 0.0025;
+    each p in &s.points {
+      g.list.add(hSphere, mMark, Mat4.fromTrs(self.toWorld(p.p), Quat.identity(), Vec3(r, r, r)));
+    }
+  }
+}

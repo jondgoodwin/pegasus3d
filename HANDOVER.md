@@ -60,3 +60,37 @@
 - Cone: the hook compiled unchanged on the first try; `fs.writeFile(&Path, s.view())` accepted a String view.
 - Render facts: `StateReader.newest()`, `Mesh.sphere(r, nseg)`, `Mesh.plane(n, uv)`, `DrawList.addLines(mesh, model, color)`, `addTinted`, `Renderer.addLines(device, positions, indices)`,
   `Material.plain(Color)`, `Mat4.fromTrs(t, q, s)`; Mesh vertex `colors` are flutter data, not a tint, so per-piece colour = one mesh per piece.
+
+---
+# W261c HANDOVER (2 Dec ~03:50 by `date`), written by the W261c lane at its context limit
+
+## Done
+- Step 1 DONE: `dumpPoly` writes `v` lines as decimal IEEE bit integers (`q.x.bits()`); built (build1.log ok) and re-dumped to `C:\src\knight-inspector\bundle\`
+  (37 `s_NAME.poly`, plus `stages.txt` (names only, no header) and `origins.txt` (`STAGE START COUNT exact|approx NAME`, from the measured ranges, 46 lines)). This folder is the `--inspect` DIR.
+  `tools/knight-inspector/prov*.py` still read float text from the old dump `C:\src\knight-inspector\polys\` (untouched).
+- `pegasus/src/inspector.cone` WRITTEN (~560 lines) but NEVER COMPILED and NOT yet wired in. It has: InspectSpec, InspectInput, Inspector (attach, xrFrame, frame), parsePoly/finishModel/applyOrigins/rayPick/originOf,
+  layers 1-5 (surface, wire, cage spheres, pieces, seams: boundary cyan + origin-change magenta), pick + label billboard (FaceCanvas text placed with CardArt.place), marks (JSON to spec.marks or DIR\marks, undo removes the file),
+  stage stepping, `spec.demo` (scripted stroke, frames 20-60, for a headless test), XR buttons in `xrFrame`.
+  Likely first-compile fixes: `Instant - Instant`, the `taken <-> stroke` swap, `match strokes.pop()`, f32 array literals in pieceColor, `String.from(&str)`, imports (add `import calendar use rfc3339;` and `Timestamp` to the `import time use` line in pegasus.cone),
+  `FaceCanvas` and `CardArt.place` are private to cardart.cone (sources are one module, believed visible; `place` may need `pub`), `Mesh.plane(1, 1.)`, `model.tris.clone()`.
+
+## To do, in order
+1. Wire in (pegasus.cone + renderactor.cone):
+   - pegasus.cone arg parse near line 328: `--inspect DIR`, `--inspect-stage NAME`, `--inspect-layers N`, `--inspect-marks DIR`, `--inspect-demo` -> InspectSpec; `var inspect = InspectSpec.none();` near line 243.
+   - `inspW, inspR = stateSlot[InspectInput](InspectInput.none())` beside the other slots (~line 405); pass `inspect` and `inspR` to `Render(...)` (line ~497), add two params to `Render.init` (renderactor.cone ~1575) which does `core.inspect.attach(spec, reader)` when `spec.set`.
+   - `RenderCore.inspect: Inspector` field at the END of the struct, and `Inspector.none()` as the last arg of `RenderCore.make` (renderactor.cone ~259-266).
+   - In `drawWith`, right after `if refSpec.set {...drawReference}` (~line 1128): `if inspect.spec.set { inspect.frame(g, eyeOrShotEye, dir); }`, eye/dir = shot-view eye and normalised (look-eye) when `shot.len()>0 && self.view.set`, else `eye`, `ahead`.
+   - In `finish` (~line 727) before `self.draw`: `inspect.xrFrame(&head.hand, plan.feet, &xrHands.hands)`; head.hand.from is relative to feet.
+   - Main thread key loop (pegasus.cone ~545): on KEY_DOWN (not repeat), scancodes 30..34 -> counts[0..4], 35 -> counts[5], 48/79/17(N) -> counts[6], 47/80/5(B) -> counts[7], 29(Z) -> counts[8], 19(P) -> counts[9];
+     `inp.drawing = mouseDown`; after any change `inspW.put(&inp)` (only when inspect.set).
+2. Build: `powershell -File pegasus\build-w261.ps1` (below normal, ~2 min). Fix compile errors.
+3. Write `pegasus\tools\knight-inspector\inspect-room.ddd` (floor, sun, arrivals at (0,0,0.8) facing (0,0,-1), as worlds\lamp.ddd without the lantern); the model anchor is (0,1.3,-1.2), 1.2 m tall.
+4. Write the .bat files in `pegasus\tools\knight-inspector\`: inspect-laptop.bat (`pegasus --inspect C:\src\knight-inspector\bundle --inspect-marks C:\src\knight-inspector\marks --world inspect-room.ddd --no-audio`), inspect-headset.bat (same plus `--xr`), dump-stages.bat (PEGASUS_DUMP_POLY=bundle, `--steps 300 --world stages.ddd`).
+5. Test: `--shot FILE --inspect bundle --inspect-stage final --inspect-layers 9 --world inspect-room.ddd` (one small screenshot), one with `--inspect-demo --inspect-layers 3` for marks (a JSON must appear in marks\), then `--checks` at 0.
+6. Report to `C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\lane-w261-knight-inspector-report-2026-12-02.md` (what works, how to run, measures incl. the W261b provenance numbers above, new names, the per-face origin proposal, what's left; headset parts compiled-untested).
+   New names so far: Inspector, InspectSpec, InspectInput, StageModel, OriginRange, InspectPick, MarkPoint, MarkStroke, Tok, parsePoly, stageNames, rayPick, originOf, applyOrigins, the `--inspect*` flags, PEGASUS_DUMP_POLY, dumpPoly, dumpPolyOn, PartBuilder.keepPieces/pieces.
+   Per-face origin proposal for sculpt: a `List[u32]` origin channel on PolyMesh (one tag per face, set by a `tag(name)` call on the part builder, kept through join/subdivide/smooth), replacing the vertex-range guess.
+   Pick cost: a linear scan of ~270k triangles, only when the ray changes; a BVH is left for later if the headset stutters.
+
+## Learned
+- Hooks block shell-run python that opens a file for writing; use the Edit tool for every change (Read or Write the file first).
