@@ -165,6 +165,7 @@ actor Player {
   mapSeq: u64;                      // the actions already shown in the readout
   mapStack: String;                 // the stack text last shown
   mapClockNs: u64;                  // when the first input came (the map's clock is milliseconds from it)
+  edit: EditState;                  // W272d-e (--edit): the world's file is a designer's, and building mode edits it (playeredit.cone)
 
   fn init(self: &new, render: Render, loader: Loader, audio: Audio, moves: StateWriter[MoveIntent],
       looks: StateWriter[LookIntent], drawn: StateReader[DrawnFrame], rays: StateReader[HandRay], finished: Sender[i32], mutant: bool, xr: bool) {
@@ -186,7 +187,7 @@ actor Player {
       List[Receiver[bool]](), false, 0u64, 0u64, false, limit, 0u64,
       CardDecls(), 0u32, Click.idle(mutantIs("card-needs-hold")), NO_CARD, NO_CARD,List[String](), List[Back](), String(), Vec3(0., 0., 0.), 0.,
       List[CardPress](), 0usize, 0u64, 0u32, List[String](), NO_CARD, false, 0u64, flyStep,
-      im, ok, 0u64, String(), 0u64);
+      im, ok, 0u64, String(), 0u64, EditState.none());
   }
 
   // Scripted card presses for a headless run
@@ -716,6 +717,14 @@ actor Player {
       t = intentsOf(&inputMap.out);
       self.showInput();
     }
+    // W272d-e: in building mode of an edited world the keys and the button work on the part under the look (editInput), not as a press
+    let building = mapped && edit.on && inputMap.currentMode() == MODE_BUILDING;
+    if edit.on && !building { self.editDeselect(); }
+    if building && edit.dragging {
+      // (a held button carries the part where the look goes: the arrow keys turn the look too, for a hand that has no mouse to spare)
+      if (i.levels & deviceLevelBit("key.left")) != 0u64 { t.lookX = t.lookX - 6.; }
+      if (i.levels & deviceLevelBit("key.right")) != 0u64 { t.lookX = t.lookX + 6.; }
+    }
     yaw = yaw - t.lookX * LOOK_PER_PIXEL;
     pitch = pitch - t.lookY * LOOK_PER_PIXEL;
     if pitch > MOST_PITCH { pitch = MOST_PITCH; }
@@ -738,7 +747,8 @@ actor Player {
     // A person's press acts on what they see (W218): a frame, or a headset ray, drawn from another zone than the one they are in (about a
     // frame after a crossing) points at nothing, for the world and for a card (Click.offFrame)
     let anyFrame = mutantIs("card-aim-any-frame");
-    if t.usePress {
+    if building { self.editInput(i.down, t.lookX != 0. || t.lookY != 0., nowNs); }
+    if t.usePress && !building {
       let d = drawn.newest();
       let along = Vec3(0. - sin(d.yaw) * cos(d.pitch), sin(d.pitch), 0. - cos(d.yaw) * cos(d.pitch));
       if anyFrame || d.zone == current { self.press(d.eye, along, d.displayNs); }
@@ -849,6 +859,222 @@ actor Player {
     match &sim {
       case let Some(s) { s.act(Action(VERB_PRESS, NO_PART, from, along, atNs, ORIGIN_PERSON)); }
       case is None[Sim] {}
+    }
+  }
+
+  // ---- W272d-e: select and place on the world's file (--edit; worldedit.cone, simedit.cone, playeredit.cone) ----
+
+  // The world's file is a designer's: building mode (Tab) edits it. 'reopen' is told when a part has been put in the file, so the
+  // process begins again on it
+  pub async fn editing(self, file: String, reopen: Sender[bool]) {
+    edit.on = true;
+    edit.file = file.clone();
+    edit.seen = seeWorld(file.view());
+    edit.palette = editPalette(&edit.seen);
+    edit.reopen.push(reopen);
+    inputMap.setCanBuild(true);
+    print <- "edit: Tab is building mode: press on a part to hold it, look to carry it, let go to write it in the file; E turns it 15 degrees, X lets go, P opens the palette, 1-5 choose a design, then press on the floor\n";
+  }
+
+  fn lookAlong(self: &mut) Vec3 {
+    let d = drawn.newest();
+    Vec3(0. - sin(d.yaw) * cos(d.pitch), sin(d.pitch), 0. - cos(d.yaw) * cos(d.pitch))
+  }
+
+  // A label before the eye
+  fn editSay(self: &mut, text: &str) {
+    let d = drawn.newest();
+    let at = d.eye + self.lookAlong() * 2.2;
+    render.label(current, editFaces(at, d.eye, text));
+  }
+
+  fn editDeselect(self: &mut) {
+    let had = edit.chosen || edit.placing.len() > 0usize || edit.paletteOpen;
+    edit.chosen = false;
+    edit.dragging = false;
+    edit.moved = false;
+    edit.paletteOpen = false;
+    edit.placing = String();
+    if had {
+      match &sim { case let Some(s) { s.editClear(); } case is None[Sim] {} }
+      render.label(current, CardFaces());
+    }
+  }
+
+  fn editInput(self: &mut, down: bool, looked: bool, nowNs: u64) {
+    let d = drawn.newest();
+    if d.zone != current { return; }
+    let along = self.lookAlong();
+    var names = List[String]();
+    var values = List[f32]();
+    var k = 0usize;
+    while k < inputMap.out.len() {
+      if inputMap.out[k].phase == FORM_PRESS { names.push(inputMap.out[k].name.clone()); values.push(inputMap.out[k].value); }
+      k = k + 1usize;
+    }
+    k = 0usize;
+    while k < names.len() {
+      let n = names[k].view();
+      if n == "build.select" { self.editSelect(d.eye, along, d.displayNs); }
+      else if n == "build.gizmo.rotate" { self.editRotate(); }
+      else if n == "build.deselect" { self.editDeselect(); }
+      else if n == "build.palette" { self.editPaletteKey(); }
+      else if n == "build.palette.pick" { self.editPick(usize.from(values[k])); }
+      k = k + 1usize;
+    }
+    if edit.dragging {
+      if down {
+        if edit.chosen {
+          if looked { edit.moved = true; }
+          match &sim { case let Some(s) { s.editDrag(d.eye, along); } case is None[Sim] {} }
+        }
+      } else {
+        edit.dragging = false;
+        if edit.chosen && edit.moved {
+          edit.releaseNs = nowNs;
+          edit.moved = false;
+          match &sim { case let Some(s) { s.editDrop(); } case is None[Sim] {} }
+        }
+      }
+    }
+  }
+
+  fn editSelect(self: &mut, eye: Vec3, along: Vec3, atNs: u64) {
+    if edit.placing.len() > 0usize {
+      match rayOnLevel(eye, along, 0.) {
+        case let Some(p) { self.editPutAt(p.x, p.z); }
+        else { print <- "edit: look down at the floor to put it\n"; }
+      }
+      return;
+    }
+    edit.dragging = true;
+    edit.moved = false;
+    match &sim { case let Some(s) { s.editGrab(eye, along, atNs); } case is None[Sim] {} }
+  }
+
+  // Sim says what the press met ("": nothing) and where
+  pub async fn picked(self, zone: u32, name: String, hit: Vec3) {
+    if !edit.on || zone != current { return; }
+    if name.len() == 0usize { self.editDeselect(); return; }
+    // the world's own name is the first segment of a part's name in Sim, and not in the file's paths
+    var rest = String();
+    var cut = 0usize;
+    while cut < name.len() && name.view()[cut] != '.' { cut = cut + 1usize; }
+    if cut < name.len() {
+      var q = cut + 1usize;
+      while q < name.len() { rest.appendByte(name.view()[q]); q = q + 1usize; }
+    } else { rest = name.clone(); }
+    var r = editChoose(&edit.seen, rest.view());
+    match &r {
+      case let Some(c) {
+        if !c.ok { r = editChoose(&edit.seen, name.view()); }
+      }
+      case is None[EditChoice] {}
+    }
+    match &r {
+      case let Some(c) {
+        if !c.ok {
+          print <- "edit: ", name.view(), " is not held: ", c.why.view(), "\n";
+          self.editDeselect();
+          let d = drawn.newest();
+          var text = String.from("NOT MOVABLE\n");
+          text.append(wrapWords(c.why.view(), 21usize).view());
+          render.label(current, editFaces(hit + Vec3(0., 0.5, 0.), d.eye, text.view()));
+          return;
+        }
+        edit.chosen = true;
+        edit.path = c.path.clone();
+        edit.slot = c.slot;
+        edit.deg = i32.from(c.yawDeg);
+        print <- "edit: holds ", c.label.view(), " (slot ", c.slot, ")\n";
+        match &sim { case let Some(s) { s.editHold(c.path.clone(), c.slot, hit); } case is None[Sim] {} }
+        let d = drawn.newest();
+        render.label(current, editFaces(hit + Vec3(0., 0.7, 0.), d.eye, wrapWords(c.label.view(), 21usize).view()));
+      }
+      case is None[EditChoice] {}
+    }
+  }
+
+  // The held part is turned 15 degrees more about the upright axis, in the file, and so in Sim
+  fn editRotate(self: &mut) {
+    if !edit.chosen { print <- "edit: hold a part first (press on it)\n"; return; }
+    var want = edit.deg + 15i32;
+    if want >= 360i32 { want = want - 360i32; }
+    let r = editTurned(&edit.seen, edit.path.view(), want);
+    match &r {
+      case let Some(e) {
+        if !e.ok { print <- "edit: not turned: ", e.why.view(), "\n"; return; }
+        if e.changed {
+          if !saveWorld(edit.file.view(), e.text.view()) { print <- "edit: the file could not be written\n"; return; }
+          edit.seen = seeWorld(edit.file.view());
+        }
+        edit.deg = i32.from(e.deg);
+        print <- "edit: turned ", edit.path.view(), " to ", edit.deg, " degrees (splice ", e.spliceUs, " us, check ", e.checkUs, " us)\n";
+        match &sim { case let Some(s) { s.editTurn(e.deg); } case is None[Sim] {} }
+      }
+      case is None[EditResult] {}
+    }
+  }
+
+  // Sim: the button came up and the held part's origin stands over (x, z): the file says so
+  pub async fn dropped(self, zone: u32, path: String, x: f32, z: f32) {
+    if !edit.on || zone != current { return; }
+    let heard = u64.from(Instant.now().nanos());
+    let r = editMove(&edit.seen, path.view(), x, z);
+    match &r {
+      case let Some(e) {
+        if !e.ok { print <- "edit: not moved: ", e.why.view(), "\n"; return; }
+        if !e.changed { return; }
+        if !saveWorld(edit.file.view(), e.text.view()) { print <- "edit: the file could not be written\n"; return; }
+        let written = u64.from(Instant.now().nanos());
+        edit.seen = seeWorld(edit.file.view());
+        print <- "edit: moved ", path.view(), " to (", format.fixed(f64.from(x), 2), ", ", format.fixed(f64.from(z), 2), "): release to Sim's word ",
+          (heard - edit.releaseNs) / 1000000u64, " ms, release to the file written ", (written - edit.releaseNs) / 1000000u64,
+          " ms (splice ", e.spliceUs, " us, check ", e.checkUs, " us)\n";
+      }
+      case is None[EditResult] {}
+    }
+  }
+
+  fn editPaletteKey(self: &mut) {
+    if edit.paletteOpen { edit.paletteOpen = false; render.label(current, CardFaces()); return; }
+    edit.palette = editPalette(&edit.seen);
+    edit.paletteOpen = true;
+    var text = String.from("PALETTE: PRESS A NUMBER");
+    var i = 0usize;
+    while i < edit.palette.len() && i < 5usize {
+      text <- "\n", i + 1usize, " ", edit.palette[i].view();
+      i = i + 1usize;
+    }
+    self.editSay(text.view());
+  }
+
+  fn editPick(self: &mut, n: usize) {
+    if !edit.paletteOpen || n == 0usize || n > edit.palette.len() { return; }
+    edit.placing = edit.palette[n - 1usize].clone();
+    edit.paletteOpen = false;
+    var text = String.from("PUT A COPY OF\n");
+    text.append(edit.placing.view());
+    text.append("\nLOOK AT THE FLOOR, PRESS");
+    self.editSay(text.view());
+    print <- "edit: chose ", edit.placing.view(), ": press on the floor to put it\n";
+  }
+
+  fn editPutAt(self: &mut, x: f32, z: f32) {
+    let design = edit.placing.clone();
+    let r = editPlace(&edit.seen, design.view(), x, z);
+    match &r {
+      case let Some(e) {
+        if !e.ok { print <- "edit: not put: ", e.why.view(), "\n"; return; }
+        if !saveWorld(edit.file.view(), e.text.view()) { print <- "edit: the file could not be written\n"; return; }
+        edit.seen = seeWorld(edit.file.view());
+        edit.placing = String();
+        render.label(current, CardFaces());
+        print <- "edit: put ", e.path.view(), " (a copy of ", design.view(), ") at (", format.fixed(f64.from(x), 2), ", ", format.fixed(f64.from(z), 2),
+          "); the world begins again from its file\n";
+        if edit.reopen.len() > 0usize { var s = edit.reopen[0usize].clone(); s <- true; }
+      }
+      case is None[EditResult] {}
     }
   }
 
