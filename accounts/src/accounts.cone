@@ -1,0 +1,263 @@
+// accounts: the account service's logic. A person asks for a code for an email, is given it (the service prints it on its console:
+// a stand-in for mail), and answers it; then has an account (made on the first answer), a refresh token and an access token. The
+// refresh token is kept only as its SHA-256 and rotates at each use; one used twice (a stolen copy) revokes the person's whole family.
+// A code is single use, locked after 5 wrong answers, and at most 3 are given per email per minute. A statement for a world carries
+// that world's own id for the person (HMAC of the world under a key only this service holds), so two worlds cannot match a person.
+//
+// All times are seconds since 1970, passed in, so a test sets the clock.
+
+mod accounts;
+
+import collections use *;
+import binarytext use *;
+import cryptohash use *;
+import sqlite use *;
+import jose use *;
+
+const CODE_LIFE = 600i64;               // a code is good for 10 minutes
+const CODE_TRIES = 5i64;
+const CODES_PER_MINUTE = 3i64;
+const ACCESS_LIFE = 600i64;
+const REFRESH_LIFE = 7776000i64;        // 90 days
+const STATEMENT_LIFE = 300i64;
+const KID = "k1";
+const ACCESS_AUD = "pegasus-account";
+const ACCESS_NONCE = "access";
+
+/// What a good sign-in or refresh gives
+pub struct Session {
+  pub refresh: String;
+  pub access: String;
+  pub name: String;
+}
+
+fn refusal[T](why: &str) Result[T, AnyError] { Err[T, AnyError](AnyError.msg(why)) }
+
+fn hashOf(text: &str) List[u8] {
+  let b: &Array[u8] = text;
+  let h = sha256(b);
+  var out = List[u8]();
+  var i = 0usize;
+  while i < 32usize { out.push(h[i]); i = i + 1usize; }
+  out
+}
+
+fn cleanEmail(email: &str) Option[String] {
+  var out = String();
+  var at = 0usize;
+  var i = 0usize;
+  while i < email.len {
+    var c = email[i];
+    if c >= 'A' && c <= 'Z' { c = c + 32u8; }
+    if c == '@' { at = at + 1usize; }
+    if c != ' ' && c != '\t' && c != '\n' && c != '\r' { out.appendByte(c); }
+    i = i + 1usize;
+  }
+  if at != 1usize || out.len() < 3usize || out.len() > 200usize { return None; }
+  Some[String](out)
+}
+
+fn appendPadded(out: &mut String, n: u32) {
+  var digits = String();
+  digits.appendUInt(u64.from(n));
+  var pad = 6usize - digits.len();
+  while pad > 0usize { out.append("0"); pad = pad - 1usize; }
+  out.append(digits.view());
+}
+
+// A 32-byte value kept under 'name' in the meta table, made at random the first time
+fn metaBlob(db: &mut Db, name: &str) Result[List[u8], AnyError] {
+  var q = db.prepare("select value from meta where name = ?1")?;
+  q.bindText(1i32, name)?;
+  if q.step()? {
+    let v = q.colBlob(0i32);
+    q.close();
+    return Ok[List[u8], AnyError](v);
+  }
+  q.close();
+  let fresh = randomBytes(32usize);
+  var ins = db.prepare("insert into meta (name, value) values (?1, ?2)")?;
+  ins.bindText(1i32, name)?;
+  ins.bindBlob(2i32, fresh.view())?;
+  ins.step()?;
+  ins.close();
+  Ok[List[u8], AnyError](fresh)
+}
+
+/// The account service's state: its database, the secret for per-world ids, and the signing key
+pub struct Accounts {
+  db: Db;
+  secret: List[u8];
+  key: SigningKey;
+  keys: Keyset;
+
+  /// Opens (makes, on first use) the database file 'path': its tables, its secret and its signing key
+  pub fn open(path: &str) Result[Accounts, AnyError] {
+    var db = Db.open(path)?;
+    db.exec("create table if not exists meta (name text primary key, value blob not null)")?;
+    db.exec("create table if not exists accounts (id blob primary key, email text not null unique, display_name text not null, created integer not null)")?;
+    db.exec("create table if not exists ways_in (account_id blob not null references accounts(id), kind text not null, subject text not null, primary key (kind, subject))")?;
+    db.exec("create table if not exists codes (email text not null, code_hash blob not null, created integer not null, expires integer not null, attempts integer not null default 0, used integer not null default 0)")?;
+    db.exec("create table if not exists refresh (token_hash blob primary key, account_id blob not null references accounts(id), expires integer not null, revoked integer not null default 0)")?;
+    let secret = metaBlob(&mut db, "secret")?;
+    let seed = metaBlob(&mut db, "signing-seed")?;
+    let key = match SigningKey.fromSeed(seed.view()) { case let Some(k) { k } case is None[SigningKey] { return refusal[Accounts]("the signing seed is unreadable"); } };
+    var keys = Keyset.empty();
+    keys.add(KID, key.publicKey().view());
+    Ok[Accounts, AnyError](Accounts(db, secret, key, keys))
+  }
+
+  pub fn close(self: &mut) { db.close(); key.free(); }
+
+  /// The key set (JWK set text) a world's server trusts
+  pub fn jwks(self: &) String { Keyset.publish(key.publicKey().view(), KID) }
+
+  /// The text of a new 6-digit code for 'email', to be given to the person (mailed; by this stand-in, printed). Refused when the
+  /// address is not one, or 3 were already asked for in the last minute. An earlier unanswered code stops working.
+  pub fn requestCode(self: &mut, email: &str, now: i64) Result[String, AnyError] {
+    let mail = match cleanEmail(email) { case let Some(m) { m } case is None[String] { return refusal[String]("that is not an email address"); } };
+    var cnt = db.prepare("select count(*) from codes where email = ?1 and created > ?2")?;
+    cnt.bindText(1i32, mail.view())?;
+    cnt.bindInt(2i32, now - 60i64)?;
+    cnt.step()?;
+    let recent = cnt.colInt(0i32);
+    cnt.close();
+    if recent >= CODES_PER_MINUTE { return refusal[String]("too many codes asked for this address; wait a minute"); } // CHECK:rate
+    var old = db.prepare("update codes set used = 1 where email = ?1")?;
+    old.bindText(1i32, mail.view())?;
+    old.step()?;
+    old.close();
+    let r = randomBytes(4usize);
+    let n = ((u32.from(r[0usize]) << 24u32) | (u32.from(r[1usize]) << 16u32) | (u32.from(r[2usize]) << 8u32) | u32.from(r[3usize])) % 1000000u32;
+    var digits = String();
+    appendPadded(&mut digits, n);
+    var ins = db.prepare("insert into codes (email, code_hash, created, expires) values (?1, ?2, ?3, ?4)")?;
+    ins.bindText(1i32, mail.view())?;
+    ins.bindBlob(2i32, hashOf(digits.view()).view())?;
+    ins.bindInt(3i32, now)?;
+    ins.bindInt(4i32, now + CODE_LIFE)?;
+    ins.step()?;
+    ins.close();
+    Ok[String, AnyError](digits)
+  }
+
+  /// Answers a code: on the right one for a live code, makes the account if it is new and gives a session. A wrong answer counts
+  /// against the code; the fifth locks it.
+  pub fn verify(self: &mut, email: &str, code: &str, now: i64) Result[Session, AnyError] {
+    let mail = match cleanEmail(email) { case let Some(m) { m } case is None[String] { return refusal[Session]("that is not an email address"); } };
+    var q = db.prepare("select rowid, code_hash, attempts from codes where email = ?1 and used = 0 and expires > ?2 order by rowid desc limit 1")?;
+    q.bindText(1i32, mail.view())?;
+    q.bindInt(2i32, now)?;
+    if !q.step()? { q.close(); return refusal[Session]("no live code for this address"); }
+    let rowid = q.colInt(0i32);
+    let want = q.colBlob(1i32);
+    let attempts = q.colInt(2i32);
+    q.close();
+    if attempts >= CODE_TRIES { return refusal[Session]("that code is locked after too many wrong answers"); } // CHECK:tries
+    if !constantTimeEq(want.view(), hashOf(code).view()) {
+      var bump = db.prepare("update codes set attempts = attempts + 1 where rowid = ?1")?;
+      bump.bindInt(1i32, rowid)?;
+      bump.step()?;
+      bump.close();
+      return refusal[Session]("the code is wrong");
+    }
+    var spendCode = db.prepare("update codes set used = 1 where rowid = ?1")?;
+    spendCode.bindInt(1i32, rowid)?;
+    spendCode.step()?; // CHECK:spend
+    spendCode.close();
+    let id = self.accountFor(mail.view(), now)?;
+    self.session(id.view(), now)
+  }
+
+  // The id of the account with this email, made if there is none
+  fn accountFor(self: &mut, mail: &str, now: i64) Result[List[u8], AnyError] {
+    var q = db.prepare("select id from accounts where email = ?1")?;
+    q.bindText(1i32, mail)?;
+    if q.step()? { let id = q.colBlob(0i32); q.close(); return Ok[List[u8], AnyError](id); }
+    q.close();
+    let id = randomBytes(16usize);
+    var name = String();
+    var i = 0usize;
+    while i < mail.len && mail[i] != '@' { name.appendByte(mail[i]); i = i + 1usize; }
+    db.begin()?;
+    var ins = db.prepare("insert into accounts (id, email, display_name, created) values (?1, ?2, ?3, ?4)")?;
+    ins.bindBlob(1i32, id.view())?;
+    ins.bindText(2i32, mail)?;
+    ins.bindText(3i32, name.view())?;
+    ins.bindInt(4i32, now)?;
+    ins.step()?;
+    ins.close();
+    var way = db.prepare("insert into ways_in (account_id, kind, subject) values (?1, 'email', ?2)")?;
+    way.bindBlob(1i32, id.view())?;
+    way.bindText(2i32, mail)?;
+    way.step()?;
+    way.close();
+    db.commit()?;
+    Ok[List[u8], AnyError](id)
+  }
+
+  fn nameOf(self: &mut, id: &Array[u8]) String {
+    var q = match db.prepare("select display_name from accounts where id = ?1") { case let Ok(s) { s } case let Err(e) { return String(); } };
+    _ = q.bindBlob(1i32, id);
+    var name = String();
+    match q.step() { case let Ok(row) { if row { name = q.colText(0i32); } } case let Err(e) {} }
+    q.close();
+    name
+  }
+
+  // A new refresh token and access token for the account
+  fn session(self: &mut, id: &Array[u8], now: i64) Result[Session, AnyError] {
+    let raw = b64u(randomBytes(32usize).view());
+    var ins = db.prepare("insert into refresh (token_hash, account_id, expires) values (?1, ?2, ?3)")?;
+    ins.bindBlob(1i32, hashOf(raw.view()).view())?;
+    ins.bindBlob(2i32, id)?;
+    ins.bindInt(3i32, now + REFRESH_LIFE)?;
+    ins.step()?;
+    ins.close();
+    let name = self.nameOf(id);
+    let access = makeStatement(&key, KID, false, &Statement(String.from(ACCESS_AUD), b64u(id), String.from(name.view()), String.from(ACCESS_NONCE), now + ACCESS_LIFE, false));
+    Ok[Session, AnyError](Session(raw, access, name))
+  }
+
+  // A spent refresh token came back: every refresh token of its account is ended, and the answer is a refusal
+  fn revokeFamily(self: &mut, id: &Array[u8]) Result[Session, AnyError] {
+    var all = db.prepare("update refresh set revoked = 1 where account_id = ?1")?;
+    all.bindBlob(1i32, id)?;
+    all.step()?;
+    all.close();
+    refusal[Session]("that refresh token was already used; every sign-in of the account is ended")
+  }
+
+  /// Trades a refresh token for a new session; the token is spent. One already spent revokes every refresh token of its account.
+  pub fn refresh(self: &mut, token: &str, now: i64) Result[Session, AnyError] {
+    var q = db.prepare("select account_id, expires, revoked from refresh where token_hash = ?1")?;
+    q.bindBlob(1i32, hashOf(token).view())?;
+    if !q.step()? { q.close(); return refusal[Session]("the refresh token is not known"); }
+    let id = q.colBlob(0i32);
+    let expires = q.colInt(1i32);
+    let revoked = q.colInt(2i32);
+    q.close();
+    if revoked != 0i64 { return self.revokeFamily(id.view()); } // CHECK:reuse
+    if expires <= now { return refusal[Session]("the refresh token has expired"); }
+    var spend = db.prepare("update refresh set revoked = 1 where token_hash = ?1")?;
+    spend.bindBlob(1i32, hashOf(token).view())?;
+    spend.step()?;
+    spend.close();
+    self.session(id.view(), now)
+  }
+
+  /// A world's statement of the person the access token names: for world 'world', carrying 'nonce' (the server's challenge)
+  pub fn statementFor(self: &mut, access: &str, world: &str, nonce: &str, now: i64) Result[String, AnyError] {
+    let who = checkStatement(access, &keys, ACCESS_AUD, ACCESS_NONCE, now)?;
+    let idBytes = match unb64u(who.sub.view()) { case let Some(v) { v } case is None[List[u8]] { return refusal[String]("the access token names no account"); } };
+    let name = self.nameOf(idBytes.view());
+    if name.len() == 0usize { return refusal[String]("no such account"); }
+    // this person's key for ids is the secret and the account; a world's id of them is from that
+    let personKey = hmacSha256(secret.view(), idBytes.view());
+    var pk = List[u8]();
+    var i = 0usize;
+    while i < 32usize { pk.push(personKey[i]); i = i + 1usize; }
+    let sub = worldPersonId(pk.view(), world);
+    Ok[String, AnyError](makeStatement(&key, KID, false, &Statement(String.from(world), sub, name, String.from(nonce), now + STATEMENT_LIFE, false)))
+  }
+}

@@ -1,0 +1,172 @@
+// accountservice [port [database file]]: the account service, on 127.0.0.1 only (port 8480, file accounts.db, unless given).
+//
+//   POST /code       {"email":E}                  a 6-digit code is made and PRINTED ON THIS CONSOLE (a stand-in for mailing it)
+//   POST /verify     {"email":E,"code":C}         answers {"refresh","access","name"}; the account is made on the first answer
+//   POST /refresh    {"refresh":R}                answers a new {"refresh","access","name"}; R is spent
+//   POST /statement  {"world":W,"nonce":N}        with "Authorization: Bearer ACCESS": the person's signed statement for world W
+//   GET  /jwks.json                               the public key set a world's server trusts
+//
+// Errors answer {"error":REASON} with 400 (or 401 for a bad token, 429 for too many codes asked for).
+
+mod accountservice;
+
+import stdio use *;
+import process;
+import libc;
+import thread;
+import collections use String, AnyError;
+import time use Duration;
+import iocore use SocketAddr;
+import json use Json;
+import actors;
+import actorhttp use Server, ServerConfig, HttpRoutes, HttpResponder, HttpRequest, HttpResponse;
+import accounts use Accounts, Session;
+import jose use nowSeconds;
+
+fn field(j: &Json, key: &str) String {
+  match j.getText(key) { case let Some(t) { String.from(t) } case is None[&str] { String() } }
+}
+
+fn jsonReply(status: u16, j: &Json) HttpResponse {
+  let text = match j.encode() { case let Ok(t) { t } case let Err(e) { String() } };
+  HttpResponse.bytes(status, text)
+}
+
+fn errorReply(status: u16, e: AnyError) HttpResponse {
+  var why = String();
+  why <- e;
+  var j = Json.newObject();
+  j.set("error", Json.fromText(why.view()));
+  jsonReply(status, &j)
+}
+
+fn sessionReply(s: &Session) HttpResponse {
+  var j = Json.newObject();
+  j.set("refresh", Json.fromText(s.refresh.view()));
+  j.set("access", Json.fromText(s.access.view()));
+  j.set("name", Json.fromText(s.name.view()));
+  jsonReply(200u16, &j)
+}
+
+fn dbFile() String {
+  let args = process.args();
+  if args.len() >= 3usize { String.from(args[2usize].view()) } else { String.from("accounts.db") }
+}
+
+actor Answerer is HttpResponder {
+  svc: Accounts;
+
+  pub async fn handle(self, var req: HttpRequest) HttpResponse {
+    let path = String.from(req.path());
+    let method = String.from(req.methodName());
+    if method.view() == "GET" && path.view() == "/jwks.json" { return HttpResponse.bytes(200u16, svc.jwks()); }
+    if method.view() != "POST" { return HttpResponse.bytes(404u16, String.from("not found\n")); }
+    let auth = String.from(req.header("Authorization") as &str);
+    let got = await req.body.all(4096usize);
+    let text = match got { case let Ok(t) { t } case let Err(e) { return HttpResponse.bytes(400u16, String.from("{\"error\":\"the body could not be read\"}")); } };
+    let tb: &Array[u8] = text.view();
+    let body = match json.parse(tb) { case let Ok(j) { j } case let Err(e) { return HttpResponse.bytes(400u16, String.from("{\"error\":\"the body is not JSON\"}")); } };
+    let now = nowSeconds();
+    if path.view() == "/code" {
+      let email = field(&body, "email");
+      match svc.requestCode(email.view(), now) {
+        case let Ok(code) {
+          printStr("account-service: the code for ");
+          printStr(email.view());
+          printStr(" is ");
+          printStr(code.view());
+          printStr("\n");
+          printFlush();
+          var j = Json.newObject();
+          j.set("sent", Json.fromBool(true));
+          return jsonReply(200u16, &j);
+        }
+        case let Err(e) { return errorReply(429u16, e); }
+      }
+    }
+    if path.view() == "/verify" {
+      match svc.verify(field(&body, "email").view(), field(&body, "code").view(), now) {
+        case let Ok(s) { return sessionReply(&s); }
+        case let Err(e) { return errorReply(400u16, e); }
+      }
+    }
+    if path.view() == "/refresh" {
+      match svc.refresh(field(&body, "refresh").view(), now) {
+        case let Ok(s) { return sessionReply(&s); }
+        case let Err(e) { return errorReply(401u16, e); }
+      }
+    }
+    if path.view() == "/statement" {
+      var token = String();
+      let prefix = "Bearer ";
+      if auth.len() > prefix.len { token = String.from(auth.view().slice(prefix.len, auth.len())); }
+      match svc.statementFor(token.view(), field(&body, "world").view(), field(&body, "nonce").view(), now) {
+        case let Ok(st) {
+          var j = Json.newObject();
+          j.set("statement", Json.fromText(st.view()));
+          return jsonReply(200u16, &j);
+        }
+        case let Err(e) { return errorReply(401u16, e); }
+      }
+    }
+    HttpResponse.bytes(404u16, String.from("not found\n"))
+  }
+}
+
+fn makeAnswerer() HttpResponder {
+  let file = dbFile();
+  let svc = match Accounts.open(file.view()) {
+    case let Ok(s) { s }
+    case let Err(e) {
+      printStr("account-service: cannot open the database: ");
+      print <- e;
+      printStr("\n");
+      libc.exit(1i32)
+    }
+  };
+  let a = Answerer(svc);
+  let r: HttpResponder = a;
+  r
+}
+
+actor Front {
+  server: Server;
+
+  pub async fn run(self, port: u16) {
+    let routes = HttpRoutes.make().respond("", "/", &makeAnswerer);
+    let r = await actorhttp.listen(SocketAddr.localhost(port), ServerConfig.make().routes(routes));
+    var res = r;
+    match &mut res {
+      case var &mut Ok(ok) {server <-> *ok;}
+      case let &mut Err(e) {
+        print <- e;
+        printStr("\n");
+        return;
+      }
+    }
+    printStr("account-service: listening on 127.0.0.1:");
+    printUInt(u64.from(server.port()));
+    printStr("\n");
+    printFlush();
+  }
+}
+
+fn main() i32 {
+  initAll();
+  let args = process.args();
+  var port = 8480u16;
+  if args.len() >= 2usize {
+    match u64.parse(args[1usize].view()) {
+      case let Ok(p) {port = u16.from(p);}
+      case is Err {
+        printStr("usage: accountservice [port [database file]]\n");
+        return 2i32;
+      }
+    }
+  }
+  let front = Front(Server.none());
+  front.run(port);
+  thread.sleep(Duration.fromSeconds(31536000i64));
+  finalAll();
+  0i32
+}
