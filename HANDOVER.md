@@ -1,46 +1,62 @@
-# W261 knight inspector: HANDOVER (2 Dec ~03:30). Investigation done, one tool written, no Cone code yet, nothing built.
+# W261b HANDOVER (2 Dec ~03:15 by `date`; deadline 10:30). Build works, dump hook works, inspector.cone NOT yet written.
 
-## Blocker and compiler
-- `C:\src\cone-wt-3dweb-compiler` is too old (congo refuses `reaches`). `C:\src\cone` master is too new (netmsg 847f35332 broke
-  pegasuscore). The coordinator is building `C:\src\cone-wt-3dweb-dec1` (Cone 12f5b1081). When
-  `C:\src\cone-wt-3dweb-dec1\build\x64-release\conec.exe` exists, edit `pegasus\build-w261.ps1`: set `$pk` and the CONEC and CONESTD
-  paths to that tree (its own `tools\congo\congo.py`). Stop and delete `C:\src\cone-pkgs-w261` (my git-archive of old packages, now unused).
-  Build at below-normal priority (the script does). No full suite before 11:00.
+## Done and verified
+- Build: `pegasus\build-w261.ps1` now points at `C:\src\cone-wt-3dweb-dec1` (LIB also names `C:\src\cone\deps\openssl` read-only; the dec1 tree has no deps).
+  `C:\src\cone-pkgs-w261` deleted. Baseline and hooked builds link (`pegasus\build\release\pegasus.exe`), ~2 min at below normal.
+- Hook: `PartBuilder.keepPieces/pieces` (partbuild builder.cone), `dumpPolyOn()/dumpPoly()` (pegasuscore meshhash.cone, appended), called in loaderactor.cone
+  beside dumpStl. Run: `set PEGASUS_DUMP_POLY=C:\src\knight-inspector\polys` then `pegasus --steps 300 --world C:\src\knight-inspector\stages.ddd --no-audio`
+  (17 s, 37 .poly files, 43 MB; it prints "FAILED" only from the generic key-count checks, harmless). The mesh cache must miss (it did: 38 built).
+  .poly format as built: `poly 1`, per piece `piece N V F`, V lines `v x y z` (float TEXT by appendF32, may read like 1e-5), F lines `f d i0 i1 ..`.
+  **Decision pending**: switch the `v` lines to `q.x.bits()` decimal integers (edit meshhash.cone dumpPoly: 3 appendF32 -> appendUInt(u64.from(q.x.bits()))) so the
+  Cone reader needs no float parser; then re-dump and fix tools/knight-inspector/prov*.py (they read float text). Preferred.
+- Stage world: `make-stages.py src/knight5.copy.ddd stages.ddd stages.txt` ran fine (37 stages; copy of knight5.ddd at `C:\src\knight-inspector\src\`).
+  Stage sizes (verts/faces): lowerHalf 899/840 (cage), closed 27763/27688, parts/bridge1/bridge2/head 46707 (faces 45876/46326/47464/47518),
+  relaxed 58261/77559, browed 58805/78663, final 91079/136200 (ONE piece: the final joinMeshes collapses pieces).
+- Provenance measured (tools/knight-inspector/prov.py, prov2.py, on the dumps):
+  * final = [whole 79430 verts][eyeR 362][eyeL 362][earR 3282][earL 3282][maneCut 2535][turned 1826]; those six blocks match their stage dumps 100% exactly
+    (identical positions, offsets 79430, 79792, 80154, 83436, 86718, 89253).
+  * inside whole: parts = [body 8827][face 20064][sheetsTrim 17816] (=46707); parts->bridge1->bridge2->head keep ALL 46707 vertices bit-identical (only faces added).
+    facetR->facetL prefix 98.9% identical; relaxed (smooth/flatten) moves 86% of vertices, median 0.004, p90 0.023, max 0.17 units;
+    browed vs relaxed 98.4% identical (max 0.29); browed is 58805 verts (brow +544); final's first 58805 verts match browed 96.3% (max 1.37);
+    the nostril loop adds 20625 verts (58805..79430) and shifts some.
+  * So a vertex-INDEX range table gives names that are exact for the six blocks and "approximate (>=96% unmoved, max 1.4 units)" inside whole:
+    ranges in whole: body 0-8827, face 8827-28891, sheetsTrim 28891-46707, facetR 46707-52496, facetL 52496-58261, brow 58261-58805, nostril 58805-79430.
+    An exact answer needs a per-face origin channel in sculpt (a proposal for the report; not added).
+- Labels: cardart.cone HAS text: `FaceCanvas.make(r,g,b)`, `.text(str,x,y,scale,wide,r,g,b)` (5x7 font, letters A-Z 0-9 . : - / _ , space; 256x179 px), `.image()`,
+  then `renderer.addTexture(device,&img)`, `Material.textured(color,tex)` via `renderer.addMaterial`, plane `Mesh.plane(1,1.)`, placed by `CardArt.place(right,up,normal,at,halfW,halfH)`.
+  Plan: a billboard label plane at the hit point (works desktop and XR). `removeTexture/removeMaterial` exist.
+- Controller buttons ARE read: `xrHands.hands[h].primary/secondary/menu` (.down, .pressed; left X = primary of hand 0 is flight), `squeeze`, `stickX/Y`, `stickClick`
+  (xrhands.cone ~445). Plan: right A next stage, right B previous, left Y toggle the layer at a cursor, left menu moves the cursor, right trigger held draws a mark.
+  Blind (no headset testing possible); say so in the report.
 
-## What I learned (route and reasons)
-- The knight is `fn knightMesh() shape` in knight5.ddd, a straight run of `let NAME = sculpt call(...)` statements at 6-space indent
-  (stages: lowerHalf upperHalf faceHalf lower upper face neckRaw headRaw pipes bandOnly bodyRest bandCut body sheets welded closed
-  sheetsTrim parts bridge1 bridge2 head baseTurned turned facetR facetL relaxed browed eyeR eyeL earCage earR earL maneCage maneM
-  maneRoofR maneCut, then the nostril loop on `var whole` and the final `joinMeshes([whole, eyeR, eyeL, earR, earL, maneCut, turned])`).
-  Cage stages (control points): *Half, *Raw, *Cage (sweepMesh outputs, before subdividePinned/subdivide).
-- Written: `pegasus\tools\knight-inspector\make-stages.py SRC OUT.ddd [stages.txt]` makes a world with one part `s_<stage>` per stage
-  (the function body cut after that statement) plus `s_final`, no public sculpt change. Stage order list goes to stages.txt. Not yet run
-  after my last fix (the `face` stage sits at 12-space indent; regex now handles it). Run it, then check the world builds.
-- A shape is `List[PolyMesh]` (pieces, quads kept). `partbuild\src\builder.cone` `shapeInto` reads `pieces`, then triangulates and
-  welds (quads lost). Hook plan: add field `pub pieces: List[PolyMesh]` to `PartBuilder` (struct line 147, one constructor at line
-  179), filled in `shapeInto` only when env `PEGASUS_DUMP_POLY` is set. In `pegasuscore\src\loaderactor.cone` (beside
-  `dumpStl(leaf[slot], &p.mesh)`, ~line 217) write `FOLDER\<part name>.poly`, a plain text file: per piece, `piece N`, vertex count and
-  positions, face count and each face's vertex indices (use `faceVertices(f)`). Part name is `leaf[slot]`. PolyMesh API:
-  positions, faceCount, faceVertices, polyEdges (render package, wireframe indices), isBoundaryEdge.
-- Show: Render-local like W189's `referencestl.cone` (`drawReference` in `renderactor.cone` ~line 1079; `g.list.add(mesh, material, place)`;
-  `g.renderer.addMesh`, `addPbrMaterial` (emissive for flat layer colours), `g.renderer.addLines(positions, indices)` and
-  `g.list.addLines(mesh, model, color)` for wireframe/seams). Add `--inspect FOLDER` (parse in pegasus.cone near `--reference-stl`, line ~328)
-  and an `inspector.cone` module. Control points: a small uvSphere mesh added with `list.add` at each cage vertex (scale in the model matrix).
-  Seams: boundary edges of each piece, plus edges whose two faces are of different pieces/stages.
-- Picking: existing `rayPlaced` is box-based only, so mesh picking is new CPU code in the inspector (ray vs triangles of the shown stage).
-  Mouse ray: from the eye and look in `drawWith`; controller ray: `xrHands` (hands aim, `hit`, `beam`); labels need text drawing:
-  none found yet (check `cardart.cone` / `cardart` for a text-to-texture path); fallback is to print the label to the log and write it into the marks file.
-- Keys: the main thread pumps SDL to Player (pegasus.cone); Render is an actor, so inspector keys need a small state channel
-  (`StateWriter` like `rays: StateWriter[HandRay]`). Controller button: see `xrhands.cone` buttons (only triggers seen so far).
-- Provenance (key assumption): sculpt calls give no per-face source name. Honest v1: the final shape's pieces are exact (whole, eyeR,
-  eyeL, earR, earL, maneCut, turned). Inside `whole`, join keeps vertex order (`parts = joinMeshes([body, face, sheetsTrim])`, offsets
-  nB, nR, nS), so a vertex index prefix can be traced stage to stage when the vertex count only grows; check empirically by comparing the
-  dumped stage files (prefix positions close). Smooth/flatten/displace move vertices, so say "approximate". No new public sculpt name is
-  needed for this; an exact answer would need a per-face origin channel in sculpt (a proposal for 3D Web, not added).
-- Marks: JSON files under `C:\src\knight-inspector\marks\` (folder exists), one per stroke: points (x,y,z in model mm), timestamp, element names passed.
+## Design settled for inspector.cone (not written; ~600 lines)
+- `--inspect DIR [--inspect-stage NAME] [--inspect-layers N]` in pegasus.cone (parse near --reference-stl, line ~328); `InspectSpec`; Render gets the spec + a
+  `StateReader[InspectInput]` (main thread -> Render; `InspectInput{ counts: Array[u32,12]; drawing: bool }`, a count per command so no key is lost; stateSlot pattern
+  at pegasus.cone ~405). Main thread (pegasus.cone key loop ~545) bumps counts: SDL scancodes 1..5 = 30..34 layers (surface, wire, cage, pieces, seams), 6 = 35 label,
+  `]`=48/Right=79 next stage, `[`=47/Left=80 prev, Z=29 undo last stroke, P=19 report pick; left mouse down = drawing.
+- Render side: `RenderCore.inspect: Inspector` (positional ctor at renderactor.cone ~259, add one arg); call `inspect.frame(g, eye, ahead)` in drawWith right after
+  `drawReference` (renderactor.cone ~1128, before `if g.xr`). XR: in `finish` (line ~727) before `self.draw`, copy `head.hand` (valid, from+feet, along, held) and button edges.
+- Data: parse `DIR\s_NAME.poly` (stage names from DIR\stages.txt minus its "stages: N" first line), merge pieces into one PolyMesh via `PolyMesh.fromPolygons(positions.view(),counts.view(),indices.view(),&mut problems)`;
+  origin table from `DIR\origins.txt` (`STAGE START COUNT NAME`; write it with a small python from the measured ranges above; fallback: piece number / stage name).
+  Per-origin triangle meshes (all vertices + `pm.vertexNormals()` shared, only that origin's fan triangles) tinted by a `Material.plain` palette in the pieces layer, grey otherwise;
+  wireframe = `polyEdges(&pm)` -> `renderer.addLines`; seams = boundary edges + edges whose faces' first-vertex origins differ (two colours) via `list.addLines(mesh, model, color)`;
+  cage spheres = `Mesh.sphere(1,8)` scaled per vertex: all vertices when the stage is a cage (name ends Half/Raw/Cage or <=1200 verts), else those within 4 cm of the hit, cap 800.
+- Placement: model scale s = 1.2 / largest extent of the FIRST loaded stage (final: x +-17, y 8..43, z -57..9 units), model matrix `Mat4.fromTrs(anchor - center*s, Quat.identity(), Vec3(s,s,s))`,
+  anchor (0,1.3,-1.2) in a plain room world (write `tools\knight-inspector\inspect-room.ddd`: floor, sun, arrivals at (0,0,3) as in worlds\lamp.ddd without the lantern).
+- Picking: CPU ray vs fan triangles in model space (o'=(o-anchor)/s+center), box rejection first, recompute only when eye/look/stage changed; Pick{hit,t,face,point}.
+- Marks: a stroke while drawing and hitting, a sample when moved >1.5 mm world; on release write `DIR\marks\mark-<unixSeconds>-<n>.json`:
+  stage, started/ended RFC 3339 (`import calendar use rfc3339; import time use Timestamp`; `rfc3339(Timestamp.now())`), points {x,y,z,tMs,face,vertex,element}, elementsCrossed (unique), facesCrossed.
+  Z removes the last stroke and its file (`fs.removeFile`). Log a line per click/P/stroke end: `inspect: pick stage=... face=... element=... vertex=...`.
+- Test with `--shot FILE --inspect DIR --inspect-stage final --inspect-layers 9 --world inspect-room.ddd` (a headless shot of the model). `--checks` must still pass.
+- Run .bats to write: dump (stage world -> DIR), inspect on the laptop, inspect --xr. Scratch dir `C:\src\knight-inspector\{stages.ddd,stages.txt,polys\,marks\,run1.log,tools\}`;
+  make DIR a `bundle` folder: move polys there, add stages.txt and origins.txt.
 
-## Left (all of it)
-Build env, hook, stage run and dump, `inspector.cone` (layers, picking, labels, marks, stepping), a .bat to run
-(`pegasus --inspect C:\src\knight-inspector\bundle --world C:\src\knight-inspector\stages.ddd`), the report at
-`Incubator\3D Web\Sessions\lane-w261-knight-inspector-report-2026-12-02.md`. Deadline 10:30 EST.
-Committed so far: make-stages.py, build-w261.ps1, this note. `C:\src\knight-inspector\{stages.ddd,stages.txt,marks\}` is scratch output.
+## Report still to write
+`C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\lane-w261-knight-inspector-report-2026-12-02.md`: what works / how to run (.bat laptop + headset) / measured (above) / new names
+(InspectSpec, InspectInput, Inspector, dumpPoly, dumpPolyOn, PartBuilder.keepPieces/pieces, PEGASUS_DUMP_POLY, --inspect*) / what is left. The final message is a few lines.
+
+## Learned
+- Hooks block `sed -i`, a write-mode file open inside a shell command, and even that phrase in a heredoc; use Edit/Write (Read the file first) or `>>`. `rm` on a `dir/*` glob is refused.
+- Cone: the hook compiled unchanged on the first try; `fs.writeFile(&Path, s.view())` accepted a String view.
+- Render facts: `StateReader.newest()`, `Mesh.sphere(r, nseg)`, `Mesh.plane(n, uv)`, `DrawList.addLines(mesh, model, color)`, `addTinted`, `Renderer.addLines(device, positions, indices)`,
+  `Material.plain(Color)`, `Mat4.fromTrs(t, q, s)`; Mesh vertex `colors` are flutter data, not a tint, so per-piece colour = one mesh per piece.
