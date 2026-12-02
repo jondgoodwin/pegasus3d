@@ -26,3 +26,5 @@ Compiler `C:\src\cone-wt-3dweb-dec1` has `conec.exe` and `conestd.lib`. Build sc
 `chrome.cone`: `PANEL_W/H, STRIP_H, MOST_HISTORY, MOST_MARKS, SHOWN_MARKS, MOST_FIELD, BTN_*, SUMMON_RADIUS, LOOK_AWAY_DEG, LOOK_AWAY_NS, CK_*, Urls, PanelPlace, PanelPoint, ChromeView, buttonAt, panelHit, rayHitsSphere, lookedAway, headPlace, wristPlace, shiftedKey, chromeStorePath, Chrome (make, current, canBack, canForward, visit, back, forward, addMark, typeByte, backspace, submit, click, view, save, load), ChromeProbe, checkChrome`; `chromeart.cone`: `ChromeArt (empty, tell, draw)`; messages: `HandRay.summons/leftValid/left`, `InputSample.text/chromeKeys`, `Render.chrome`. None go into the content language.
 
 Content-language proposal (nothing added): see `git show b413402:HANDOVER.md`, last section.
+
+## W262c status (2 Dec): DONE; compiles, --checks 0, shot and travel tested. See the report in Incubator\3D Web\Sessions\lane-w262-browser-chrome-report-2026-12-02.md. Not tested: headset summon, interactive Tab/typing on the laptop window.
