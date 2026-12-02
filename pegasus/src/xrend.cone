@@ -6,18 +6,66 @@
 // NOT SEEN: a runtime that goes away while the session is stopped and says nothing; the window's close ends that run.
 // The driven check is `checkXrWatch` (`pegasus --checks`; PEGASUS_MUTANT=pause-is-loss must fail it).
 
+// W282 (Link dropped while the session was IDLE: Meta's runtime went away and said nothing, so the run held the headset
+// for ever). Two more ends, neither needing the runtime to answer:
+//  - a session stopped (STOPPING, IDLE) for XR_IDLE_MINUTES (default 10; PEGASUS_XR_IDLE_MINUTES=0: never) is taken as
+//    gone. A pause longer than that ends the run: the price of freeing Link when the runtime is silent;
+//  - the end of the run is bounded: once Sim's stop has been sent, Render has XR_TEARDOWN_NS to answer, else the process
+//    is ended at once (`xrForceExit`), because a runtime or GPU call that never returns would hold it for ever.
 const XR_LOST_AFTER_NS = 5000000000u64;      // frames failing this long without one good one: the session is lost
+const XR_IDLE_MINUTES = 10u64;
+const XR_TEARDOWN_NS = 8000000000u64;        // Render's ending after the stop: later than this, the process is ended
+
+extern {
+  fn @c("TerminateProcess") winTerminateProcess(process: *u8, code: u32) i32;
+  fn @c("GetCurrentProcess") winCurrentProcess() *u8;
+}
+
+// The idle limit in nanoseconds (0: none), from PEGASUS_XR_IDLE_MINUTES or the default
+fn xrIdleLimit() u64 {
+  var minutes = XR_IDLE_MINUTES;
+  let e = libc.getenv("PEGASUS_XR_IDLE_MINUTES");
+  if (e as usize) != 0usize { minutes = argNumber(e); }
+  minutes * 60000000000u64
+}
+
+// Whether Render's ending, begun at 'startedAt', has taken too long at 'now' (nanoseconds)
+fn xrTeardownLate(startedAt: u64, now: u64, mutant: bool) bool {
+  if mutant { return false; }
+  now - startedAt >= XR_TEARDOWN_NS
+}
+
+// End the process at once, without its exit chain (DLL detach in the runtime's or the driver's code can wait for the
+// runtime that has gone). Never returns
+fn xrForceExit(why: &str) Never {
+  xrLog("the run is ended by force: Render's ending did not finish");
+  print <- "pegasus: "; print <- why; print <- "\n";
+  print.flush();
+  _ = winTerminateProcess(winCurrentProcess(), 3u32);
+  libc.exit(3)
+}
 
 struct XrWatch {
   failingSince: u64;                // when the run of failed frames began (0: none)
   pauseMutant: bool;                // the check's mutant: a stopped session counts as a failed frame
+  stoppedSince: u64;                // when the session was first seen stopped (0: it is running)
+  idleLimit: u64;                   // how long it may stay stopped (0: for ever)
+  idleMutant: bool;                 // the check's mutant: a stopped session is waited through for ever
 
-  fn make() XrWatch { XrWatch(0u64, false) }
+  fn make(idleLimit: u64) XrWatch { XrWatch(0u64, false, 0u64, idleLimit, false) }
 
   // One pass of Render's loop: 'running' is the session's state after its events were read, 'active' whether the runtime
   // gave a frame, 'now' in nanoseconds. True once the session is lost
   fn lost(self: &mut, running: bool, active: bool, now: u64) bool {
-    if active || (!running && !pauseMutant) { failingSince = 0u64; return false; }
+    if running { stoppedSince = 0u64; }
+    if active || (!running && !pauseMutant) {
+      failingSince = 0u64;
+      if !running {
+        if stoppedSince == 0u64 { stoppedSince = now; return false; }
+        return idleLimit != 0u64 && !idleMutant && now - stoppedSince >= idleLimit;
+      }
+      return false;
+    }
     if failingSince == 0u64 { failingSince = now; return false; }
     now - failingSince >= XR_LOST_AFTER_NS
   }
@@ -35,16 +83,17 @@ fn xrWatchRun(w: &mut XrWatch, running: bool, active: bool, at: &mut u64, passes
   first
 }
 
-fn checkXrWatch(mutant: bool) bool {
-  var w = XrWatch.make();
+fn checkXrWatch(mutant: bool, idleMutant: bool, lateMutant: bool) bool {
+  var w = XrWatch.make(600000000000u64);       // the default limit, 10 minutes
   w.pauseMutant = mutant;
+  w.idleMutant = idleMutant;
   var at = 1000000000u64;
   var ok = true;
   var said = String();
   // frames coming (FOCUSED, or VISIBLE with the menu open): never lost
   if xrWatchRun(&mut w, true, true, &mut at, 1000u64) != 0u64 { ok = false; said <- " lost while frames came;"; }
-  // the headset off: STOPPING then IDLE, for an hour, then READY again and frames
-  if xrWatchRun(&mut w, false, false, &mut at, 360000u64) != 0u64 { ok = false; said <- " a pause was taken as a loss;"; }
+  // the headset off: STOPPING then IDLE, for 5 minutes, then READY again and frames
+  if xrWatchRun(&mut w, false, false, &mut at, 30000u64) != 0u64 { ok = false; said <- " a pause was taken as a loss;"; }
   if xrWatchRun(&mut w, true, true, &mut at, 100u64) != 0u64 { ok = false; said <- " lost on coming back;"; }
   // a few failed frames, shorter than the limit, then good ones; and twice, so that the first run is forgotten
   if xrWatchRun(&mut w, true, false, &mut at, 400u64) != 0u64 { ok = false; said <- " lost after 4 s of failures;"; }
@@ -55,7 +104,17 @@ fn checkXrWatch(mutant: bool) bool {
   // failures that go on: lost at 5 s (the 501st pass, 10 ms apart)
   let first = xrWatchRun(&mut w, true, false, &mut at, 1000u64);
   if first != 501u64 { ok = false; said <- " failing frames not taken as a loss at 5 s;"; }
-  print <- "check xr session lost, a pause waited through: ";
+  // W282: stopped for good (Link gone, the runtime silent): lost at 10 minutes (the 60001st pass), and the count starts anew
+  // when the session ran in between
+  _ = xrWatchRun(&mut w, true, true, &mut at, 1u64);
+  let gone = xrWatchRun(&mut w, false, false, &mut at, 70000u64);
+  if gone != 60001u64 { ok = false; said <- " a session stopped for 10 minutes was not taken as gone;"; }
+  _ = xrWatchRun(&mut w, true, true, &mut at, 1u64);
+  if xrWatchRun(&mut w, false, false, &mut at, 50000u64) != 0u64 { ok = false; said <- " the idle count was not restarted;"; }
+  // W282: Render's ending is bounded: 7 s is waited through, 8 s is late
+  if xrTeardownLate(1000u64, 1000u64 + 7000000000u64, lateMutant) { ok = false; said <- " 7 s taken as late;"; }
+  if !xrTeardownLate(1000u64, 1000u64 + 8000000000u64, lateMutant) { ok = false; said <- " 8 s not taken as late;"; }
+  print <- "check xr session lost, a pause waited through, a dead runtime and a stuck ending bounded: ";
   if ok { print <- "ok\n"; } else { print <- said; print <- " FAILED\n"; }
   ok
 }
