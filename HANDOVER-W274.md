@@ -1,71 +1,86 @@
 # HANDOVER W274 (sign-in proof of concept), worktree C:\src\pegasus3d-wt-w274, branch w274-sign-in (from d09d5e5)
 
-Brief: the lane prompt (the 3D Web session's W274): sqlite binding; account service program; browser `--signin EMAIL` and statements;
-pegasusserver checks statements at join; tests each with a mutant; `pegasus.exe --checks` exit 0; report at
-`C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\lane-w274-sign-in-report-2026-12-02.md`; then Status cell of row W274 in
-`...\3D Web\lane-queue.md` (start with `review — `). No push, no merge, nothing on Jon's server. Read the proposal only at lines 151-231.
+Brief: the lane prompt (the 3D Web session's W274, continued as W274b): sqlite binding; account service program; browser `--signin EMAIL` and
+statements; pegasusserver checks statements at join; tests each with a mutant; `pegasus.exe --checks` exit 0; report at
+`C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\lane-w274-sign-in-report-2026-12-02.md` (see "The report" below); then the Status cell of
+row W274 in `...\3D Web\lane-queue.md` (Edit tool, start with `review — `). No push, no merge, nothing on Jon's server.
+Coding rules: `Incubator\Skills\Coding in Cone.md`. List every new pub name, program and flag in the report.
 
-## Done and committed
-1. `sqlite/` package (commit "W274: sqlite package"): SQLite 3.54.1 amalgamation vendored in `sqlite/c/` (SHA3-256 checked, see
-   COPYRIGHT.txt), `sqlite/build-lib.ps1` builds `sqlite/c/out/sqlite3.lib` (run it once in a fresh worktree; out/ not committed),
-   `sqlite/src/sqlite.cone` (pub: `version`, `Db` {open, exec, prepare, begin, commit, rollback, changes, close}, `Stmt` {bindNull,
-   bindInt, bindText, bindBlob, step, reset, clearBindings, colType, colIsNull, colInt, colText, colBlob, close}, `COL_*`), test
-   `sqlite/tests/sqlite.cone`: 20 checks pass (WAL, synchronous FULL, typed reads, commit/rollback, reopen).
-2. `build-w274.ps1 PACKAGE [congo args]` builds/tests a package with the default compiler (C:\src\cone), BelowNormal. Run
-   `powershell -File build-w274.ps1 jose test`. A new test needs `... test NAME --bless` once to write `tests/NAME.out`
-   (check it, then `git add -f` it, .out files are git-ignored).
+## Done and committed (steps 1 and 2 of the order)
+1. `sqlite/` package: SQLite 3.54.1 vendored, `sqlite/build-lib.ps1` (run once in a fresh shell if `sqlite/c/out/sqlite3.lib` is missing), 20 checks.
+   pub: `version`, `Db` {open, exec, prepare, begin, commit, rollback, changes, close}, `Stmt` {bindNull/Int/Text/Blob, step, reset, clearBindings,
+   colType/IsNull/Int/Text/Blob, close}, `COL_*`.
+2. `jose/` package: compiles, `jose test` 22 checks pass; `mutant-w274.ps1 [pkg] [file]` deletes each `// CHECK:name` line in a copy and the
+   tests fail each time (jose: alg sig guest aud nonce exp = 6 of 6 caught). pub: `randomBytes b64u unb64u base32 worldPersonId SigningKey
+   {generate fromSeed seed publicKey sign free} verifyEd25519 jwkOf Keyset {empty add publish addFromJwks find} signJws Statement{aud sub name nonce
+   exp guest} makeStatement checkStatement nowSeconds`. `checkStatement(text, &keys, aud, nonce, now)` Result[Statement, AnyError]; a guest's
+   statement is `makeStatement(&deviceKey, "", true, ...)` (embeds its jwk, claim guest true).
+3. `accounts/` library (29 checks, mutants rate tries spend reuse = 4 of 4 caught): `Accounts` {open(path), close, jwks, requestCode(email, now),
+   verify(email, code, now), refresh(token, now), statementFor(access, world, nonce, now)}, `Session` {refresh, access, name}. Codes single use, locked
+   after 5 wrong, 3 per email per minute, refresh tokens hashed and rotating, a spent one used again ends the whole family. Per-world id =
+   worldPersonId(HMAC(secret, accountId), world).
+4. `accountservice/` executable: `accountservice [port [dbfile]]` (default 8480, accounts.db), 127.0.0.1 only. POST /code {email} (prints
+   `account-service: the code for E is NNNNNN` on stdout, flushed), POST /verify {email,code} -> {refresh,access,name}, POST /refresh {refresh},
+   POST /statement {world,nonce} with `Authorization: Bearer ACCESS` -> {statement}, GET /jwks.json. Smoke-tested by hand through PowerShell
+   Invoke-RestMethod (code, verify, a reused code refused, statement, refresh, a reused refresh refused): all as designed.
+   NOTE: congo run output through build-w274.ps1 is buffered (Select-Object -Last); to run the service, Start-Process the built exe
+   `accountservice\build\debug\accountservice.exe` hidden with stdout redirected to a file (the repo's test scripts do this; set PATH to include
+   `C:\src\cone\deps\openssl` for libcrypto-3.dll; a build copies the DLLs beside the exe). Always kill by the PID you got.
+   Scratch folder: C:\src\zz-w274 (acc.db, svc.log are scratch).
 
-## In progress (committed as WIP, does not compile yet)
-`jose/` package: `jose/congo.toml` (links libcrypto from ../../cone/deps/openssl, runtime libcrypto-3), `jose/src/jose.cone`,
-`jose/tests/jose.cone` (base32, RFC 8032 vector 1, per-world id, statement checks: tampered, wrong audience, stale nonce, expired,
-unknown kid, alg none, guest, guest-that-says-not-guest).
-- FIRST FIX: `pub` is a keyword in Cone; rename the variable/parameter `pub` to `pk` at jose.cone lines 33 (extern param), 147-149,
-  163/167, 181/185, 190/193, 315/320/328/334. Then fix whatever else the compiler says (I guessed at: `List.resize(n, v)`,
-  `&str` passed where `&Array[u8]` is wanted, `String.slice`/`len()` in the test's `refusedFor` (use a byte loop or `String.find`
-  if it does not exist), `Option || fallback` for json getters (used `textOf` helper), `Json.i64Or/boolOr`, `Timestamp.now().unixSeconds()`,
-  `print <- e` style `line <- e` for AnyError).
-- Then add mutant markers: put `// CHECK:sig`, `// CHECK:aud`, `// CHECK:nonce`, `// CHECK:exp`, `// CHECK:alg` at the end of the
-  five refusing `if` lines in `checkStatement` and write `mutant-w274.ps1` that, in a COPY of the package, deletes one marked line
-  at a time and runs the tests, which must fail each time (pattern: `C:\src\pegasus3d-wt-w268\mutant-w268.ps1`).
-- `Keyset.addFromJwks`, `Keyset.publish`, `makeStatement`, `checkStatement`, `worldPersonId`, `SigningKey`, `verifyEd25519`,
-  `signJws`, `b64u/unb64u`, `base32`, `randomBytes`, `jwkOf`, `nowSeconds` are the pub names so far.
+## Still to do (steps 3 to 7), with what I learned of the code
+Build tooling: `powershell -File build-w274.ps1 PACKAGE [congo args]` (default `test`). A new test: `... PACKAGE test NAME --bless`, check the .out
+by hand, `git add -f` it. Siblings (sqlite, jose, accounts) resolve as imports with no congo.toml entry. `pub` and `use` are keywords: never names.
+`import json use Json;` alone (importing json twice is Error 1116). `libc.exit(1i32)` ends a program (import libc). `printFlush()` flushes stdout.
 
-## Still to do (design decided)
-3. **Account service** `accountservice/` (executable; imports sqlite, jose, actorhttp server as in
-   `C:\src\cone\packages\actorhttp\examples\serve.cone`; 127.0.0.1 only). Tables: `accounts(id blob 16, email unique, display_name,
-   created)`, `ways_in(account_id, kind, subject)`, `codes(email, code_hash, expires, attempts, used)`, `refresh(token_hash unique,
-   account_id, expires, revoked)`; the secret for per-world ids and the Ed25519 signing key kept in a `meta` table (or files beside the db).
-   Endpoints: `POST /code {email}` (prints the 6-digit code on the console; rate limit per email and per minute), `POST /verify
-   {email, code}` (code single use, 5 attempts then locked; answers refresh token + access token; makes the account on first use),
-   `POST /refresh {refresh}` (rotates: old one revoked, new one stored hashed with sha256), `POST /statement {world, nonce}` with
-   `Authorization: Bearer ACCESS` -> JWS (aud = world id, sub = `worldPersonId(secret, world)`, name, nonce, exp = now+300),
-   `GET /jwks.json`. Access token: a JWS signed by the same key with `typ` access, 10 minutes. Tests: code not reusable, attempt limit.
-4. **Wire** (in `pegasuscore/src/netplay.cone` and `simactor.cone`): new server->client reliable `S_CHALLENGE` (nonce, sent when the
-   server takes C_HELLO or C_PREPARED, only if the server requires statements) and client->server `C_STATEMENT` (statement text).
-   A client row is not admitted (neither `admitPerson` in serveJoins nor `admitStaged` on C_ADMIT) until its statement checked;
-   a bad one -> `self.refuse(k, reason)` and a log line `sim: person N refused: <reason>`; a good one -> the per-world id and name
-   replace "visitor" in the admit log line. Keep the old path when the server has no key set (flag). New `NetStart` fields (it is built
-   in one place, `NetStart.whole()`, netplay.cone:962): server `keys: Option[Keyset]` and `worldId: String`; client
-   `statements: Option[Statements]` where `pub actor trait Statements { async fn statementFor(self, nonce: String, sim: Sim) }`
-   (pattern: `WebFetch` in worldfetch.cone); the client answers the challenge by calling it, and it calls back
-   `sim.statementReady(text)` which sends C_STATEMENT. The client uses its own idea of the world id, not the server's.
-   `pegasuscore` must `import jose` (check that does not break `pegasus-server`'s link: libcrypto DLL is copied beside it).
-5. **Browser** (`pegasus/src/pegasus.cone`, new `pegasus/src/signin.cone`): `--signin EMAIL` (prompt for code on stdin, call /code and
-   /verify through `actorhttp`'s plain http client to `--account-url` default http://127.0.0.1:8480, store the refresh token in
-   `%LOCALAPPDATA%\Pegasus\signin\refresh.txt`, say it is a stand-in for the OS secret store); on `--join`, an `Statements` actor:
-   signed in -> /refresh then /statement; not signed in -> guest statement signed by a device key kept in the same folder
-   (`device.key` seed, plus a device secret for the guest's per-world id), claim guest true, `makeStatement(..., embed=true)`.
-6. **Server** (`pegasusserver/src/pegasusserver.cone`): new flag `--account-keys FILE|URL` (a JWK set; a file is the simple version,
-   fetching http://127.0.0.1:8480/jwks.json needs the http client in the server's package, W160 kept the server free of http: say which
-   was done) and `--world-id ID` (the audience; default the --world-url). Without the flag the old name-at-join path stays.
-7. **Tests**: loopback join signed-in and guest (script `pegasus/tools/signin-test.ps1`, pattern `net-test.ps1`), a bad statement
-   refused at join, `pegasus.exe --checks` exit 0 (build `pegasus\build.ps1` style in this worktree, it refreshes nothing from a worktree).
-8. Report file and the lane-queue Status cell (see top). The report lists every new pub name and flag, the stand-ins (console code,
-   token file in browser local data, server keys from a file if so), and what stage 1 still lacks (Google sign-in, device-code flow for the
-   headset, mail sending, passkeys, export/deletion, age band).
+3. **Wire** in `pegasuscore/src/netplay.cone` and `simactor.cone` (pegasuscore must `import jose`; check pegasus-server still links: libcrypto DLL):
+   - netplay.cone: tags next to `C_HELLO..C_ADMIT` (line ~33-43): add `S_CHALLENGE = 7u32` (server->client: nonce) and `C_STATEMENT = 7u32`
+     (client->server: the statement text). `putStr` caps at 200 bytes with a u8 length, a statement is about 600 bytes, so add a long form
+     (u32 length via putU32/r32, cap 1000; reliable messages must stay under MOST_RELIABLE_BYTES = 1100). Add `encodeChallenge(nonce)`,
+     `encodeStatement(text)`, extend `ClientSays` (decodeClientSays at ~line 647: add a `text` field; the constructor is positional at 653) and
+     `ServerSays` (decodeServerSays ~823: `nonce` field; its constructor is positional too; the final `else if tag != S_JOINED && tag != S_ADMITTED`
+     needs S_CHALLENGE added).
+   - `ClientRow` (~line 540-580, `make` is positional): add `nonce: String, verified: bool, who: String` (per-world id), `name: String`,
+     `guest: bool`, `challengedAt: u64`.
+   - `NetStart` (netplay.cone:949, built only by `NetStart.whole()` at 962 plus the callers that set fields): add server `keys: Option[Keyset]`,
+     `worldId: String` (audience; default = worldUrl), and client `statements: Option[Statements]` with
+     `pub actor trait Statements { pub async fn statementFor(self, nonce: String, sim: Sim) }` (pattern: `WebFetch` in worldfetch.cone:33).
+     The server requires statements iff `keys` is Some. The client uses its own idea of the world id, not the server's.
+   - simactor.cone: `serverMessage` (line ~914): on first C_HELLO or C_PREPARED when statements are required, make a nonce (jose.b64u of
+     randomBytes(16)), `sendReliable(&mut r.conn, &encodeChallenge(...))`, set challengedAt = step. New `C_STATEMENT` branch:
+     `checkStatement(text, keys, worldId, row.nonce, nowSeconds())`; on Err -> `self.refuse(k, reason)` (refuse() at ~967 already logs
+     `sim: connection N refused: why`; add a line `sim: person N refused: <reason>`); on Ok -> verified = true, store sub and name. Admission is held:
+     in `serveJoins` (~977) require `verified` (when required) before `stagePerson`/`admitPerson`; in `admitStaged` (~1011) refuse "a signed
+     statement is required" if not verified; a row challenged but not verified after 900 steps is refused "no statement". The admit/joined log lines
+     (`sim: person N joined...`, `... admitted ... (name X)`) should carry the per-world id and the statement's name instead of "visitor"; the
+     guest's name is "guest" plus the first 4 characters of its id. Keep the old path when keys is None.
+   - Client side (`clientMessage` ~1162): on S_CHALLENGE, if `io.net.statements` is Some call `statementFor(nonce, selfactor)`; add Sim behaviour
+     `pub async fn statementReady(self, text: String)` that does `sendReliable(c, &encodeStatement(text))` on `net.link`. Without a Statements
+     the client answers nothing (the server then refuses it: tested as "no statement").
+   - A check inside pegasuscore (netcheck.cone has the existing wire checks) for the encode/decode round trip of the two new messages, with a mutant.
+4. **Browser** `pegasus/src/pegasus.cone` + new `pegasus/src/signin.cone`: `--signin EMAIL` (POST /code, read the 6-digit code from stdin, POST /verify,
+   store the refresh token in `%LOCALAPPDATA%\Pegasus\signin\refresh.txt`, say plainly it is a stand-in for the OS secret store), `--account-url`
+   (default http://127.0.0.1:8480). Plain http through `actorhttp`'s `HttpClient` (see /c/src/cone/packages/actorhttp/src/actorhttp.cone:865-1180:
+   `HttpClient.standard().request(RequestHead.make("POST", "/code", "127.0.0.1:8480"), body)` -> Awaitable[Result[httpclient.Response, FetchError]];
+   the existing browser fetch actor is `pegasus/src/webfetch.cone`, read it for the response/body API). A `Statements` actor: signed in -> /refresh
+   (write the rotated refresh token back) then /statement; not signed in -> a guest statement signed by a device key (32-byte seed in
+   `...\Pegasus\signin\device.key`, made on first use) with `claim guest true` and sub = worldPersonId(device secret, world) (device secret also
+   made on first use), `makeStatement(&key, "", true, ...)`. Also a headless way to give the code without stdin for the tests (e.g. `--signin-code CODE`).
+5. **Server** `pegasusserver/src/pegasusserver.cone`: flags `--account-keys FILE` (a JWK set file; `Keyset.addFromJwks`; fetching /jwks.json over
+   http was NOT done: W160 kept the server free of http; say so in the report) and `--world-id ID` (the audience; default the --world-url). Without
+   `--account-keys` the old name-at-join path stays.
+6. **Tests**: `pegasus/tools/signin-test.ps1` (pattern `pegasus/tools/net-test.ps1`: Start-Process hidden, redirected logs, Wait-Line, kill by PID):
+   start accountservice on a random port with a temp db, get a code from its log, sign a person in headlessly, write jwks.json to a file, start
+   pegasus-server with `--account-keys` and `--world-id`, join a signed-in client and a guest client, check the server log shows both admitted with
+   per-world ids (and that the guest is marked guest), and a join with a bad statement (e.g. a different world id on the client) is refused
+   before admission. Add a mutant for the server's admission hold (admit without verified) that the test must catch.
+7. `pegasus.exe --checks` exit 0: build with `pegasus/build.ps1` style in this worktree (it refreshes nothing from a worktree), run through
+   the repo's usual check command (look at how earlier lanes ran it; `pegasus.exe --checks`).
 
-## Notes learned
-- Hooks block `sed -i`, python write-mode and `perl -pi`; use the Edit tool (Read the file first if it was made by a shell heredoc).
-- The compiler can build a package test in about a minute; the .out file must be blessed once.
-- OpenSSL ED25519 NID is 1087; `cryptohash` has `hmacSha256`, `sha256`, `constantTimeEq` in Cone.
-- Scratch: C:\src\zz-w274 (holds the sqlite download).
+## The report (step 8)
+Write `C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\lane-w274-sign-in-report-2026-12-02.md` (the Write tool; read it first if it exists):
+what was seen working with the commands to run it; the stand-ins (console code, token file, JWK file for the server); every new pub name, program and
+flag (lists above plus the new ones); what stage 1 still lacks (Google sign-in, the headset's device-code flow, mail sending, passkeys,
+export/deletion, age band, OS secret store for the token, fetching the key set over http). Then Edit only the Status cell of row W274 in
+`C:\Users\jondg\MyDrive\Incubator\3D Web\lane-queue.md`, starting `review — `.
+Before the report: stop every process you started (accountservice, pegasus-server, clients).
