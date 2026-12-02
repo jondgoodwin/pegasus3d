@@ -11,7 +11,8 @@
 # 3. everyone leaves; someone comes later and finds the board as it was left;
 # 4. a restarted server starts the board again: every piece at home.
 # -Mutant runs the server with PEGASUS_MUTANT=NAME; the run must then FAIL: pieces-forgotten (the server starts the board
-#    again once nobody is there).
+#    again once nobody is there); no-hover (a picked piece does not lift); no-drop (a placed piece forgets its drop and stays
+#    4 cm up).
 # Every client is headless (--steps with no --shot): no window, nothing drawn, no GPU. Every run is --no-audio. Prints PASS or
 # FAIL for each; stops what it started; exit 0 only if all passed.
 param([string]$Mutant = '')
