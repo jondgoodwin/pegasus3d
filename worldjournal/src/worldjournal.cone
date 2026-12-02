@@ -1,0 +1,556 @@
+// The world journal: the world server's crash-safe store.
+//
+// What it keeps, in one folder:
+//   - log segments, 'log-<first lsn, 16 hex digits>.wal': records one after another, each
+//         crc32c u32 | length u32 | lsn u64 | kind u32 | the data bytes      (little-endian, 20 bytes before the data)
+//     where the crc covers everything after itself. An lsn (log sequence number) is given to every record, counts
+//     up from 1 and never repeats, across restarts too.
+//   - snapshots, 'snap-<lsn, 16 hex digits>.snap': the whole state as of one lsn:
+//         magic u32 | lsn u64 | length u64 | crc32c u32 | the state bytes     (the crc covers lsn, length and state)
+//
+// A step is a transaction: 'append' puts records in memory, 'commit' adds a commit record, writes everything with one
+// write and flushes the file once. The step is durable when 'commit' returns Ok and not before. Recovery gives back
+// only whole committed steps: a torn, corrupt or uncommitted tail is dropped (and trimmed from the file, so new
+// records never follow garbage).
+//
+// Records are a type tag and opaque bytes; what they mean is the caller's business. Kinds from 0xFFFFFFF0 up are
+// the journal's.
+//
+// Failure: a failed write or flush leaves the journal 'failed', and every later call says so. A flush that failed
+// cannot be told from one that half worked, so the caller stops the world server rather than carry on.
+//
+//   var rec = Recovered.empty();
+//   var j = Journal.open(&folder, &mut rec)?;       // 'rec' now holds the snapshot and the committed records
+//   j.append(1u32, bytes.view())?;  j.append(2u32, more.view())?;
+//   j.commit()?;                                      // the step is on disk
+//   j.snapshot(state.view())?;                        // the whole state; the older log can go
+
+mod worldjournal;
+
+import collections use *;
+import path use Path;
+import fs;
+import libc;
+
+// -------- names the journal reserves --------
+
+// The first kind the journal keeps for itself (the commit record's)
+pub const firstReservedKind = 0xFFFFFFF0u32;
+const commitKind = 0xFFFFFFFFu32;
+const headerLen = 20usize;
+const snapHeaderLen = 24usize;
+const snapMagic = 0x4E534A57u32;
+
+// -------- crc32c --------
+
+// CRC32C (Castagnoli, polynomial 0x1EDC6F41, reflected 0x82F63B78; the check value of "123456789" is E3069283), by
+// a byte-at-a-time table made once. Software only; the SSE4.2 instruction would go behind the same calls.
+pub struct Crc32c {
+  table: List[u32];
+
+  pub fn make() Crc32c {
+    var t = List[u32].withCapacity(256usize);
+    var n = 0u32;
+    while n < 256u32 {
+      var c = n;
+      var k = 0u32;
+      while k < 8u32 {
+        c = if (c & 1u32) != 0u32 {0x82F63B78u32 ^ (c >> 1u32)} else {c >> 1u32};
+        k = k + 1u32;
+      }
+      t.push(c);
+      n = n + 1u32;
+    }
+    Crc32c(t)
+  }
+
+  // The crc of data[from, to), continuing from 'crc' (0 to start)
+  pub fn update(self: &, crc: u32, data: &Array[u8], from: usize, to: usize) u32 {
+    var c = crc ^ 0xFFFFFFFFu32;
+    var i = from;
+    while i < to {
+      c = *self.table[usize.from((c ^ u32.from(data[i])) & 0xFFu32)] ^ (c >> 8u32);
+      i = i + 1usize;
+    }
+    c ^ 0xFFFFFFFFu32
+  }
+}
+
+// -------- bytes --------
+
+fn putU32(out: &mut List[u8], v: u32) {
+  out.push(u8.from(v & 0xFFu32));
+  out.push(u8.from((v >> 8u32) & 0xFFu32));
+  out.push(u8.from((v >> 16u32) & 0xFFu32));
+  out.push(u8.from((v >> 24u32) & 0xFFu32));
+}
+
+fn putU64(out: &mut List[u8], v: u64) {
+  putU32(out, u32.from(v & 0xFFFFFFFFu64));
+  putU32(out, u32.from(v >> 32u64));
+}
+
+fn getU32(d: &Array[u8], at: usize) u32 {
+  u32.from(d[at]) | (u32.from(d[at + 1usize]) << 8u32) | (u32.from(d[at + 2usize]) << 16u32) | (u32.from(d[at + 3usize]) << 24u32)
+}
+
+fn getU64(d: &Array[u8], at: usize) u64 {
+  u64.from(getU32(d, at)) | (u64.from(getU32(d, at + 4usize)) << 32u64)
+}
+
+// -------- names --------
+
+fn hex16(n: u64) String {
+  var out = String();
+  var shift = 60u64;
+  while true {
+    let d = (n >> shift) & 15u64;
+    let digit = if d < 10u64 {48u8 + u8.from(d)} else {87u8 + u8.from(d)};
+    out.appendBytes(mem.sliceFromParts(&digit as *u8, 1usize));
+    if shift == 0u64 { break; }
+    shift = shift - 4u64;
+  }
+  out
+}
+
+// The number in a name like 'log-00000000000000ff.wal' after 'prefix', or None when the name is not that shape
+fn lsnOfName(name: &str, prefix: &str, suffix: &str) Option[u64] {
+  if !name.startsWith(prefix) || !name.endsWith(suffix) { return None[u64]; }
+  if name.len() != prefix.len() + 16usize + suffix.len() { return None[u64]; }
+  let digits: &Array[u8] = name.slice(prefix.len(), prefix.len() + 16usize);
+  var n = 0u64;
+  var i = 0usize;
+  while i < 16usize {
+    let c = digits[i];
+    var d = 0u64;
+    if c >= 48u8 && c <= 57u8 { d = u64.from(c - 48u8); }
+    else if c >= 97u8 && c <= 102u8 { d = u64.from(c - 87u8); }
+    else { return None[u64]; }
+    n = (n << 4u64) | d;
+    i = i + 1usize;
+  }
+  Some[u64](n)
+}
+
+fn logName(lsn: u64) String {
+  var s = String.from("log-");
+  s.append(hex16(lsn).view());
+  s.append(".wal");
+  s
+}
+
+fn snapName(lsn: u64) String {
+  var s = String.from("snap-");
+  s.append(hex16(lsn).view());
+  s.append(".snap");
+  s
+}
+
+// -------- the OS's folder flush --------
+
+extern {
+  // Windows: a folder handle is opened with backup semantics and flushed
+  fn @c(system) CreateFileW(name: *u16, access: u32, share: u32, attrs: *u8, how: u32, flags: u32, template: usize) usize;
+  fn @c(system) FlushFileBuffers(h: usize) i32;
+  fn @c(system) CloseHandle(h: usize) i32;
+  fn @c(system) MultiByteToWideChar(page: u32, flags: u32, from: *u8, fromLen: i32, to: *u16, toLen: i32) i32;
+  // Linux: the C library's
+  fn @c("open") dirOpen(path: cstr, flags: i32, mode: u32) i32;
+  fn @c("fsync") dirSync(fd: i32) i32;
+  fn @c("close") dirClose(fd: i32) i32;
+}
+
+// Make the folder's entries (a file made, renamed or removed in it) durable. POSIX: open the folder and fsync it.
+// Windows: FlushFileBuffers on a handle opened with FILE_FLAG_BACKUP_SEMANTICS. Where the system refuses, the
+// answer is false.
+fn flushFolder(folder: &Path) bool {
+  var c = String.from(folder.view());
+  #if #os == .windows {
+    let n = MultiByteToWideChar(65001u32, 0u32, c.cstr().ptr(), -1i32, null, 0i32);
+    if n <= 0i32 { return false; }
+    let wide = libc.malloc(usize.from(n) * 2usize) as *u16;
+    MultiByteToWideChar(65001u32, 0u32, c.cstr().ptr(), -1i32, wide, n);
+    // GENERIC_WRITE, shared with everything, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS
+    let h = CreateFileW(wide, 0x40000000u32, 7u32, null, 3u32, 0x02000000u32, 0usize);
+    libc.free(wide as *u8);
+    if h == 0xFFFFFFFFFFFFFFFFusize { return false; }
+    let ok = FlushFileBuffers(h) != 0i32;
+    CloseHandle(h);
+    ok
+  }
+  #else {
+    let fd = dirOpen(c.cstr(), 0i32, 0u32);   // O_RDONLY
+    if fd < 0i32 { return false; }
+    let ok = dirSync(fd) == 0i32;
+    dirClose(fd);
+    ok
+  }
+}
+
+// -------- what recovery gives back --------
+
+// One record of a committed step
+pub struct Record {
+  pub lsn: u64;
+  pub kind: u32;
+  pub data: List[u8];
+}
+
+alias Records = List[Record];
+
+// What the journal found on disk
+pub struct Recovered {
+  // Whether a good snapshot was found, and if so its lsn and its state bytes
+  pub hasSnapshot: bool;
+  pub snapshotLsn: u64;
+  pub snapshot: List[u8];
+  // Every committed record after the snapshot, in order (commit records are not among them)
+  pub records: Records;
+  // The lsn of the last committed record (the snapshot's lsn when the log holds nothing past it)
+  pub lastLsn: u64;
+  // How many bytes of log were dropped as torn, corrupt or uncommitted, and how many snapshot files were bad
+  pub droppedBytes: usize;
+  pub badSnapshots: usize;
+
+  // A Recovered that holds nothing, for 'open' to fill
+  pub fn empty() Recovered { Recovered(false, 0u64, List[u8](), Records(), 0u64, 0usize, 0usize) }
+}
+
+
+// -------- scanning a segment --------
+
+struct ScanState {
+  expect: u64;      // the lsn the next record must have; 0 until the first record has been seen
+  nextKeep: u64;    // the lsn the next record kept (after the snapshot) must have
+  lastLsn: u64;     // the lsn of the last committed record
+  clean: bool;      // false once a segment ended in something that is not a whole committed step
+}
+
+// Walk one segment's bytes, adding each committed record after 'snapLsn' to 'out'. Answers how many bytes are whole
+// committed steps; 'st.clean' says whether the bytes ended there. A record is taken only if it fits, its crc is
+// right and its lsn follows the one before. The records of a step are held back until its commit record is seen.
+fn scanSegment(crc: &Crc32c, data: &Array[u8], snapLsn: u64, st: &mut ScanState, out: &mut Records) usize {
+  var pos = 0usize;
+  var good = 0usize;
+  var staged = Records();
+  var going = true;
+  while going {
+    if pos == data.len { break; }
+    if data.len - pos < headerLen { going = false; continue; }
+    let len = usize.from(getU32(data, pos + 4usize));
+    if len > data.len - pos - headerLen { going = false; continue; }
+    let stored = getU32(data, pos);
+    let end = pos + headerLen + len;
+    let computed = crc.update(0u32, data, pos + 4usize, end);
+    if stored != computed { going = false; continue; }   // CHECK:crc
+    let lsn = getU64(data, pos + 8usize);
+    let kind = getU32(data, pos + 16usize);
+    if st.expect != 0u64 && lsn != st.expect { going = false; continue; }
+    st.expect = lsn + 1u64;
+    if lsn > snapLsn {
+      if lsn != st.nextKeep { going = false; continue; }   // a hole after the snapshot: nothing past it can be applied
+      st.nextKeep = lsn + 1u64;
+      if kind == commitKind {
+        out.appendList(staged);
+        staged = Records();
+        st.lastLsn = lsn;
+        good = end;
+      } else {
+        var body = List[u8].withCapacity(len);
+        body.appendSlice(data.slice(pos + headerLen, end));
+        staged.push(Record(lsn, kind, body));
+      }
+    } else if kind == commitKind {
+      good = end;
+    }
+    pos = end;
+  }
+  st.clean = pos == data.len && staged.isEmpty();
+  if st.clean { good = pos; }
+  good
+}
+
+// The bytes of a file, or an error
+fn readBytesOf(p: &Path) Result[List[u8], AnyError] {
+  let text = fs.readFile(p)?;
+  var out = List[u8].withCapacity(text.len());
+  out.appendSlice(text.view());
+  Ok[List[u8], AnyError](out)
+}
+
+// Write a whole file under 'p', flushed, closed
+fn writeFlushed(p: &Path, parts: &Array[u8]) Result[void, AnyError] {
+  var f = fs.create(p)?;
+  f.write(parts)?;
+  f.flush()?;
+  f.close()?;
+  Ok[void, AnyError](nil)
+}
+
+// -------- the journal --------
+
+pub struct Journal {
+  folder: Path;
+  crc: Crc32c;
+  log: fs.File;           // the active segment, open for appending
+  pending: List[u8];      // the records of the step in progress, not yet written
+  pendingCount: usize;
+  nextLsn: u64;           // the lsn the next record gets
+  committed: u64;         // the lsn of the last committed record
+  failed: bool;
+
+  // Open the journal in 'folder' (made if it is not there), recover into 'rec' (which should be empty), and be ready
+  // to append.
+  pub fn open(folder: &Path, rec: &mut Recovered) Result[Journal, AnyError] {
+    fs.makeDirAll(folder)?;
+    let crc = Crc32c.make();
+    let entries = fs.readDir(folder)?;
+    var snaps = List[u64]();
+    var segs = List[u64]();
+    var i = 0usize;
+    while i < entries.len() {
+      let name = entries[i].name.view();
+      if name.endsWith(".tmp") {
+        _ = fs.removeFile(&folder.join(name));
+      } else if name.endsWith(".wal.new") {
+        // a trimmed segment's replacement: kept only if the segment it replaces is already gone
+        let base = name.slice(0usize, name.len() - 4usize);
+        let target = folder.join(base);
+        if fs.exists(&target) { _ = fs.removeFile(&folder.join(name)); }
+        else {
+          fs.rename(&folder.join(name), &target)?;
+          match lsnOfName(base, "log-", ".wal") { case let Some(n) { segs.push(n); } else { } }
+        }
+      } else {
+        match lsnOfName(name, "snap-", ".snap") { case let Some(n) { snaps.push(n); } else { } }
+        match lsnOfName(name, "log-", ".wal") { case let Some(n) { segs.push(n); } else { } }
+      }
+      i = i + 1usize;
+    }
+    snaps.sort();
+    segs.sort();
+    // the newest snapshot whose crc is good
+    var s = snaps.len();
+    while s > 0usize && !rec.hasSnapshot {
+      s = s - 1usize;
+      let lsn = *snaps[s];
+      let bytes = readBytesOf(&folder.join(snapName(lsn).view()))?;
+      let d = bytes.view();
+      var good = false;
+      if d.len >= snapHeaderLen && getU32(d, 0usize) == snapMagic && getU64(d, 4usize) == lsn {
+        let len = getU64(d, 12usize);
+        if len == u64.from(d.len - snapHeaderLen) {
+          let stored = getU32(d, 20usize);
+          var c = crc.update(0u32, d, 4usize, 20usize);
+          c = crc.update(c, d, snapHeaderLen, d.len);
+          good = c == stored;
+        }
+      }
+      if good {
+        rec.hasSnapshot = true;
+        rec.snapshotLsn = lsn;
+        rec.snapshot.appendSlice(d.slice(snapHeaderLen, d.len));
+      } else {
+        rec.badSnapshots = rec.badSnapshots + 1usize;
+      }
+    }
+    // the log, from the oldest segment on, until something is not a whole committed step
+    var st = ScanState(0u64, rec.snapshotLsn + 1u64, rec.snapshotLsn, true);
+    var keep = List[u64]();
+    var k = 0usize;
+    var stopped = false;
+    while k < segs.len() {
+      let lsn = *segs[k];
+      let p = folder.join(logName(lsn).view());
+      if stopped {
+        // after a bad segment: its successors cannot follow it, so they go
+        _ = fs.removeFile(&p);
+        k = k + 1usize;
+        continue;
+      }
+      let bytes = readBytesOf(&p)?;
+      let good = scanSegment(&crc, bytes.view(), rec.snapshotLsn, &mut st, &mut rec.records);
+      keep.push(lsn);
+      if !st.clean {
+        rec.droppedBytes = rec.droppedBytes + (bytes.len() - good);
+        stopped = true;
+        trimSegment(folder, &p, bytes.view(), good)?;
+      }
+      k = k + 1usize;
+    }
+    rec.lastLsn = st.lastLsn;
+    // the active segment: the last one kept, or a new one
+    var activeLsn = st.lastLsn + 1u64;
+    if keep.len() > 0usize { activeLsn = *keep[keep.len() - 1usize]; }
+    let activePath = folder.join(logName(activeLsn).view());
+    let fresh = !fs.exists(&activePath);
+    var log = fs.append(&activePath)?;
+    if fresh {
+      log.flush()?;
+      flushFolder(folder);
+    }
+    let j = Journal(folder.clone(), crc, log, List[u8](), 0usize, st.lastLsn + 1u64, st.lastLsn, false);
+    Ok[Journal, AnyError](j)
+  }
+
+  // The lsn of the last committed record
+  pub fn lastLsn(self: &) u64 { committed }
+
+  // Add a record to the step in progress; answers its lsn. It is on disk only once 'commit' has answered Ok.
+  pub fn append(self: &mut, kind: u32, data: &Array[u8]) Result[u64, AnyError] {
+    if failed { return Err[u64, AnyError](AnyError.msg("the journal failed earlier")); }
+    if kind >= firstReservedKind { return Err[u64, AnyError](AnyError.msg("kind is reserved for the journal")); }
+    if data.len > 0x7FFFFFFFusize { return Err[u64, AnyError](AnyError.msg("record too large")); }
+    let lsn = self.encode(kind, data);
+    Ok[u64, AnyError](lsn)
+  }
+
+  fn encode(self: &mut, kind: u32, data: &Array[u8]) u64 {
+    let lsn = nextLsn;
+    nextLsn = nextLsn + 1u64;
+    let at = pending.len();
+    putU32(&mut pending, 0u32);
+    putU32(&mut pending, u32.from(data.len));
+    putU64(&mut pending, lsn);
+    putU32(&mut pending, kind);
+    pending.appendSlice(data);
+    let c = crc.update(0u32, pending.view(), at + 4usize, pending.len());
+    pending.set(at, u8.from(c & 0xFFu32));
+    pending.set(at + 1usize, u8.from((c >> 8u32) & 0xFFu32));
+    pending.set(at + 2usize, u8.from((c >> 16u32) & 0xFFu32));
+    pending.set(at + 3usize, u8.from((c >> 24u32) & 0xFFu32));
+    pendingCount = pendingCount + 1usize;
+    lsn
+  }
+
+  // End the step: write its records and a commit record with one write, and flush once. Ok means the step is on
+  // disk. Nothing to commit is Ok at once. An Err leaves the journal failed.
+  pub fn commit(self: &mut) Result[void, AnyError] {
+    if failed { return Err[void, AnyError](AnyError.msg("the journal failed earlier")); }
+    if pendingCount == 0usize { return Ok[void, AnyError](nil); }
+    let last = self.encode(commitKind, mem.sliceFromParts(null, 0usize));
+    var wrote = log.write(pending.view());
+    if wrote is Ok { wrote = log.flush(); }
+    pending.clear();
+    pendingCount = 0usize;
+    match wrote {
+      case let Err(e) {
+        failed = true;
+        return Err[void, AnyError](AnyError.from(e));
+      }
+      else { }
+    }
+    committed = last;
+    Ok[void, AnyError](nil)
+  }
+
+  // Write the whole state as of the last committed record, flushed and renamed into place, and the folder flushed.
+  // The records of an uncommitted step must be committed first. The older log stays until 'rotate'.
+  pub fn writeSnapshot(self: &mut, state: &Array[u8]) Result[void, AnyError] {
+    if failed { return Err[void, AnyError](AnyError.msg("the journal failed earlier")); }
+    if pendingCount != 0usize { return Err[void, AnyError](AnyError.msg("commit the step before a snapshot")); }
+    let lsn = committed;
+    let finalPath = folder.join(snapName(lsn).view());
+    if fs.exists(&finalPath) { return Ok[void, AnyError](nil); }
+    var body = List[u8].withCapacity(snapHeaderLen + state.len);
+    putU32(&mut body, snapMagic);
+    putU64(&mut body, lsn);
+    putU64(&mut body, u64.from(state.len));
+    putU32(&mut body, 0u32);
+    body.appendSlice(state);
+    var c = crc.update(0u32, body.view(), 4usize, 20usize);
+    c = crc.update(c, body.view(), snapHeaderLen, body.len());
+    body.set(20usize, u8.from(c & 0xFFu32));
+    body.set(21usize, u8.from((c >> 8u32) & 0xFFu32));
+    body.set(22usize, u8.from((c >> 16u32) & 0xFFu32));
+    body.set(23usize, u8.from((c >> 24u32) & 0xFFu32));
+    let tmp = folder.join("snapshot.tmp");
+    let r = self.durableSnapshot(&tmp, &finalPath, body.view());
+    if r is Err { failed = true; }
+    r
+  }
+
+  fn durableSnapshot(self: &mut, tmp: &Path, finalPath: &Path, body: &Array[u8]) Result[void, AnyError] {
+    writeFlushed(tmp, body)?;
+    fs.rename(tmp, finalPath)?;
+    if !flushFolder(&folder) { return Err[void, AnyError](AnyError.msg("the folder could not be flushed")); }
+    Ok[void, AnyError](nil)
+  }
+
+  // Start a new log segment after the last committed record and remove what the snapshots no longer need: log
+  // segments wholly before the second-newest snapshot, and snapshots older than it (so a bad newest snapshot has
+  // a good one, and the log after it, to fall back on).
+  pub fn rotate(self: &mut) Result[void, AnyError] {
+    if failed { return Err[void, AnyError](AnyError.msg("the journal failed earlier")); }
+    if pendingCount != 0usize { return Err[void, AnyError](AnyError.msg("commit the step before rotating")); }
+    let r = self.doRotate();
+    if r is Err { failed = true; }
+    r
+  }
+
+  fn doRotate(self: &mut) Result[void, AnyError] {
+    let newPath = folder.join(logName(committed + 1u64).view());
+    if !fs.exists(&newPath) {
+      log.close()?;
+      var f = fs.append(&newPath)?;
+      f.flush()?;
+      log = f;
+      if !flushFolder(&folder) { return Err[void, AnyError](AnyError.msg("the folder could not be flushed")); }
+    }
+    let entries = fs.readDir(&folder)?;
+    var snaps = List[u64]();
+    var segs = List[u64]();
+    var i = 0usize;
+    while i < entries.len() {
+      let name = entries[i].name.view();
+      match lsnOfName(name, "snap-", ".snap") { case let Some(n) { snaps.push(n); } else { } }
+      match lsnOfName(name, "log-", ".wal") { case let Some(n) { segs.push(n); } else { } }
+      i = i + 1usize;
+    }
+    snaps.sort();
+    segs.sort();
+    if snaps.len() < 2usize { return Ok[void, AnyError](nil); }
+    let floor = *snaps[snaps.len() - 2usize];   // the older snapshot kept: segments it does not need may go
+    var s = 0usize;
+    while s < snaps.len() - 2usize {
+      _ = fs.removeFile(&folder.join(snapName(*snaps[s]).view()));
+      s = s + 1usize;
+    }
+    // a segment is wholly at or before 'floor' when the next segment starts at floor + 1 or earlier
+    var g = 0usize;
+    while g + 1usize < segs.len() {
+      if *segs[g + 1usize] <= floor + 1u64 { _ = fs.removeFile(&folder.join(logName(*segs[g]).view())); }
+      g = g + 1usize;
+    }
+    flushFolder(&folder);
+    Ok[void, AnyError](nil)
+  }
+
+  // A snapshot and the rotation that follows it
+  pub fn snapshot(self: &mut, state: &Array[u8]) Result[void, AnyError] {
+    self.writeSnapshot(state)?;
+    self.rotate()
+  }
+
+  // Close the log file, saying whether that worked. Uncommitted records are dropped.
+  pub fn close(self: &mut) Result[void, AnyError] {
+    pending.clear();
+    pendingCount = 0usize;
+    log.close()?;
+    Ok[void, AnyError](nil)
+  }
+}
+
+// Cut a segment back to its first 'good' bytes: the prefix is written beside it, flushed, the segment removed and the
+// new file renamed into its place, so a crash at any point leaves either the old segment or the finished new one
+// (open completes the rename when the segment is gone).
+fn trimSegment(folder: &Path, p: &Path, data: &Array[u8], good: usize) Result[void, AnyError] {
+  var newName = String.from(p.view());
+  newName.append(".new");
+  let np = Path.from(newName.view());
+  writeFlushed(&np, data.slice(0usize, good))?;
+  fs.removeFile(p)?;
+  fs.rename(&np, p)?;
+  flushFolder(folder);
+  Ok[void, AnyError](nil)
+}

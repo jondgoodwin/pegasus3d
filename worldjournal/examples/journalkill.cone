@@ -1,0 +1,133 @@
+// The kill test's program. Two modes, run by tools\killtest.ps1:
+//
+//   journalkill append <folder>   recovers, then commits steps forever (a snapshot every 25 steps); after each
+//                                 commit it appends the step number to <folder>\acked.bin (8 bytes, no flush).
+//                                 The script kills it at a random moment.
+//   journalkill verify <folder>   recovers and checks: the steps form an unbroken run from the snapshot's step
+//                                 (or 1), every record is as written, and the last step is at least the last one
+//                                 acknowledged. Prints 'ok steps=<n> acked=<n>' or 'FAIL ...'; exit 0 on ok.
+//
+// A step s is three records (kinds 10, 11, 12) whose payload starts with s as 8 bytes and then a pattern of
+// 16 + 37 s mod 2000 bytes, so that steps differ in size and a kill lands at different places.
+
+mod journalkill;
+
+import collections use *;
+import path use Path;
+import fs;
+import env;
+import stdio use *;
+import worldjournal use *;
+
+fn payloadOf(s: u64, r: usize) List[u8] {
+  var out = List[u8]();
+  var i = 0usize;
+  while i < 8usize { out.push(u8.from((s >> u64.from(8usize * i)) & 0xFFu64)); i = i + 1usize; }
+  let n = 16usize + usize.from((s * 37u64) % 2000u64) + r;
+  i = 0usize;
+  while i < n { out.push(u8.from((usize.from(s) * 7usize + r * 13usize + i) & 0xFFusize)); i = i + 1usize; }
+  out
+}
+
+fn num(n: u64) String { var s = String(); s.appendUInt(n); s }
+
+fn stepOfBytes(d: &Array[u8]) u64 {
+  var s = 0u64;
+  var i = 0usize;
+  while i < 8usize { s = s | (u64.from(d[i]) << u64.from(8usize * i)); i = i + 1usize; }
+  s
+}
+
+// The last step the recovered state holds, or -1 when something is wrong (and says what in 'why')
+fn lastStepOf(rec: &Recovered, why: &mut String) i64 {
+  var step = 0u64;
+  if rec.hasSnapshot {
+    if rec.snapshot.len() < 8usize { why.append("snapshot too short"); return -1i64; }
+    step = stepOfBytes(rec.snapshot.view());
+  }
+  var k = 0usize;
+  while k < rec.records.len() {
+    let r = rec.records[k].kind - 10u32;
+    if r >= 3u32 { why.append("unexpected kind"); return -1i64; }
+    let want = payloadOf(step + 1u64, usize.from(r));
+    if !(rec.records[k].data == want) { why.append("a record differs from what was written"); return -1i64; }
+    if r == 2u32 { step = step + 1u64; }
+    k = k + 1usize;
+  }
+  if k % 3usize != 0usize { why.append("a step is partly there"); return -1i64; }
+  i64.from(step)
+}
+
+// The highest whole 8-byte step number in the acknowledgement file
+fn lastAcked(folder: &Path) u64 {
+  let p = folder.join("acked.bin");
+  if !fs.exists(&p) { return 0u64; }
+  let text = fs.readFile(&p).unwrap();
+  let d: &Array[u8] = text.view();
+  var best = 0u64;
+  var at = 0usize;
+  while at + 8usize <= d.len {
+    best = stepOfBytes(d.slice(at, at + 8usize));
+    at = at + 8usize;
+  }
+  best
+}
+
+fn runAppend(folder: &Path) i32 {
+  var rec = Recovered.empty();
+  var j = Journal.open(folder, &mut rec).unwrap();
+  var why = String();
+  let last = lastStepOf(&rec, &mut why);
+  if last < 0i64 { printStr("FAIL on restart: "); printStr(why.view()); printStr("\n"); return 1i32; }
+  var s = u64.from(last);
+  var ack = fs.append(&folder.join("acked.bin")).unwrap();
+  while true {
+    s = s + 1u64;
+    var r = 0usize;
+    while r < 3usize {
+      let p = payloadOf(s, r);
+      j.append(10u32 + u32.from(r), p.view()).unwrap();
+      r = r + 1usize;
+    }
+    j.commit().unwrap();
+    var a = List[u8]();
+    var i = 0usize;
+    while i < 8usize { a.push(u8.from((s >> u64.from(8usize * i)) & 0xFFu64)); i = i + 1usize; }
+    ack.write(a.view()).unwrap();
+    if s % 25u64 == 0u64 {
+      var state = List[u8]();
+      i = 0usize;
+      while i < 8usize { state.push(u8.from((s >> u64.from(8usize * i)) & 0xFFu64)); i = i + 1usize; }
+      state.appendSlice(payloadOf(s, 0usize).view());
+      j.snapshot(state.view()).unwrap();
+    }
+  }
+  0i32
+}
+
+fn runVerify(folder: &Path) i32 {
+  var rec = Recovered.empty();
+  var j = Journal.open(folder, &mut rec).unwrap();
+  var why = String();
+  let last = lastStepOf(&rec, &mut why);
+  let acked = lastAcked(folder);
+  if last < 0i64 { printStr("FAIL "); printStr(why.view()); printStr("\n"); return 1i32; }
+  if u64.from(last) < acked {
+    printStr("FAIL an acknowledged step is missing: recovered "); printStr(num(u64.from(last)).view());
+    printStr(" acked "); printStr(num(acked).view()); printStr("\n");
+    return 1i32;
+  }
+  printStr("ok steps="); printStr(num(u64.from(last)).view());
+  printStr(" acked="); printStr(num(acked).view());
+  printStr(" dropped="); printStr(num(u64.from(rec.droppedBytes)).view()); printStr("\n");
+  j.close().unwrap();
+  0i32
+}
+
+fn main() i32 {
+  let all = env.args();
+  if all.len() < 3usize { printStr("usage: journalkill append|verify <folder>\n"); return 2i32; }
+  let folder = Path.from(all[2usize].view());
+  if all[1usize].view() == "append" { return runAppend(&folder); }
+  runVerify(&folder)
+}
