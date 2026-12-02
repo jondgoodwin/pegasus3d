@@ -1,0 +1,351 @@
+// jose: the signed per-world statement, and what it is made of.
+//
+// A WORLD'S STATEMENT of a person is a JWS (RFC 7515) signed with EdDSA/Ed25519 (RFC 8037), as three base64url parts
+// `header.payload.signature`. The header names the key (`kid`, a key of the account service's published JWK set) or, for a guest,
+// carries the guest device's own public key (`jwk`). The payload's claims:
+//     aud     the world's id, the audience (what the statement is good for, and nothing else)
+//     sub     the person's id for THAT world: base32 of the first 128 bits of HMAC-SHA256(secret, world id). The same person has the
+//             same id in one world and an unrelated one in another. A guest's is the same function under a secret kept on their device
+//     name    the display name
+//     nonce   what the world's server gave at the join, so a statement cannot be taken from one join to another
+//     exp     seconds since 1970 when it stops being good (a few minutes after it is made)
+//     guest   true for a statement signed by a device key and not the service; a guest statement can never say false
+//
+// The world's server fetches the key set once and checks `checkStatement`: the algorithm is EdDSA and nothing else ("none" and the
+// HMAC family are refused), the key is the service's (or, for a guest, the one the statement carries, and then the claim `guest` must
+// be true), the signature, the audience, the nonce, and that it has not expired. A refusal carries its reason.
+//
+// Crypto is OpenSSL 3's (EVP): no cipher is written here. SHA-256 and HMAC are `cryptohash`'s.
+
+mod jose;
+
+import collections use *;
+import binarytext use *;
+import cryptohash use *;
+import json;
+import json use Json;
+import time use Timestamp;
+
+extern {
+  fn @c RAND_bytes(buf: *u8, n: i32) i32;
+  fn @c EVP_PKEY_new_raw_private_key(kind: i32, engine: *u8, key: *u8, len: usize) *u8;
+  fn @c EVP_PKEY_new_raw_public_key(kind: i32, engine: *u8, key: *u8, len: usize) *u8;
+  fn @c EVP_PKEY_get_raw_public_key(pkey: *u8, pub: *u8, len: &mut usize) i32;
+  fn @c EVP_PKEY_get_raw_private_key(pkey: *u8, priv: *u8, len: &mut usize) i32;
+  fn @c EVP_PKEY_free(pkey: *u8);
+  fn @c EVP_MD_CTX_new() *u8;
+  fn @c EVP_MD_CTX_free(ctx: *u8);
+  fn @c EVP_DigestSignInit(ctx: *u8, pctx: *u8, md: *u8, engine: *u8, pkey: *u8) i32;
+  fn @c EVP_DigestSign(ctx: *u8, sig: *u8, siglen: &mut usize, tbs: *u8, tbslen: usize) i32;
+  fn @c EVP_DigestVerifyInit(ctx: *u8, pctx: *u8, md: *u8, engine: *u8, pkey: *u8) i32;
+  fn @c EVP_DigestVerify(ctx: *u8, sig: *u8, siglen: usize, tbs: *u8, tbslen: usize) i32;
+}
+
+const NID_ED25519 = 1087i32;
+
+// ---- bytes and text ----
+
+/// n bytes from the operating system's random source (OpenSSL's)
+pub fn randomBytes(n: usize) List[u8] {
+  var out = List[u8]();
+  out.resize(n, 0u8);
+  if n > 0usize { RAND_bytes(out.viewMut() as *u8, i32.from(n)); }
+  out
+}
+
+/// base64url without padding (RFC 7515's), and its reading back
+pub fn b64u(data: &Array[u8]) String { encodeBase64With(data, &Base64Format.urlSafeUnpadded()) }
+pub fn unb64u(text: &str) Option[List[u8]] {
+  let b: &Array[u8] = text;
+  match decodeBase64With(b, &Base64Format.urlSafeUnpadded()) {
+    case let Ok(v) { Some[List[u8]](v) }
+    case let Err(e) { None }
+  }
+}
+
+/// RFC 4648 base32, lower case, no padding
+pub fn base32(data: &Array[u8]) String {
+  let alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+  var out = String();
+  var acc = 0u32;
+  var bits = 0u32;
+  var i = 0usize;
+  while i < data.len {
+    acc = (acc << 8u32) | u32.from(data[i]);
+    bits = bits + 8u32;
+    while bits >= 5u32 {
+      out.appendByte(alphabet[usize.from((acc >> (bits - 5u32)) & 31u32)]);
+      bits = bits - 5u32;
+    }
+    acc = acc & ((1u32 << bits) - 1u32);
+    i = i + 1usize;
+  }
+  if bits > 0u32 { out.appendByte(alphabet[usize.from((acc << (5u32 - bits)) & 31u32)]); }
+  out
+}
+
+/// A person's id for a world: the first 128 bits of HMAC-SHA256 of the world's id under `secret`, as base32 (26 characters).
+/// The same secret and world give the same id; another world gives an unrelated one.
+pub fn worldPersonId(secret: &Array[u8], worldId: &str) String {
+  let b: &Array[u8] = worldId;
+  let mac = hmacSha256(secret, b);
+  var head = List[u8]();
+  var i = 0usize;
+  while i < 16usize { head.push(mac[i]); i = i + 1usize; }
+  base32(head.view())
+}
+
+// ---- Ed25519 ----
+
+/// A private signing key. 'free' it when done.
+pub struct SigningKey {
+  h: *u8;
+
+  pub fn generate() SigningKey { SigningKey.fromSeed(randomBytes(32usize).view()).unwrap() }
+
+  /// From a 32-byte seed (what 'seed' gives back), none if it is not 32 bytes
+  pub fn fromSeed(seed: &Array[u8]) Option[SigningKey] {
+    if seed.len != 32usize { return None; }
+    let h = EVP_PKEY_new_raw_private_key(NID_ED25519, null, seed as *u8, 32usize);
+    if h as usize == 0usize { return None; }
+    Some[SigningKey](SigningKey(h))
+  }
+
+  pub fn seed(self: &) List[u8] {
+    var out = List[u8]();
+    out.resize(32usize, 0u8);
+    var n = 32usize;
+    EVP_PKEY_get_raw_private_key(h, out.viewMut() as *u8, &mut n);
+    out
+  }
+
+  /// The 32-byte public key
+  pub fn publicKey(self: &) List[u8] {
+    var out = List[u8]();
+    out.resize(32usize, 0u8);
+    var n = 32usize;
+    EVP_PKEY_get_raw_public_key(h, out.viewMut() as *u8, &mut n);
+    out
+  }
+
+  /// The 64-byte signature of 'msg'
+  pub fn sign(self: &, msg: &Array[u8]) List[u8] {
+    var sig = List[u8]();
+    sig.resize(64usize, 0u8);
+    let ctx = EVP_MD_CTX_new();
+    var n = 64usize;
+    var ok = EVP_DigestSignInit(ctx, null, null, null, h) == 1i32;
+    if ok { ok = EVP_DigestSign(ctx, sig.viewMut() as *u8, &mut n, msg as *u8, msg.len) == 1i32; }
+    EVP_MD_CTX_free(ctx);
+    if !ok { sig.clear(); }
+    sig
+  }
+
+  pub fn free(self: &mut) { EVP_PKEY_free(h); h = null; }
+}
+
+/// Whether 'sig' is the Ed25519 signature of 'msg' under the 32-byte public key 'pub'
+pub fn verifyEd25519(pub: &Array[u8], msg: &Array[u8], sig: &Array[u8]) bool {
+  if pub.len != 32usize || sig.len != 64usize { return false; }
+  let h = EVP_PKEY_new_raw_public_key(NID_ED25519, null, pub as *u8, 32usize);
+  if h as usize == 0usize { return false; }
+  let ctx = EVP_MD_CTX_new();
+  var ok = EVP_DigestVerifyInit(ctx, null, null, null, h) == 1i32;
+  if ok { ok = EVP_DigestVerify(ctx, sig as *u8, 64usize, msg as *u8, msg.len) == 1i32; }
+  EVP_MD_CTX_free(ctx);
+  EVP_PKEY_free(h);
+  ok
+}
+
+// ---- JWK and the key set ----
+
+/// A public key as a JWK (RFC 8037): {"kty":"OKP","crv":"Ed25519","x":...} with its id
+pub fn jwkOf(pub: &Array[u8], kid: &str) Json {
+  var j = Json.newObject();
+  j.set("kty", Json.fromText("OKP"));
+  j.set("crv", Json.fromText("Ed25519"));
+  j.set("x", Json.fromText(b64u(pub).view()));
+  if kid.len > 0usize { j.set("kid", Json.fromText(kid)); }
+  j.set("alg", Json.fromText("EdDSA"));
+  j.set("use", Json.fromText("sig"));
+  j
+}
+
+/// The keys a world's server trusts: public keys by id. Made from a JWK set's text.
+pub struct Keyset {
+  kids: List[String];
+  keys: List[List[u8]];
+
+  pub fn empty() Keyset { Keyset(List[String](), List[List[u8]]()) }
+
+  pub fn add(self: &mut, kid: &str, pub: &Array[u8]) {
+    kids.push(String.from(kid));
+    var k = List[u8]();
+    var i = 0usize;
+    while i < pub.len { k.push(pub[i]); i = i + 1usize; }
+    keys.push(k);
+  }
+
+  /// The text of a JWK set holding one key: {"keys":[ {...} ]}
+  pub fn publish(pub: &Array[u8], kid: &str) String {
+    var set = Json.newObject();
+    var arr = Json.newArray();
+    arr.push(jwkOf(pub, kid));
+    set.set("keys", arr);
+    match set.encode() { case let Ok(t) { t } case let Err(e) { String() } }
+  }
+
+  /// Reads a JWK set's text (its Ed25519 keys; any other is skipped), adding them; the count added, or the reason it cannot be read
+  pub fn addFromJwks(self: &mut, text: &str) Result[usize, AnyError] {
+    let b: &Array[u8] = text;
+    let parsed = match json.parse(b) {
+      case let Ok(v) { v }
+      case let Err(e) { return Err[usize, AnyError](AnyError.msg("the key set is not JSON")); }
+    };
+    var added = 0usize;
+    match parsed.get("keys") {
+      case let Some(ks) {
+        var i = 0usize;
+        while i < ks.len() {
+          match ks.at(i) {
+            case let Some(k) {
+              let ok = textOf(k, "kty") == "OKP" && textOf(k, "crv") == "Ed25519";
+              if ok {
+                match unb64u(textOf(k, "x")) {
+                  case let Some(raw) { if raw.len() == 32usize { self.add(textOf(k, "kid"), raw.view()); added = added + 1usize; } }
+                  case is None[List[u8]] {}
+                }
+              }
+            }
+            case is None[&Json] {}
+          }
+          i = i + 1usize;
+        }
+      }
+      case is None[&Json] {}
+    }
+    Ok[usize, AnyError](added)
+  }
+
+  /// The public key of 'kid', if the set has it
+  pub fn find(self: &, kid: &str) Option[&List[u8]] {
+    var i = 0usize;
+    while i < kids.len() {
+      if kids[i].view() == kid { return Some[&List[u8]](&keys[i]); }
+      i = i + 1usize;
+    }
+    None
+  }
+}
+
+// ---- JWS ----
+
+// The text member 'key' of an object, or "" when it has none (or is not text)
+fn textOf(j: &Json, key: &str) &str { j.getText(key) || "" }
+
+fn encodeJson(j: &Json) String {
+  match j.encode() { case let Ok(t) { t } case let Err(e) { String() } }
+}
+
+/// A compact JWS of 'payload' (JSON text), signed with 'key'. With 'kid' the header names the key; with 'embed' (a guest's) it carries
+/// the public key itself as a JWK.
+pub fn signJws(payload: &str, kid: &str, embed: bool, key: &SigningKey) String {
+  var h = Json.newObject();
+  h.set("alg", Json.fromText("EdDSA"));
+  h.set("typ", Json.fromText("JWT"));
+  if kid.len > 0usize { h.set("kid", Json.fromText(kid)); }
+  if embed { h.set("jwk", jwkOf(key.publicKey().view(), "")); }
+  var input = b64u(encodeJson(&h).view());
+  input.append(".");
+  let p: &Array[u8] = payload;
+  input.append(b64u(p).view());
+  let sig = key.sign(input.view());
+  input.append(".");
+  input.append(b64u(sig.view()).view());
+  input
+}
+
+// ---- the statement ----
+
+/// What a good statement said
+pub struct Statement {
+  pub aud: String;
+  pub sub: String;                  // the person's id for this world
+  pub name: String;
+  pub nonce: String;
+  pub exp: i64;
+  pub guest: bool;
+}
+
+/// Makes a world's statement of a person (the signed text), good until 'exp' (seconds since 1970)
+pub fn makeStatement(key: &SigningKey, kid: &str, embed: bool, s: &Statement) String {
+  var c = Json.newObject();
+  c.set("aud", Json.fromText(s.aud.view()));
+  c.set("sub", Json.fromText(s.sub.view()));
+  c.set("name", Json.fromText(s.name.view()));
+  c.set("nonce", Json.fromText(s.nonce.view()));
+  c.set("exp", Json.fromI64(s.exp));
+  c.set("guest", Json.fromBool(s.guest));
+  signJws(encodeJson(&c).view(), kid, embed, key)
+}
+
+fn refusal(why: &str) Result[Statement, AnyError] { Err[Statement, AnyError](AnyError.msg(why)) }
+
+/// The world's server's check of a statement against the key set it fetched: EdDSA only, the service's key by `kid` (or a guest's own,
+/// carried, with `guest` true), the signature, the audience 'aud', the nonce it gave, and 'now' (seconds since 1970) before `exp`.
+pub fn checkStatement(text: &str, keys: &Keyset, aud: &str, nonce: &str, now: i64) Result[Statement, AnyError] {
+  // the three parts
+  var parts = List[String]();
+  var cur = String();
+  var i = 0usize;
+  while i < text.len {
+    if text[i] == '.' { parts.push(cur); cur = String(); } else { cur.appendByte(text[i]); }
+    i = i + 1usize;
+  }
+  parts.push(cur);
+  if parts.len() != 3usize { return refusal("the statement is not three parts"); }
+  let headBytes = match unb64u(parts[0usize].view()) { case let Some(v) { v } case is None[List[u8]] { return refusal("the header is not base64url"); } };
+  let head = match json.parse(headBytes.view()) { case let Ok(v) { v } case let Err(e) { return refusal("the header is not JSON"); } };
+  if textOf(&head, "alg") != "EdDSA" { return refusal("the algorithm is not EdDSA"); }
+  let sig = match unb64u(parts[2usize].view()) { case let Some(v) { v } case is None[List[u8]] { return refusal("the signature is not base64url"); } };
+  var signed = String.from(parts[0usize].view());
+  signed.append(".");
+  signed.append(parts[1usize].view());
+  // whose key
+  var pub = List[u8]();
+  var carried = false;
+  match head.getText("kid") {
+    case let Some(kid) {
+      match keys.find(kid) {
+        case let Some(k) { var j = 0usize; while j < k.len() { pub.push((*k)[j]); j = j + 1usize; } }
+        case is None[&List[u8]] { return refusal("the statement's key is not in the service's key set"); }
+      }
+    }
+    case is None[&str] {
+      match head.get("jwk") {
+        case let Some(jwk) {
+          carried = true;
+          match unb64u(textOf(jwk, "x")) { case let Some(raw) { pub = raw; } case is None[List[u8]] { return refusal("the carried key is not readable"); } }
+        }
+        case is None[&Json] { return refusal("the statement names no key"); }
+      }
+    }
+  }
+  if !verifyEd25519(pub.view(), signed.view(), sig.view()) { return refusal("the signature does not verify"); }
+  // what it says
+  let body = match unb64u(parts[1usize].view()) { case let Some(v) { v } case is None[List[u8]] { return refusal("the payload is not base64url"); } };
+  let c = match json.parse(body.view()) { case let Ok(v) { v } case let Err(e) { return refusal("the payload is not JSON"); } };
+  let guest = c.boolOr("guest", false);
+  if carried && !guest { return refusal("a statement signed by a carried key must be a guest's"); }
+  if textOf(&c, "aud") != aud { return refusal("the audience is not this world"); }
+  if textOf(&c, "nonce") != nonce || nonce.len == 0usize { return refusal("the nonce is not the one this join was given"); }
+  let exp = c.i64Or("exp", 0i64);
+  if exp <= now { return refusal("the statement has expired"); }
+  let sub = textOf(&c, "sub");
+  if sub.len == 0usize { return refusal("the statement names no person"); }
+  Ok[Statement, AnyError](Statement(String.from(aud), String.from(sub), String.from(textOf(&c, "name")),
+                                    String.from(nonce), exp, guest))
+}
+
+/// Seconds since 1970 now
+pub fn nowSeconds() i64 { Timestamp.now().unixSeconds() }
