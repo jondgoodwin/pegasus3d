@@ -1,0 +1,81 @@
+# Sign-in test (W274): the account service, a server that trusts its keys, and headless browsers on loopback.
+# Cases: A signed in (admitted, named), B guest (admitted), C a statement for another world (refused), D no statement (refused after 900 steps).
+# Usage: signin-test.ps1 [-Mutant admit-unverified]   (with the mutant the test must FAIL: D gets in). Build first: pegasus, pegasusserver, accountservice (debug).
+param([string]$Mutant = "")
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$pg = Split-Path -Parent $here
+$root = Split-Path -Parent $pg
+$exe = Join-Path $pg "build\release\pegasus.exe"
+$srvExe = Join-Path $root "pegasusserver\build\release\pegasusserver.exe"
+$accExe = Join-Path $root "accountservice\build\debug\accountservice.exe"
+$env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
+$env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "signin-test-cache-$PID"
+$out = Join-Path $pg "build\run-signin$Mutant"
+New-Item -ItemType Directory -Force $out | Out-Null
+Remove-Item "$out\*" -Recurse -Force -ErrorAction SilentlyContinue
+$procs = @()
+function Start-P($name, $file, $argv) {
+  $p = Start-Process -FilePath $file -ArgumentList $argv -WorkingDirectory $pg -RedirectStandardOutput "$out\$name.log" -RedirectStandardError "$out\$name.err" -PassThru -WindowStyle Hidden
+  $script:procs += $p; $p
+}
+function Wait-Line($file, $pattern, $secs) {
+  $end = (Get-Date).AddSeconds($secs)
+  while ((Get-Date) -lt $end) {
+    if ((Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet)) { return $true }
+    Start-Sleep -Milliseconds 100
+  }
+  $false
+}
+function Wait-Exit($p, $secs) { if (-not $p.WaitForExit($secs * 1000)) { Write-Host "TIMEOUT: pid $($p.Id)"; Stop-Process -Id $p.Id -Force } }
+$fail = 0
+function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
+function Has($file, $pattern) { (Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet) }
+
+try {
+  $aport = Get-Random -Minimum 8500 -Maximum 8900
+  $port = Get-Random -Minimum 47200 -Maximum 48900
+  $acc = Start-P "account" $accExe @("$aport", "$out\accounts.db")
+  if (-not (Wait-Line "$out\account.log" "isten|serving|port" 15)) { Start-Sleep -Seconds 1 }
+  $url = "http://127.0.0.1:$aport"
+  # sign in by an emailed code: the service prints the code on its console (the stand-in for mail); this script types it on the browser's stdin
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $exe; $psi.WorkingDirectory = $pg; $psi.UseShellExecute = $false
+  $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+  $psi.Arguments = "--no-audio --signin ada@example.org --account-url $url --signin-dir `"$out\dirA`""
+  $si = [System.Diagnostics.Process]::Start($psi)
+  $siOut = $si.StandardOutput.ReadToEndAsync()
+  if (-not (Wait-Line "$out\account.log" "the code for ada@example.org is \d{6}\s*$" 20)) { Write-Host "no code printed"; exit 1 }
+  $code = (Select-String -Path "$out\account.log" -Pattern "the code for ada@example.org is (\d{6})").Matches[0].Groups[1].Value
+  Write-Host "code typed: [$code]"
+  $cb = [System.Text.Encoding]::ASCII.GetBytes("$code`n"); $si.StandardInput.BaseStream.Write($cb, 0, $cb.Length); $si.StandardInput.BaseStream.Flush(); $si.StandardInput.Close()
+  Wait-Exit $si 30
+  Set-Content "$out\signin.log" $siOut.Result
+  Check "sign-in ended with the token kept" ($si.ExitCode -eq 0 -and (Has "$out\signin.log" "signed in as"))
+  Invoke-WebRequest "$url/jwks.json" -OutFile "$out\jwks.json" -UseBasicParsing
+  if ($Mutant -ne "") { $env:PEGASUS_MUTANT = $Mutant }
+  $world = "worlds\first.ddd"
+  $srv = Start-P "server" $srvExe @("--port", "$port", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "1800")
+  Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
+  if (-not (Wait-Line "$out\server.log" "Serving on UDP port" 30)) { Write-Host "server did not start"; exit 1 }
+  $cl = @("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "200", "--stand")
+  Copy-Item -Recurse "$out\dirA" "$out\dirC"   # a refresh token is spent once it is used, so C has its own copy, taken before A spends its own
+  $a = Start-P "clientA" $exe ($cl + @("--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA"))
+  Start-Sleep -Milliseconds 1500
+  $b = Start-P "clientB" $exe ($cl + @("--world-id", "test-world", "--signin-dir", "$out\dirB", "--guest"))
+  $c = Start-P "clientC" $exe ($cl + @("--world-id", "other-world", "--account-url", $url, "--signin-dir", "$out\dirC"))
+  $d = Start-P "clientD" $exe (@("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "1400", "--stand", "--world-id", "test-world", "--signin-dir", "$out\dirD", "--no-statement"))
+  foreach ($p in @($a, $b, $c, $d)) { Wait-Exit $p 120 }
+  Wait-Exit $srv 120
+  $sl = "$out\server.log"
+  $joined = @(Select-String -Path $sl -Pattern "sim: person \d+ joined").Count
+  Check "A joined signed in, with its name" (Has $sl "joined.*signed in as \S+ \([^,]+\)\s*$")
+  Check "B joined as a guest" (Has $sl "joined.*\(guest \w+, guest\)")
+  Check "C refused: its statement is bad" (Has $sl "refused: its statement is bad")
+  Check "D refused: no statement" (Has $sl "refused: no statement")
+  Check "exactly two joined (A and B), got $joined" ($joined -eq 2)
+} catch { Write-Host "ERROR: $_"; $fail++ } finally {
+  foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
+  Remove-Item $env:PEGASUS_MESH_CACHE -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ($fail -gt 0) { Write-Host "SIGNIN TEST FAILED ($fail)"; exit 1 }
+Write-Host "SIGNIN TEST PASSED"; exit 0
