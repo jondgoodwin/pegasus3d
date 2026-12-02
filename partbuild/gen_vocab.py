@@ -31,6 +31,7 @@ HANDLES = {
     "Stroke": "readStroke", "Strokes": "readStrokes", "Material": "readMaterial", "Modifier": "readModifier",
     "Modifiers": "readModifiers", "Points": "readPoints", "Points2": "readFlatPoints", "Numbers": "readNumbers",
     "Curves": "readCurves", "SweepTrack": "readSweepTrack", "SweepTracks": "readSweepTracks", "FaceSet": "readFaceSet",
+    "FaceSets": "readFaceSets",
     "HeightPatch": "readHeightPatch",
 }
 RESULTS = {"Shape", "Material", "Color", "Rotation", "Light", "Volume", "SimTime", "Outline", "Spine", "Modifier",
