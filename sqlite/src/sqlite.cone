@@ -1,0 +1,177 @@
+// sqlite: SQLite 3.54.1 (the amalgamation vendored in ..\c, built into a static library by ..\build-lib.ps1) bound by hand.
+// Every SQLite object is opaque, so a handle is a '*u8'. C's 'int' is i32 and 'sqlite3_int64' is i64 on every platform.
+//
+//   var db = Db.open(path)?;                 // WAL journal, synchronous FULL (a commit is on disk when it returns), foreign keys on,
+//                                            // a busy timeout of 5 seconds
+//   db.exec("create table if not exists t (id integer primary key, name text)")?;
+//   var s = db.prepare("insert into t (name) values (?1)")?;
+//   s.bindText(1, "ada")?;  s.step()?;  s.close();
+//   db.begin()?;  ...  db.commit()?;         // or db.rollback()
+//   var q = db.prepare("select id, name from t where name = ?1")?;
+//   q.bindText(1, "ada")?;
+//   while q.step()? { let id = q.colInt(0); let name = q.colText(1); }
+//
+// Strings are bound and read as UTF-8 text; a blob is a byte list. A column read of the wrong type is SQLite's own conversion (an
+// integer read of text '7' is 7); colType says what is stored. SQLite is called from one actor at a time by its users here (it is
+// built serialized in any case).
+
+mod sqlite;
+
+import collections use *;
+
+extern {
+  fn @c sqlite3_libversion() *u8;
+  fn @c sqlite3_open_v2(file: cstr, db: &mut *u8, flags: i32, vfs: *u8) i32;
+  fn @c sqlite3_close_v2(db: *u8) i32;
+  fn @c sqlite3_busy_timeout(db: *u8, ms: i32) i32;
+  fn @c sqlite3_exec(db: *u8, sql: cstr, cb: *u8, arg: *u8, err: *u8) i32;
+  fn @c sqlite3_errmsg(db: *u8) *u8;
+  fn @c sqlite3_prepare_v2(db: *u8, sql: cstr, nbytes: i32, stmt: &mut *u8, tail: *u8) i32;
+  fn @c sqlite3_step(stmt: *u8) i32;
+  fn @c sqlite3_reset(stmt: *u8) i32;
+  fn @c sqlite3_clear_bindings(stmt: *u8) i32;
+  fn @c sqlite3_finalize(stmt: *u8) i32;
+  fn @c sqlite3_bind_null(stmt: *u8, i: i32) i32;
+  fn @c sqlite3_bind_int64(stmt: *u8, i: i32, v: i64) i32;
+  fn @c sqlite3_bind_text(stmt: *u8, i: i32, text: *u8, n: i32, destructor: *u8) i32;
+  fn @c sqlite3_bind_blob(stmt: *u8, i: i32, data: *u8, n: i32, destructor: *u8) i32;
+  fn @c sqlite3_column_type(stmt: *u8, i: i32) i32;
+  fn @c sqlite3_column_int64(stmt: *u8, i: i32) i64;
+  fn @c sqlite3_column_text(stmt: *u8, i: i32) *u8;
+  fn @c sqlite3_column_blob(stmt: *u8, i: i32) *u8;
+  fn @c sqlite3_column_bytes(stmt: *u8, i: i32) i32;
+  fn @c sqlite3_changes(db: *u8) i32;
+}
+
+const OPEN_READWRITE_CREATE_FULLMUTEX = 0x10006i32;
+const SQLITE_ROW = 100i32;
+const SQLITE_DONE = 101i32;
+
+/// The column types colType answers
+pub const COL_INTEGER = 1i32;
+pub const COL_FLOAT = 2i32;
+pub const COL_TEXT = 3i32;
+pub const COL_BLOB = 4i32;
+pub const COL_NULL = 5i32;
+
+// SQLITE_TRANSIENT: SQLite copies what is bound at once, so the caller's bytes need only live through the call
+fn transient() *u8 { 0xFFFFFFFFFFFFFFFFusize as *u8 }
+
+fn messageOf(db: *u8, what: &str) AnyError {
+  var line = String.from(what);
+  line.append(": ");
+  line.append(String.fromCStr(cstr.fromPtr(sqlite3_errmsg(db))).view());
+  AnyError.msg(line.view())
+}
+
+/// The version of the SQLite library linked in, such as "3.54.1"
+pub fn version() String { String.fromCStr(cstr.fromPtr(sqlite3_libversion())) }
+
+/// A prepared statement. It is finished with 'close'.
+pub struct Stmt {
+  h: *u8;
+  db: *u8;
+
+  /// Binds parameter 'i' (counting from 1) to NULL, an integer, text or bytes
+  pub fn bindNull(self: &mut, i: i32) Result[void, AnyError] {
+    if sqlite3_bind_null(h, i) != 0i32 { return Err[void, AnyError](messageOf(db, "bind")); }
+    Ok[void, AnyError](nil)
+  }
+  pub fn bindInt(self: &mut, i: i32, v: i64) Result[void, AnyError] {
+    if sqlite3_bind_int64(h, i, v) != 0i32 { return Err[void, AnyError](messageOf(db, "bind")); }
+    Ok[void, AnyError](nil)
+  }
+  pub fn bindText(self: &mut, i: i32, v: &str) Result[void, AnyError] {
+    let b: &Array[u8] = v;
+    if sqlite3_bind_text(h, i, b as *u8, i32.from(b.len), transient()) != 0i32 { return Err[void, AnyError](messageOf(db, "bind")); }
+    Ok[void, AnyError](nil)
+  }
+  pub fn bindBlob(self: &mut, i: i32, v: &Array[u8]) Result[void, AnyError] {
+    if sqlite3_bind_blob(h, i, v as *u8, i32.from(v.len), transient()) != 0i32 { return Err[void, AnyError](messageOf(db, "bind")); }
+    Ok[void, AnyError](nil)
+  }
+
+  /// Runs the statement one step: true a row is ready to read, false it is done
+  pub fn step(self: &mut) Result[bool, AnyError] {
+    let r = sqlite3_step(h);
+    if r == SQLITE_ROW { return Ok[bool, AnyError](true); }
+    if r == SQLITE_DONE { return Ok[bool, AnyError](false); }
+    Err[bool, AnyError](messageOf(db, "step"))
+  }
+
+  /// Back to before its first step, bindings kept (a failed step is reported here too)
+  pub fn reset(self: &mut) Result[void, AnyError] {
+    if sqlite3_reset(h) != 0i32 { return Err[void, AnyError](messageOf(db, "reset")); }
+    Ok[void, AnyError](nil)
+  }
+  pub fn clearBindings(self: &mut) { sqlite3_clear_bindings(h); }
+
+  /// Typed reads of column 'i' (counting from 0) of the current row
+  pub fn colType(self: &, i: i32) i32 { sqlite3_column_type(h, i) }
+  pub fn colIsNull(self: &, i: i32) bool { sqlite3_column_type(h, i) == COL_NULL }
+  pub fn colInt(self: &, i: i32) i64 { sqlite3_column_int64(h, i) }
+  pub fn colText(self: &, i: i32) String {
+    let p = sqlite3_column_text(h, i);
+    if p as usize == 0usize { return String(); }
+    String.fromCStr(cstr.fromPtr(p))
+  }
+  pub fn colBlob(self: &, i: i32) List[u8] {
+    var out = List[u8]();
+    let p = sqlite3_column_blob(h, i);
+    let n = usize.from(sqlite3_column_bytes(h, i));
+    var k = 0usize;
+    while k < n { out.push(*(p + k)); k = k + 1usize; }
+    out
+  }
+
+  /// Finishes the statement (it is not used again)
+  pub fn close(self: &mut) { sqlite3_finalize(h); h = null; }
+}
+
+/// An open database file
+pub struct Db {
+  h: *u8;
+
+  /// Opens (and makes, if it is not there) the database at 'path', in WAL mode with synchronous FULL
+  pub fn open(path: &str) Result[Db, AnyError] {
+    var name = String.from(path);
+    var h: *u8 = null;
+    let r = sqlite3_open_v2(name.cstr(), &mut h, OPEN_READWRITE_CREATE_FULLMUTEX, null);
+    if r != 0i32 {
+      let e = messageOf(h, "open");
+      if h as usize != 0usize { sqlite3_close_v2(h); }
+      return Err[Db, AnyError](e);
+    }
+    sqlite3_busy_timeout(h, 5000i32);
+    var db = Db(h);
+    db.exec("pragma journal_mode = wal")?;
+    db.exec("pragma synchronous = full")?;
+    db.exec("pragma foreign_keys = on")?;
+    Ok[Db, AnyError](db)
+  }
+
+  /// Runs SQL that returns no rows (one or more statements)
+  pub fn exec(self: &mut, sql: &str) Result[void, AnyError] {
+    var text = String.from(sql);
+    if sqlite3_exec(h, text.cstr(), null, null, null) != 0i32 { return Err[void, AnyError](messageOf(h, "exec")); }
+    Ok[void, AnyError](nil)
+  }
+
+  pub fn prepare(self: &mut, sql: &str) Result[Stmt, AnyError] {
+    var text = String.from(sql);
+    var s: *u8 = null;
+    if sqlite3_prepare_v2(h, text.cstr(), -1i32, &mut s, null) != 0i32 { return Err[Stmt, AnyError](messageOf(h, "prepare")); }
+    Ok[Stmt, AnyError](Stmt(s, h))
+  }
+
+  /// A transaction: every write between 'begin' and 'commit' lands together or (after 'rollback' or a crash) not at all
+  pub fn begin(self: &mut) Result[void, AnyError] { self.exec("begin immediate") }
+  pub fn commit(self: &mut) Result[void, AnyError] { self.exec("commit") }
+  pub fn rollback(self: &mut) Result[void, AnyError] { self.exec("rollback") }
+
+  /// How many rows the latest insert, update or delete changed
+  pub fn changes(self: &) i64 { i64.from(sqlite3_changes(h)) }
+
+  /// Closes the database (statements not yet closed keep it open until they are)
+  pub fn close(self: &mut) { sqlite3_close_v2(h); h = null; }
+}
