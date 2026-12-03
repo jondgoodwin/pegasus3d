@@ -11,7 +11,8 @@
 # 3. everyone leaves; someone comes later and finds the board as it was left;
 # 4. a restarted server starts the board again: every piece at home.
 # -Mutant runs the server with PEGASUS_MUTANT=NAME; the run must then FAIL: pieces-forgotten (the server starts the board
-#    again once nobody is there).
+#    again once nobody is there); no-hover (a picked piece does not lift); no-drop (a placed piece forgets its drop and stays
+#    4 cm up).
 # Every client is headless (--steps with no --shot): no window, nothing drawn, no GPU. Every run is --no-audio. Prints PASS or
 # FAIL for each; stops what it started; exit 0 only if all passed.
 param([string]$Mutant = '')
@@ -77,6 +78,11 @@ function Read-Board($text) {
     $h[$m.Groups[1].Value] = '{0:0.00},{1:0.00}' -f [double]$m.Groups[2].Value, [double]$m.Groups[4].Value
   }
   $h
+}
+# The height a client shows a piece at in its end-of-run "final part" lines, or $null if it shows it nowhere
+function Read-Y($text, $piece) {
+  $m = [regex]::Match($text, 'final part \S*?pieces\.' + [regex]::Escape($piece) + '\.body at \(([-\d.]+), ([-\d.]+), ([-\d.]+)\)')
+  if ($m.Success) { [double]$m.Groups[2].Value } else { $null }
 }
 function Same($seen, $want) {
   if ($seen.Count -ne $want.Count) { return $false }
@@ -175,6 +181,16 @@ try {
   $b6 = Read-Board $t6
   Say-Board 'after a restart,' $b6 @{}
   Check 'a restarted server starts the board afresh: every piece at home' (($b6.Count -eq 0) -and ($t6 -match 'sim: joined as person'))
+
+  # --- 5 (W283): a picked piece lifts 4 cm and the place brings it down; the run ends while a piece is held
+  $c7 = Start-Client 'placed' ($join + @('--steps', '300') + (Moves-Args 120 @(, @('wp[4]', 36))))
+  $y7 = Read-Y (Finish $c7 60) 'wp[4]'
+  Write-Output "   a pawn picked and placed stands at y $y7 (the board is at 0.1)"
+  Check 'a placed piece stands on the board: y 0.1, the lift undone' ($null -ne $y7 -and [math]::Abs($y7 - 0.1) -lt 0.003)
+  $c8 = Start-Client 'held' ($join + @('--steps', '300', '--press-part', '120,pieces.wp[5].body'))
+  $y8 = Read-Y (Finish $c8 60) 'wp[5]'
+  Write-Output "   a pawn picked and held stands at y $y8 (the board is at 0.1, the lift 0.04)"
+  Check 'a picked piece, still held when the run ends, is lifted 4 cm: y 0.14' ($null -ne $y8 -and [math]::Abs($y8 - 0.14) -lt 0.003)
   Stop-Process -Id $s4.proc.Id -Force -ErrorAction SilentlyContinue
 }
 finally {
