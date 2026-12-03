@@ -11,7 +11,8 @@
 //   headset: right A next stage, right B previous, left Y toggles the layer at the cursor, left menu moves the cursor,
 //         right trigger held draws, right squeeze toggles the label, right stick click undoes the last mark
 
-const INSPECT_COUNTS = 13usize;
+const INSPECT_COUNTS = 14usize;
+const IN_CLICK = 13usize;       // W296: press the panel item under the ray (key Enter); a trigger pull or mouse press does the same
 const IN_LAYER0 = 0usize;      // counts 0..4: layers 1..5
 const IN_LABEL = 5usize;
 const IN_NEXT = 6usize;
@@ -39,14 +40,15 @@ pub struct InspectSpec {
   pub layers: u32;            // the layers first on (0: the surface)
   pub marks: String;          // where marks are written ("" : DIR\marks)
   pub demo: bool;             // a scripted stroke, so a headless run can test marks
-  pub fn none() InspectSpec { InspectSpec(false, String(), String(), 0u32, String(), false) }
+  pub press: u64;             // W296: at this frame (0: never) the trigger is pulled once along the view ray, so a shot can test a panel press
+  pub fn none() InspectSpec { InspectSpec(false, String(), String(), 0u32, String(), false, 0u64) }
 }
 
 // The keys and the mouse, from the main thread to Render: a count per command, so no press is lost between frames
 pub struct InspectInput {
-  pub counts: Array[u32, 13];
+  pub counts: Array[u32, 14];
   pub drawing: bool;
-  pub fn none() InspectInput { InspectInput([0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], false) }
+  pub fn none() InspectInput { InspectInput([0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], false) }
 }
 
 // A vertex range of a stage and the part it came from
@@ -94,6 +96,7 @@ struct MarkStroke {
   startedAt: Instant;
   points: List[MarkPoint];
   file: String;
+  set: String;                // W296: the sectioning set shown (A, B, C) when the mark was drawn
 }
 
 // A reader of the text: words and whole numbers
@@ -396,20 +399,244 @@ fn cageLike(name: &str, verts: usize) bool {
 }
 
 // The inspector inside Render
+// ---- W296: the script panel and the control panel (tool-local UI of the inspector; not the general menu design) ----
+
+const PANEL_EXTRA = "()[]=+~<>^#!@";        // glyphs the card font lacks; '@' is drawn as an ellipsis, '^' and '#' as arrows up and down
+const PANEL_EXTRA_ROWS: Array[u8, 91] = [
+  0x02u8,0x04u8,0x08u8,0x08u8,0x08u8,0x04u8,0x02u8,  0x08u8,0x04u8,0x02u8,0x02u8,0x02u8,0x04u8,0x08u8,  0x0Eu8,0x08u8,0x08u8,0x08u8,0x08u8,0x08u8,0x0Eu8,
+  0x0Eu8,0x02u8,0x02u8,0x02u8,0x02u8,0x02u8,0x0Eu8,  0x00u8,0x00u8,0x1Fu8,0x00u8,0x1Fu8,0x00u8,0x00u8,  0x00u8,0x04u8,0x04u8,0x1Fu8,0x04u8,0x04u8,0x00u8,
+  0x00u8,0x00u8,0x08u8,0x15u8,0x02u8,0x00u8,0x00u8,  0x01u8,0x02u8,0x04u8,0x08u8,0x04u8,0x02u8,0x01u8,  0x10u8,0x08u8,0x04u8,0x02u8,0x04u8,0x08u8,0x10u8,
+  0x04u8,0x0Eu8,0x15u8,0x04u8,0x04u8,0x04u8,0x04u8,  0x04u8,0x04u8,0x04u8,0x04u8,0x15u8,0x0Eu8,0x04u8,  0x04u8,0x04u8,0x04u8,0x04u8,0x04u8,0x00u8,0x04u8,
+  0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x15u8
+];
+const SCRIPT_ROWS = 18usize;            // script lines in the window
+const PANEL_ROW = 36usize;              // pixels a script row (3 mm a pixel on a 1.2 m panel is 1 mm; a row is 3.6 cm)
+const CONTROL_ROW = 54usize;
+const ACT_UP = 200u32;
+const ACT_DOWN = 201u32;
+const ACT_SET0 = 300u32;                // 300 + set number
+const ACT_ORIGINAL = 310u32;
+const ACT_LABEL = 311u32;
+const ACT_UNDO = 312u32;
+const ACT_PREV = 313u32;
+const ACT_NEXT = 314u32;
+const ACT_LINE0 = 1000u32;              // 1000 + stage number: jump to that stage
+
+// A pixel canvas of any size, with the card font and a few more glyphs; rows from the TOP
+struct PanelCanvas {
+  w: usize;
+  h: usize;
+  px: List[u8];
+
+  fn make(w: usize, h: usize, r: u8, g: u8, b: u8) PanelCanvas {
+    var px = List[u8].withCapacity(w * h * 4usize);
+    var i = 0usize;
+    while i < w * h { px.push(r); px.push(g); px.push(b); px.push(255u8); i = i + 1usize; }
+    PanelCanvas(w, h, px)
+  }
+
+  fn fill(self: &mut, x0: usize, y0: usize, ww: usize, hh: usize, r: u8, g: u8, b: u8) {
+    var y = y0;
+    while y < y0 + hh && y < h {
+      var x = x0;
+      while x < x0 + ww && x < w {
+        let o = (y * w + x) * 4usize;
+        px.set(o, r); px.set(o + 1usize, g); px.set(o + 2usize, b);
+        x = x + 1usize;
+      }
+      y = y + 1usize;
+    }
+  }
+
+  fn dot(self: &mut, x: usize, y: usize, s: usize, r: u8, g: u8, b: u8) {
+    self.fill(x, y, s, s, r, g, b);
+  }
+
+  fn glyph(self: &mut, c: u8, x: usize, y: usize, s: usize, r: u8, g: u8, b: u8) {
+    var d = c;
+    if d >= 'a' && d <= 'z' { d = d - 32u8; }
+    var base = FONT_LETTERS.len() - 1usize;
+    var extra = false;
+    var found = false;
+    var i = 0usize;
+    while i < FONT_LETTERS.len() {
+      if FONT_LETTERS[i] == d { base = i; found = true; break; }
+      i = i + 1usize;
+    }
+    if !found {
+      i = 0usize;
+      while i < PANEL_EXTRA.len() {
+        if PANEL_EXTRA[i] == d { base = i; extra = true; break; }
+        i = i + 1usize;
+      }
+    }
+    var row = 0usize;
+    while row < 7usize {
+      let bits = if extra { PANEL_EXTRA_ROWS[base * 7usize + row] } else { FONT_ROWS[base * 7usize + row] };
+      var col = 0usize;
+      while col < 5usize {
+        if (bits & (16u8 >> u8.from(col))) != 0u8 { self.dot(x + col * s, y + row * s, s, r, g, b); }
+        col = col + 1usize;
+      }
+      row = row + 1usize;
+    }
+  }
+
+  // 'text' with each dot 's' pixels from (x, y) at its top left
+  fn text(self: &mut, text: &str, x: usize, y: usize, s: usize, r: u8, g: u8, b: u8) {
+    var at = x;
+    var i = 0usize;
+    while i < text.len() {
+      if at + 5usize * s > w { return; }
+      self.glyph(text[i], at, y, s, r, g, b);
+      at = at + 6usize * s;
+      i = i + 1usize;
+    }
+  }
+
+  // the same, ending at x
+  fn textEnd(self: &mut, text: &str, x: usize, y: usize, s: usize, r: u8, g: u8, b: u8) {
+    let wide = text.len() * 6usize * s;
+    self.text(text, if x > wide { x - wide } else { 0usize }, y, s, r, g, b);
+  }
+
+  fn image(self: &) Image {
+    var out = List[u8].withCapacity(w * h * 4usize);
+    var y = h;
+    while y > 0usize {
+      y = y - 1usize;
+      var x = 0usize;
+      while x < w * 4usize { out.push(px[y * w * 4usize + x]); x = x + 1usize; }
+    }
+    Image(i32.from(w), i32.from(h), 4, out)
+  }
+}
+
+// Where a panel stands: its centre, its right, up and the normal toward the viewer, its half sizes in metres, its canvas in pixels
+struct PanelSpot {
+  c: Vec3;
+  right: Vec3;
+  up: Vec3;
+  n: Vec3;
+  hw: f32;
+  hh: f32;
+  pw: usize;
+  ph: usize;
+}
+
+// Panels stand in the world on an arc about where the viewer starts (0, 0.8): the controls nearer the knights, the script
+// to their left, both turned to face the start. Panel 0 is the script (1.2 x 0.8 m), 1 the controls (0.56 x 0.8 m).
+fn panelSpot(p: usize) PanelSpot {
+  let sn = if p == 0usize { 0. - 0.9511 } else { 0. - 0.6428 };      // sine of the bearing (72 and 40 degrees to the left)
+  let cs = if p == 0usize { 0.3090 } else { 0.7660 };
+  let radius = if p == 0usize { 1.7 } else { 1.6 };
+  let c = Vec3(radius * sn, 1.3, 0.8 - radius * cs);
+  let n = Vec3(0. - sn, 0., cs);
+  let right = Vec3(cs, 0., sn);
+  let up = Vec3(0., 1., 0.);
+  if p == 0usize { PanelSpot(c, right, up, n, 0.6, 0.4, 1200usize, 800usize) }
+  else { PanelSpot(c, right, up, n, 0.28, 0.4, 560usize, 800usize) }
+}
+
+// What the panels hold between frames
+struct PanelUi {
+  scriptLines: List[String];       // one shortened line a stage, from script.txt in the set's folder
+  scriptFound: bool;
+  mName: List[String];             // meanings.txt: element name, then what it means
+  mText: List[String];
+  mRead: bool;
+  winStart: usize;                 // the first script line shown
+  lastAt: usize;
+  sKey: String;                    // what each panel's picture was made from: a new key remakes it
+  cKey: String;
+  sTex: TextureHandle;
+  sMat: MaterialHandle;
+  hasS: bool;
+  cTex: TextureHandle;
+  cMat: MaterialHandle;
+  hasC: bool;
+  sRect: List[u32];                // the script panel's items: x, y, w, h in pixels, four to an item
+  sAct: List[u32];
+  cRect: List[u32];
+  cAct: List[u32];
+  onPanel: bool;                   // the ray is on a panel (any part): no mark may be drawn
+  hoverPanel: i32;
+  hoverItem: i32;
+  prevTrig: bool;
+  panelHold: bool;                 // a pull that began on a panel: it draws nothing even if the ray moves to the knight
+  clickKey: bool;
+  mHover: MaterialHandle;
+  hoverMade: bool;
+
+  fn none() PanelUi {
+    PanelUi(List[String](), false, List[String](), List[String](), false, 0usize, 1000000usize, String(), String(),
+      TextureHandle.none(), MaterialHandle.none(), false, TextureHandle.none(), MaterialHandle.none(), false,
+      List[u32](), List[u32](), List[u32](), List[u32](), false, -1, -1, false, false, false, MaterialHandle.none(), false)
+  }
+}
+
+// 'text' cut to at most 'n' bytes, with an ellipsis (drawn from '@') when it was cut
+fn cutTo(text: &str, n: usize) String {
+  var s = String();
+  var i = 0usize;
+  while i < text.len() && i < n { s.appendByte(text[i]); i = i + 1usize; }
+  if text.len() > n && n > 0usize { s = String(); i = 0usize; while i + 1usize < n { s.appendByte(text[i]); i = i + 1usize; } s.appendByte('@'); }
+  s
+}
+
+// The element name without its ' ~' (approximate) mark
+fn baseName(name: &str) String {
+  var s = String();
+  var i = 0usize;
+  while i < name.len() && name[i] != ' ' { s.appendByte(name[i]); i = i + 1usize; }
+  s
+}
+
+// 'text' in lines of at most 'width' letters, broken at spaces
+fn wrapWords(text: &str, width: usize) List[String] {
+  var lines = List[String]();
+  var cur = String();
+  var word = String();
+  var i = 0usize;
+  while i <= text.len() {
+    if i == text.len() || text[i] == ' ' {
+      if word.len() > 0usize {
+        if cur.len() > 0usize && cur.len() + 1usize + word.len() > width { lines.push(cur); cur = String(); }
+        if cur.len() > 0usize { cur.append(" "); }
+        cur.append(word.view());
+        word = String();
+      }
+    } else { word.appendByte(text[i]); }
+    i = i + 1usize;
+  }
+  if cur.len() > 0usize { lines.push(cur); }
+  lines
+}
+
+// Item lists: find the item holding pixel (x, y), or -1
+fn itemAt(rects: &List[u32], x: f32, y: f32) i32 {
+  var k = 0usize;
+  while k * 4usize + 3usize < rects.len() {
+    let rx = f32.from(*rects[k * 4usize]);
+    let ry = f32.from(*rects[k * 4usize + 1usize]);
+    let rw = f32.from(*rects[k * 4usize + 2usize]);
+    let rh = f32.from(*rects[k * 4usize + 3usize]);
+    if x >= rx && x < rx + rw && y >= ry && y < ry + rh { return i32.from(k); }
+    k = k + 1usize;
+  }
+  -1
+}
+
 pub struct Inspector {
   pub spec: InspectSpec;
   inputs: Option[StateReader[InspectInput]];
-  seen: Array[u32, 13];
+  seen: Array[u32, 14];
   refOn: bool;                 // W294: the original knight beside the inspected one
   refMade: bool;
   hRef: MeshHandle;
   mRef: MaterialHandle;
   squeezeL: bool;
-  panelText: String;
-  panelTex: TextureHandle;
-  panelMat: MaterialHandle;
-  hasPanel: bool;
-  panelPlace: Mat4;
+  ui: PanelUi;                 // W296: the script panel and the control panel
   names: List[String];
   originText: String;
   at: usize;                   // index of the stage shown
@@ -470,8 +697,8 @@ pub struct Inspector {
   sectMade: bool;
 
   pub fn none() Inspector {
-    Inspector(InspectSpec.none(), None[StateReader[InspectInput]], [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
-      true, false, MeshHandle.none(), MaterialHandle.none(), false, String(), TextureHandle.none(), MaterialHandle.none(), false, Mat4.fromTrs(Vec3(0., 0., 0.), Quat.identity(), Vec3(1., 1., 1.)),
+    Inspector(InspectSpec.none(), None[StateReader[InspectInput]], [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+      true, false, MeshHandle.none(), MaterialHandle.none(), false, PanelUi.none(),
       List[String](), String(), 0usize, false, false,
       StageModel(String(), List[Vec3](), List[u32](), List[u32](), List[OriginRange](), List[u32](), List[u32](), List[Vec3](), Vec3(0., 0., 0.), Vec3(0., 0., 0.)),
       Vec3(0., 0., 0.), 1., false, 1u32, true, 0usize,
