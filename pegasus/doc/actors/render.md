@@ -83,6 +83,7 @@ Render is one actor that divides its work into jobs and runs them in parallel in
 - **Measured, pipelining.** Overlapping the next step's simulation with this frame's draw gains at most 0.31 ms on the desktop and nothing in the headset, where the frame is pinned to the runtime's clock, and it costs a frame of age on the head position. The frame is not pipelined; the boundary between Sim and Render keeps the option.
 - **Reported, studio in the headset.** Render p95 of 26 ms against an 11 ms budget (jank and flicker).
 - **Cone's `gpu` package** synchronises conservatively (each texture rests in one layout, global barriers around compute) and gives each resource its own allocation, with no suballocation or aliasing. The pass chain is ordered by hand (`render/fx.cone`).
+- **Headset rule (W293, 2 Dec).** A lane that adds or changes a headset path (anything run with `--xr`, a launcher `.bat` or a Link entry) runs `--xr` with Quest Link up, at least to the session starting, or says in its report that it did not; until it has, its launcher entry is not given to Jon as headset-ready. Why: the knight inspector's headset launcher (W261) was handed over unrun and failed on Jon's first try with "no OpenXR loader (openxr_loader.dll)": nothing had ever started it. `pegasus\build.ps1` now copies `openxr_loader.dll` (from `C:\src\openxr\openxr_loader_windows-1.1.65\x64\bin`) beside the exe, and `--xr` without it says in one line (`xrloader.cone`, `check xr loader`, mutant `xr-loader-unnamed`) which file, which folder and the fix.
 
 ## Open
 
