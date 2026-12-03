@@ -9,5 +9,11 @@ Push-Location $PSScriptRoot
 python "$snap\tools\congo\congo.py" build --release 2>&1 | Select-Object -Last 40
 $built = $LASTEXITCODE -eq 0
 Pop-Location
+# W293: the OpenXR loader goes beside the exe as SDL3.dll does (--xr needs it; the Khronos release's x64 loader, the same file the hub copy has)
+$xrLoader = "C:\src\openxr\openxr_loader_windows-1.1.65\x64\bin\openxr_loader.dll"
+if ($built) {
+  if (Test-Path $xrLoader) { Copy-Item $xrLoader "$PSScriptRoot\build\release\" -Force; Write-Output "openxr_loader.dll copied beside pegasus.exe" }
+  else { Write-Output "WARNING: no $xrLoader : --xr will not find the OpenXR loader (get openxr_loader_windows-1.1.65 from Khronos)" }
+}
 # after a main checkout's build, the copy Quest Link starts is refreshed (tools\hub-refresh.ps1; a worktree's build changes nothing)
 if ($built) { & "$PSScriptRoot\tools\hub-refresh.ps1" -Root "$PSScriptRoot\.." }
