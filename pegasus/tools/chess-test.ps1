@@ -12,7 +12,7 @@
 # 4. a restarted server starts the board again: every piece at home.
 # -Mutant runs the server with PEGASUS_MUTANT=NAME; the run must then FAIL: pieces-forgotten (the server starts the board
 #    again once nobody is there); no-hover (a picked piece does not lift); no-drop (a placed piece forgets its drop and stays
-#    4 cm up).
+#    4 cm up); to-keeps-now (W290: a level glide keeps the mid-lift height, so a quick place lands low).
 # Every client is headless (--steps with no --shot): no window, nothing drawn, no GPU. Every run is --no-audio. Prints PASS or
 # FAIL for each; stops what it started; exit 0 only if all passed.
 param([string]$Mutant = '')
@@ -191,6 +191,12 @@ try {
   $y8 = Read-Y (Finish $c8 60) 'wp[5]'
   Write-Output "   a pawn picked and held stands at y $y8 (the board is at 0.1, the lift 0.04)"
   Check 'a picked piece, still held when the run ends, is lifted 4 cm: y 0.14' ($null -ne $y8 -and [math]::Abs($y8 - 0.14) -lt 0.003)
+  # --- 6 (W290): placed 0.05 s (3 steps) after the pick, while the lift is still running: the level glide keeps the lift's
+  #     height, so the drop still lands on the board (the mutant to-keeps-now keeps the mid-lift height: the piece lands low)
+  $c9 = Start-Client 'quick' ($join + @('--steps', '300', '--press-part', '120,pieces.wp[3].body', '--press-part', '123,squares.sq[35]'))
+  $y9 = Read-Y (Finish $c9 60) 'wp[3]'
+  Write-Output "   a pawn placed 0.05 s after the pick stands at y $y9 (the board is at 0.1)"
+  Check 'a piece placed while its lift is running still lands on the board: y 0.1' ($null -ne $y9 -and [math]::Abs($y9 - 0.1) -lt 0.003)
   Stop-Process -Id $s4.proc.Id -Force -ErrorAction SilentlyContinue
 }
 finally {
