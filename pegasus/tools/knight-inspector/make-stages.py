@@ -6,7 +6,8 @@ after that statement and answering NAME, so it builds the mesh as it stands ther
 The Loader builds every part; with PEGASUS_DUMP_POLY set, the builder writes each part's pieces (quads kept) to a file.
 Nothing is read from or written to the knight's own files: the source is copied (read only).
 
-usage: make-stages.py SOURCE.ddd OUT.ddd [OUT_STAGES.txt]
+usage: make-stages.py SOURCE.ddd OUT.ddd [OUT_STAGES.txt] [FUNCTION]
+W299: FUNCTION names the program (default knightMesh; horseMesh, maleMesh, femaleMesh for the gallery subjects).
 """
 import re
 import sys
@@ -18,8 +19,9 @@ ALIAS = re.compile(r"=\s*[A-Za-z_]\w*;\s*$")
 def main():
     src, out = sys.argv[1], sys.argv[2]
     stages_out = sys.argv[3] if len(sys.argv) > 3 else None
+    fn = sys.argv[4] if len(sys.argv) > 4 else "knightMesh"
     lines = open(src, encoding="utf-8").read().split("\n")
-    start = next(i for i, l in enumerate(lines) if l.startswith("    fn knightMesh() shape {"))
+    start = next(i for i, l in enumerate(lines) if l.startswith("    fn %s() shape {" % fn))
     end = next(i for i in range(start + 1, len(lines)) if lines[i] == "    }")
     body = lines[start + 1:end]
     # statements start at exactly 6 spaces of indent (comments included); everything else continues the one before
@@ -45,7 +47,7 @@ def main():
     prelude = lines[:start]            # everything up to knightMesh: the header, materials, helpers
     # the world's tail after the knight part: drop the knight's `part head`, the sun and arrivals are kept
     tail = lines[end + 1:]
-    tail = [l for l in tail if not l.startswith("    part head:")]
+    tail = [l for l in tail if not re.match(r"    part \w+: %s\(\)" % fn, l)]
     o = []
     o.extend(prelude)
     for name, i in stages:
@@ -57,9 +59,11 @@ def main():
     o.append("    fn stage_final() shape {")
     o.extend(body)
     o.append("    }")
+    # W299: the world's first material (boxwood for the knight and the horse, skin for the people)
+    mat = next((re.match(r"    part (\w+): \[", l).group(1) for l in prelude if re.match(r"    part (\w+): \[", l)), "boxwood")
     for name, i in stages:
-        o.append("    part s_%s: stage_%s(), material: materials.boxwood" % (name, name))
-    o.append("    part s_final: stage_final(), material: materials.boxwood")
+        o.append("    part s_%s: stage_%s(), material: materials.%s" % (name, name, mat))
+    o.append("    part s_final: stage_final(), material: materials.%s" % mat)
     o.extend(tail)
     open(out, "w", encoding="utf-8", newline="\n").write("\n".join(o))
     names = [n for n, _ in stages] + ["final"]
