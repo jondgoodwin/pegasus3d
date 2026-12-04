@@ -1,0 +1,272 @@
+// Which levels Render asks the Loader for, per head pose (W190 d stage 2). Apart from the actor and the GPU, so a check can drive it.
+//
+// `askForPose` takes the parts of the zone drawn that carry levels (a PickPart each: its bounding sphere in the world, its thresholds in
+// pixels), and the head as seen this frame (a PoseSummary: the eye, the vertical field and the height of the drawn image in pixels), and
+// the state it keeps (PartPicks: the level each part was last picked at, by zone and part). It picks each part's level (`pickLevel`) and
+// returns a want for every part whose level CHANGED since it was last picked: never one per frame, none for a part without thresholds,
+// none for a part whose mesh is not resident (no bounds: skipped). A part first seen counts as picked at its coarsest level, which the
+// Loader built at load, so a far part asks nothing. The level picked is also what `drawKeyFor` prefers (`pickedLevel`).
+// The driven checks are `checkLevelAsk` (a table) and `checkLevelAskWalk` (the Loader's core, the resident set and the pick together);
+// mutants (PEGASUS_MUTANT): `ask-every-frame` (a want each pose), `ask-no-hysteresis-state` (the previous pick is not used),
+// `ask-without-levels` (a part with no thresholds is asked for), `ask-wrong-zone` (the want names the next zone): each must FAIL them.
+
+pub struct PickPart {
+  pub zone: u32;
+  pub part: PartId;
+  pub centre: Vec3;                 // the bounding sphere in the world
+  pub radius: f32;
+  pub thresholds: List[f32];        // `detailBySize`, in pixels (empty: the part has no levels)
+  pub resident: bool;               // a mesh of it is resident with bounds (a headless Render has none: skipped)
+}
+pub alias PickParts = List[PickPart];
+
+// The head as one pose reads it: the eye in the world, the vertical field in radians, the height in pixels of the image the field spans
+pub struct PoseSummary {
+  pub head: Vec3;
+  pub fov: f32;
+  pub pixelHeight: f32;
+}
+
+// The level a part was last picked at (initially its coarsest)
+pub struct PartPick {
+  pub zone: u32;
+  pub part: PartId;
+  pub level: i32;
+}
+pub alias PartPicks = List[PartPick];
+
+// Render -> Loader of zone 'zone': part 'part' needs its level 'level'
+pub struct LevelWant {
+  pub zone: u32;
+  pub part: PartId;
+  pub level: u32;
+}
+pub alias LevelWants = List[LevelWant];
+
+fn pickIndex(state: &PartPicks, zone: u32, part: PartId) usize {
+  var i = 0usize;
+  while i < state.len() {
+    if state[i].zone == zone && state[i].part == part { return i; }
+    i = i + 1usize;
+  }
+  state.len()
+}
+
+// The level of 'part' last picked (0, the finest, when it has none: until a pick says otherwise Render prefers the finest)
+pub fn pickedLevel(state: &PartPicks, zone: u32, part: PartId) usize {
+  let at = pickIndex(state, zone, part);
+  if at == state.len() { return 0usize; }
+  usize.from(state[at].level)
+}
+
+// Whether a pick was made for the part
+pub fn hasPick(state: &PartPicks, zone: u32, part: PartId) bool { pickIndex(state, zone, part) < state.len() }
+
+// mode 0 is real; 1 wants at every pose, 2 leaves the previous pick out of the pick, 3 asks for parts without thresholds, 4 names zone + 1
+fn askForPoseMode(parts: &PickParts, pose: &PoseSummary, state: &mut PartPicks, mode: i32) LevelWants {
+  var out = LevelWants();
+  each p in &*parts {
+    if !p.resident { continue; }
+    if p.thresholds.len() == 0usize && mode != 3i32 { continue; }
+    var at = pickIndex(state, p.zone, p.part);
+    if at == state.len() {
+      state.push(PartPick(p.zone, p.part, i32.from(p.thresholds.len())));      // the coarsest, built at load
+      at = state.len() - 1usize;
+    }
+    let prev = state[at].level;
+    var level = 0i32;
+    if p.thresholds.len() > 0usize {
+      level = pickLevel(p.centre, p.radius, pose.head, pose.fov, pose.pixelHeight, &p.thresholds, if mode == 2i32 { -1i32 } else { prev });
+    }
+    if level != prev || mode == 1i32 || (mode == 3i32 && p.thresholds.len() == 0usize) {
+      out.push(LevelWant(if mode == 4i32 { p.zone + 1u32 } else { p.zone }, p.part, u32.from(level)));
+      state[at].level = level;
+    }
+  }
+  out
+}
+
+pub fn askForPose(parts: &PickParts, pose: &PoseSummary, state: &mut PartPicks) LevelWants {
+  askForPoseMode(parts, pose, state, 0i32)
+}
+
+// ---- the checks ----
+
+fn askVerdict(ok: bool, what: &str) bool {
+  print <- "check: level ask: "; print <- what; if ok { print <- ": ok\n"; } else { print <- ": FAILED\n"; }
+  ok
+}
+
+const ASK_H: f32 = 1000.;
+fn askFov() f32 { radians(60.) }
+
+// The distance at which a sphere of radius 'r' spans 'px' pixels
+fn askDistFor(px: f32, r: f32) f32 {
+  let focal = ASK_H / (2. * tan(askFov() / 2.));
+  let s = focal * 2. * r / px;
+  (s * s + r * r).sqrt()
+}
+
+fn askPose(px: f32, r: f32) PoseSummary { PoseSummary(Vec3(0., 0., askDistFor(px, r)), askFov(), ASK_H) }
+
+fn askPart(zone: u32, part: PartId, ths: &List[f32], resident: bool) PickPart {
+  PickPart(zone, part, Vec3(0., 0., 0.), 0.5, ths.clone(), resident)
+}
+
+// Part 1 (zone 3) has thresholds [240, 80]; part 2 has none; part 3 has them and is not resident
+fn askWorld(ths: &List[f32], none: &List[f32]) PickParts {
+  var ps = PickParts();
+  ps.push(askPart(3u32, 1u32, ths, true));
+  ps.push(askPart(3u32, 2u32, none, true));
+  ps.push(askPart(3u32, 3u32, ths, false));
+  ps
+}
+
+// What a pose asks, as "zone/part/level ..." in one string
+fn wantsText(w: &LevelWants) String {
+  var s = String();
+  each x in w { s <- u64.from(x.zone), "/", u64.from(x.part), "/", u64.from(x.level), " "; }
+  s
+}
+
+fn askStep(name: &str, px: f32, parts: &PickParts, state: &mut PartPicks, expect: &str, mode: i32) bool {
+  let got = askForPoseMode(parts, &askPose(px, 0.5), state, mode);
+  let text = wantsText(&got);
+  let ok = text.view() == expect;
+  if !ok { print <- "check: level ask: "; print <- name; print <- ": "; printF(px); print <- " px, asked '"; print <- text.view(); print <- "' wanted '"; print <- expect; print <- "'\n"; }
+  ok
+}
+
+fn checkLevelAsk(mode: i32) bool {
+  var ths = List[f32]();
+  ths.push(240.); ths.push(80.);
+  let none = List[f32]();
+  let parts = askWorld(&ths, &none);
+  var state = PartPicks();
+  var ok = true;
+  // a far part asks only for its coarsest, which is resident: nothing is asked, however often it is read
+  ok = askStep("far, first pose", 20., &parts, &mut state, "", mode) && ok;
+  ok = askStep("far, second pose", 22., &parts, &mut state, "", mode) && ok;
+  // moving in: level 1, then 0, once each; the same pose again asks nothing
+  ok = askStep("in to 150 px", 150., &parts, &mut state, "3/1/1 ", mode) && ok;
+  ok = askStep("150 px again", 150., &parts, &mut state, "", mode) && ok;
+  ok = askStep("in to 400 px", 400., &parts, &mut state, "3/1/0 ", mode) && ok;
+  ok = askStep("400 px again", 410., &parts, &mut state, "", mode) && ok;
+  // hysteresis: from level 0, 230 px (0.96 t) stays; 200 px (under 0.9 t = 216) goes to 1
+  ok = askStep("0.96 t stays finer", 230., &parts, &mut state, "", mode) && ok;
+  ok = askStep("under 0.9 t goes coarser", 200., &parts, &mut state, "3/1/1 ", mode) && ok;
+  // from level 1, 75 px (0.94 of 80) stays; 71 px goes to the coarsest; 79 px (under t) from the coarsest stays
+  ok = askStep("0.94 t stays finer, level 1", 75., &parts, &mut state, "", mode) && ok;
+  ok = askStep("under 0.9 t goes to the coarsest", 71., &parts, &mut state, "3/1/2 ", mode) && ok;
+  ok = askStep("under t from coarser stays", 79., &parts, &mut state, "", mode) && ok;
+  ok = askStep("at t from coarser goes finer", 81., &parts, &mut state, "3/1/1 ", mode) && ok;
+  if ok { print <- "check: level ask: ok\n"; } else { print <- "check: level ask: FAILED\n"; }
+  ok
+}
+
+// The Loader's core, the resident set and the pick together, with no GPU (the mock "rounded" cube, `detailBySize: [240 px, 80 px]`): the
+// head goes from far to near and back; at each pose Render's picks are asked of the core, what it queues is built and made resident
+// (or left waiting), and the key drawn is the one expected. Level 0's key is today's key
+fn checkLevelAskWalk(mode: i32) bool {
+  var lw: StateWriter[LookIntent];
+  var lr: StateReader[LookIntent];
+  lw, lr = stateSlot[LookIntent](LookIntent(0., 0., 0.));
+  var dw: StateWriter[DrawnFrame];
+  var dr: StateReader[DrawnFrame];
+  dw, dr = stateSlot[DrawnFrame](zeroFrame());
+  var render = RenderCore.make(lr, dw, false);
+  let r0 = askRounded(0.6, 0u32);
+  let k0 = keyOf(&r0);
+  var sizes = List[f32]();
+  sizes.push(240.); sizes.push(80.);
+  let levels = PartLevels(sizes, levelKeysOf(&r0, 2usize));
+  let coarse = coarsestKey(k0, &levels);
+  let r1 = askRounded(0.7, 0u32);
+  let kPlain = keyOf(&r1);
+  var core = LoaderCore.make(false);
+  core.learn(k0, r0.copy());
+  core.learnLevels(k0, &r0, &levels);
+  core.learn(kPlain, r1.copy());
+  let leveledPart = PartState(1u32, k0, 0u64, noLook(), NO_PART, Mat4.identity(), levels.copy());
+  let plainPart = PartState(2u32, kPlain, 0u64, noLook(), NO_PART, Mat4.identity(), noLevels());
+  // Sim's asks at load: the coarsest of the leveled part, the plain part's only level; both built and resident
+  _ = core.ask(&ContentRequest(coarse, 1u32, 5.));
+  _ = core.ask(&ContentRequest(kPlain, 2u32, 5.));
+  var built = 0usize;
+  built = built + levelAskDrain(&mut core, &mut render);
+  let key0 = levelKey(k0, &levels, 0usize);
+  let key1 = levelKey(k0, &levels, 1usize);
+  var ok = askVerdict(key0 == k0 && key0 == keyOf(&askRounded(0.6, 0u32)) && render.meshResident(coarse) && !render.meshResident(k0) && built == 2usize,
+      "level 0's key is today's key; only the coarsest and the plain part are resident at load");
+  var state = PartPicks();
+  var wantsSent = 0usize;
+  // the radius Render reads is the resident mesh's half-extent length; the sphere is what the pick takes
+  let probe = render.pickPartOf(0u32, &leveledPart, &leveledPart.placement);
+  var r: f32 = 0.;
+  match &probe { case let Some(pp) { r = pp.radius; } case is None[PickPart] {} }
+  ok = askVerdict(r > 0.1 && r < 2., "the part's sphere comes from the resident bounds") && ok;
+  ok = askVerdict(render.pickPartOf(0u32, &plainPart, &plainPart.placement) is None[PickPart], "a part with no levels is not picked") && ok;
+  // (px, deliver the builds, the key expected drawn, the wants expected)
+  var step = 0usize;
+  while step < 9usize {
+    var px: f32 = 20.;
+    var deliver = true;
+    var expectDrawn = coarse;
+    var expectWants = 0usize;
+    if step == 1usize { px = 150.; deliver = false; expectWants = 1usize; }             // wants level 1; not yet built: the coarsest stays drawn
+    if step == 2usize { px = 150.; expectDrawn = key1; }                                // no new want; the build lands: level 1 drawn
+    if step == 3usize { px = 400.; deliver = false; expectDrawn = key1; expectWants = 1usize; }    // wants 0; level 1 stays drawn
+    if step == 4usize { px = 400.; expectDrawn = k0; }                                  // the build lands: level 0, today's key
+    if step == 5usize { px = 410.; expectDrawn = k0; }
+    if step == 6usize { px = 200.; expectDrawn = key1; expectWants = 1usize; }          // level 1 is built (shared): drawn at once
+    if step == 7usize { px = 20.; expectDrawn = coarse; expectWants = 1usize; }         // back out: the coarsest is asked (shared)
+    if step == 8usize { px = 22.; expectDrawn = coarse; }
+    var one = PickParts();
+    match render.pickPartOf(0u32, &leveledPart, &leveledPart.placement) { case let Some(pp) { one.push(pp); } case is None[PickPart] {} }
+    let wants = askForPoseMode(&one, &askPose(px, r), &mut state, mode);
+    var queuedNow = 0usize;
+    each w in &wants {
+      wantsSent = wantsSent + 1usize;
+      if w.zone == 0u32 && core.wantLevel(w.part, w.level) == ASK_QUEUED { queuedNow = queuedNow + 1usize; }
+    }
+    render.setPicks(&state);
+    if deliver { _ = levelAskDrain(&mut core, &mut render); }
+    let drawn = render.drawKeyOf(&leveledPart);
+    let plainDrawn = render.drawKeyOf(&plainPart);
+    let good = wants.len() == expectWants && drawn == expectDrawn && plainDrawn == kPlain;
+    ok = askVerdict(good, "the walk step drawn and asked as expected") && ok;
+    if !good { print <- "  step "; print <- u64.from(step); print <- ": asked "; print <- u64.from(wants.len()); print <- " (wanted "; print <- u64.from(expectWants); print <- "), drawn "; print <- drawn; print <- " (wanted "; print <- expectDrawn; print <- ")\n"; }
+    step = step + 1usize;
+  }
+  ok = askVerdict(wantsSent == 4usize && core.wanted == 2u64 && render.meshResident(k0) && render.meshResident(key1), "four wants over the walk; two builds") && ok;
+  ok
+}
+
+fn askRounded(size: f32, lod: u32) Recipe {
+  var args = List[f32]();
+  args.push(size);
+  Recipe(String.from("rounded"), args, lod, 0u32)
+}
+
+// Build what the core has queued and make it resident (with bounds, as a GPU upload would have); the number built
+fn levelAskDrain(core: &mut LoaderCore, render: &mut RenderCore) usize {
+  var n = 0usize;
+  while true {
+    match core.next() {
+      case let Some(job) {
+        let c = buildContent(&job);
+        render.residentForCheck(job.key, &c.mesh);
+        core.done(job.key);
+        n = n + 1usize;
+      }
+      case is None[BuildJob] { break; }
+    }
+  }
+  n
+}
+
+pub fn checkLevelAskAll(mode: i32) bool {
+  let a = checkLevelAsk(mode);
+  let b = checkLevelAskWalk(mode);
+  a && b
+}

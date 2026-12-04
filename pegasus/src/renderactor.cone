@@ -117,6 +117,13 @@ struct Resident {
   extra: bool;                      // a tile of a key sent in tiles, after its first: the key is counted once
 }
 
+// A zone's Loader, which Render sends its wants to (`askTo`)
+struct ZoneLoader {
+  zone: u32;
+  loader: Loader;
+}
+alias ZoneLoaders = List[ZoneLoader];
+
 // A resident mesh, with its bounds
 fn residentOf(key: ContentKey, mesh: MeshHandle, cpu: &Mesh, extra: bool) Resident {
   if cpu.positions.len() == 0usize { return noResident(key); }
@@ -251,6 +258,11 @@ pub struct RenderCore {
   refMaterial: MaterialHandle;
   refTried: bool;                   // the file has been read (once; a failure is not retried)
   pub refDrawn: u64;                // frames that drew it
+  // W190 d stage 2: the level each part with levels was last picked at (levelask.cone), the wants not yet sent, the zones' Loaders
+  picks: PartPicks;
+  wantsOut: LevelWants;
+  loaders: ZoneLoaders;
+  drawnHeight: f32;                 // the height in pixels of the image last drawn on the desktop (0: none yet)
 
   pub fn make(looks: StateReader[LookIntent], drawnOut: StateWriter[DrawnFrame], stalePose: bool) RenderCore {
     RenderCore(None[Gfx], looks, drawnOut, None[Published], None[Published], Arrivals(), Residents(), MaterialArrivals(),
@@ -263,7 +275,7 @@ pub struct RenderCore {
       TerrainContent(List[f32](), List[f32](), List[u8]()), false, MaterialArrivals(), List[TextureHandle](), MaterialArrivals(), None[IslandPipelines],
       0u64, 0usize, 0usize, 0u64, (libc.getenv("PEGASUS_TRACE_UPLOADS") as usize) != 0usize,
       List[u64](), 0u64, Vec3(0., 0., 0.), false, CardArt.empty(),
-      ReferenceSpec.none(), MeshHandle.none(), MaterialHandle.none(), false, 0u64)
+      ReferenceSpec.none(), MeshHandle.none(), MaterialHandle.none(), false, 0u64, PartPicks(), LevelWants(), ZoneLoaders(), 0.)
   }
 
   // A snapshot from zone 'z': drawn if the person is in that zone; else the newest of them waits for the person to cross into it
@@ -562,6 +574,8 @@ pub struct RenderCore {
         each p in &s.parts {
           if p.key == NO_CONTENT { continue; }
           if !self.meshResident(self.drawKeyOf(p)) { return false; }
+          // a part with a pick waits (for a shot) for the level picked, not only for the nearest resident one
+          if p.levels.keys.len() > 0usize && hasPick(&picks, zone, p.id) && !self.meshResident(levelKey(p.key, &p.levels, pickedLevel(&picks, zone, p.id))) { return false; }
           if self.materialToDraw(p) is None[MaterialResident] { return false; }
         }
         true
@@ -592,15 +606,132 @@ pub struct RenderCore {
     false
   }
 
-  // The mesh key Render draws for part 'p' (W190 d): its own key when it has no levels; else the nearest resident level to the
-  // finest (Render does not pick a level yet: until it does, the coarsest the Loader built at load is drawn, and a finer one if
-  // it is ever resident). NO_CONTENT: none of its levels is resident
+  // The mesh key Render draws for part 'p' (W190 d): its own key when it has no levels; else the resident level nearest the level
+  // last picked for it (`pickLevels`; the finest before any pick), a tie going to the finer, so that until a level lands the nearest
+  // one resident is drawn (the coarsest, which the Loader builds at load). NO_CONTENT: none of its levels is resident
   pub fn drawKeyOf(self: &, p: &PartState) ContentKey {
     if p.levels.keys.len() == 0usize { return p.key; }
     var have = List[bool]();
     var k = 0usize;
     while k < levelCount(&p.levels) { have.push(self.meshResident(levelKey(p.key, &p.levels, k))); k = k + 1usize; }
-    drawKeyFor(p.key, &p.levels, &have, 0usize)
+    drawKeyFor(p.key, &p.levels, &have, pickedLevel(&picks, zone, p.id))
+  }
+
+  // The sphere the pick reads for 'p' standing at 'place' in zone 'z': the bounds of its coarsest resident level, which has them
+  // (centre, and the half-extent length as radius, scaled by the placement's largest axis). None: no level of it is resident with bounds
+  // (a headless Render has none), or it has no levels
+  pub fn pickPartOf(self: &, z: u32, p: &PartState, place: &Mat4) Option[PickPart] {
+    if p.levels.keys.len() == 0usize { return None[PickPart]; }
+    var k = levelCount(&p.levels);
+    while k > 0usize {
+      k = k - 1usize;
+      let key = levelKey(p.key, &p.levels, k);
+      each r in &residents {
+        if r.key == key && r.bounds.half.length() > 0. {
+          var scale = place.transformVector(Vec3(1., 0., 0.)).length();
+          let sy = place.transformVector(Vec3(0., 1., 0.)).length();
+          let sz = place.transformVector(Vec3(0., 0., 1.)).length();
+          if sy > scale { scale = sy; }
+          if sz > scale { scale = sz; }
+          return Some[PickPart](PickPart(z, p.id, place.transformPoint(r.bounds.centre), r.bounds.half.length() * scale, p.levels.bySize.clone(), true));
+        }
+      }
+    }
+    None[PickPart]
+  }
+
+  // A check's way to make a mesh resident with bounds, as an upload would, with no GPU
+  pub fn residentForCheck(self: &mut, key: ContentKey, mesh: &Mesh) {
+    residents.push(residentOf(key, MeshHandle.none(), mesh, false));
+  }
+
+  // A check's way to set the picks drawn by (as `pickLevels` leaves them)
+  pub fn setPicks(self: &mut, state: &PartPicks) {
+    picks.clear();
+    var i = 0usize;
+    while i < state.len() {
+      let s = &state[i];
+      let copy = PartPick(s.zone, s.part, s.level);
+      picks.push(copy);
+      i = i + 1usize;
+    }
+  }
+
+  // Once per head pose, before drawing: pick the level of each part with levels in the newest snapshot of the zone drawn, from the
+  // eye, the vertical field 'fov' (radians) and the height 'pixelHeight' of the image it spans, and queue a want for each part whose
+  // level changed. A part with no levels is not looked at beyond its level count; a world with none does nothing more
+  fn pickLevels(self: &mut, eye: Vec3, fov: f32, pixelHeight: f32) {
+    if space || pixelHeight <= 0. { return; }
+    var parts = PickParts();
+    match &newer {
+      case let Some(s) {
+        var k = 0usize;
+        each p in &s.parts {
+          if p.levels.keys.len() > 0usize {
+            let place = self.blendedPlace(k, p);
+            match self.pickPartOf(zone, p, &place) { case let Some(pp) { parts.push(pp); } case is None[PickPart] {} }
+          }
+          k = k + 1usize;
+        }
+      }
+      case is None[Published] {}
+    }
+    if parts.len() == 0usize { return; }
+    var wants = askForPose(&parts, &PoseSummary(eye, fov, pixelHeight), &mut picks);
+    each w in &wants { wantsOut.push(*w); }
+  }
+
+  // The wants queued by the picks since the last call (the actor sends them to the zones' Loaders)
+  pub fn takeWants(self: &mut) LevelWants {
+    var out = LevelWants();
+    out <-> wantsOut;
+    out
+  }
+
+  // Zone 'z's Loader, to which Render sends the wants of parts of that zone
+  pub fn addLoader(self: &mut, z: u32, loader: Loader) {
+    var i = 0usize;
+    while i < loaders.len() {
+      if loaders[i].zone == z { loaders[i].loader = loader; return; }
+      i = i + 1usize;
+    }
+    loaders.push(ZoneLoader(z, loader));
+  }
+
+  // The pick's inputs for the pose just read: on the desktop the camera's fixed 60 degrees and the height of the image last drawn
+  // (the window's, until one is drawn); in the headset the larger eye's vertical field (as the one angle with the same focal length
+  // in pixels, 2 atan((tan up - tan down) / 2)) and the eyes' swapchain image height. Nothing without a GPU
+  fn pickForPose(self: &mut, eye: Vec3, shot: bool) {
+    var fov = radians(60.);
+    var height = drawnHeight;
+    match &gfx {
+      case let Some(g) {
+        if g.xr {
+          height = 0.;
+          match &xrFrame {
+            case let Some(f) {
+              if f.active && f.shouldRender && f.located {
+                var best: f32 = 0.;
+                var eyeAt = 0usize;
+                while eyeAt < 2usize {
+                  let v = f.views[eyeAt].fov;
+                  let span = tan(v.angleUp) - tan(v.angleDown);
+                  if span > best { best = span; }
+                  eyeAt = eyeAt + 1usize;
+                }
+                if best > 0. { fov = 2. * atan2(best / 2., 1.); height = f32.from(g.headset.eyeHeight); }
+              }
+            }
+            case is None[HeadsetFrame] {}
+          }
+        } else {
+          if height <= 0. { height = f32.from(g.height); }
+          if shot && self.view.set { fov = radians(self.view.fovDegrees); }
+        }
+      }
+      else { return; }
+    }
+    self.pickLevels(eye, fov, height);
   }
 
   pub fn materialResident(self: &, key: ContentKey) bool {
@@ -751,6 +882,7 @@ pub struct RenderCore {
     xrBase = plan.feet + Vec3(0., xrStand, 0.) + xrHands.shift;
     self.noteArrival(eye);
     self.noteCrossing(plan.nowNs);
+    self.pickForPose(eye, false);        // W190 d: the levels this pose wants (a world with no levels does nothing here)
     self.draw(eye, look, "");
     var inHeadset = false;
     match &gfx {
@@ -1164,6 +1296,7 @@ pub struct RenderCore {
         if !target.ok() { return; }
         w = target.texture.width;
         h = target.texture.height;
+        drawnHeight = f32.from(h);
         g.post.resize(&mut g.device, w, h);
         var encoder = g.device.createCommandEncoder();
         g.fx.render(&mut g.device, &mut encoder, &mut g.renderer, &mut g.post, &camera, &g.light, &g.list, &target.texture);
@@ -1271,6 +1404,7 @@ pub struct RenderCore {
     shotGapNs = longestGapNs;       // up to this frame: the shot's own read-back, after it, is not a frame a person sees
     mark(" shot: prepare ends, draw begins\n", 0u64);
     let head = self.readHeadPose();
+    self.pickForPose(if self.view.set { self.view.eye } else { plan.feet + head.offset }, true);
     self.draw(plan.feet + head.offset, head.look, file);
     mark(" shot: draw ends\n", 0u64);
   }
@@ -1638,6 +1772,24 @@ actor Render {
     ok
   }
 
+  // Player / the shell -> Render (event): zone 'zone's Loader, which gets the wants of that zone's parts (W190 d)
+  pub async fn askTo(self, zone: u32, loader: Loader) { core.addLoader(zone, loader); }
+
+  // Send the wants the last pose queued to their zones' Loaders (a zone with no Loader yet loses its want: the picks are made again
+  // only on a change, so Loaders are named before a world's snapshots come)
+  fn sendWants(self: &mut) {
+    let w = core.takeWants();
+    var i = 0usize;
+    while i < w.len() {
+      var j = 0usize;
+      while j < core.loaders.len() {
+        if core.loaders[j].zone == w[i].zone { core.loaders[j].loader.want(w[i].part, w[i].level); }
+        j = j + 1usize;
+      }
+      i = i + 1usize;
+    }
+  }
+
   // Sim -> Render (latest): the newest snapshot, kept with the one before
   pub async fn snapshot(self, s: Published) { core.takeZoneSnapshot(0u32, s); }
 
@@ -1714,6 +1866,7 @@ actor Render {
       if shot.len() > 0usize {
         let plan = core.prepare();
         _ = core.finish(&plan);     // a frame as any other (nothing is drawn: no shot is asked of it), so Player's script sees the steps
+        self.sendWants();
         // (the whole world, not a count of keys: parts from files still to come may share their keys with parts already in)
         if core.wholeDrawable() {
           shotMoved = Instant.now();
@@ -1740,6 +1893,7 @@ actor Render {
         let plan = core.prepare();
         if core.xrEnded { break; }
         _ = core.finish(&plan);
+        self.sendWants();
       }
     }
     core.endHeadset();
