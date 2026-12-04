@@ -100,6 +100,17 @@ function Prefix-Of($seen, $moves) {
 # A joining client's board: it joins, stands, and reads what the server says
 function Board-Now($join, $tag) { $c = Start-Client $tag ($join + @('--steps', '240')); $t = Finish $c 60; Read-Board $t }
 function Journal-Size($jdir) { [int](Get-ChildItem $jdir -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
+# The server's "pegasus-server: journal ..." line. The server is still running, so its redirected output fills as it starts: wait (up
+# to 30 s) for the line to be there whole (ending in a newline) rather than read the file once and find it not yet written (flake, 4 Dec).
+function Journal-Line($s) {
+  for ($w = 0; $w -lt 300; $w++) {
+    $txt = ''; try { $fs = [System.IO.File]::Open($s.out, 'Open', 'Read', 'ReadWrite'); try { $txt = (New-Object System.IO.StreamReader $fs).ReadToEnd() } finally { $fs.Close() } } catch { }   # shared: the server still has it open
+    $l = ($txt -split "`n") | Select-Object -SkipLast 1 | Where-Object { $_ -match 'pegasus-server: journal' } | Select-Object -First 1
+    if ($l) { return $l }
+    Start-Sleep -Milliseconds 100
+  }
+  $null
+}
 function Newest($jdir, $pat) { Get-ChildItem $jdir -File -Filter $pat | Sort-Object Name | Select-Object -Last 1 }
 
 $game = @(@('wp[4]', 28), @('bp[4]', 36), @('whiteKnight2', 21), @('blackKnight', 42), @('whiteBishop2', 34), @('blackBishop', 41),
@@ -136,7 +147,7 @@ try {
   Kill-Server $s
   Write-Output "   journal after six moves: $(Journal-Size $j1) bytes in $((Get-ChildItem $j1 -File).Count) files"
   $s = Start-Server $dir $udp $j1 8 $false
-  $rec = (Get-Content $s.out -Raw) -split "`n" | Where-Object { $_ -match 'pegasus-server: journal' } | Select-Object -First 1
+  $rec = Journal-Line $s
   Write-Output "   $rec"
   $after = Board-Now $join 'after'
   Say-Board 'after the restart' $after $before
@@ -208,7 +219,7 @@ try {
   $fs = [System.IO.File]::Open($log.FullName, 'Open', 'ReadWrite'); $fs.SetLength($lastAt + [int][math]::Floor($lastLen / 2)); $fs.Close()
   Write-Output "   the log is $($b.Length) bytes; its last record starts at $lastAt and is $lastLen bytes; cut at $($lastAt + [int][math]::Floor($lastLen / 2))"
   $s = Start-Server $dir $udp $j4 100 $false
-  $rec = (Get-Content $s.out -Raw) -split "`n" | Where-Object { $_ -match 'pegasus-server: journal' } | Select-Object -First 1
+  $rec = Journal-Line $s
   Write-Output "   $rec"
   Check 'the restart says it dropped torn bytes' ($rec -match '\b[1-9]\d* torn bytes dropped')
   $t = Board-Now $join 'torn'
