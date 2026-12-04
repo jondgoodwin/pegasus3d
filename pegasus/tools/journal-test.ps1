@@ -196,20 +196,40 @@ try {
   $null = Finish $c 90
   Kill-Server $s
   $log = Newest $j4 'log-*.wal'
-  $fs = [System.IO.File]::Open($log.FullName, 'Open', 'ReadWrite'); $fs.SetLength($fs.Length - 5); $fs.Close()
+  # A move is more than one committed step (W283: the piece is picked up in one step and put down in a later one), so the last
+  # step is the put-down, not the whole move. The cut goes inside the last record of the file, found by walking the records
+  # (crc u32, length u32, lsn u64, kind u32 = 20 bytes, then the data), whatever its size; the restart must drop that step whole.
+  # What stands is then the first three moves, and the fourth piece either still at home or picked up, never at its square.
+  $j4full = Join-Path $tmp 'j4full'
+  Copy-Item $j4 $j4full -Recurse
+  $b = [System.IO.File]::ReadAllBytes($log.FullName); $o = 0; $lastAt = -1; $lastLen = 0
+  while ($o + 20 -le $b.Length) { $l = [int][BitConverter]::ToUInt32($b, $o + 4); if ($o + 20 + $l -gt $b.Length) { break }; $lastAt = $o; $lastLen = 20 + $l; $o += 20 + $l }
+  Check 'the log ends on a whole record to cut (the walk of the records reaches the end of the file)' ($lastAt -ge 0 -and $lastAt + $lastLen -eq $b.Length)
+  $fs = [System.IO.File]::Open($log.FullName, 'Open', 'ReadWrite'); $fs.SetLength($lastAt + [int][math]::Floor($lastLen / 2)); $fs.Close()
+  Write-Output "   the log is $($b.Length) bytes; its last record starts at $lastAt and is $lastLen bytes; cut at $($lastAt + [int][math]::Floor($lastLen / 2))"
   $s = Start-Server $dir $udp $j4 100 $false
   $rec = (Get-Content $s.out -Raw) -split "`n" | Where-Object { $_ -match 'pegasus-server: journal' } | Select-Object -First 1
   Write-Output "   $rec"
+  Check 'the restart says it dropped torn bytes' ($rec -match '\b[1-9]\d* torn bytes dropped')
   $t = Board-Now $join 'torn'
+  $fourth = $game[3][0]; $target = Spot-Of $game[3][1]
+  $t3 = @{}; foreach ($k in $t.Keys) { if ($k -ne $fourth) { $t3[$k] = $t[$k] } }
   Say-Board 'after the torn record' $t (Expected $game[0..2])
-  Check 'a torn last record is dropped whole and everything before it is kept: the first three moves stand, the fourth is not there' (Same $t (Expected $game[0..2]))
+  Check 'a torn last record is dropped whole and everything before it is kept: the first three moves stand, the fourth piece is not on its square' ((Same $t3 (Expected $game[0..2])) -and $t[$fourth] -ne $target)
   $c = Start-Client 'torn2' ($join + @('--steps', '300') + (Moves-Args 120 @(, $game[4])))
   $null = Finish $c 60
   Kill-Server $s
   $s = Start-Server $dir $udp $j4 100 $false
   $t2 = Board-Now $join 'torn2'
+  $t4 = @{}; foreach ($k in $t2.Keys) { if ($k -ne $fourth) { $t4[$k] = $t2[$k] } }
   Say-Board 'after a later move and another restart' $t2 (Expected (@($game[0..2]) + @(, $game[4])))
-  Check 'the journal goes on after a torn record: a later move is kept across another restart' (Same $t2 (Expected (@($game[0..2]) + @(, $game[4]))))
+  Check 'the journal goes on after a torn record: a later move is kept across another restart' ((Same $t4 (Expected (@($game[0..2]) + @(, $game[4])))) -and $t2[$fourth] -ne $target)
+  Kill-Server $s
+  # the control: the same journal untouched has the fourth piece on its square, so the check above tells a dropped step from an applied one
+  $s = Start-Server $dir $udp $j4full 100 $false
+  $tf = Board-Now $join 'untorn'
+  Say-Board 'the untouched copy' $tf (Expected $game[0..3])
+  Check 'the control: the same journal without the cut has all four moves, the fourth piece on its square' (Same $tf (Expected $game[0..3]))
   Kill-Server $s
 
   # --- E: no journal
