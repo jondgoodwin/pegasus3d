@@ -40,8 +40,24 @@ struct CatalogEntry {
   nearness: f32;                    // the nearest user's, in metres
   startedAt: i64;                   // the clock (microseconds) when its job was handed out
   worker: usize;                    // the worker running it (NO_WORKER: none yet)
+  byWant: bool;                     // queued by Render's `want` (W190 d), no Sim ask: Sim holds no shapes for it, and gets none
 }
 alias Catalog = List[CatalogEntry];
+
+// The levels of one part's mesh, finest first: 'keys'[0] is level 0's key (the part's own), the last the coarsest, which Sim
+// asks for at load (W190 d)
+struct Ladder {
+  keys: List[ContentKey];
+}
+alias Ladders = List[Ladder];
+
+// The ladder a part uses, found when Sim asked for its coarsest key (the catalog's users do not say: a key's entry goes when its
+// users do, and Render's `dropped` removes an entry whole)
+struct PartLadder {
+  part: PartId;
+  ladder: usize;
+}
+alias PartLadders = List[PartLadder];
 
 struct KnownRecipe {
   key: ContentKey;
@@ -66,9 +82,126 @@ pub struct LoaderCore {
   pub failed: u64;                  // builds that did not answer in time (or had no worker): finished as failures, their parts empty
   clock: i64;                       // the time the caller last said, in microseconds (kept here so a check can drive it)
   late: List[ContentKey];           // keys finished as failed whose worker has not answered yet: its answer is dropped
+  ladders: Ladders;                 // the level keys of each part with `detailBySize`, taught by the world image
+  partLadder: PartLadders;          // which ladder each part that asked for a ladder's coarsest key uses
+  pub wanted: u64;                  // builds queued by `wantLevel`
 
   pub fn make(offByOne: bool) LoaderCore {
-    LoaderCore(KnownRecipes(), Catalog(), 0., true, false, offByOne, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0i64, List[ContentKey]())
+    LoaderCore(KnownRecipes(), Catalog(), 0., true, false, offByOne, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0i64, List[ContentKey](),
+        Ladders(), PartLadders(), 0u64)
+  }
+
+  // The world image says the part whose level 0 is 'level0', made from 'recipe', has 'levels': each level's recipe is the same at lod k,
+  // and the ladder of keys is kept (a part with none teaches nothing)
+  pub fn learnLevels(self: &mut, level0: ContentKey, recipe: &Recipe, levels: &PartLevels) {
+    if levels.keys.len() == 0usize { return; }
+    let recipes = levelRecipesOf(recipe, levels.keys.len());
+    var k = 0usize;
+    while k < recipes.len() { self.learn(*levels.keys[k], recipes[k].copy()); k = k + 1usize; }
+    self.learnLadder(level0, &levels.keys);
+  }
+
+  // As above for the keys alone: the part whose level 0 is 'level0' has 'levels' as its levels 1..n
+  pub fn learnLadder(self: &mut, level0: ContentKey, levels: &LevelKeys) {
+    if levels.len() == 0usize { return; }
+    var keys = List[ContentKey]();
+    keys.push(level0);
+    var li = 0usize;
+    while li < levels.len() { keys.push(*levels[li]); li = li + 1usize; }
+    var i = 0usize;
+    while i < ladders.len() {
+      if ladders[i].keys[0usize] == level0 { ladders[i].keys = keys; return; }
+      i = i + 1usize;
+    }
+    ladders.push(Ladder(keys));
+  }
+
+  // The ladder whose coarsest key is 'key' (`ladders.len()`: none; two ladders of one shape have different lengths, so
+  // different coarsest keys)
+  fn ladderOfCoarsest(self: &, key: ContentKey) usize {
+    var i = 0usize;
+    while i < ladders.len() {
+      if ladders[i].keys[ladders[i].keys.len() - 1usize] == key { return i; }
+      i = i + 1usize;
+    }
+    ladders.len()
+  }
+
+  fn ladderOfPart(self: &, part: PartId) usize {
+    var i = 0usize;
+    while i < partLadder.len() {
+      if partLadder[i].part == part { return i; }
+      i = i + 1usize;
+    }
+    partLadder.len()
+  }
+
+  // The key of level 'level' (past the coarsest: the coarsest) of the ladder the part at 'partLadder' place 'pi' uses
+  fn ladderKey(self: &, pi: usize, level: usize) ContentKey {
+    let keys = &ladders[partLadder[pi].ladder].keys;
+    *keys[if level < keys.len() { level } else { keys.len() - 1usize }]
+  }
+
+  // Whether 'key' was queued by a want and no Sim ask since (Sim holds no shapes for it)
+  pub fn isByWant(self: &, key: ContentKey) bool {
+    let at = self.find(key);
+    at < catalog.len() && catalog[at].byWant
+  }
+
+  // Render -> Loader: part 'part' needs its level 'level' (past the coarsest: the coarsest) drawn. A level queued, building or built
+  // is no new work (the part is another user of it); else it is queued, ahead of what is far (nearness 0). A part that asked for
+  // no ladder (it has one level, or Sim has not asked yet) has nothing to want: ASK_UNKNOWN, nothing counted
+  pub fn wantLevel(self: &mut, part: PartId, level: u32) u32 {
+    if mutantIs("want-ignored") { return ASK_UNKNOWN; }
+    let pi = self.ladderOfPart(part);
+    if pi == partLadder.len() { return ASK_UNKNOWN; }
+    let key = self.ladderKey(pi, usize.from(level));
+    let at = self.find(key);
+    if at < catalog.len() {
+      let e = &mut catalog[at];
+      if !e.users.contains(&part) { e.users.push(part); }
+      if e.state == STATE_BUILT { return ASK_SHARED; }
+      if e.nearness > 0. { e.nearness = 0.; if e.state == STATE_QUEUED { fresh = true; } }
+      return ASK_JOINED;
+    }
+    match self.recipeFor(key) {
+      case let Some(r) {
+        var users = List[PartId]();
+        users.push(part);
+        catalog.push(CatalogEntry(key, r, STATE_QUEUED, users, 0., 0i64, NO_WORKER, true));
+        fresh = true;
+        wanted = wanted + 1u64;
+        ASK_QUEUED
+      }
+      case is None[Recipe] { unknown = unknown + 1u64; ASK_UNKNOWN }
+    }
+  }
+
+  // Render -> Loader: Render let go of 'key''s mesh. A built entry is forgotten, whole, so that the next ask or want builds it again
+  // (nothing is said to Render; it has none). True if there was one. A key still queued or building is left: its mesh is still to come
+  pub fn forget(self: &mut, key: ContentKey) bool {
+    if mutantIs("dropped-ignored") { return false; }
+    let at = self.find(key);
+    if at == catalog.len() || catalog[at].state != STATE_BUILT { return false; }
+    catalog.remove(at);
+    true
+  }
+
+  // 'part' no longer uses its coarsest key 'key' (the caller has just told `unused`): it lets go of its other levels too. The
+  // keys whose last user it was and are built, which the caller has Render release
+  pub fn unusedLevels(self: &mut, key: ContentKey, part: PartId) List[ContentKey] {
+    var out = List[ContentKey]();
+    let pi = self.ladderOfPart(part);
+    if pi == partLadder.len() { return out; }
+    let keys = ladders[partLadder[pi].ladder].keys.clone();
+    if *keys[keys.len() - 1usize] != key { return out; }
+    partLadder.remove(pi);
+    var k = 0usize;
+    while k + 1usize < keys.len() {
+      if self.unusedBy(*keys[k], part, true) == UNUSED_FREED { out.push(*keys[k]); }
+      k = k + 1usize;
+    }
+    out
   }
 
   // The caller says what time it is (microseconds on any clock that only goes forward)
@@ -162,19 +295,28 @@ pub struct LoaderCore {
 
   // Sim -> Loader: part 'req.part' uses 'req.key', which is 'req.nearness' metres off
   pub fn ask(self: &mut, req: &ContentRequest) u32 {
-    let at = self.find(req.key);
+    // a ladder's coarsest key asked for: that part uses that ladder (W190 d). The mutant `coarsest-first-off` builds level 0 in its place
+    var asked = req.key;
+    let li = self.ladderOfCoarsest(req.key);
+    if li < ladders.len() {
+      let pi = self.ladderOfPart(req.part);
+      if pi < partLadder.len() { partLadder[pi].ladder = li; } else { partLadder.push(PartLadder(req.part, li)); }
+      if mutantIs("coarsest-first-off") { asked = *ladders[li].keys[0usize]; }
+    }
+    let at = self.find(asked);
     if at < catalog.len() {
       let e = &mut catalog[at];
+      e.byWant = false;
       if !e.users.contains(&req.part) { e.users.push(req.part); }
       if req.nearness < e.nearness { e.nearness = req.nearness; if e.state == STATE_QUEUED { fresh = true; } }
       if e.state == STATE_BUILT { shared = shared + 1u64; return ASK_SHARED; }
       return ASK_JOINED;
     }
-    match self.recipeFor(req.key) {
+    match self.recipeFor(asked) {
       case let Some(r) {
         var users = List[PartId]();
         users.push(req.part);
-        catalog.push(CatalogEntry(req.key, r, STATE_QUEUED, users, req.nearness, 0i64, NO_WORKER));
+        catalog.push(CatalogEntry(asked, r, STATE_QUEUED, users, req.nearness, 0i64, NO_WORKER, false));
         fresh = true;
         ASK_QUEUED
       }

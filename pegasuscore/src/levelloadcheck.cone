@@ -1,0 +1,112 @@
+// The driven check of how the Loader loads the detail levels a part carries (W190 d stage 1, `pegasus --checks` and
+// `pegasus-server --checks`). It drives LoaderCore and `buildContent` with no threads, on the mock "rounded" cube, which honours
+// the level (`lod`). A part with `detailBySize: [240 px, 80 px]` has three keys: Sim asks for the coarsest (level 2) at load, so
+// that is the only level built first; Render's `want` (the core's `wantLevel`) queues a finer level, whose mesh is the one a
+// standalone build of that level makes; a want of a level already asked for is no new work; `forget` (Render's `dropped`) lets a
+// built level be built again; Sim's key for the part's collision and pick is the coarsest one (`simKeyOf`); and a part without
+// detailBySize loads level 0 and nothing more. A want for a level of a part whose coarsest key Sim has not asked for yet does
+// nothing (ASK_UNKNOWN).
+// Mutants (PEGASUS_MUTANT): `coarsest-first-off` (the load builds level 0), `want-ignored`, `dropped-ignored`, `sim-keeps-p-key`
+// (Sim keeps level 0's key): each makes a line below say WRONG.
+
+fn levelLoadVerdict(ok: bool, what: &str) bool {
+  print <- "check level load: "; print <- what; if ok { print <- ": ok\n"; } else { print <- ": WRONG\n"; }
+  ok
+}
+
+fn roundedAt(size: f32, lod: u32) Recipe {
+  var args = List[f32]();
+  args.push(size);
+  Recipe(String.from("rounded"), args, lod, 0u32)
+}
+
+// A number that follows a mesh's shape: its vertices and triangles, and the sum of its positions
+fn meshSig(m: &Mesh) f32 {
+  var s = f32.from(m.vertexCount()) * 1000. + f32.from(m.triangleCount());
+  each p in &m.positions { s = s + p.x + 2. * p.y + 3. * p.z; }
+  s
+}
+
+fn sigOfRecipe(key: ContentKey, r: &Recipe) f32 {
+  let job = BuildJob(key, r.copy(), 0.);
+  meshSig(&buildContent(&job).mesh)
+}
+
+// A job handed out: its key (0: none) and the signature of the mesh it makes
+struct JobSig {
+  key: ContentKey;
+  sig: f32;
+}
+
+fn nextJob(core: &mut LoaderCore) JobSig {
+  match core.next() {
+    case let Some(job) { JobSig(job.key, meshSig(&buildContent(&job).mesh)) }
+    case is None[BuildJob] { JobSig(0u64, 0.) }
+  }
+}
+
+fn checkLevelLoad() bool {
+  let r0 = roundedAt(0.6, 0u32);
+  let k0 = keyOf(&r0);
+  var sizes = List[f32]();
+  sizes.push(240.); sizes.push(80.);
+  let levels = PartLevels(sizes, levelKeysOf(&r0, 2usize));
+  let coarse = coarsestKey(k0, &levels);
+  let leveled = 1u32;
+  let plain = 2u32;
+  let r1 = roundedAt(0.7, 0u32);
+  let kPlain = keyOf(&r1);
+  var core = LoaderCore.make(false);
+  core.learn(k0, r0.copy());
+  core.learnLevels(k0, &r0, &levels);
+  core.learn(kPlain, r1.copy());
+  var all = levelLoadVerdict(coarse != k0 && coarse == levelKey(k0, &levels, 2usize), "the coarsest key of a leveled part is level 2's, not level 0's");
+
+  // load: only the coarsest is built first
+  let first = core.ask(&ContentRequest(coarse, leveled, 5.));
+  let jobA = nextJob(&mut core);
+  all = levelLoadVerdict(first == ASK_QUEUED && jobA.key == coarse && core.queued() == 0usize && !core.isBuilt(k0),
+      "a leveled part loads only its coarsest level (level 2)") && all;
+  all = levelLoadVerdict(jobA.sig == sigOfRecipe(coarse, &roundedAt(0.6, 2u32)), "the coarsest build is the mesh of level 2") && all;
+  core.done(coarse);
+
+  // a want of level 0: its key is today's key, its mesh a standalone build at lod 0
+  let w0 = core.wantLevel(leveled, 0u32);
+  let jobB = nextJob(&mut core);
+  all = levelLoadVerdict(w0 == ASK_QUEUED && jobB.key == k0 && jobB.key == keyOf(&roundedAt(0.6, 0u32)) && core.isByWant(k0),
+      "want(part, 0) queues level 0, whose key is today's key") && all;
+  all = levelLoadVerdict(jobB.sig == sigOfRecipe(k0, &roundedAt(0.6, 0u32)) && jobB.sig != jobA.sig, "level 0's mesh equals a standalone build at lod 0, and differs from level 2's") && all;
+  core.done(k0);
+
+  // a want of what is already pushed is no work
+  let again = core.wantLevel(leveled, 0u32);
+  let againCoarse = core.wantLevel(leveled, 2u32);
+  all = levelLoadVerdict(again == ASK_SHARED && againCoarse == ASK_SHARED && nextJob(&mut core).key == 0u64, "a want of a level already pushed is a no-op") && all;
+
+  // dropped, then want: it is built again
+  let forgot = core.forget(k0);
+  let gone = !core.isBuilt(k0);
+  let rebuilt = core.wantLevel(leveled, 0u32);
+  let jobC = nextJob(&mut core);
+  all = levelLoadVerdict(forgot && gone && rebuilt == ASK_QUEUED && jobC.key == k0, "dropped, then want, builds the level again") && all;
+  core.done(k0);
+
+  // the part lets go of its coarsest key: its other levels are freed too
+  let freed = core.unused(coarse, leveled);
+  let others = core.unusedLevels(coarse, leveled);
+  all = levelLoadVerdict(freed == UNUSED_FREED && others.len() == 1usize && *others[0usize] == k0, "the part's other levels are freed with its coarsest") && all;
+
+  // Sim's key for collision and pick
+  all = levelLoadVerdict(simKeyOf(k0, &levels) == coarse && simKeyOf(kPlain, &noLevels()) == kPlain,
+      "Sim's collision and pick key is the coarsest level's; a part without levels keeps its key") && all;
+
+  // a part without detailBySize: level 0, nothing more
+  let wantedBefore = core.wanted;
+  let p1 = core.ask(&ContentRequest(kPlain, plain, 5.));
+  let jobP = nextJob(&mut core);
+  let wp0 = core.wantLevel(plain, 0u32);
+  let wp1 = core.wantLevel(plain, 1u32);
+  all = levelLoadVerdict(p1 == ASK_QUEUED && jobP.key == kPlain && core.queued() == 0usize && wp0 == ASK_UNKNOWN && wp1 == ASK_UNKNOWN
+      && core.wanted == wantedBefore && !core.isByWant(kPlain), "a part without detailBySize loads level 0 and nothing more") && all;
+  all
+}
