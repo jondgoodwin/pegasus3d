@@ -8,6 +8,11 @@
 // An account holds profiles: its holder's own, made with it, and any the holder adds (a child's, say). A profile is an alias and an
 // age band and nothing else; it signs in through the holder's session. A statement is of one profile: its id, alias and age band.
 //
+// Three layers, top to bottom:
+//   this file          the operations, in the service's words, with no SQL
+//   store.cone         the store actor, which owns them and runs them one at a time: callers send and await
+//   engine.cone        what the operations ask of what keeps the data; sqliteengine.cone is SQLite doing it
+//
 // All times are seconds since 1970, passed in, so a test sets the clock.
 
 mod accounts;
@@ -17,6 +22,7 @@ import binarytext use *;
 import cryptohash use *;
 import sqlite use *;
 import jose use *;
+import actors;
 
 const CODE_LIFE = 600i64;               // a code is good for 10 minutes
 const CODE_TRIES = 5i64;
@@ -185,7 +191,7 @@ fn waitText(prefix: &str, seconds: i64) String {
   m
 }
 
-fn appendPadded(out: &mut String, n: u32) {
+fn appendPadded(out: &uni String, n: u32) {
   var digits = String();
   digits.appendUInt(u64.from(n));
   var pad = 6usize - digits.len();
@@ -193,28 +199,26 @@ fn appendPadded(out: &mut String, n: u32) {
   out.append(digits.view());
 }
 
-// A 32-byte value kept under 'name' in the meta table, made at random the first time
-fn metaBlob(db: &mut Db, name: &str) Result[List[u8], AnyError] {
-  var q = db.prepare("select value from meta where name = ?1")?;
-  q.bindText(1i32, name)?;
-  if q.step()? {
-    let v = q.colBlob(0i32);
-    q.close();
-    return Ok[List[u8], AnyError](v);
-  }
-  q.close();
+// The values of a query, in its order
+fn with1(a: Value) Values { var v = List[Value](); v.push(a); v }
+fn with2(a: Value, b: Value) Values { var v = with1(a); v.push(b); v }
+fn with3(a: Value, b: Value, c: Value) Values { var v = with2(a, b); v.push(c); v }
+fn with4(a: Value, b: Value, c: Value, d: Value) Values { var v = with3(a, b, c); v.push(d); v }
+fn with6(a: Value, b: Value, c: Value, d: Value, e: Value, f: Value) Values { var v = with4(a, b, c, d); v.push(e); v.push(f); v }
+
+// A 32-byte value kept under 'name', made at random the first time
+fn metaBlob[E: Engine](engine: &uni E, name: &str) Result[List[u8], AnyError] {
+  let found = engine.run(Query.MetaGet, &with1(Value.text(name)))?;
+  if found.len() > 0usize { return Ok[List[u8], AnyError](found[0usize][0usize].asBlob()); }
   let fresh = randomBytes(32usize);
-  var ins = db.prepare("insert into meta (name, value) values (?1, ?2)")?;
-  ins.bindText(1i32, name)?;
-  ins.bindBlob(2i32, fresh.view())?;
-  ins.step()?;
-  ins.close();
+  _ = engine.run(Query.MetaPut, &with2(Value.text(name), Value.blob(fresh.view())))?;
   Ok[List[u8], AnyError](fresh)
 }
 
-/// The account service's state: its database, the secret for per-world ids, and the signing key
-pub struct Accounts {
-  db: Db;
+/// The account service's state: its engine, the secret for per-world ids, and the signing key. A program opens and configures one,
+/// then gives it to an AccountStore, whose behaviours are the operations.
+pub struct Accounts[E: Engine] {
+  engine: E;
   secret: List[u8];
   key: SigningKey;
   keys: Keyset;
@@ -223,33 +227,25 @@ pub struct Accounts {
   capLogged: bool;
   firstParty: List[String];         // world-id prefixes of our own worlds
 
-  /// Opens (makes, on first use) the database file 'path': its tables, its secret and its signing key
-  pub fn open(path: &str) Result[Accounts, AnyError] {
-    var db = Db.open(path)?;
-    db.exec("create table if not exists meta (name text primary key, value blob not null)")?;
-    db.exec("create table if not exists accounts (id blob primary key, email text not null unique, display_name text not null, created integer not null)")?;
-    db.exec("create table if not exists ways_in (account_id blob not null references accounts(id), kind text not null, subject text not null, primary key (kind, subject))")?;
-    db.exec("create table if not exists codes (email text not null, code_hash blob not null, created integer not null, expires integer not null, attempts integer not null default 0, used integer not null default 0)")?;
-    db.exec("create table if not exists asks (email text not null, client text not null, created integer not null)")?;
-    db.exec("create table if not exists refresh (token_hash blob primary key, account_id blob not null references accounts(id), expires integer not null, revoked integer not null default 0)")?;
-    db.exec("create table if not exists profiles (id blob primary key, account_id blob not null references accounts(id), alias text not null, age_band text not null default '', created integer not null, own integer not null default 0)")?;
-    let secret = metaBlob(&mut db, "secret")?;
-    let seed = metaBlob(&mut db, "signing-seed")?;
-    let key = match SigningKey.fromSeed(seed.view()) { case let Some(k) { k } case is None[SigningKey] { return refusal[Accounts]("the signing seed is unreadable"); } };
+  /// Over an open engine: reads (makes, on first use) its secret and its signing key
+  pub fn open(var engine: E) Result[Accounts[E], AnyError] {
+    let secret = metaBlob[E](&uni engine, "secret")?;
+    let seed = metaBlob[E](&uni engine, "signing-seed")?;
+    let key = match SigningKey.fromSeed(seed.view()) { case let Some(k) { k } case is None[SigningKey] { return refusal[Accounts[E]]("the signing seed is unreadable"); } };
     var keys = Keyset.empty();
     keys.add(KID, key.publicKey().view());
-    Ok[Accounts, AnyError](Accounts(db, secret, key, keys, DEFAULT_MAIL_CAP, false, false, List[String]()))
+    Ok[Accounts[E], AnyError](Accounts[E](engine, secret, key, keys, DEFAULT_MAIL_CAP, false, false, List[String]()))
   }
 
-  pub fn close(self: &mut) { db.close(); key.free(); }
+  fn close(self: &uni) { engine.close(); key.free(); }
 
   /// Sets the most codes (mails) given in any 24 hours; the default is 500
-  pub fn setMailCap(self: &mut, n: i64) { mailCap = n; }
+  pub fn setMailCap(self: &uni, n: i64) { mailCap = n; }
 
   /// Takes the first-party list's text: one world-id prefix a line (blank lines and lines starting '#' are skipped). A web address
   /// without a '/' after its host is refused, since "https://example.com" also begins "https://example.com.someone-else.net".
   /// Answers how many prefixes were taken.
-  pub fn setFirstParty(self: &mut, text: &str) Result[usize, AnyError] {
+  pub fn setFirstParty(self: &uni, text: &str) Result[usize, AnyError] {
     var out = List[String]();
     var line = String();
     var i = 0usize;
@@ -289,210 +285,171 @@ pub struct Accounts {
     String.from(worldId)
   }
 
-  /// True once: the first time after the daily cap has refused a request, so the service logs that one line
-  pub fn takeCapNotice(self: &mut) bool {
+  // True once: the first time after the daily cap has refused a request, so the service logs that one line
+  fn takeCapNotice(self: &uni) bool {
     if capPending && !capLogged { capLogged = true; return true; }
     false
   }
 
-  // (how many rows the query counts, the oldest 'created' among them); 'value' is bound first unless empty, then 'since'
-  fn countSince(self: &mut, sql: &str, value: &str, since: i64) Result[(i64, i64), AnyError] {
-    var q = db.prepare(sql)?;
-    var at = 1i32;
-    if value.len > 0usize { q.bindText(1i32, value)?; at = 2i32; }
-    q.bindInt(at, since)?;
-    q.step()?;
-    let n = q.colInt(0i32);
-    let oldest = q.colInt(1i32);
-    q.close();
-    Ok[(i64, i64), AnyError]((n, oldest))
+  // Ends the open transaction: committed when 'out' is a success, rolled back when it is not
+  fn finish[T](self: &uni, var out: Result[T, AnyError]) Result[T, AnyError] {
+    match out {
+      case let Ok(v) {
+        match engine.commit() {
+          case let Ok(done) { Ok[T, AnyError](v) }
+          case let Err(e) { _ = engine.rollback(); Err[T, AnyError](e) }
+        }
+      }
+      case let Err(e) { _ = engine.rollback(); Err[T, AnyError](e) }
+    }
   }
 
-  /// The key set (JWK set text) a world's server trusts
-  pub fn jwks(self: &) String { Keyset.publish(key.publicKey().view(), KID) }
+  // (how many rows the query counts, the oldest 'created' among them)
+  fn countSince(self: &uni, q: Query, value: &str, since: i64) Result[(i64, i64), AnyError] {
+    let rows = engine.run(q, &with2(Value.text(value), Value.int(since)))?;
+    Ok[(i64, i64), AnyError]((rows[0usize][0usize].asInt(), rows[0usize][1usize].asInt()))
+  }
 
-  /// The text of a new 6-digit code for 'email', to be given to the person (mailed; by this stand-in, printed). Refused when the
-  /// address is not one, or 3 were already asked for in the last minute. An earlier unanswered code stops working.
-  pub fn requestCode(self: &mut, email: &str, clientAddr: &str, now: i64) Result[String, AnyError] {
+  // The key set (JWK set text) a world's server trusts
+  fn jwks(self: &) String { Keyset.publish(key.publicKey().view(), KID) }
+
+  // The text of a new 6-digit code for 'email', to be given to the person (mailed; by this stand-in, printed). Refused when the
+  // address is not one, or 3 were already asked for in the last minute. An earlier unanswered code stops working.
+  fn requestCode(self: &uni, email: &str, clientAddr: &str, now: i64) Result[String, AnyError] {
     let client = if clientAddr.len == 0usize { "unknown" } else { clientAddr };
     let mail = match cleanEmail(email) { case let Some(m) { m } case is None[String] { return refusal[String]("that is not an email address"); } };
-    let burst = self.countSince("select count(*), coalesce(min(created), 0) from codes where email = ?1 and created > ?2", mail.view(), now - 60i64)?;
+    // the limits' counts and the new code are one transaction, so no other writer of the data comes between them
+    engine.begin()?;
+    let out = self.issueCode(mail.view(), client, now);
+    self.finish[String](out)
+  }
+
+  fn issueCode(self: &uni, mail: &str, client: &str, now: i64) Result[String, AnyError] {
+    let burst = self.countSince(Query.CodesSince, mail, now - 60i64)?;
     if burst.0 >= CODES_PER_MINUTE { return refusal[String]("too many codes asked for this address; wait a minute"); } // CHECK:rate
-    let hourMail = self.countSince("select count(*), coalesce(min(created), 0) from asks where email = ?1 and created > ?2", mail.view(), now - HOUR)?;
+    let hourMail = self.countSince(Query.AsksForEmailSince, mail, now - HOUR)?;
     if hourMail.0 >= CODES_PER_HOUR_EMAIL { return refusal[String](waitText("too many codes for this address; try again in ", hourMail.1 + HOUR - now).view()); } // CHECK:hourly
-    let hourClient = self.countSince("select count(*), coalesce(min(created), 0) from asks where client = ?1 and created > ?2", client, now - HOUR)?;
+    let hourClient = self.countSince(Query.AsksForClientSince, client, now - HOUR)?;
     if hourClient.0 >= CODES_PER_HOUR_CLIENT { return refusal[String](waitText("too many codes asked for from your connection; try again in ", hourClient.1 + HOUR - now).view()); }
-    let today = self.countSince("select count(*) , 0 from asks where created > ?1", "", now - DAY)?;
-    if today.0 >= mailCap { capPending = true; return refusal[String]("the service cannot send more codes today; please try later"); } // CHECK:cap
-    var old = db.prepare("update codes set used = 1 where email = ?1")?;
-    old.bindText(1i32, mail.view())?;
-    old.step()?;
-    old.close();
+    let today = engine.run(Query.AsksSince, &with1(Value.int(now - DAY)))?;
+    if today[0usize][0usize].asInt() >= mailCap { capPending = true; return refusal[String]("the service cannot send more codes today; please try later"); } // CHECK:cap
+    _ = engine.run(Query.CodesEnd, &with1(Value.text(mail)))?;
     let r = randomBytes(4usize);
     let n = ((u32.from(r[0usize]) << 24u32) | (u32.from(r[1usize]) << 16u32) | (u32.from(r[2usize]) << 8u32) | u32.from(r[3usize])) % 1000000u32;
     var digits = String();
-    appendPadded(&mut digits, n);
-    var ins = db.prepare("insert into codes (email, code_hash, created, expires) values (?1, ?2, ?3, ?4)")?;
-    ins.bindText(1i32, mail.view())?;
-    ins.bindBlob(2i32, hashOf(digits.view()).view())?;
-    ins.bindInt(3i32, now)?;
-    ins.bindInt(4i32, now + CODE_LIFE)?;
-    ins.step()?;
-    ins.close();
-    var ask = db.prepare("insert into asks (email, client, created) values (?1, ?2, ?3)")?;
-    ask.bindText(1i32, mail.view())?;
-    ask.bindText(2i32, client)?;
-    ask.bindInt(3i32, now)?;
-    ask.step()?;
-    ask.close();
+    appendPadded(&uni digits, n);
+    _ = engine.run(Query.CodeInsert, &with4(Value.text(mail), Value.blob(hashOf(digits.view()).view()), Value.int(now), Value.int(now + CODE_LIFE)))?;
+    _ = engine.run(Query.AskInsert, &with3(Value.text(mail), Value.text(client), Value.int(now)))?;
     Ok[String, AnyError](digits)
   }
 
-  /// Answers a code: on the right one for a live code, makes the account if it is new and gives a session. A wrong answer counts
-  /// against the code; the fifth locks it.
-  pub fn verify(self: &mut, email: &str, code: &str, now: i64) Result[Session, AnyError] {
+  // Answers a code: on the right one for a live code, makes the account if it is new and gives a session. A wrong answer counts
+  // against the code; the fifth locks it.
+  fn verify(self: &uni, email: &str, code: &str, now: i64) Result[Session, AnyError] {
     let mail = match cleanEmail(email) { case let Some(m) { m } case is None[String] { return refusal[Session]("that is not an email address"); } };
-    var q = db.prepare("select rowid, code_hash, attempts, expires from codes where email = ?1 and used = 0 order by rowid desc limit 1")?;
-    q.bindText(1i32, mail.view())?;
-    if !q.step()? { q.close(); return refusal[Session]("no live code for this address"); }
-    let rowid = q.colInt(0i32);
-    let want = q.colBlob(1i32);
-    let attempts = q.colInt(2i32);
-    let expires = q.colInt(3i32);
-    q.close();
+    let live = engine.run(Query.CodeLive, &with1(Value.text(mail.view())))?;
+    if live.len() == 0usize { return refusal[Session]("no live code for this address"); }
+    let rowid = live[0usize][0usize].asInt();
+    let want = live[0usize][1usize].asBlob();
+    let attempts = live[0usize][2usize].asInt();
+    let expires = live[0usize][3usize].asInt();
     if expires <= now { return refusal[Session]("that code has expired; ask for a new one"); } // CHECK:expiry
     if attempts >= CODE_TRIES { return refusal[Session]("that code is locked after too many wrong answers"); } // CHECK:tries
     if !constantTimeEq(want.view(), hashOf(code).view()) {
-      var bump = db.prepare("update codes set attempts = attempts + 1 where rowid = ?1")?;
-      bump.bindInt(1i32, rowid)?;
-      bump.step()?;
-      bump.close();
+      _ = engine.run(Query.CodeBump, &with1(Value.int(rowid)))?;
       return refusal[Session]("the code is wrong");
     }
-    var spendCode = db.prepare("update codes set used = 1 where rowid = ?1")?;
-    spendCode.bindInt(1i32, rowid)?;
-    spendCode.step()?; // CHECK:spend
-    spendCode.close();
+    _ = engine.run(Query.CodeSpend, &with1(Value.int(rowid)))?; // CHECK:spend
     let found = self.accountFor(mail.view(), now)?;
     self.session(found.0.view(), found.1, now)
   }
 
   // The id of the account with this email, made if there is none; and whether it was made
-  fn accountFor(self: &mut, mail: &str, now: i64) Result[(List[u8], bool), AnyError] {
-    var q = db.prepare("select id from accounts where email = ?1")?;
-    q.bindText(1i32, mail)?;
-    if q.step()? { let id = q.colBlob(0i32); q.close(); return Ok[(List[u8], bool), AnyError]((id, false)); }
-    q.close();
+  fn accountFor(self: &uni, mail: &str, now: i64) Result[(List[u8], bool), AnyError] {
+    let had = engine.run(Query.AccountByEmail, &with1(Value.text(mail)))?;
+    if had.len() > 0usize { return Ok[(List[u8], bool), AnyError]((had[0usize][0usize].asBlob(), false)); }
+    engine.begin()?;
+    let out = self.makeAccount(mail, now);
+    let id = self.finish[List[u8]](out)?;
+    Ok[(List[u8], bool), AnyError]((id, true))
+  }
+
+  fn makeAccount(self: &uni, mail: &str, now: i64) Result[List[u8], AnyError] {
     let id = randomBytes(16usize);
     var name = String();
     var i = 0usize;
     while i < mail.len && mail[i] != '@' { name.appendByte(mail[i]); i = i + 1usize; }
-    db.begin()?;
-    var ins = db.prepare("insert into accounts (id, email, display_name, created) values (?1, ?2, ?3, ?4)")?;
-    ins.bindBlob(1i32, id.view())?;
-    ins.bindText(2i32, mail)?;
-    ins.bindText(3i32, name.view())?;
-    ins.bindInt(4i32, now)?;
-    ins.step()?;
-    ins.close();
-    var way = db.prepare("insert into ways_in (account_id, kind, subject) values (?1, 'email', ?2)")?;
-    way.bindBlob(1i32, id.view())?;
-    way.bindText(2i32, mail)?;
-    way.step()?;
-    way.close();
+    _ = engine.run(Query.AccountInsert, &with4(Value.blob(id.view()), Value.text(mail), Value.text(name.view()), Value.int(now)))?;
+    _ = engine.run(Query.WayInInsert, &with2(Value.blob(id.view()), Value.text(mail)))?;
     _ = self.insertProfile(id.view(), firstAlias(name.view()).view(), "", true, now)?;
-    db.commit()?;
-    Ok[(List[u8], bool), AnyError]((id, true))
+    Ok[List[u8], AnyError](id)
   }
 
-  fn insertProfile(self: &mut, account: &Array[u8], aliasName: &str, band: &str, own: bool, now: i64) Result[List[u8], AnyError] {
+  fn insertProfile(self: &uni, account: &Array[u8], aliasName: &str, band: &str, own: bool, now: i64) Result[List[u8], AnyError] {
     let id = randomBytes(16usize);
-    var ins = db.prepare("insert into profiles (id, account_id, alias, age_band, created, own) values (?1, ?2, ?3, ?4, ?5, ?6)")?;
-    ins.bindBlob(1i32, id.view())?;
-    ins.bindBlob(2i32, account)?;
-    ins.bindText(3i32, aliasName)?;
-    ins.bindText(4i32, band)?;
-    ins.bindInt(5i32, now)?;
-    ins.bindInt(6i32, if own { 1i64 } else { 0i64 })?;
-    ins.step()?;
-    ins.close();
+    _ = engine.run(Query.ProfileInsert, &with6(Value.blob(id.view()), Value.blob(account), Value.text(aliasName), Value.text(band), Value.int(now), Value.int(if own { 1i64 } else { 0i64 })))?;
     Ok[List[u8], AnyError](id)
   }
 
   // The holder's own profile's id. An account made before there were profiles gets it here.
-  fn ownProfile(self: &mut, account: &Array[u8], now: i64) Result[List[u8], AnyError] {
-    var q = db.prepare("select id from profiles where account_id = ?1 and own = 1")?;
-    q.bindBlob(1i32, account)?;
-    if q.step()? { let id = q.colBlob(0i32); q.close(); return Ok[List[u8], AnyError](id); }
-    q.close();
+  fn ownProfile(self: &uni, account: &Array[u8], now: i64) Result[List[u8], AnyError] {
+    let had = engine.run(Query.OwnProfile, &with1(Value.blob(account)))?;
+    if had.len() > 0usize { return Ok[List[u8], AnyError](had[0usize][0usize].asBlob()); }
     let name = self.nameOf(account);
     if name.len() == 0usize { return refusal[List[u8]]("no such account"); }
     self.insertProfile(account, firstAlias(name.view()).view(), "", true, now)
   }
 
   // A profile's (alias, stored age band)
-  fn profileRow(self: &mut, id: &Array[u8]) Result[(String, String), AnyError] {
-    var q = db.prepare("select alias, age_band from profiles where id = ?1")?;
-    q.bindBlob(1i32, id)?;
-    if !q.step()? { q.close(); return refusal[(String, String)]("no such profile"); }
-    let called = q.colText(0i32);
-    let band = q.colText(1i32);
-    q.close();
-    Ok[(String, String), AnyError]((called, band))
+  fn profileRow(self: &uni, id: &Array[u8]) Result[(String, String), AnyError] {
+    let rows = engine.run(Query.ProfileRow, &with1(Value.blob(id)))?;
+    if rows.len() == 0usize { return refusal[(String, String)]("no such profile"); }
+    Ok[(String, String), AnyError]((rows[0usize][0usize].asText(), rows[0usize][1usize].asText()))
   }
 
-  fn owns(self: &mut, account: &Array[u8], profile: &Array[u8]) Result[bool, AnyError] {
-    var q = db.prepare("select 1 from profiles where id = ?1 and account_id = ?2")?;
-    q.bindBlob(1i32, profile)?;
-    q.bindBlob(2i32, account)?;
-    let yes = q.step()?;
-    q.close();
-    Ok[bool, AnyError](yes)
+  fn owns(self: &uni, account: &Array[u8], profile: &Array[u8]) Result[bool, AnyError] {
+    let rows = engine.run(Query.ProfileOwned, &with2(Value.blob(profile), Value.blob(account)))?;
+    Ok[bool, AnyError](rows.len() > 0usize)
   }
 
   // The profile 'text' names, which must be one of this account's
-  fn heldProfile(self: &mut, account: &Array[u8], text: &str) Result[List[u8], AnyError] {
+  fn heldProfile(self: &uni, account: &Array[u8], text: &str) Result[List[u8], AnyError] {
     let id = match unb64u(text) { case let Some(v) { v } case is None[List[u8]] { return refusal[List[u8]]("no such profile"); } };
     if !self.owns(account, id.view())? { return refusal[List[u8]]("no such profile"); } // CHECK:owner
     Ok[List[u8], AnyError](id)
   }
 
   // Two profiles of one account cannot share an alias (it is how the holder picks one). 'except' is the profile being renamed.
-  fn aliasTaken(self: &mut, account: &Array[u8], aliasName: &str, except: &Array[u8]) Result[bool, AnyError] {
-    var q = db.prepare("select 1 from profiles where account_id = ?1 and lower(alias) = lower(?2) and id <> ?3")?;
-    q.bindBlob(1i32, account)?;
-    q.bindText(2i32, aliasName)?;
-    q.bindBlob(3i32, except)?;
-    let yes = q.step()?;
-    q.close();
-    Ok[bool, AnyError](yes)
+  fn aliasTaken(self: &uni, account: &Array[u8], aliasName: &str, except: &Array[u8]) Result[bool, AnyError] {
+    let rows = engine.run(Query.AliasTaken, &with3(Value.blob(account), Value.text(aliasName), Value.blob(except)))?;
+    Ok[bool, AnyError](rows.len() > 0usize)
   }
 
-  /// The account (its id's bytes) an access token names, or why the token is not good
-  pub fn holderOf(self: &mut, access: &str, now: i64) Result[List[u8], AnyError] {
+  // The account (its id's bytes) an access token names, or why the token is not good
+  fn holderOf(self: &uni, access: &str, now: i64) Result[List[u8], AnyError] {
     let who = checkStatement(access, &keys, ACCESS_AUD, ACCESS_NONCE, now)?;
     let id = match unb64u(who.sub.view()) { case let Some(v) { v } case is None[List[u8]] { return refusal[List[u8]]("the access token names no account"); } };
     if self.nameOf(id.view()).len() == 0usize { return refusal[List[u8]]("no such account"); }
     Ok[List[u8], AnyError](id)
   }
 
-  /// The profiles of the account the access token names, the holder's own first
-  pub fn profiles(self: &mut, access: &str, now: i64) Result[Profiles, AnyError] {
+  // The profiles of the account the access token names, the holder's own first
+  fn profiles(self: &uni, access: &str, now: i64) Result[Profiles, AnyError] {
     let account = self.holderOf(access, now)?;
     _ = self.ownProfile(account.view(), now)?;
-    var q = db.prepare("select id, alias, age_band, own from profiles where account_id = ?1 order by own desc, rowid")?;
-    q.bindBlob(1i32, account.view())?;
+    let rows = engine.run(Query.ProfilesOf, &with1(Value.blob(account.view())))?;
     var out = List[Profile]();
-    while q.step()? {
-      let id = q.colBlob(0i32);
-      out.push(Profile(b64u(id.view()), q.colText(1i32), bandOf(q.colText(2i32).view()), q.colInt(3i32) != 0i64));
+    var i = 0usize;
+    while i < rows.len() {
+      let id = rows[i][0usize].asBlob();
+      out.push(Profile(b64u(id.view()), rows[i][1usize].asText(), bandOf(rows[i][2usize].asText().view()), rows[i][3usize].asInt() != 0i64));
+      i = i + 1usize;
     }
-    q.close();
     Ok[Profiles, AnyError](out)
   }
 
-  /// Adds a profile to the holder's account
-  pub fn addProfile(self: &mut, access: &str, aliasName: &str, ageBand: &str, now: i64) Result[Profile, AnyError] {
+  // Adds a profile to the holder's account
+  fn addProfile(self: &uni, access: &str, aliasName: &str, ageBand: &str, now: i64) Result[Profile, AnyError] {
     let account = self.holderOf(access, now)?;
     _ = self.ownProfile(account.view(), now)?;
     let name = checkedAlias(aliasName)?;
@@ -503,8 +460,8 @@ pub struct Accounts {
     Ok[Profile, AnyError](Profile(b64u(id.view()), name, String.from(ageBand), false))
   }
 
-  /// Changes a profile of the holder's account. An empty alias or age band leaves that one as it is.
-  pub fn updateProfile(self: &mut, access: &str, profile: &str, aliasName: &str, ageBand: &str, now: i64) Result[bool, AnyError] {
+  // Changes a profile of the holder's account. An empty alias or age band leaves that one as it is.
+  fn updateProfile(self: &uni, access: &str, profile: &str, aliasName: &str, ageBand: &str, now: i64) Result[bool, AnyError] {
     let account = self.holderOf(access, now)?;
     let id = self.heldProfile(account.view(), profile)?;
     let had = self.profileRow(id.view())?;
@@ -514,33 +471,22 @@ pub struct Accounts {
       if self.aliasTaken(account.view(), name.view(), id.view())? { return refusal[bool]("this account already has a profile with that alias"); }
     }
     if ageBand.len > 0usize && !isBand(ageBand) { return badBand[bool](); }
-    var up = db.prepare("update profiles set alias = ?1, age_band = ?2 where id = ?3")?;
-    up.bindText(1i32, name.view())?;
-    up.bindText(2i32, if ageBand.len > 0usize { ageBand } else { had.1.view() })?;
-    up.bindBlob(3i32, id.view())?;
-    up.step()?;
-    up.close();
+    _ = engine.run(Query.ProfileUpdate, &with3(Value.text(name.view()), Value.text(if ageBand.len > 0usize { ageBand } else { had.1.view() }), Value.blob(id.view())))?;
     Ok[bool, AnyError](true)
   }
 
-  fn nameOf(self: &mut, id: &Array[u8]) String {
-    var q = match db.prepare("select display_name from accounts where id = ?1") { case let Ok(s) { s } case let Err(e) { return String(); } };
-    _ = q.bindBlob(1i32, id);
-    var name = String();
-    match q.step() { case let Ok(row) { if row { name = q.colText(0i32); } } case let Err(e) {} }
-    q.close();
-    name
+  // The account's display name, or empty when there is no such account (or it cannot be read)
+  fn nameOf(self: &uni, id: &Array[u8]) String {
+    match engine.run(Query.NameOf, &with1(Value.blob(id))) {
+      case let Ok(rows) { if rows.len() > 0usize { rows[0usize][0usize].asText() } else { String() } }
+      case let Err(e) { String() }
+    }
   }
 
   // A new refresh token and access token for the account
-  fn session(self: &mut, id: &Array[u8], isNew: bool, now: i64) Result[Session, AnyError] {
+  fn session(self: &uni, id: &Array[u8], isNew: bool, now: i64) Result[Session, AnyError] {
     let raw = b64u(randomBytes(32usize).view());
-    var ins = db.prepare("insert into refresh (token_hash, account_id, expires) values (?1, ?2, ?3)")?;
-    ins.bindBlob(1i32, hashOf(raw.view()).view())?;
-    ins.bindBlob(2i32, id)?;
-    ins.bindInt(3i32, now + REFRESH_LIFE)?;
-    ins.step()?;
-    ins.close();
+    _ = engine.run(Query.RefreshInsert, &with3(Value.blob(hashOf(raw.view()).view()), Value.blob(id), Value.int(now + REFRESH_LIFE)))?;
     let own = self.ownProfile(id, now)?;
     let row = self.profileRow(own.view())?;
     let name = row.0.clone();
@@ -549,35 +495,27 @@ pub struct Accounts {
   }
 
   // A spent refresh token came back: every refresh token of its account is ended, and the answer is a refusal
-  fn revokeFamily(self: &mut, id: &Array[u8]) Result[Session, AnyError] {
-    var all = db.prepare("update refresh set revoked = 1 where account_id = ?1")?;
-    all.bindBlob(1i32, id)?;
-    all.step()?;
-    all.close();
+  fn revokeFamily(self: &uni, id: &Array[u8]) Result[Session, AnyError] {
+    _ = engine.run(Query.RefreshRevokeAll, &with1(Value.blob(id)))?;
     refusal[Session]("that refresh token was already used; every sign-in of the account is ended")
   }
 
-  /// Trades a refresh token for a new session; the token is spent. One already spent revokes every refresh token of its account.
-  pub fn refresh(self: &mut, token: &str, now: i64) Result[Session, AnyError] {
-    var q = db.prepare("select account_id, expires, revoked from refresh where token_hash = ?1")?;
-    q.bindBlob(1i32, hashOf(token).view())?;
-    if !q.step()? { q.close(); return refusal[Session]("the refresh token is not known"); }
-    let id = q.colBlob(0i32);
-    let expires = q.colInt(1i32);
-    let revoked = q.colInt(2i32);
-    q.close();
+  // Trades a refresh token for a new session; the token is spent. One already spent revokes every refresh token of its account.
+  fn refresh(self: &uni, token: &str, now: i64) Result[Session, AnyError] {
+    let found = engine.run(Query.RefreshFind, &with1(Value.blob(hashOf(token).view())))?;
+    if found.len() == 0usize { return refusal[Session]("the refresh token is not known"); }
+    let id = found[0usize][0usize].asBlob();
+    let expires = found[0usize][1usize].asInt();
+    let revoked = found[0usize][2usize].asInt();
     if revoked != 0i64 { return self.revokeFamily(id.view()); } // CHECK:reuse
     if expires <= now { return refusal[Session]("the refresh token has expired"); }
-    var spend = db.prepare("update refresh set revoked = 1 where token_hash = ?1")?;
-    spend.bindBlob(1i32, hashOf(token).view())?;
-    spend.step()?;
-    spend.close();
+    _ = engine.run(Query.RefreshSpend, &with1(Value.blob(hashOf(token).view())))?;
     self.session(id.view(), false, now)
   }
 
-  /// A world's statement of a profile of the account the access token names ('profile' empty: the holder's own): for world 'world',
-  /// carrying 'nonce' (the server's challenge), the profile's id for that world, its alias and its age band
-  pub fn statementFor(self: &mut, access: &str, profile: &str, world: &str, nonce: &str, now: i64) Result[String, AnyError] {
+  // A world's statement of a profile of the account the access token names ('profile' empty: the holder's own): for world 'world',
+  // carrying 'nonce' (the server's challenge), the profile's id for that world, its alias and its age band
+  fn statementFor(self: &uni, access: &str, profile: &str, world: &str, nonce: &str, now: i64) Result[String, AnyError] {
     let account = self.holderOf(access, now)?;
     // a world that is not ours and calls itself by the shared sector's name would otherwise be given our worlds' ids
     if world == FIRST_PARTY_SECTOR { return refusal[String]("that is not a world's id"); }
