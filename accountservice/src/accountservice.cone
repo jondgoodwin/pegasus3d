@@ -27,7 +27,8 @@ import iocore use SocketAddr;
 import json use Json;
 import actors;
 import actorhttp use Server, ServerConfig, HttpRoutes, HttpHandler, HttpRequest, HttpResponse;
-import accounts use Accounts, Session, Profile;
+import accounts use AccountStore, SqliteStore, SqliteEngine, openSqlite, Session, Profile;
+import sync use Mutex, Arc;
 import jose use nowSeconds;
 import mailsend use Mailer, MailConfig;
 import fs;
@@ -135,18 +136,23 @@ fn dbFile() String {
   if args.len() >= 3usize { String.from(args[2usize].view()) } else { String.from("accounts.db") }
 }
 
+// The one store of the service: main opens it before the server listens, and every connection's Answerer holds a handle to it
+let gStore: Arc[Mutex, Option[SqliteStore]];
+
+fn @initpure init() { gStore = Arc[Mutex, Option[SqliteStore]](None[SqliteStore]); }
+
 actor Answerer is HttpHandler {
-  svc: Accounts;
+  store: SqliteStore;
   mailer: Mailer;
   cfg: Option[MailConfig];
 
   pub async fn handle(self, var req: HttpRequest) HttpResponse {
     let path = String.from(req.path());
     let method = String.from(req.methodName());
-    if method.view() == "GET" && path.view() == "/jwks.json" { return HttpResponse.bytes(200u16, svc.jwks()); }
+    if method.view() == "GET" && path.view() == "/jwks.json" { return HttpResponse.bytes(200u16, await store.jwks()); }
     if method.view() == "GET" && path.view() == "/profiles" {
       let given = String.from(req.header("Authorization") as &str);
-      match svc.profiles(bearerOf(given.view()).view(), nowSeconds()) {
+      match await store.profiles(bearerOf(given.view()), nowSeconds()) {
         case let Ok(list) {
           var arr = Json.newArray();
           var i = 0usize;
@@ -168,12 +174,12 @@ actor Answerer is HttpHandler {
     if path.view() == "/code" {
       let email = field(&body, "email");
       let client = clientOf(&req.peer);
-      let asked = svc.requestCode(email.view(), client.view(), now);
+      let asked = await store.requestCode(String.from(email.view()), client, now);
       var code = String();
       match asked {
         case let Ok(c) { code = c; }
         case let Err(e) {
-          if svc.takeCapNotice() { printStr("account-service: the daily mail cap is reached; further codes are refused until it passes\n"); printFlush(); }
+          if await store.takeCapNotice() { printStr("account-service: the daily mail cap is reached; further codes are refused until it passes\n"); printFlush(); }
           return errorReply(429u16, e);
         }
       }
@@ -212,13 +218,13 @@ actor Answerer is HttpHandler {
       return jsonReply(200u16, &j);
     }
     if path.view() == "/verify" {
-      match svc.verify(field(&body, "email").view(), field(&body, "code").view(), now) {
+      match await store.verify(field(&body, "email"), field(&body, "code"), now) {
         case let Ok(s) { return sessionReply(&s); }
         case let Err(e) { return errorReply(400u16, e); }
       }
     }
     if path.view() == "/refresh" {
-      match svc.refresh(field(&body, "refresh").view(), now) {
+      match await store.refresh(field(&body, "refresh"), now) {
         case let Ok(s) { return sessionReply(&s); }
         case let Err(e) { return errorReply(401u16, e); }
       }
@@ -226,14 +232,14 @@ actor Answerer is HttpHandler {
     if path.view() == "/profiles" || path.view() == "/profiles/update" {
       let token = bearerOf(auth.view());
       // a bad token is 401; anything wrong with what is asked is 400
-      match svc.holderOf(token.view(), now) { case let Ok(id) {} case let Err(e) { return errorReply(401u16, e); } }
+      match await store.holderOf(String.from(token.view()), now) { case let Ok(id) {} case let Err(e) { return errorReply(401u16, e); } }
       if path.view() == "/profiles" {
-        match svc.addProfile(token.view(), field(&body, "alias").view(), field(&body, "ageBand").view(), now) {
+        match await store.addProfile(token, field(&body, "alias"), field(&body, "ageBand"), now) {
           case let Ok(p) { let j = profileJson(&p); return jsonReply(200u16, &j); }
           case let Err(e) { return errorReply(400u16, e); }
         }
       }
-      match svc.updateProfile(token.view(), field(&body, "profile").view(), field(&body, "alias").view(), field(&body, "ageBand").view(), now) {
+      match await store.updateProfile(token, field(&body, "profile"), field(&body, "alias"), field(&body, "ageBand"), now) {
         case let Ok(done) {
           var j = Json.newObject();
           j.set("updated", Json.fromBool(done));
@@ -244,7 +250,7 @@ actor Answerer is HttpHandler {
     }
     if path.view() == "/statement" {
       let token = bearerOf(auth.view());
-      match svc.statementFor(token.view(), field(&body, "profile").view(), field(&body, "world").view(), field(&body, "nonce").view(), now) {
+      match await store.statementFor(token, field(&body, "profile"), field(&body, "world"), field(&body, "nonce"), now) {
         case let Ok(st) {
           var j = Json.newObject();
           j.set("statement", Json.fromText(st.view()));
@@ -257,9 +263,10 @@ actor Answerer is HttpHandler {
   }
 }
 
-fn makeAnswerer() HttpHandler {
+// Opens the database and configures the operations, once, and starts the store actor over them
+fn openStore() SqliteStore {
   let file = dbFile();
-  var svc = match Accounts.open(file.view()) {
+  var svc = match openSqlite(file.view()) {
     case let Ok(s) { s }
     case let Err(e) {
       printStr("account-service: cannot open the database: ");
@@ -287,6 +294,14 @@ fn makeAnswerer() HttpHandler {
       case let Err(e) { printStr("account-service: the --first-party file could not be read\n"); libc.exit(2i32); }
     }
   }
+  AccountStore[SqliteEngine](svc)
+}
+
+fn makeAnswerer() HttpHandler {
+  let store = {
+    let g = &mut *gStore;
+    match g { case var &mut Some(s) { *s } else { libc.exit(1i32) } }
+  };
   var cfg = None[MailConfig];
   let smtpFile = flagValue("--smtp");
   if smtpFile.len() > 0usize {
@@ -302,7 +317,7 @@ fn makeAnswerer() HttpHandler {
     }
     printStr("account-service: codes will be mailed\n");
   }
-  let a = Answerer(svc, Mailer(), cfg);
+  let a = Answerer(store, Mailer(), cfg);
   let r: HttpHandler = a;
   r
 }
@@ -341,6 +356,11 @@ fn main() i32 {
         return 2i32;
       }
     }
+  }
+  let store = openStore();
+  {
+    let g = &mut *gStore;
+    *g = Some[SqliteStore](store);
   }
   let front = Front(Server.none());
   front.run(port);

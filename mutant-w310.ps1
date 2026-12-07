@@ -36,26 +36,25 @@ foreach ($m in "both", "outside", "notxn") {
     $test = Edit-Mutant $test "Asker[E](svc)" "Asker(Accounts[SqliteEngine].open(SqliteEngine.open(file.view()).unwrap()).unwrap())"
     $src = (Get-Content -Raw "$work\src\accounts.cone").Replace("`r`n", "`n")
     $src = Edit-Mutant $src "  fn requestCode(" "  pub fn requestCode("
-    Set-Content -NoNewline "$work\src\accounts.cone" $src
+    [IO.File]::WriteAllText("$work\src\accounts.cone", $src)
   }
   if ($m -ne "outside") {
     $src = (Get-Content -Raw "$work\src\accounts.cone").Replace("`r`n", "`n")
     $src = Edit-Mutant $src "    engine.begin()?;`n    let out = self.issueCode(mail.view(), client, now);`n    self.finish[String](out)`n" "    self.issueCode(mail.view(), client, now)`n"
-    Set-Content -NoNewline "$work\src\accounts.cone" $src
+    [IO.File]::WriteAllText("$work\src\accounts.cone", $src)
   }
-  Set-Content -NoNewline "$work\tests\accounts.cone" $test
+  [IO.File]::WriteAllText("$work\tests\accounts.cone", $test)
+  # the copy runs one engine, so it expects that run's output
+  [IO.File]::WriteAllText("$work\tests\accounts.out", "longest statement: 599 bytes`nall checks ran over SqliteEngine`n84 checks passed in 15 cases`n")
 
   Push-Location $work
   $out = python "$snap\tools\congo\congo.py" test 2>&1 | Out-String
   Pop-Location
-  # the expected output names both engines, so a copy that runs one never matches it: judge by the checks themselves
-  $ran = $out -match 'all checks ran over SqliteEngine'
-  $limits = $out -match 'burst rule holds|hourly rule holds'
-  $clean = $out -match '\+84 checks passed in 15 cases'
-  if (-not $ran) { Write-Host "mutant $m : DID NOT RUN"; Write-Host ($out -split "`n" | Select-Object -Last 30 | Out-String); $wrong++ }
-  elseif ($m -eq "both") { if ($limits) { Write-Host "mutant $m : caught" } else { Write-Host "mutant $m : SURVIVED"; $wrong++ } }
+  $clean = $out -match 'test accounts \.\.\. ok'
+  $limits = $out -match 'test accounts \.\.\. FAILED' -and $out -match 'burst rule holds|hourly rule holds'
+  if ($m -eq "both") { if ($limits) { Write-Host "mutant $m : caught" } else { Write-Host "mutant $m : SURVIVED (or did not run)"; $wrong++ } }
   else { if ($clean) { Write-Host "mutant $m : passes (as expected)" } else { Write-Host "mutant $m : FAILED unexpectedly"; $wrong++ } }
-  $out -split "`n" | Where-Object { $_ -match 'rule holds|checks passed|failed|asking at once|expected' } | Select-Object -First 8 | ForEach-Object { Write-Host "    $_" }
+  if (-not $clean) { $out -split "`n" | Where-Object { $_ -match 'rule holds|checks passed|at once|^Error' } | Select-Object -First 12 | ForEach-Object { Write-Host "    $_" } }
 }
 Write-Host "wrong outcomes: $wrong of 3"
 exit $wrong
