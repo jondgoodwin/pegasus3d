@@ -32,8 +32,11 @@ foreach ($m in "both", "outside", "notxn") {
   $test = Edit-Mutant $test "String());`n  actors.waitQuiet();`n" "String());`n  }`n  actors.waitQuiet();`n"
   if ($m -ne "notxn") {
     $test = Edit-Mutant $test "actor Asker[E: Engine] {`n  store: AccountStore[E];" "actor Asker {`n  accounts: Accounts[SqliteEngine];"
+    $test = Edit-Mutant $test "fn askers[E: Engine](n: usize, svc: AccountStore[E]) List[Asker[E]] {" "fn askers(n: usize, file: &str) List[Asker] {"
+    $test = Edit-Mutant $test "var made = List[Asker[E]]();" "var made = List[Asker]();"
+    $test = Edit-Mutant $test "made.push(Asker[E](svc));" "made.push(Asker(Accounts[SqliteEngine].open(SqliteEngine.open(file).unwrap()).unwrap()));"
+    foreach ($n in "20", "6") { $test = $test.Replace("askers[E](${n}usize, svc)", "askers(${n}usize, file.view())") }
     $test = Edit-Mutant $test "match await store.requestCode(email, client, now) {" "match accounts.requestCode(email.view(), client.view(), now) {"
-    $test = Edit-Mutant $test "Asker[E](svc)" "Asker(Accounts[SqliteEngine].open(SqliteEngine.open(file.view()).unwrap()).unwrap())"
     $src = (Get-Content -Raw "$work\src\accounts.cone").Replace("`r`n", "`n")
     $src = Edit-Mutant $src "  fn requestCode(" "  pub fn requestCode("
     [IO.File]::WriteAllText("$work\src\accounts.cone", $src)
