@@ -1,0 +1,433 @@
+// mailsend: an SMTP submission client in Cone, over the tls package. One call sends one plain-text mail:
+//
+//   let mailer = Mailer(...);   // an actor
+//   let r = await mailer.send(config, "ada@example.org", "Subject", "Body text");   // Ok(true), or an Err naming the step
+//
+// The conversation (RFC 5321, 3207, 4954): greeting, EHLO, STARTTLS, EHLO again, AUTH LOGIN (user, password), MAIL FROM,
+// RCPT TO, DATA (CRLF line ends, a leading "." doubled), QUIT. A refusal at any step is an error that names the step and
+// the reply code. The user name and password are sent as AUTH LOGIN asks and are never written to a log or an error.
+// The config's 'plainForTest' skips STARTTLS (a test's fake server on loopback has no certificate); nothing else sets it.
+
+mod mailsend;
+
+import collections use *;
+import binarytext use *;
+import calendar;
+import time use Timestamp;
+import iobuf use IoBuf;
+import iocore use SocketAddr;
+import aio use Socket;
+import actors;
+import tls;
+import jose use randomBytes;
+
+/// Where and as whom to send. 'sender' is the From address ("a@b.c" or "Name <a@b.c>").
+pub struct MailConfig {
+  pub host: String;
+  pub port: u16;
+  pub user: String;
+  pub pass: String;
+  pub sender: String;
+  pub plainForTest: bool;
+
+  /// Reads KEY=value lines: SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM (other lines and # comments are ignored)
+  pub fn parse(text: &str) Result[MailConfig, AnyError] {
+    var host = String();
+    var port = 587u64;
+    var user = String();
+    var pass = String();
+    var sender = String();
+    var line = String();
+    var i = 0usize;
+    while i <= text.len {
+      let end = i == text.len;
+      let c = if end { '\n' } else { text[i] };
+      if c == '\n' {
+        var k = 0usize;
+        while k < line.len() && line.view()[k] != '=' { k = k + 1usize; }
+        if k < line.len() && line.view()[0usize] != '#' {
+          var key = String.from(line.view().slice(0usize, k));
+          var val = String();
+          var j = k + 1usize;
+          while j < line.len() && line.view()[j] != '\r' { val.appendByte(line.view()[j]); j = j + 1usize; }
+          if key.view() == "SMTP_HOST" { host = val; }
+          else if key.view() == "SMTP_PORT" {
+            match u64.parse(val.view()) { case let Ok(p) { port = p; } case is Err {} }
+          }
+          else if key.view() == "SMTP_USER" { user = val; }
+          else if key.view() == "SMTP_PASS" { pass = val; }
+          else if key.view() == "SMTP_FROM" { sender = val; }
+        }
+        line = String();
+      } else {
+        line.appendByte(c);
+      }
+      i = i + 1usize;
+    }
+    if host.len() == 0usize || user.len() == 0usize || pass.len() == 0usize || sender.len() == 0usize {
+      return Err[MailConfig, AnyError](AnyError.msg("the mail settings need SMTP_HOST, SMTP_USER, SMTP_PASS and SMTP_FROM"));
+    }
+    Ok[MailConfig, AnyError](MailConfig(host, u16.from(port), user, pass, sender, false))
+  }
+
+  pub fn copy(self: &) MailConfig {
+    MailConfig(host.clone(), port, user.clone(), pass.clone(), sender.clone(), plainForTest)
+  }
+
+  /// The bare address of 'sender': what is between < and >, else the whole
+  pub fn address(self: &) String {
+    let s = sender.view();
+    var a = 0usize;
+    while a < s.len && s[a] != '<' { a = a + 1usize; }
+    if a == s.len { return sender.clone(); }
+    var b = a + 1usize;
+    while b < s.len && s[b] != '>' { b = b + 1usize; }
+    String.from(s.slice(a + 1usize, b))
+  }
+}
+
+/// One server reply: its code and its text (the lines of a multi-line reply joined by "\n")
+pub struct Reply {
+  pub code: u32;
+  pub text: String;
+}
+
+fn stepError(step: &str, r: &Reply) AnyError {
+  var m = String();
+  m.append("mail: SMTP step ");
+  m.append(step);
+  m.append(" refused: reply ");
+  m.appendUInt(u64.from(r.code));
+  m.append(" ");
+  m.append(r.text.view());
+  AnyError.msg(m.view())
+}
+
+fn failError(step: &str, why: &str) AnyError {
+  var m = String();
+  m.append("mail: SMTP step ");
+  m.append(step);
+  m.append(" failed: ");
+  m.append(why);
+  AnyError.msg(m.view())
+}
+
+fn noBreaks(s: &str) bool {
+  var i = 0usize;
+  while i < s.len { if s[i] == '\r' || s[i] == '\n' { return false; } i = i + 1usize; }
+  true
+}
+
+fn plainAscii(s: &str) bool {
+  var i = 0usize;
+  while i < s.len { if s[i] >= 127u8 || s[i] < 32u8 { return false; } i = i + 1usize; }
+  true
+}
+
+/// The body as DATA sends it: lines ended by CRLF (bare LF or CR in 'text' become CRLF), a line that starts with "." given a
+/// second ".", and the end marker CRLF "." CRLF. Pure: the test reads it directly.
+pub fn dataBody(text: &str) String {
+  var out = String();
+  var atStart = true;
+  var i = 0usize;
+  while i < text.len {
+    let b = text[i];
+    if b == '\r' {
+      if i + 1usize < text.len && text[i + 1usize] == '\n' { i = i + 1usize; }
+      out.append("\r\n");
+      atStart = true;
+    } else if b == '\n' {
+      out.append("\r\n");
+      atStart = true;
+    } else {
+      if atStart && b == '.' { out.appendByte('.'); } // CHECK:dotstuff
+      out.appendByte(b);
+      atStart = false;
+    }
+    i = i + 1usize;
+  }
+  if !atStart { out.append("\r\n"); }
+  out.append(".\r\n");
+  out
+}
+
+/// The whole message DATA carries: headers, a blank line, the stuffed body and its end marker
+pub fn buildMessage(cfg: &MailConfig, to: &str, subject: &str, text: &str, now: Timestamp) String {
+  var m = String();
+  m.append("From: "); m.append(cfg.sender.view()); m.append("\r\n");
+  m.append("To: "); m.append(to); m.append("\r\n");
+  m.append("Subject: ");
+  if plainAscii(subject) { m.append(subject); } else {
+    m.append("=?UTF-8?B?");
+    let sb: &Array[u8] = subject;
+    appendBase64(&mut m, sb, &Base64Format.standard());
+    m.append("?=");
+  }
+  m.append("\r\n");
+  m.append("Date: "); m.append(calendar.httpDate(now).view()); m.append("\r\n");
+  let r = randomBytes(12usize);
+  m.append("Message-ID: <");
+  appendBase64(&mut m, r.view(), &Base64Format.urlSafeUnpadded());
+  m.append("@");
+  var dom = cfg.address();
+  var at = 0usize;
+  while at < dom.len() && dom.view()[at] != '@' { at = at + 1usize; }
+  if at < dom.len() { m.append(dom.view().slice(at + 1usize, dom.len())); } else { m.append("localhost"); }
+  m.append(">\r\n");
+  m.append("MIME-Version: 1.0\r\n");
+  m.append("Content-Type: text/plain; charset=utf-8\r\n");
+  m.append("Content-Transfer-Encoding: 8bit\r\n");
+  m.append("\r\n");
+  m.append(dataBody(text).view());
+  m
+}
+
+fn own(s: &str) String { String.from(s) }
+
+fn b64(s: &str) String {
+  var out = String();
+  let b: &Array[u8] = s;
+  appendBase64(&mut out, b, &Base64Format.standard());
+  out
+}
+
+// The wire of one connection: the socket, and the TLS session once STARTTLS has run. All its waiting is here.
+actor Link {
+  sock: Socket;
+  sess: Option[tls.Session];
+  inbuf: List[u8];
+  eof: bool;
+
+  // Bytes that came off the wire: through the session (its plaintext joins inbuf), or straight into inbuf
+  fn absorb(self, got: &Array[u8]) {
+    match &mut sess {
+      case var &mut Some(s) {
+        s.feed(got);
+        if s.wantsVerify() { s.verifyNow(); }
+        var scratch = IoBuf(4096usize);
+        var more = true;
+        while more {
+          let n = s.read(scratch.whole());
+          if n == 0usize { more = false; } else {
+            scratch.setLen(n);
+            var k = 0usize;
+            while k < n { inbuf.push(scratch.view()[k]); k = k + 1usize; }
+          }
+        }
+      }
+      else {
+        var k = 0usize;
+        while k < got.len { inbuf.push(got[k]); k = k + 1usize; }
+      }
+    }
+  }
+
+  // What to put on the wire for 'plain': enciphered (with whatever the session has waiting) or as it is
+  fn wireOut(self, plain: &Array[u8]) List[u8] {
+    var out = List[u8]();
+    match &mut sess {
+      case var &mut Some(s) {
+        if plain.len > 0usize { _ = s.write(plain); }
+        var buf = IoBuf(4096usize);
+        var more = true;
+        while more && s.pending() > 0usize {
+          let n = s.transmit(buf.whole());
+          if n == 0usize { more = false; } else {
+            buf.setLen(n);
+            var k = 0usize;
+            while k < n { out.push(buf.view()[k]); k = k + 1usize; }
+          }
+        }
+      }
+      else {
+        var k = 0usize;
+        while k < plain.len { out.push(plain[k]); k = k + 1usize; }
+      }
+    }
+    out
+  }
+
+  // The first complete reply in inbuf, taken out of it; none while its last line has not come
+  fn takeReply(self) Option[Reply] {
+    var at = 0usize;
+    var text = String();
+    var code = 0u32;
+    while at + 1usize < inbuf.len() {
+      // a line ends at CRLF
+      var e = at;
+      while e + 1usize < inbuf.len() && !(inbuf[e] == '\r' && inbuf[e + 1usize] == '\n') { e = e + 1usize; }
+      if e + 1usize >= inbuf.len() { return None[Reply]; }
+      let n = e - at;
+      if n >= 3usize {
+        code = u32.from(inbuf[at] - '0') * 100u32 + u32.from(inbuf[at + 1usize] - '0') * 10u32 + u32.from(inbuf[at + 2usize] - '0');
+        if text.len() > 0usize { text.append("\n"); }
+        var k = at + 4usize;
+        while k < e { text.appendByte(inbuf[k]); k = k + 1usize; }
+        if n == 3usize || inbuf[at + 3usize] == ' ' {
+          inbuf.remove(0usize, e + 2usize);
+          return Some[Reply](Reply(code, text));
+        }
+      }
+      at = e + 2usize;
+    }
+    None[Reply]
+  }
+
+  /// Sends 'plain' (a command line with its CRLF, or the message)
+  pub async fn put(self, plain: String) Result[bool, AnyError] {
+    let pb: &Array[u8] = plain.view();
+    let wire = self.wireOut(pb);
+    var off = 0usize;
+    while off < wire.len() {
+      var end = off + 4096usize;
+      if end > wire.len() { end = wire.len(); }
+      var b = IoBuf(4096usize);
+      b.append(wire.view().slice(off, end));
+      match await sock.write(b) {
+        case let Ok(n) {}
+        case let Err(e) { return Err[bool, AnyError](AnyError.msg("mail: the connection broke while sending")); }
+      }
+      off = end;
+    }
+    Ok[bool, AnyError](true)
+  }
+
+  /// The next reply, whole (all the lines of a multi-line one)
+  pub async fn reply(self) Result[Reply, AnyError] {
+    while true {
+      match self.takeReply() { case let Some(r) { return Ok[Reply, AnyError](r); } case is None[Reply] {} }
+      if eof { return Err[Reply, AnyError](AnyError.msg("mail: the server closed the connection")); }
+      match await sock.read(4096usize) {
+        case let Ok(b) {
+          if b.len() == 0usize { eof = true; } else { self.absorb(b.view()); }
+        }
+        case let Err(e) { return Err[Reply, AnyError](AnyError.msg("mail: the connection broke while reading")); }
+      }
+    }
+    Err[Reply, AnyError](AnyError.msg("mail: no reply"))
+  }
+
+  /// Runs the TLS handshake over this connection (after the server's 220 to STARTTLS), checking the server's certificate
+  /// as the operating system does, for the name 'host'
+  pub async fn startTls(self, host: String) Result[bool, AnyError] {
+    let client = match tls.Client.make(tls.ClientConfig.make()) {
+      case let Ok(c) { c }
+      case let Err(e) { return Err[bool, AnyError](AnyError.msg("mail: TLS could not be set up")); }
+    };
+    sess = Some[tls.Session](client.session(host.view()));
+    while true {
+      // what the handshake has for the server
+      let more = self.wireOut(String().view() as &Array[u8]);
+      if more.len() > 0usize {
+        var off = 0usize;
+        while off < more.len() {
+          var end = off + 4096usize;
+          if end > more.len() { end = more.len(); }
+          var b = IoBuf(4096usize);
+          b.append(more.view().slice(off, end));
+          match await sock.write(b) {
+            case let Ok(n) {}
+            case let Err(e) { return Err[bool, AnyError](AnyError.msg("mail: the connection broke during the TLS handshake")); }
+          }
+          off = end;
+        }
+      }
+      var done = false;
+      var failed = false;
+      match &mut sess { case var &mut Some(s) { done = s.isOpen(); failed = s.isFailed(); } else {} }
+      if failed { return Err[bool, AnyError](AnyError.msg("mail: the TLS handshake failed (the server's certificate or the protocol)")); }
+      if done { return Ok[bool, AnyError](true); }
+      match await sock.read(4096usize) {
+        case let Ok(b) {
+          if b.len() == 0usize { return Err[bool, AnyError](AnyError.msg("mail: the server closed the connection during the TLS handshake")); }
+          self.absorb(b.view());
+        }
+        case let Err(e) { return Err[bool, AnyError](AnyError.msg("mail: the connection broke during the TLS handshake")); }
+      }
+    }
+    Ok[bool, AnyError](true)
+  }
+}
+
+/// Sends mail. One mail at a time through one Mailer is the use: each 'send' makes its own connection.
+pub actor Mailer {
+  /// Sends one plain-text mail from the config's sender to 'to'. Ok(true) when the relay took it (its 250 after DATA); else an
+  /// error naming the SMTP step and the reply code.
+  pub async fn send(self, cfg: MailConfig, to: String, subject: String, text: String) Result[bool, AnyError] {
+    if !noBreaks(to.view()) || !noBreaks(subject.view()) || !noBreaks(cfg.sender.view()) || to.len() == 0usize {
+      return Err[bool, AnyError](AnyError.msg("mail: an address or subject has a line break or is empty"));
+    }
+    let addrs = match await aio.resolve(cfg.host.view(), cfg.port) {
+      case let Ok(a) { a }
+      case let Err(e) { return Err[bool, AnyError](failError("connect", "the relay's name could not be looked up")); }
+    };
+    var sock = Socket.none();
+    var connected = false;
+    var i = 0usize;
+    while i < addrs.len() && !connected {
+      match await aio.connect(addrs[i]) {
+        case var Ok(s) { sock <-> s; connected = true; }
+        case let Err(e) {}
+      }
+      i = i + 1usize;
+    }
+    if !connected { return Err[bool, AnyError](failError("connect", "the relay could not be reached")); }
+    let link = Link(sock, None[tls.Session], List[u8](), false);
+    let host = cfg.host.clone();
+    let r = await self.talk(link, cfg, to, subject, text);
+    r
+  }
+
+  // The conversation, on a connected link
+  pub async fn talk(self, link: Link, cfg: MailConfig, to: String, subject: String, text: String) Result[bool, AnyError] {
+    // the greeting
+    let g = match await link.reply() { case let Ok(r) { r } case let Err(e) { return Err[bool, AnyError](e); } };
+    if g.code != 220u32 { return Err[bool, AnyError](stepError("greeting", &g)); }
+    if !cfg.plainForTest {
+      let a = await self.command(link, own("EHLO"), own("EHLO localhost\r\n"), 250u32);
+      if a is Some { return Err[bool, AnyError](a.unwrap()); }
+      let b = await self.command(link, own("STARTTLS"), own("STARTTLS\r\n"), 220u32);
+      if b is Some { return Err[bool, AnyError](b.unwrap()); }
+      match await link.startTls(cfg.host.clone()) { case let Ok(ok) {} case let Err(e) { return Err[bool, AnyError](e); } }
+    }
+    let e2 = await self.command(link, own("EHLO"), own("EHLO localhost\r\n"), 250u32);
+    if e2 is Some { return Err[bool, AnyError](e2.unwrap()); }
+    let au = await self.command(link, own("AUTH LOGIN"), own("AUTH LOGIN\r\n"), 334u32);
+    if au is Some { return Err[bool, AnyError](au.unwrap()); }
+    var userLine = b64(cfg.user.view());
+    userLine.append("\r\n");
+    let us = await self.command(link, own("AUTH user"), userLine, 334u32);
+    if us is Some { return Err[bool, AnyError](us.unwrap()); }
+    var passLine = b64(cfg.pass.view());
+    passLine.append("\r\n");
+    let pw = await self.command(link, own("AUTH password"), passLine, 235u32);
+    if pw is Some { return Err[bool, AnyError](pw.unwrap()); }
+    var mf = String.from("MAIL FROM:<");
+    mf.append(cfg.address().view());
+    mf.append(">\r\n");
+    let m1 = await self.command(link, own("MAIL FROM"), mf, 250u32);
+    if m1 is Some { return Err[bool, AnyError](m1.unwrap()); }
+    var rt = String.from("RCPT TO:<");
+    rt.append(to.view());
+    rt.append(">\r\n");
+    let m2 = await self.command(link, own("RCPT TO"), rt, 250u32);
+    if m2 is Some { return Err[bool, AnyError](m2.unwrap()); }
+    let m3 = await self.command(link, own("DATA"), own("DATA\r\n"), 354u32);
+    if m3 is Some { return Err[bool, AnyError](m3.unwrap()); }
+    let msg = buildMessage(&cfg, to.view(), subject.view(), text.view(), Timestamp.now());
+    let m4 = await self.command(link, own("DATA body"), msg, 250u32);
+    if m4 is Some { return Err[bool, AnyError](m4.unwrap()); }
+    _ = await self.command(link, own("QUIT"), own("QUIT\r\n"), 221u32);
+    Ok[bool, AnyError](true)
+  }
+
+  // Sends one line (or the message), reads the reply: none when it is the code wanted, else the error naming the step
+  pub async fn command(self, link: Link, step: String, line: String, want: u32) Option[AnyError] {
+    match await link.put(line) { case let Ok(ok) {} case let Err(e) { return Some[AnyError](failError(step.view(), "the line could not be sent")); } }
+    match await link.reply() {
+      case let Ok(r) { if r.code == want { return None[AnyError]; } return Some[AnyError](stepError(step.view(), &r)); }
+      case let Err(e) { return Some[AnyError](failError(step.view(), "no reply")); }
+    }
+    None[AnyError]
+  }
+}
