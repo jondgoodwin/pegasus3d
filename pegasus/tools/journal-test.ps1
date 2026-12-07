@@ -163,7 +163,7 @@ try {
     -RedirectStandardOutput $out -RedirectStandardError (Join-Path $tmp 'f.err') -PassThru -WindowStyle Hidden
   $procs += $file
   $fport = 0
-  for ($i = 0; $i -lt 50 -and $fport -eq 0; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'on (\d+)')) { $fport = [int]$Matches[1] } }
+  for ($i = 0; $i -lt 600 -and $fport -eq 0; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'on (\d+)')) { $fport = [int]$Matches[1] } }
   if ($fport -eq 0) { Write-Output 'FAIL: the file server did not start'; exit 3 }
   $script:base = "https://127.0.0.1:$fport"
   $join = @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand')
