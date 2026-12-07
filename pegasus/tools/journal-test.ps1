@@ -107,7 +107,7 @@ function Board-Now($join, $tag) {
   foreach ($try in 1..3) {
     $c = Start-Client $tag ($join + @('--steps', '240')); $t = Finish $c 60
     if ("$t" -match 'sim: joined as person') { return Read-Board $t }
-    Write-Output "   ($tag: the client did not join, try $try)" | Out-Host
+    Write-Output "   (${tag}: the client did not join, try $try)" | Out-Host
   }
   throw "$tag`: no client joined in three tries"
 }
