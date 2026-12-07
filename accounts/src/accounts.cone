@@ -3,6 +3,10 @@
 // refresh token is kept only as its SHA-256 and rotates at each use; one used twice (a stolen copy) revokes the person's whole family.
 // A code is single use, locked after 5 wrong answers, and at most 3 are given per email per minute. A statement for a world carries
 // that world's own id for the person (HMAC of the world under a key only this service holds), so two worlds cannot match a person.
+// Our own worlds (the first-party list) are the exception: they share one id (see sectorOf).
+//
+// An account holds profiles: its holder's own, made with it, and any the holder adds (a child's, say). A profile is an alias and an
+// age band and nothing else; it signs in through the holder's session. A statement is of one profile: its id, alias and age band.
 //
 // All times are seconds since 1970, passed in, so a test sets the clock.
 
@@ -28,13 +32,27 @@ const STATEMENT_LIFE = 300i64;
 const KID = "k1";
 const ACCESS_AUD = "pegasus-account";
 const ACCESS_NONCE = "access";
+const FIRST_PARTY_SECTOR = "first-party";
+const ALIAS_LEAST = 2usize;             // characters, not bytes
+const ALIAS_MOST = 24usize;
 
 /// What a good sign-in or refresh gives
 pub struct Session {
   pub refresh: String;
   pub access: String;
-  pub name: String;
+  pub name: String;                 // the holder's own profile's alias
+  pub isNew: bool;                  // this answer made the account
 }
+
+/// A profile of an account, as its holder sees it
+pub struct Profile {
+  pub id: String;                   // base64url
+  pub alias: String;
+  pub ageBand: String;              // one never given reads as "under13"
+  pub own: bool;                    // the holder's own
+}
+
+pub alias Profiles = List[Profile];
 
 fn refusal[T](why: &str) Result[T, AnyError] { Err[T, AnyError](AnyError.msg(why)) }
 
@@ -61,6 +79,90 @@ fn cleanEmail(email: &str) Option[String] {
   if at != 1usize || out.len() < 3usize || out.len() > 200usize { return None; }
   Some[String](out)
 }
+
+fn isDigit(c: u8) bool { c >= '0' && c <= '9' }
+fn isLetter(c: u8) bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+fn lowered(text: &str) String {
+  var out = String();
+  var i = 0usize;
+  while i < text.len {
+    var c = text[i];
+    if c >= 'A' && c <= 'Z' { c = c + 32u8; }
+    out.appendByte(c);
+    i = i + 1usize;
+  }
+  out
+}
+
+fn holds(text: &str, part: &str) bool {
+  if part.len > text.len { return false; }
+  var i = 0usize;
+  while i + part.len <= text.len {
+    if text.slice(i, i + part.len) == part { return true; }
+    i = i + 1usize;
+  }
+  false
+}
+
+// Seven or more digits, with nothing between them but the marks a phone number is written with
+fn looksLikePhone(a: &str) bool {
+  var digits = 0usize;
+  var i = 0usize;
+  while i < a.len {
+    let c = a[i];
+    if isDigit(c) { digits = digits + 1usize; if digits >= 7usize { return true; } }
+    else if c != ' ' && c != '-' && c != '.' && c != '(' && c != ')' && c != '+' { digits = 0usize; }
+    i = i + 1usize;
+  }
+  false
+}
+
+// A dot and a common ending ("name.com"), the ending not running on into more letters
+fn endsLikeSite(a: &str, ending: &str) bool {
+  var i = 1usize;
+  while i + ending.len <= a.len {
+    if a.slice(i, i + ending.len) == ending && (i + ending.len == a.len || !isLetter(a[i + ending.len])) { return true; }
+    i = i + 1usize;
+  }
+  false
+}
+
+fn looksLikeWeb(a: &str) bool {
+  holds(a, "://") || holds(a, "www.") || endsLikeSite(a, ".com") || endsLikeSite(a, ".org") || endsLikeSite(a, ".net") ||
+    endsLikeSite(a, ".io") || endsLikeSite(a, ".gg") || endsLikeSite(a, ".co") || endsLikeSite(a, ".uk") || endsLikeSite(a, ".edu") ||
+    endsLikeSite(a, ".gov") || endsLikeSite(a, ".me") || endsLikeSite(a, ".app") || endsLikeSite(a, ".dev") || endsLikeSite(a, ".tv")
+}
+
+// The alias as it is kept (its end spaces gone), or why it cannot be one
+fn checkedAlias(raw: &str) Result[String, AnyError] {
+  let a = raw.trim();
+  var chars = 0usize;
+  var i = 0usize;
+  while i < a.len {
+    // a control character would let an alias write lines of its own into a world server's log
+    if a[i] < 32u8 || a[i] == 127u8 { return refusal[String]("an alias cannot hold line breaks or other control characters"); }
+    if (a[i] & 192u8) != 128u8 { chars = chars + 1usize; }
+    i = i + 1usize;
+  }
+  if chars < ALIAS_LEAST || chars > ALIAS_MOST { return refusal[String]("an alias is 2 to 24 characters"); }
+  if holds(a, "@") { return refusal[String]("an alias cannot be an email address"); }
+  if looksLikePhone(a) { return refusal[String]("an alias cannot be a phone number"); }
+  if looksLikeWeb(lowered(a).view()) { return refusal[String]("an alias cannot be a web address"); }
+  Ok[String, AnyError](String.from(a))
+}
+
+// A new account's own alias: the address's first part, when that may be an alias
+fn firstAlias(local: &str) String {
+  match checkedAlias(local) { case let Ok(a) { a } case let Err(e) { String.from("player") } }
+}
+
+fn isBand(band: &str) bool { band == "under13" || band == "13to17" || band == "adult" }
+
+// A profile nobody has given a band is treated as under13
+fn bandOf(stored: &str) String { String.from(if isBand(stored) { stored } else { "under13" }) }
+
+fn badBand[T]() Result[T, AnyError] { refusal[T]("the age band is under13, 13to17 or adult") }
 
 // "<prefix>N minutes", N rounded up, at least 1
 fn waitText(prefix: &str, seconds: i64) String {
@@ -108,6 +210,7 @@ pub struct Accounts {
   mailCap: i64;
   capPending: bool;
   capLogged: bool;
+  firstParty: List[String];         // world-id prefixes of our own worlds
 
   /// Opens (makes, on first use) the database file 'path': its tables, its secret and its signing key
   pub fn open(path: &str) Result[Accounts, AnyError] {
@@ -118,18 +221,62 @@ pub struct Accounts {
     db.exec("create table if not exists codes (email text not null, code_hash blob not null, created integer not null, expires integer not null, attempts integer not null default 0, used integer not null default 0)")?;
     db.exec("create table if not exists asks (email text not null, client text not null, created integer not null)")?;
     db.exec("create table if not exists refresh (token_hash blob primary key, account_id blob not null references accounts(id), expires integer not null, revoked integer not null default 0)")?;
+    db.exec("create table if not exists profiles (id blob primary key, account_id blob not null references accounts(id), alias text not null, age_band text not null default '', created integer not null, own integer not null default 0)")?;
     let secret = metaBlob(&mut db, "secret")?;
     let seed = metaBlob(&mut db, "signing-seed")?;
     let key = match SigningKey.fromSeed(seed.view()) { case let Some(k) { k } case is None[SigningKey] { return refusal[Accounts]("the signing seed is unreadable"); } };
     var keys = Keyset.empty();
     keys.add(KID, key.publicKey().view());
-    Ok[Accounts, AnyError](Accounts(db, secret, key, keys, DEFAULT_MAIL_CAP, false, false))
+    Ok[Accounts, AnyError](Accounts(db, secret, key, keys, DEFAULT_MAIL_CAP, false, false, List[String]()))
   }
 
   pub fn close(self: &mut) { db.close(); key.free(); }
 
   /// Sets the most codes (mails) given in any 24 hours; the default is 500
   pub fn setMailCap(self: &mut, n: i64) { mailCap = n; }
+
+  /// Takes the first-party list's text: one world-id prefix a line (blank lines and lines starting '#' are skipped). A web address
+  /// without a '/' after its host is refused, since "https://example.com" also begins "https://example.com.someone-else.net".
+  /// Answers how many prefixes were taken.
+  pub fn setFirstParty(self: &mut, text: &str) Result[usize, AnyError] {
+    var out = List[String]();
+    var line = String();
+    var i = 0usize;
+    while i <= text.len {
+      if i == text.len || text[i] == '\n' {
+        let t = line.view().trim();
+        if t.len > 0usize && t[0usize] != '#' {
+          var slashes = 0usize;
+          var j = 0usize;
+          while j < t.len { if t[j] == '/' { slashes = slashes + 1usize; } j = j + 1usize; }
+          if holds(t, "://") && slashes < 3usize { return refusal[usize]("a web address in the first-party list needs a '/' after its host"); }
+          out.push(String.from(t));
+        }
+        line = String();
+      } else { line.appendByte(text[i]); }
+      i = i + 1usize;
+    }
+    let n = out.len();
+    firstParty = out;
+    Ok[usize, AnyError](n)
+  }
+
+  fn isFirstParty(self: &, worldId: &str) bool {
+    var i = 0usize;
+    while i < firstParty.len() {
+      let p = firstParty[i].view();
+      if worldId.len >= p.len && worldId.slice(0usize, p.len) == p { return true; }
+      i = i + 1usize;
+    }
+    false
+  }
+
+  // What a person's id for a world is made from: one shared sector for our own worlds, the world's id for every other. The one
+  // place that rules on it.
+  fn sectorOf(self: &, worldId: &str) String {
+    if self.isFirstParty(worldId) { return String.from(FIRST_PARTY_SECTOR); } // CHECK:sector
+    String.from(worldId)
+  }
 
   /// True once: the first time after the daily cap has refused a request, so the service logs that one line
   pub fn takeCapNotice(self: &mut) bool {
@@ -215,15 +362,15 @@ pub struct Accounts {
     spendCode.bindInt(1i32, rowid)?;
     spendCode.step()?; // CHECK:spend
     spendCode.close();
-    let id = self.accountFor(mail.view(), now)?;
-    self.session(id.view(), now)
+    let found = self.accountFor(mail.view(), now)?;
+    self.session(found.0.view(), found.1, now)
   }
 
-  // The id of the account with this email, made if there is none
-  fn accountFor(self: &mut, mail: &str, now: i64) Result[List[u8], AnyError] {
+  // The id of the account with this email, made if there is none; and whether it was made
+  fn accountFor(self: &mut, mail: &str, now: i64) Result[(List[u8], bool), AnyError] {
     var q = db.prepare("select id from accounts where email = ?1")?;
     q.bindText(1i32, mail)?;
-    if q.step()? { let id = q.colBlob(0i32); q.close(); return Ok[List[u8], AnyError](id); }
+    if q.step()? { let id = q.colBlob(0i32); q.close(); return Ok[(List[u8], bool), AnyError]((id, false)); }
     q.close();
     let id = randomBytes(16usize);
     var name = String();
@@ -242,8 +389,127 @@ pub struct Accounts {
     way.bindText(2i32, mail)?;
     way.step()?;
     way.close();
+    _ = self.insertProfile(id.view(), firstAlias(name.view()).view(), "", true, now)?;
     db.commit()?;
+    Ok[(List[u8], bool), AnyError]((id, true))
+  }
+
+  fn insertProfile(self: &mut, account: &Array[u8], alias: &str, band: &str, own: bool, now: i64) Result[List[u8], AnyError] {
+    let id = randomBytes(16usize);
+    var ins = db.prepare("insert into profiles (id, account_id, alias, age_band, created, own) values (?1, ?2, ?3, ?4, ?5, ?6)")?;
+    ins.bindBlob(1i32, id.view())?;
+    ins.bindBlob(2i32, account)?;
+    ins.bindText(3i32, alias)?;
+    ins.bindText(4i32, band)?;
+    ins.bindInt(5i32, now)?;
+    ins.bindInt(6i32, if own { 1i64 } else { 0i64 })?;
+    ins.step()?;
+    ins.close();
     Ok[List[u8], AnyError](id)
+  }
+
+  // The holder's own profile's id. An account made before there were profiles gets it here.
+  fn ownProfile(self: &mut, account: &Array[u8], now: i64) Result[List[u8], AnyError] {
+    var q = db.prepare("select id from profiles where account_id = ?1 and own = 1")?;
+    q.bindBlob(1i32, account)?;
+    if q.step()? { let id = q.colBlob(0i32); q.close(); return Ok[List[u8], AnyError](id); }
+    q.close();
+    let name = self.nameOf(account);
+    if name.len() == 0usize { return refusal[List[u8]]("no such account"); }
+    self.insertProfile(account, firstAlias(name.view()).view(), "", true, now)
+  }
+
+  // A profile's (alias, stored age band)
+  fn profileRow(self: &mut, id: &Array[u8]) Result[(String, String), AnyError] {
+    var q = db.prepare("select alias, age_band from profiles where id = ?1")?;
+    q.bindBlob(1i32, id)?;
+    if !q.step()? { q.close(); return refusal[(String, String)]("no such profile"); }
+    let alias = q.colText(0i32);
+    let band = q.colText(1i32);
+    q.close();
+    Ok[(String, String), AnyError]((alias, band))
+  }
+
+  fn owns(self: &mut, account: &Array[u8], profile: &Array[u8]) Result[bool, AnyError] {
+    var q = db.prepare("select 1 from profiles where id = ?1 and account_id = ?2")?;
+    q.bindBlob(1i32, profile)?;
+    q.bindBlob(2i32, account)?;
+    let yes = q.step()?;
+    q.close();
+    Ok[bool, AnyError](yes)
+  }
+
+  // The profile 'text' names, which must be one of this account's
+  fn heldProfile(self: &mut, account: &Array[u8], text: &str) Result[List[u8], AnyError] {
+    let id = match unb64u(text) { case let Some(v) { v } case is None[List[u8]] { return refusal[List[u8]]("no such profile"); } };
+    if !self.owns(account, id.view())? { return refusal[List[u8]]("no such profile"); } // CHECK:owner
+    Ok[List[u8], AnyError](id)
+  }
+
+  // Two profiles of one account cannot share an alias (it is how the holder picks one). 'except' is the profile being renamed.
+  fn aliasTaken(self: &mut, account: &Array[u8], alias: &str, except: &Array[u8]) Result[bool, AnyError] {
+    var q = db.prepare("select 1 from profiles where account_id = ?1 and lower(alias) = lower(?2) and id <> ?3")?;
+    q.bindBlob(1i32, account)?;
+    q.bindText(2i32, alias)?;
+    q.bindBlob(3i32, except)?;
+    let yes = q.step()?;
+    q.close();
+    Ok[bool, AnyError](yes)
+  }
+
+  /// The account (its id's bytes) an access token names, or why the token is not good
+  pub fn holderOf(self: &mut, access: &str, now: i64) Result[List[u8], AnyError] {
+    let who = checkStatement(access, &keys, ACCESS_AUD, ACCESS_NONCE, now)?;
+    let id = match unb64u(who.sub.view()) { case let Some(v) { v } case is None[List[u8]] { return refusal[List[u8]]("the access token names no account"); } };
+    if self.nameOf(id.view()).len() == 0usize { return refusal[List[u8]]("no such account"); }
+    Ok[List[u8], AnyError](id)
+  }
+
+  /// The profiles of the account the access token names, the holder's own first
+  pub fn profiles(self: &mut, access: &str, now: i64) Result[Profiles, AnyError] {
+    let account = self.holderOf(access, now)?;
+    _ = self.ownProfile(account.view(), now)?;
+    var q = db.prepare("select id, alias, age_band, own from profiles where account_id = ?1 order by own desc, rowid")?;
+    q.bindBlob(1i32, account.view())?;
+    var out = List[Profile]();
+    while q.step()? {
+      let id = q.colBlob(0i32);
+      out.push(Profile(b64u(id.view()), q.colText(1i32), bandOf(q.colText(2i32).view()), q.colInt(3i32) != 0i64));
+    }
+    q.close();
+    Ok[Profiles, AnyError](out)
+  }
+
+  /// Adds a profile to the holder's account
+  pub fn addProfile(self: &mut, access: &str, alias: &str, ageBand: &str, now: i64) Result[Profile, AnyError] {
+    let account = self.holderOf(access, now)?;
+    _ = self.ownProfile(account.view(), now)?;
+    let name = checkedAlias(alias)?;
+    if !isBand(ageBand) { return badBand[Profile](); }
+    var none = List[u8]();
+    if self.aliasTaken(account.view(), name.view(), none.view())? { return refusal[Profile]("this account already has a profile with that alias"); }
+    let id = self.insertProfile(account.view(), name.view(), ageBand, false, now)?;
+    Ok[Profile, AnyError](Profile(b64u(id.view()), name, String.from(ageBand), false))
+  }
+
+  /// Changes a profile of the holder's account. An empty alias or age band leaves that one as it is.
+  pub fn updateProfile(self: &mut, access: &str, profile: &str, alias: &str, ageBand: &str, now: i64) Result[bool, AnyError] {
+    let account = self.holderOf(access, now)?;
+    let id = self.heldProfile(account.view(), profile)?;
+    let had = self.profileRow(id.view())?;
+    var name = had.0.clone();
+    if alias.len > 0usize {
+      name = checkedAlias(alias)?;
+      if self.aliasTaken(account.view(), name.view(), id.view())? { return refusal[bool]("this account already has a profile with that alias"); }
+    }
+    if ageBand.len > 0usize && !isBand(ageBand) { return badBand[bool](); }
+    var up = db.prepare("update profiles set alias = ?1, age_band = ?2 where id = ?3")?;
+    up.bindText(1i32, name.view())?;
+    up.bindText(2i32, if ageBand.len > 0usize { ageBand } else { had.1.view() })?;
+    up.bindBlob(3i32, id.view())?;
+    up.step()?;
+    up.close();
+    Ok[bool, AnyError](true)
   }
 
   fn nameOf(self: &mut, id: &Array[u8]) String {
@@ -256,7 +522,7 @@ pub struct Accounts {
   }
 
   // A new refresh token and access token for the account
-  fn session(self: &mut, id: &Array[u8], now: i64) Result[Session, AnyError] {
+  fn session(self: &mut, id: &Array[u8], isNew: bool, now: i64) Result[Session, AnyError] {
     let raw = b64u(randomBytes(32usize).view());
     var ins = db.prepare("insert into refresh (token_hash, account_id, expires) values (?1, ?2, ?3)")?;
     ins.bindBlob(1i32, hashOf(raw.view()).view())?;
@@ -264,9 +530,11 @@ pub struct Accounts {
     ins.bindInt(3i32, now + REFRESH_LIFE)?;
     ins.step()?;
     ins.close();
-    let name = self.nameOf(id);
-    let access = makeStatement(&key, KID, false, &Statement(String.from(ACCESS_AUD), b64u(id), String.from(name.view()), String.from(ACCESS_NONCE), now + ACCESS_LIFE, false));
-    Ok[Session, AnyError](Session(raw, access, name))
+    let own = self.ownProfile(id, now)?;
+    let row = self.profileRow(own.view())?;
+    let name = row.0.clone();
+    let access = makeStatement(&key, KID, false, &Statement(String.from(ACCESS_AUD), b64u(id), String.from(name.view()), String.from(ACCESS_NONCE), now + ACCESS_LIFE, false, String(), false));
+    Ok[Session, AnyError](Session(raw, access, name, isNew))
   }
 
   // A spent refresh token came back: every refresh token of its account is ended, and the answer is a refusal
@@ -293,21 +561,25 @@ pub struct Accounts {
     spend.bindBlob(1i32, hashOf(token).view())?;
     spend.step()?;
     spend.close();
-    self.session(id.view(), now)
+    self.session(id.view(), false, now)
   }
 
-  /// A world's statement of the person the access token names: for world 'world', carrying 'nonce' (the server's challenge)
-  pub fn statementFor(self: &mut, access: &str, world: &str, nonce: &str, now: i64) Result[String, AnyError] {
-    let who = checkStatement(access, &keys, ACCESS_AUD, ACCESS_NONCE, now)?;
-    let idBytes = match unb64u(who.sub.view()) { case let Some(v) { v } case is None[List[u8]] { return refusal[String]("the access token names no account"); } };
-    let name = self.nameOf(idBytes.view());
-    if name.len() == 0usize { return refusal[String]("no such account"); }
-    // this person's key for ids is the secret and the account; a world's id of them is from that
-    let personKey = hmacSha256(secret.view(), idBytes.view());
+  /// A world's statement of a profile of the account the access token names ('profile' empty: the holder's own): for world 'world',
+  /// carrying 'nonce' (the server's challenge), the profile's id for that world, its alias and its age band
+  pub fn statementFor(self: &mut, access: &str, profile: &str, world: &str, nonce: &str, now: i64) Result[String, AnyError] {
+    let account = self.holderOf(access, now)?;
+    // a world that is not ours and calls itself by the shared sector's name would otherwise be given our worlds' ids
+    if world == FIRST_PARTY_SECTOR { return refusal[String]("that is not a world's id"); }
+    let id = if profile.len == 0usize { self.ownProfile(account.view(), now)? } else { self.heldProfile(account.view(), profile)? };
+    let row = self.profileRow(id.view())?;
+    let band = bandOf(row.1.view());
+    let young = band.view() == "under13";
+    // this profile's key for ids is the secret and the profile; a sector's id of it is from that
+    let personKey = hmacSha256(secret.view(), id.view());
     var pk = List[u8]();
     var i = 0usize;
     while i < 32usize { pk.push(personKey[i]); i = i + 1usize; }
-    let sub = worldPersonId(pk.view(), world);
-    Ok[String, AnyError](makeStatement(&key, KID, false, &Statement(String.from(world), sub, name, String.from(nonce), now + STATEMENT_LIFE, false)))
+    let sub = worldPersonId(pk.view(), self.sectorOf(world).view());
+    Ok[String, AnyError](makeStatement(&key, KID, false, &Statement(String.from(world), sub, row.0.clone(), String.from(nonce), now + STATEMENT_LIFE, false, band, young)))
   }
 }

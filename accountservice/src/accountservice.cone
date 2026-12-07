@@ -1,11 +1,16 @@
-// accountservice [port [database file]] [--smtp FILE] [--mail-cap N]: the account service, on 127.0.0.1 only (port 8480, file
+// accountservice [port [database file]] [--smtp FILE] [--mail-cap N] [--first-party FILE]: the account service, on 127.0.0.1 only (port 8480, file
 // accounts.db, unless given). With --smtp FILE (KEY=value lines SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM) the code is
 // MAILED; without it the code is printed on the console (development). --mail-cap N is the most codes (mails) a day (default 500).
+// --first-party FILE lists our own worlds (one world-id prefix a line): they share one id for a person; every other world gets its own.
 //
 //   POST /code       {"email":E}                  a 6-digit code is made and mailed (or, without --smtp, PRINTED ON THIS CONSOLE)
-//   POST /verify     {"email":E,"code":C}         answers {"refresh","access","name"}; the account is made on the first answer
-//   POST /refresh    {"refresh":R}                answers a new {"refresh","access","name"}; R is spent
-//   POST /statement  {"world":W,"nonce":N}        with "Authorization: Bearer ACCESS": the person's signed statement for world W
+//   POST /verify     {"email":E,"code":C}         answers {"refresh","access","name","new"}; the account is made on the first answer
+//   POST /refresh    {"refresh":R}                answers a new {"refresh","access","name","new"}; R is spent
+//   POST /statement  {"world":W,"nonce":N}        with "Authorization: Bearer ACCESS": the signed statement for world W of the holder,
+//                                                 or, with "profile":P, of that profile
+//   GET  /profiles                                (Bearer) {"profiles":[{"profile","alias","ageBand","own"}]}
+//   POST /profiles   {"alias":A,"ageBand":B}      (Bearer) adds a profile; B is under13, 13to17 or adult
+//   POST /profiles/update {"profile":P,"alias":A,"ageBand":B}   (Bearer) changes one; an empty A or B is left as it is
 //   GET  /jwks.json                               the public key set a world's server trusts
 //
 // Errors answer {"error":REASON} with 400 (or 401 for a bad token, 429 for too many codes asked for).
@@ -22,7 +27,7 @@ import iocore use SocketAddr;
 import json use Json;
 import actors;
 import actorhttp use Server, ServerConfig, HttpRoutes, HttpHandler, HttpRequest, HttpResponse;
-import accounts use Accounts, Session;
+import accounts use Accounts, Session, Profile;
 import jose use nowSeconds;
 import mailsend use Mailer, MailConfig;
 import fs;
@@ -38,7 +43,7 @@ fn positionals() List[String] {
   var i = 0usize;
   while i < args.len() {
     let a = args[i].view();
-    if a == "--smtp" || a == "--mail-cap" { i = i + 2usize; } else { out.push(String.from(a)); i = i + 1usize; }
+    if a == "--smtp" || a == "--mail-cap" || a == "--first-party" { i = i + 2usize; } else { out.push(String.from(a)); i = i + 1usize; }
   }
   out
 }
@@ -102,7 +107,24 @@ fn sessionReply(s: &Session) HttpResponse {
   j.set("refresh", Json.fromText(s.refresh.view()));
   j.set("access", Json.fromText(s.access.view()));
   j.set("name", Json.fromText(s.name.view()));
+  j.set("new", Json.fromBool(s.isNew));
   jsonReply(200u16, &j)
+}
+
+fn profileJson(p: &Profile) Json {
+  var j = Json.newObject();
+  j.set("profile", Json.fromText(p.id.view()));
+  j.set("alias", Json.fromText(p.alias.view()));
+  j.set("ageBand", Json.fromText(p.ageBand.view()));
+  j.set("own", Json.fromBool(p.own));
+  j
+}
+
+// The token after "Bearer ", or ""
+fn bearerOf(auth: &str) String {
+  let prefix = "Bearer ";
+  if auth.len <= prefix.len { return String(); }
+  String.from(auth.slice(prefix.len, auth.len))
 }
 
 fn dbFile() String {
@@ -119,6 +141,20 @@ actor Answerer is HttpHandler {
     let path = String.from(req.path());
     let method = String.from(req.methodName());
     if method.view() == "GET" && path.view() == "/jwks.json" { return HttpResponse.bytes(200u16, svc.jwks()); }
+    if method.view() == "GET" && path.view() == "/profiles" {
+      let given = String.from(req.header("Authorization") as &str);
+      match svc.profiles(bearerOf(given.view()).view(), nowSeconds()) {
+        case let Ok(list) {
+          var arr = Json.newArray();
+          var i = 0usize;
+          while i < list.len() { arr.push(profileJson(&list[i])); i = i + 1usize; }
+          var j = Json.newObject();
+          j.set("profiles", arr);
+          return jsonReply(200u16, &j);
+        }
+        case let Err(e) { return errorReply(401u16, e); }
+      }
+    }
     if method.view() != "POST" { return HttpResponse.bytes(404u16, String.from("not found\n")); }
     let auth = String.from(req.header("Authorization") as &str);
     let got = await req.body.all(4096usize);
@@ -184,11 +220,28 @@ actor Answerer is HttpHandler {
         case let Err(e) { return errorReply(401u16, e); }
       }
     }
+    if path.view() == "/profiles" || path.view() == "/profiles/update" {
+      let token = bearerOf(auth.view());
+      // a bad token is 401; anything wrong with what is asked is 400
+      match svc.holderOf(token.view(), now) { case let Ok(id) {} case let Err(e) { return errorReply(401u16, e); } }
+      if path.view() == "/profiles" {
+        match svc.addProfile(token.view(), field(&body, "alias").view(), field(&body, "ageBand").view(), now) {
+          case let Ok(p) { let j = profileJson(&p); return jsonReply(200u16, &j); }
+          case let Err(e) { return errorReply(400u16, e); }
+        }
+      }
+      match svc.updateProfile(token.view(), field(&body, "profile").view(), field(&body, "alias").view(), field(&body, "ageBand").view(), now) {
+        case let Ok(done) {
+          var j = Json.newObject();
+          j.set("updated", Json.fromBool(done));
+          return jsonReply(200u16, &j);
+        }
+        case let Err(e) { return errorReply(400u16, e); }
+      }
+    }
     if path.view() == "/statement" {
-      var token = String();
-      let prefix = "Bearer ";
-      if auth.len() > prefix.len { token = String.from(auth.view().slice(prefix.len, auth.len())); }
-      match svc.statementFor(token.view(), field(&body, "world").view(), field(&body, "nonce").view(), now) {
+      let token = bearerOf(auth.view());
+      match svc.statementFor(token.view(), field(&body, "profile").view(), field(&body, "world").view(), field(&body, "nonce").view(), now) {
         case let Ok(st) {
           var j = Json.newObject();
           j.set("statement", Json.fromText(st.view()));
@@ -217,6 +270,18 @@ fn makeAnswerer() HttpHandler {
     match u64.parse(capText.view()) {
       case let Ok(n) { svc.setMailCap(i64.from(n)); }
       case is Err { printStr("account-service: --mail-cap needs a number\n"); libc.exit(2i32); }
+    }
+  }
+  let ours = flagValue("--first-party");
+  if ours.len() > 0usize {
+    match fs.readFile(&Path.from(ours.view())) {
+      case let Ok(text) {
+        match svc.setFirstParty(text.view()) {
+          case let Ok(n) { printStr("account-service: first-party world prefixes: "); printUInt(u64.from(n)); printStr("\n"); }
+          case let Err(e) { printStr("account-service: the --first-party file is not usable: "); print <- e; printStr("\n"); libc.exit(2i32); }
+        }
+      }
+      case let Err(e) { printStr("account-service: the --first-party file could not be read\n"); libc.exit(2i32); }
     }
   }
   var cfg = None[MailConfig];
