@@ -11,7 +11,11 @@
 # D. a torn last record (the log file cut inside its last record): the restart has everything before it, drops the step, and the
 #    journal goes on working: a later move is kept across another restart.
 # E. without --journal a restarted server starts the board afresh (the old path, unchanged).
-# -Mutant runs every server with PEGASUS_MUTANT=NAME; the run must then FAIL: journal-skip-recover (the server leaves the old journal unread).
+# F. (W312) a new world: its created rule moves no part and commits nothing.
+# G. (W312) killed between a pick-up and its put-down: the created rule puts the piece back and clears `held`; a second restart changes
+#    nothing.
+# -Mutant runs every server with PEGASUS_MUTANT=NAME; the run must then FAIL: journal-skip-recover (the server leaves the old journal unread),
+# created-glide-dropped (G: a created rule's glide is not started). fresh-held (F) is the test's own: the served world starts with a piece held.
 # Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
 param([string]$Mutant = '')
 $here = Split-Path -Parent $PSCommandPath
@@ -111,6 +115,23 @@ function Journal-Line($s) {
   }
   $null
 }
+# The records of a journal's logs, in order (crc u32, length u32, lsn u64, kind u32, then the data); a field record (kind 1) has its
+# value, a landing (2) or checkpointed offset (3) its slot and offset
+function Journal-Records($jdir) {
+  foreach ($f in Get-ChildItem $jdir -File -Filter 'log-*.wal' -ErrorAction SilentlyContinue | Sort-Object Name) {
+    $fs = [System.IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite'); $ms = New-Object System.IO.MemoryStream; $fs.CopyTo($ms); $fs.Close()   # shared: a server may have it open
+    $b = $ms.ToArray(); $o = 0
+    while ($o + 20 -le $b.Length) {
+      $l = [int][BitConverter]::ToUInt32($b, $o + 4); if ($o + 20 + $l -gt $b.Length) { break }
+      $kind = [int][BitConverter]::ToUInt32($b, $o + 16); $d = $o + 20
+      $r = [pscustomobject]@{ kind = $kind; slot = -1; v = $null; value = $null }
+      if ($kind -eq 1) { $r.value = [BitConverter]::ToDouble($b, $d + 4) }
+      if ($kind -eq 2 -or $kind -eq 3) { $r.slot = [int][BitConverter]::ToUInt32($b, $d); $r.v = @(0, 1, 2 | ForEach-Object { [BitConverter]::ToDouble($b, $d + 4 + 8 * $_) }) }
+      $r
+      $o += 20 + $l
+    }
+  }
+}
 function Newest($jdir, $pat) { Get-ChildItem $jdir -File -Filter $pat | Sort-Object Name | Select-Object -Last 1 }
 
 $game = @(@('wp[4]', 28), @('bp[4]', 36), @('whiteKnight2', 21), @('blackKnight', 42), @('whiteBishop2', 34), @('blackBishop', 41),
@@ -126,6 +147,9 @@ try {
   $g = $g -replace 'eye: 3\.2 m', 'eye: 24 m'
   Set-Content -Path (Join-Path $dir 'chessg.ddd') -Value $g -NoNewline
   Copy-Item (Join-Path $worlds 'chess.state.ddd') (Join-Path $dir 'chessg.state.ddd')
+  if ($Mutant -eq 'fresh-held') {
+    (Get-Content (Join-Path $dir 'chessg.state.ddd') -Raw) -replace 'field held: part = None', 'field held: part = pieces.whiteQueen' | Set-Content (Join-Path $dir 'chessg.state.ddd') -NoNewline
+  }
   $out = Join-Path $tmp 'f.out'
   $file = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), $dir, '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
     -RedirectStandardOutput $out -RedirectStandardError (Join-Path $tmp 'f.err') -PassThru -WindowStyle Hidden
@@ -251,6 +275,48 @@ try {
   $s = Start-Server $dir $udp '' 0 $false
   $nj = Board-Now $join 'nj2'
   Check 'without --journal a restarted server starts the board afresh (the old path)' ($nj.Count -eq 0)
+  Kill-Server $s
+
+  # --- F (W312): a fresh world: its created rule has no piece held, so nothing moves and nothing is committed
+  $j6 = Join-Path $tmp 'j6'
+  $s = Start-Server $dir $udp $j6 1000 $false
+  $fresh = Board-Now $join 'fresh'
+  $recs = @(Journal-Records $j6)
+  Write-Output "   a new world after a client's 240 steps: $($fresh.Count) pieces away from the file, $($recs.Count) records in the journal"
+  Check 'a new chess world: no part moves and nothing is committed' ($fresh.Count -eq 0 -and $recs.Count -eq 0)
+  Kill-Server $s
+
+  # --- G (W312): killed between pick-up and put-down; the world's created rule puts the piece back
+  $j7 = Join-Path $tmp 'j7'
+  $s = Start-Server $dir $udp $j7 1000 $false
+  $piece = $game[0][0]
+  $c = Start-Client 'hold' ($join + @('--steps', '400') + (Moves-Args 120 @(, $game[0])) + @('--press-part', "200,pieces.$piece.body"))
+  $null = Finish $c 90
+  Kill-Server $s
+  $land = @(Journal-Records $j7 | Where-Object { $_.kind -eq 2 })
+  $slot = $land[-1].slot
+  $lifted = $land[-1].v
+  $rest = @($land | Where-Object { $_.slot -eq $slot })[-2].v
+  $heldBefore = @(Journal-Records $j7 | Where-Object { $_.kind -eq 1 })[-1].value
+  Write-Output "   at the kill: held = $heldBefore, the piece's offset ($($lifted -join ', ')), before the pick-up ($($rest -join ', '))"
+  Check 'at the kill the piece is held and lifted 4 cm' ($heldBefore -ge 0 -and [math]::Abs($lifted[1] - $rest[1] - 0.04) -lt 1e-6)
+  $s = Start-Server $dir $udp $j7 1000 $false
+  $back = Board-Now $join 'back'
+  $after = @(Journal-Records $j7 | Where-Object { $_.kind -eq 2 -and $_.slot -eq $slot })[-1].v
+  $heldAfter = @(Journal-Records $j7 | Where-Object { $_.kind -eq 1 })[-1].value
+  $off = ((0..2 | ForEach-Object { [math]::Abs($after[$_] - $rest[$_]) }) | Measure-Object -Maximum).Maximum
+  $y = [regex]::Match((Get-Content (Get-ChildItem $tmp -Filter 'c-back-*.out' | Select-Object -Last 1).FullName -Raw), "pieces\.$([regex]::Escape($piece))\.body at \([-\d.]+, ([-\d.]+),").Groups[1].Value
+  Write-Output "   after the restart: held = $heldAfter, offset ($($after -join ', ')), off by $off; the client shows its body at y $y"
+  Say-Board 'after the restart' $back (Expected @(, $game[0]))
+  Check 'after the restart the piece rests on its square (offset as before the pick-up, within 1e-6) and held is None' ($off -le 1e-6 -and $heldAfter -eq -1 -and (Same $back (Expected @(, $game[0]))))
+  $count = @(Journal-Records $j7).Count
+  Kill-Server $s
+  $s = Start-Server $dir $udp $j7 1000 $false
+  $c = Start-Client 'empty' ($join + @('--steps', '300', '--press-part', "120,squares.sq[44]"))   # a square clicked with nothing held
+  $null = Finish $c 60
+  $again = Board-Now $join 'again'
+  Write-Output "   after a second restart and a click on an empty square: $(@(Journal-Records $j7).Count) records (was $count)"
+  Check 'a second restart changes nothing: the same board, no new record, and a click on a square moves no piece' ((Same $again $back) -and @(Journal-Records $j7).Count -eq $count)
   Kill-Server $s
 }
 finally {
