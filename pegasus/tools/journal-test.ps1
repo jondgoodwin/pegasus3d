@@ -102,7 +102,15 @@ function Prefix-Of($seen, $moves) {
   -1
 }
 # A joining client's board: it joins, stands, and reads what the server says
-function Board-Now($join, $tag) { $c = Start-Client $tag ($join + @('--steps', '240')); $t = Finish $c 60; Read-Board $t }
+# (W312) A client that never joined shows an untouched board, which would pass a "nothing moved" check: try again, and give up loudly
+function Board-Now($join, $tag) {
+  foreach ($try in 1..3) {
+    $c = Start-Client $tag ($join + @('--steps', '240')); $t = Finish $c 60
+    if ("$t" -match 'sim: joined as person') { return Read-Board $t }
+    Write-Output "   ($tag: the client did not join, try $try)" | Out-Host
+  }
+  throw "$tag`: no client joined in three tries"
+}
 function Journal-Size($jdir) { [int](Get-ChildItem $jdir -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
 # The server's "pegasus-server: journal ..." line. The server is still running, so its redirected output fills as it starts: wait (up
 # to 30 s) for the line to be there whole (ending in a newline) rather than read the file once and find it not yet written (flake, 4 Dec).
@@ -123,7 +131,7 @@ function Journal-Records($jdir) {
     $b = $ms.ToArray(); $o = 0
     while ($o + 20 -le $b.Length) {
       $l = [int][BitConverter]::ToUInt32($b, $o + 4); if ($o + 20 + $l -gt $b.Length) { break }
-      $kind = [int][BitConverter]::ToUInt32($b, $o + 16); $d = $o + 20
+      $kind = [BitConverter]::ToUInt32($b, $o + 16); $d = $o + 20     # unsigned: worldjournal's own records use kinds past Int32
       $r = [pscustomobject]@{ kind = $kind; slot = -1; v = $null; value = $null }
       if ($kind -eq 1) { $r.value = [BitConverter]::ToDouble($b, $d + 4) }
       if ($kind -eq 2 -or $kind -eq 3) { $r.slot = [int][BitConverter]::ToUInt32($b, $d); $r.v = @(0, 1, 2 | ForEach-Object { [BitConverter]::ToDouble($b, $d + 4 + 8 * $_) }) }
@@ -197,6 +205,7 @@ try {
   $mid = Board-Now $join 'mid'
   $k = Prefix-Of $mid $game
   Write-Output "   after a kill in the middle of the moves, the board holds the first $k moves"
+  if ($k -lt 0) { Write-Output "   the board seen: $(($mid.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join '  ')" }
   Check 'a kill in the middle of a game leaves a whole number of the moves played, in order, and more than two' ($k -ge 3)
   Kill-Server $s
 
@@ -318,7 +327,21 @@ try {
   Write-Output "   after a second restart and a click on an empty square: $(@(Journal-Records $j7).Count) records (was $count)"
   Check 'a second restart changes nothing: the same board, no new record, and a click on a square moves no piece' ((Same $again $back) -and @(Journal-Records $j7).Count -eq $count)
   Kill-Server $s
+
+  # --- G2 (W312): a piece that never moved, picked up, then the kill: after the restart no piece is away from the file
+  $j8 = Join-Path $tmp 'j8'
+  $s = Start-Server $dir $udp $j8 1000 $false
+  $c = Start-Client 'hold2' ($join + @('--steps', '300', '--press-part', "120,pieces.whiteQueen.body"))
+  $null = Finish $c 90
+  Kill-Server $s
+  $s = Start-Server $dir $udp $j8 1000 $false
+  $home2 = Board-Now $join 'home'
+  $line = [regex]::Match((Get-Content (Get-ChildItem $tmp -Filter 'c-home-*.out' | Select-Object -Last 1).FullName -Raw), 'final part \S*?pieces\.\S+ at [^\r\n]*').Value
+  Write-Output "   never-moved piece picked up, killed, restarted: $($home2.Count) pieces away from the file $line"
+  Check 'a piece that never moved and was held at the kill is back where the file puts it' ($home2.Count -eq 0)
+  Kill-Server $s
 }
+catch { Check "the test ran to its end (it stopped at line $($_.InvocationInfo.ScriptLineNumber): $_)" $false }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
   if ($env:JOURNAL_LOGS) { New-Item -ItemType Directory -Force $env:JOURNAL_LOGS | Out-Null; Copy-Item (Join-Path $tmp '*.out'), (Join-Path $tmp '*.err') $env:JOURNAL_LOGS -Force }
