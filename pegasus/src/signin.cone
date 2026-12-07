@@ -11,6 +11,11 @@
 //   - otherwise, or with `--guest`: a guest statement, signed by a device key made on first use (`device.key`), whose person id for
 //     the world is made from a device secret (`device.secret`) and the world's id, so a guest is the same guest in one world only.
 // Plain http to the service, on this machine: the account service speaks no TLS yet (stage 1).
+//
+// W305, profiles (a console stand-in until the sign-in screens): `--profile ALIAS` joins as that profile of the signed-in account;
+// if it cannot (no token, no such profile) NO statement is sent, never the holder's or a guest's, which would lack the profile's
+// `young` claim. `--add-profile ALIAS --age-band BAND` adds one and ends. A `--signin` that makes the account asks for the holder's
+// own alias and age band on the standard input.
 
 // What a request to the account service came back with
 struct Answer {
@@ -38,6 +43,50 @@ actor Poster {
       case let Err(e) { print <- "signin: the account service did not answer: "; print <- e; print <- "\n"; Answer(0u32, String()) }
     }
   }
+
+  pub async fn fetch(self, url: String, bearer: String) Answer {
+    var req = httpclient.Request.make("GET", url.view());
+    var auth = String.from("Bearer ");
+    auth.append(bearer.view());
+    _ = req.headers.add("Authorization", auth.view());
+    let r = await client.sendIn(req, IoLimits.until(Instant.now() + Duration.fromSeconds(FETCH_LIMIT_SECONDS)));
+    match r {
+      case let Ok(res) { Answer(u32.from(res.status), String.from(res.body.view())) }
+      case let Err(e) { print <- "signin: the account service did not answer: "; print <- e; print <- "\n"; Answer(0u32, String()) }
+    }
+  }
+}
+
+// The id in a GET /profiles answer of the profile called 'called' (empty: the holder's own), or "" when there is none
+fn profileId(text: &str, called: &str) String {
+  var found = String();
+  let bytes: &Array[u8] = text;
+  match json.parse(bytes) {
+    case let Ok(j) {
+      match j.get("profiles") {
+        case let Some(list) {
+          var i = 0usize;
+          while i < list.len() {
+            match list.at(i) {
+              case let Some(p) {
+                var alias_ = String();
+                match p.getText("alias") { case let Some(v) { alias_ = String.from(v); } case is None[&str] {} }
+                let wanted = if called.len == 0usize { p.boolOr("own", false) } else { alias_.view() == called };
+                if wanted {
+                  match p.getText("profile") { case let Some(v) { found = String.from(v); } case is None[&str] {} }
+                }
+              }
+              case is None {}
+            }
+            i = i + 1usize;
+          }
+        }
+        case is None {}
+      }
+    }
+    case let Err(e) {}
+  }
+  found
 }
 
 // Text for a JSON string's inside: quotes and backslashes escaped (an email, a nonce and a world id hold nothing else odd)
@@ -111,8 +160,9 @@ actor Signer {
   accountUrl: String;               // the service's address, http://HOST:PORT
   dir: String;                      // where the token and the device's secrets are kept
   guest: bool;                      // never use a token: always a guest
+  profile: String;                  // --profile: the alias to join as (empty: the holder's own)
 
-  fn init(self: &new, accountUrl: String, dir: String, guest: bool) { *self = Self(Poster(), accountUrl, dir, guest); }
+  fn init(self: &new, accountUrl: String, dir: String, guest: bool, profile: String) { *self = Self(Poster(), accountUrl, dir, guest, profile); }
 
   fn tokenPath(self: &) String { joinPath(dir.view(), "refresh.txt") }
 
@@ -129,8 +179,9 @@ actor Signer {
     _ = done.send(a.status == 200u32);
   }
 
-  // Give the code: on success the refresh token is kept in the token file
-  pub async fn verify(self, email: String, code: String, done: Sender[bool]) {
+  // Give the code: on success the refresh token is kept in the token file. 'made' is sent first: the access token when this answer
+  // made the account (its holder is then asked for an alias and an age band), else nothing.
+  pub async fn verify(self, email: String, code: String, made: Sender[String], done: Sender[bool]) {
     var body = String.from("{\"email\":\"");
     body.append(jsonInside(email.view()).view());
     body.append("\",\"code\":\"");
@@ -138,7 +189,13 @@ actor Signer {
     body.append("\"}");
     let a = await poster.post(self.endpoint("/verify"), body, String());
     var ok = false;
+    var fresh = String();
     if a.status == 200u32 {
+      let bytes: &Array[u8] = a.text.view();
+      match json.parse(bytes) {
+        case let Ok(j) { if j.boolOr("new", false) { fresh = textField(a.text.view(), "access"); } }
+        case let Err(e) {}
+      }
       let token = textField(a.text.view(), "refresh");
       if token.len() > 0usize {
         _ = fs.makeDirAll(&Path.from(dir.view()));
@@ -149,6 +206,59 @@ actor Signer {
         }
       }
     } else { print <- "signin: the code was refused: "; printStr(a.text.view()); print <- "\n"; }
+    _ = made.send(fresh);
+    _ = done.send(ok);
+  }
+
+  // The holder's own alias and age band, for a new account (an empty one is left as it is)
+  pub async fn nameOwn(self, access: String, called: String, band: String, done: Sender[bool]) {
+    let list = await poster.fetch(self.endpoint("/profiles"), access.clone());
+    let id = profileId(list.text.view(), "");
+    var body = String.from("{\"profile\":\"");
+    body.append(jsonInside(id.view()).view());
+    body.append("\",\"alias\":\"");
+    body.append(jsonInside(called.view()).view());
+    body.append("\",\"ageBand\":\"");
+    body.append(jsonInside(band.view()).view());
+    body.append("\"}");
+    let a = await poster.post(self.endpoint("/profiles/update"), body, access);
+    if a.status != 200u32 { print <- "signin: refused: "; printStr(a.text.view()); print <- "\n"; }
+    _ = done.send(a.status == 200u32);
+  }
+
+  // A new access token from the kept refresh token, or "" when there is none or it was refused
+  async fn newAccess(self) String {
+    let token = readText(self.tokenPath().view());
+    if token.len() == 0usize { return String(); }
+    var rb = String.from("{\"refresh\":\"");
+    rb.append(jsonInside(token.view()).view());
+    rb.append("\"}");
+    let r = await poster.post(self.endpoint("/refresh"), rb, String());
+    let fresh = textField(r.text.view(), "refresh");
+    let access = textField(r.text.view(), "access");
+    if r.status == 200u32 && fresh.len() > 0usize && access.len() > 0usize {
+      _ = writeText(self.tokenPath().view(), fresh.view());      // the old one is spent: the new one is kept before anything else is done
+      return access;
+    }
+    print <- "signin: the token was not accepted ("; printStr(r.text.view()); print <- ")\n";
+    String()
+  }
+
+  // `--add-profile`: a profile of the signed-in account
+  pub async fn addProfile(self, called: String, band: String, done: Sender[bool]) {
+    let access = await self.newAccess();
+    var ok = false;
+    if access.len() > 0usize {
+      var body = String.from("{\"alias\":\"");
+      body.append(jsonInside(called.view()).view());
+      body.append("\",\"ageBand\":\"");
+      body.append(jsonInside(band.view()).view());
+      body.append("\"}");
+      let a = await poster.post(self.endpoint("/profiles"), body, access);
+      ok = a.status == 200u32;
+      if ok { print <- "signin: added the profile "; printStr(called.view()); print <- "\n"; }
+      else { print <- "signin: the profile was refused: "; printStr(a.text.view()); print <- "\n"; }
+    } else { print <- "signin: sign in first (--signin EMAIL) to add a profile\n"; }
     _ = done.send(ok);
   }
 
@@ -166,25 +276,30 @@ actor Signer {
   // The server's challenge: a statement for 'nonce' and 'worldId', and the Sim is given it
   pub async fn statementFor(self, nonce: String, worldId: String, sim: Sim) {
     var text = String();
-    let token = if guest { String() } else { readText(self.tokenPath().view()) };
-    if token.len() > 0usize {
-      var rb = String.from("{\"refresh\":\"");
-      rb.append(jsonInside(token.view()).view());
-      rb.append("\"}");
-      let r = await poster.post(self.endpoint("/refresh"), rb, String());
-      let fresh = textField(r.text.view(), "refresh");
-      let access = textField(r.text.view(), "access");
-      if r.status == 200u32 && fresh.len() > 0usize && access.len() > 0usize {
-        _ = writeText(self.tokenPath().view(), fresh.view());      // the old one is spent: the new one is kept before anything else is done
+    let access = if guest { String() } else { await self.newAccess() };
+    if access.len() > 0usize {
+      var picked = String();
+      var found = true;
+      if profile.len() > 0usize {
+        let list = await poster.fetch(self.endpoint("/profiles"), access.clone());
+        picked = profileId(list.text.view(), profile.view());
+        found = picked.len() > 0usize;
+      }
+      if found {
         var sb = String.from("{\"world\":\"");
         sb.append(jsonInside(worldId.view()).view());
         sb.append("\",\"nonce\":\"");
         sb.append(jsonInside(nonce.view()).view());
+        if picked.len() > 0usize { sb.append("\",\"profile\":\""); sb.append(jsonInside(picked.view()).view()); }
         sb.append("\"}");
         let s = await poster.post(self.endpoint("/statement"), sb, access);
         if s.status == 200u32 { text = textField(s.text.view(), "statement"); }
         else { print <- "signin: the service would not sign a statement: "; printStr(s.text.view()); print <- "\n"; }
-      } else { print <- "signin: the token was not accepted ("; printStr(r.text.view()); print <- "); this client is a guest\n"; }
+      }
+    }
+    if profile.len() > 0usize && text.len() == 0usize {
+      print <- "signin: cannot join as the profile "; printStr(profile.view()); print <- "; no statement is sent\n";
+      return;
     }
     if text.len() == 0usize { text = self.guestStatement(nonce.view(), worldId.view()); print <- "signin: answering the server as a guest\n"; }
     else { print <- "signin: answering the server as the signed-in person\n"; }

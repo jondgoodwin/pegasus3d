@@ -1,5 +1,6 @@
 # Sign-in test (W274): the account service, a server that trusts its keys, and headless browsers on loopback.
-# Cases: A signed in (admitted, named), B guest (admitted), C a statement for another world (refused), D no statement (refused after 900 steps).
+# Cases: A signed in (admitted, named), B guest (admitted), C a statement for another world (refused), D no statement (refused after its wait),
+# E the holder's child profile (W305: admitted under the child's alias, young).
 # Usage: signin-test.ps1 [-Mutant admit-unverified]   (with the mutant the test must FAIL: D gets in). Build first: pegasus, pegasusserver, accountservice (debug).
 param([string]$Mutant = "")
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -34,7 +35,8 @@ function Has($file, $pattern) { (Test-Path $file) -and (Select-String -Path $fil
 try {
   $aport = Get-Random -Minimum 8500 -Maximum 8900
   $port = Get-Random -Minimum 47200 -Maximum 48900
-  $acc = Start-P "account" $accExe @("$aport", "$out\accounts.db")
+  Set-Content "$out\first-party.txt" @("# our own worlds", "https://jondgoodwin.com/", "test-world")
+  $acc = Start-P "account" $accExe @("$aport", "$out\accounts.db", "--first-party", "$out\first-party.txt")
   if (-not (Wait-Line "$out\account.log" "isten|serving|port" 15)) { Start-Sleep -Seconds 1 }
   $url = "http://127.0.0.1:$aport"
   # sign in by an emailed code: the service prints the code on its console (the stand-in for mail); this script types it on the browser's stdin
@@ -51,10 +53,15 @@ try {
   if (-not (Wait-Line "$out\account.log" "the code for ada@example.org is \d{6}\s*$" 20)) { Write-Host "no code printed"; exit 1 }
   $code = (Select-String -Path "$out\account.log" -Pattern "the code for ada@example.org is (\d{6})").Matches[0].Groups[1].Value
   Write-Host "code typed: [$code]"
-  $cb = [System.Text.Encoding]::ASCII.GetBytes("$code`n"); $si.StandardInput.BaseStream.Write($cb, 0, $cb.Length); $si.StandardInput.BaseStream.Flush(); $si.StandardInput.Close()
+  # a new account: the code, then the holder's alias and age band
+  $cb = [System.Text.Encoding]::ASCII.GetBytes("$code`nAda L`nadult`n"); $si.StandardInput.BaseStream.Write($cb, 0, $cb.Length); $si.StandardInput.BaseStream.Flush(); $si.StandardInput.Close()
   Wait-Exit $si 30
   Set-Content "$out\signin.log" $siOut.Result
   Check "sign-in ended with the token kept" ($si.ExitCode -eq 0 -and (Has "$out\signin.log" "signed in as"))
+  # the holder adds a child's profile
+  $add = Start-P "addprofile" $exe @("--no-audio", "--add-profile", "Konner", "--age-band", "under13", "--account-url", $url, "--signin-dir", "$out\dirA")
+  Wait-Exit $add 30
+  Check "the child's profile was added" (Has "$out\addprofile.log" "added the profile Konner")
   Invoke-WebRequest "$url/jwks.json" -OutFile "$out\jwks.json" -UseBasicParsing
   if ($Mutant -ne "") { $env:PEGASUS_MUTANT = $Mutant }
   $world = "worlds\first.ddd"
@@ -63,20 +70,24 @@ try {
   if (-not (Wait-Line "$out\server.log" "Serving on UDP port" 30)) { Write-Host "server did not start"; exit 1 }
   $cl = @("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "200", "--stand")
   Copy-Item -Recurse "$out\dirA" "$out\dirC"   # a refresh token is spent once it is used, so C has its own copy, taken before A spends its own
+  Copy-Item -Recurse "$out\dirA" "$out\dirE"   # the same for E
   $a = Start-P "clientA" $exe ($cl + @("--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA"))
   Start-Sleep -Milliseconds 1500
   $b = Start-P "clientB" $exe ($cl + @("--world-id", "test-world", "--signin-dir", "$out\dirB", "--guest"))
   $c = Start-P "clientC" $exe ($cl + @("--world-id", "other-world", "--account-url", $url, "--signin-dir", "$out\dirC"))
   $d = Start-P "clientD" $exe (@("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "1400", "--stand", "--world-id", "test-world", "--signin-dir", "$out\dirD", "--no-statement"))
-  foreach ($p in @($a, $b, $c, $d)) { Wait-Exit $p 120 }
+  $e = Start-P "clientE" $exe ($cl + @("--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirE", "--profile", "Konner"))
+  foreach ($p in @($a, $b, $c, $d, $e)) { Wait-Exit $p 120 }
   Wait-Exit $srv 120
   $sl = "$out\server.log"
-  $joined = @(Select-String -Path $sl -Pattern "sim: person \d+ joined").Count
+  $joined = @(Select-String -Path $sl -Pattern "sim: person \d+ joined at step").Count
   Check "A joined signed in, with its name" (Has $sl "joined.*signed in as \S+ \([^,]+\)\s*$")
   Check "B joined as a guest" (Has $sl "joined.*\(guest \w+, guest\)")
   Check "C refused: its statement is bad" (Has $sl "refused: its statement is bad")
   Check "D refused: no statement" (Has $sl "refused: no statement")
-  Check "exactly two joined (A and B), got $joined" ($joined -eq 2)
+  Check "E joined as the child, young" (Has $sl "joined: Konner, young\s*$")
+  Check "A joined with the alias and band the holder typed" (Has $sl "joined: Ada L, adult\s*$")
+  Check "exactly three joined (A, B and E), got $joined" ($joined -eq 3)
 } catch { Write-Host "ERROR: $_"; $fail++ } finally {
   foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
   Remove-Item $env:PEGASUS_MESH_CACHE -Recurse -Force -ErrorAction SilentlyContinue
