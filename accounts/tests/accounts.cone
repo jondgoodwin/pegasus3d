@@ -3,6 +3,9 @@
 // and a spent one ends the family, and a statement carries a per-world id that differs between worlds and between people and checks
 // against the published key set. Our first-party worlds share one id; profiles are the holder's alone, carry an age band, and an
 // under13 one says "young"; an alias that looks like an email address, a phone number or a web address is refused.
+//
+// Every check runs twice, through the store actor: over SqliteEngine, and over MemEngine below, a TEST-ONLY engine in memory that
+// implements the same Engine trait (so the boundary is real). The service never uses MemEngine.
 
 mod accountstest;
 
@@ -11,6 +14,8 @@ import collections use *;
 import fs;
 import stdio use *;
 import jose use *;
+import sqlite use *;
+import actors;
 import accounts use *;
 
 fn failed[T](r: Result[T, AnyError]) bool { match r { case let Ok(v) { false } case let Err(e) { true } } }
@@ -48,60 +53,308 @@ fn claims(st: &str) String {
   out
 }
 
+// TEST ONLY: an engine that keeps the tables in memory, one list of rows each. A row's rowid is its index + 1 (nothing is deleted).
+const M_META = 0usize;     // name, value
+const M_ACCOUNTS = 1usize; // id, email, display name, created
+const M_CODES = 2usize;    // email, hash, created, expires, attempts, used
+const M_ASKS = 3usize;     // email, client, created
+const M_REFRESH = 4usize;  // token hash, account, expires, revoked
+const M_PROFILES = 5usize; // id, account, alias, age band, created, own
+const M_TABLES = 6usize;
+
+alias MemTables = List[Rows];
+
+fn copyOf(v: &Value) Value {
+  if v.isInt() { Value.int(v.asInt()) } else if v.isText() { Value.text(v.asText().view()) } else { Value.blob(v.asBlob().view()) }
+}
+
+fn rowOf(from: &Values) Values {
+  var out = List[Value]();
+  var i = 0usize;
+  while i < from.len() { out.push(copyOf(&from[i])); i = i + 1usize; }
+  out
+}
+
+// A row of two of another's columns
+fn pick2(r: &Values, a: usize, b: usize) Values { var v = List[Value](); v.push(copyOf(&r[a])); v.push(copyOf(&r[b])); v }
+
+fn copyTables(from: &MemTables) MemTables {
+  var out = List[Rows]();
+  var t = 0usize;
+  while t < from.len() {
+    var rows = List[Values]();
+    var i = 0usize;
+    while i < from[t].len() { rows.push(rowOf(&from[t][i])); i = i + 1usize; }
+    out.push(rows);
+    t = t + 1usize;
+  }
+  out
+}
+
+fn noTables() MemTables {
+  var out = List[Rows]();
+  var t = 0usize;
+  while t < M_TABLES { out.push(List[Values]()); t = t + 1usize; }
+  out
+}
+
+fn same(a: &Value, b: &Value) bool {
+  if a.isInt() { return b.isInt() && a.asInt() == b.asInt(); }
+  if b.isInt() { return false; }
+  let x = a.asBlob();
+  let y = b.asBlob();
+  if x.len() != y.len() { return false; }
+  var i = 0usize;
+  while i < x.len() { if x[i] != y[i] { return false; } i = i + 1usize; }
+  true
+}
+
+fn lower(t: &str) String {
+  var out = String();
+  var i = 0usize;
+  while i < t.len { var c = t[i]; if c >= 'A' && c <= 'Z' { c = c + 32u8; } out.appendByte(c); i = i + 1usize; }
+  out
+}
+
+fn one(rows: &uni Rows, v: Value) { var r = List[Value](); r.push(v); rows.push(r); }
+
+pub struct MemEngine is Engine {
+  tables: MemTables;
+  saved: MemTables;
+
+  pub fn open() MemEngine { MemEngine(noTables(), List[Rows]()) }
+
+  // count and oldest 'created' (column 'at') of the rows whose column 'key' is args[0] and that were created after args[1]
+  fn counted(self: &, t: usize, key: usize, at: usize, args: &Values) Rows {
+    var n = 0i64;
+    var oldest = 0i64;
+    var i = 0usize;
+    while i < tables[t].len() {
+      let made = tables[t][i][at].asInt();
+      if same(&tables[t][i][key], &args[0usize]) && made > args[1usize].asInt() {
+        if n == 0i64 || made < oldest { oldest = made; }
+        n = n + 1i64;
+      }
+      i = i + 1usize;
+    }
+    var r = List[Value]();
+    r.push(Value.int(n));
+    r.push(Value.int(oldest));
+    var out = List[Values]();
+    out.push(r);
+    out
+  }
+
+  pub fn run(self: &uni, q: Query, args: &Values) Result[Rows, AnyError] {
+    var out = List[Values]();
+    match q {
+      case is MetaGet {
+        var i = 0usize;
+        while i < tables[M_META].len() { if same(&tables[M_META][i][0usize], &args[0usize]) { one(&uni out, copyOf(&tables[M_META][i][1usize])); } i = i + 1usize; }
+      }
+      case is MetaPut { tables[M_META].push(rowOf(args)); }
+      case is CodesSince { out = self.counted(M_CODES, 0usize, 2usize, args); }
+      case is AsksForEmailSince { out = self.counted(M_ASKS, 0usize, 2usize, args); }
+      case is AsksForClientSince { out = self.counted(M_ASKS, 1usize, 2usize, args); }
+      case is AsksSince {
+        var n = 0i64;
+        var i = 0usize;
+        while i < tables[M_ASKS].len() { if tables[M_ASKS][i][2usize].asInt() > args[0usize].asInt() { n = n + 1i64; } i = i + 1usize; }
+        one(&uni out, Value.int(n));
+      }
+      case is CodesEnd {
+        var i = 0usize;
+        while i < tables[M_CODES].len() { if same(&tables[M_CODES][i][0usize], &args[0usize]) { tables[M_CODES][i][5usize] = Value.int(1i64); } i = i + 1usize; }
+      }
+      case is CodeInsert { var r = rowOf(args); r.push(Value.int(0i64)); r.push(Value.int(0i64)); tables[M_CODES].push(r); }
+      case is AskInsert { tables[M_ASKS].push(rowOf(args)); }
+      case is CodeLive {
+        var i = tables[M_CODES].len();
+        while i > 0usize && out.len() == 0usize {
+          i = i - 1usize;
+          if same(&tables[M_CODES][i][0usize], &args[0usize]) && tables[M_CODES][i][5usize].asInt() == 0i64 {
+            var r = List[Value]();
+            r.push(Value.int(i64.from(i) + 1i64));
+            r.push(copyOf(&tables[M_CODES][i][1usize]));
+            r.push(copyOf(&tables[M_CODES][i][4usize]));
+            r.push(copyOf(&tables[M_CODES][i][3usize]));
+            out.push(r);
+          }
+        }
+      }
+      case is CodeBump {
+        let i = usize.from(args[0usize].asInt() - 1i64);
+        let n = tables[M_CODES][i][4usize].asInt();
+        tables[M_CODES][i][4usize] = Value.int(n + 1i64);
+      }
+      case is CodeSpend { tables[M_CODES][usize.from(args[0usize].asInt() - 1i64)][5usize] = Value.int(1i64); }
+      case is AccountByEmail {
+        var i = 0usize;
+        while i < tables[M_ACCOUNTS].len() { if same(&tables[M_ACCOUNTS][i][1usize], &args[0usize]) { one(&uni out, copyOf(&tables[M_ACCOUNTS][i][0usize])); } i = i + 1usize; }
+      }
+      case is AccountInsert { tables[M_ACCOUNTS].push(rowOf(args)); }
+      case is WayInInsert { }
+      case is NameOf {
+        var i = 0usize;
+        while i < tables[M_ACCOUNTS].len() { if same(&tables[M_ACCOUNTS][i][0usize], &args[0usize]) { one(&uni out, copyOf(&tables[M_ACCOUNTS][i][2usize])); } i = i + 1usize; }
+      }
+      case is ProfileInsert { tables[M_PROFILES].push(rowOf(args)); }
+      case is OwnProfile {
+        var i = 0usize;
+        while i < tables[M_PROFILES].len() { if same(&tables[M_PROFILES][i][1usize], &args[0usize]) && tables[M_PROFILES][i][5usize].asInt() == 1i64 { one(&uni out, copyOf(&tables[M_PROFILES][i][0usize])); } i = i + 1usize; }
+      }
+      case is ProfileRow {
+        var i = 0usize;
+        while i < tables[M_PROFILES].len() { if same(&tables[M_PROFILES][i][0usize], &args[0usize]) { out.push(pick2(&tables[M_PROFILES][i], 2usize, 3usize)); } i = i + 1usize; }
+      }
+      case is ProfileOwned {
+        var i = 0usize;
+        while i < tables[M_PROFILES].len() { if same(&tables[M_PROFILES][i][0usize], &args[0usize]) && same(&tables[M_PROFILES][i][1usize], &args[1usize]) { one(&uni out, Value.int(1i64)); } i = i + 1usize; }
+      }
+      case is AliasTaken {
+        let want = lower(args[1usize].asText().view());
+        var i = 0usize;
+        while i < tables[M_PROFILES].len() {
+          if same(&tables[M_PROFILES][i][1usize], &args[0usize]) && lower(tables[M_PROFILES][i][2usize].asText().view()) == want && !same(&tables[M_PROFILES][i][0usize], &args[2usize]) { one(&uni out, Value.int(1i64)); }
+          i = i + 1usize;
+        }
+      }
+      case is ProfilesOf {
+        var own = 1i64;
+        while own >= 0i64 {
+          var i = 0usize;
+          while i < tables[M_PROFILES].len() {
+            if same(&tables[M_PROFILES][i][1usize], &args[0usize]) && tables[M_PROFILES][i][5usize].asInt() == own {
+              var r = pick2(&tables[M_PROFILES][i], 0usize, 2usize);
+              r.push(copyOf(&tables[M_PROFILES][i][3usize]));
+              r.push(Value.int(own));
+              out.push(r);
+            }
+            i = i + 1usize;
+          }
+          own = own - 1i64;
+        }
+      }
+      case is ProfileUpdate {
+        var i = 0usize;
+        while i < tables[M_PROFILES].len() {
+          if same(&tables[M_PROFILES][i][0usize], &args[2usize]) {
+            tables[M_PROFILES][i][2usize] = copyOf(&args[0usize]);
+            tables[M_PROFILES][i][3usize] = copyOf(&args[1usize]);
+          }
+          i = i + 1usize;
+        }
+      }
+      case is RefreshInsert { var r = rowOf(args); r.push(Value.int(0i64)); tables[M_REFRESH].push(r); }
+      case is RefreshFind {
+        var i = 0usize;
+        while i < tables[M_REFRESH].len() {
+          if same(&tables[M_REFRESH][i][0usize], &args[0usize]) {
+            var r = pick2(&tables[M_REFRESH][i], 1usize, 2usize);
+            r.push(copyOf(&tables[M_REFRESH][i][3usize]));
+            out.push(r);
+          }
+          i = i + 1usize;
+        }
+      }
+      case is RefreshSpend {
+        var i = 0usize;
+        while i < tables[M_REFRESH].len() { if same(&tables[M_REFRESH][i][0usize], &args[0usize]) { tables[M_REFRESH][i][3usize] = Value.int(1i64); } i = i + 1usize; }
+      }
+      case is RefreshRevokeAll {
+        var i = 0usize;
+        while i < tables[M_REFRESH].len() { if same(&tables[M_REFRESH][i][1usize], &args[0usize]) { tables[M_REFRESH][i][3usize] = Value.int(1i64); } i = i + 1usize; }
+      }
+    }
+    Ok[Rows, AnyError](out)
+  }
+
+  pub fn begin(self: &uni) Result[void, AnyError] { saved = copyTables(&tables); Ok[void, AnyError](nil) }
+  pub fn commit(self: &uni) Result[void, AnyError] { saved = List[Rows](); Ok[void, AnyError](nil) }
+  pub fn rollback(self: &uni) Result[void, AnyError] { tables = copyTables(&saved); saved = List[Rows](); Ok[void, AnyError](nil) }
+  pub fn close(self: &uni) { }
+}
+
+fn own(t: &str) String { String.from(t) }
+
 // The id a profile has in a world, from its checked statement
-fn idIn(svc: &mut Accounts, keys: &Keyset, access: &str, profile: &str, world: &str, now: i64) String {
-  let st = svc.statementFor(access, profile, world, "n", now).unwrap();
+fn idOf(r: Result[String, AnyError], keys: &Keyset, world: &str, now: i64) String {
+  let st = r.unwrap();
   checkStatement(st.view(), keys, world, "n", now).unwrap().sub.clone()
 }
 
-fn main() i32 {
-  let dir = fs.tempDir().unwrap();
-  let root = dir.path().join("db");
-  fs.makeDirAll(&root).unwrap();
-  let file = String.from(root.join("a.db").view());
-  var svc = Accounts.open(file.view()).unwrap();
-  let t0 = 1000000i64;
+// One request on its own actor, so many can be in flight at once: the code given, or "" when refused
+actor Asker[E: Engine] {
+  store: AccountStore[E];
 
+  pub async fn ask(self, email: String, client: String, now: i64) String {
+    match await store.requestCode(email, client, now) { case let Ok(code) { code } case let Err(e) { String() } }
+  }
+}
+
+// "<prefix><n>@example.org"
+fn numbered(prefix: &str, n: usize) String {
+  var who = String.from(prefix);
+  who.appendUInt(u64.from(n));
+  who.append("@example.org");
+  who
+}
+
+// Rows of 'codes' in the database file whose address starts "many", and how many addresses they are of
+fn storedCodes(file: &str) (i64, i64) {
+  var db = Db.open(file).unwrap();
+  var s = db.prepare("select count(*), count(distinct email) from codes where email like 'many%'").unwrap();
+  _ = s.step().unwrap();
+  let out = (s.colInt(0i32), s.colInt(1i32));
+  s.close();
+  db.close();
+  out
+}
+
+// All the checks, over one engine. 'file' is the database file when the engine has one, else "". 'cap' has a daily cap of 3.
+actor Checker[E: Engine] {
+  pub async fn run(self, svc: AccountStore[E], cap: AccountStore[E], file: String) {
+    let t0 = 1000000i64;
   beginCase("codes");
-  let c1 = svc.requestCode("Ada@Example.org ", "10.0.0.1", t0).unwrap();
+  let c1 = (await svc.requestCode(own("Ada@Example.org "), own("10.0.0.1"), t0)).unwrap();
   expectInt(i64.from(c1.len()), 6i64, "a code is 6 digits");
-  expect(failed(svc.verify("ada@example.org", "wrong1", t0 + 1i64)), "a wrong code is refused");
-  let s1 = svc.verify("ada@example.org", c1.view(), t0 + 2i64).unwrap();
+  expect(failed((await svc.verify(own("ada@example.org"), own("wrong1"), t0 + 1i64))), "a wrong code is refused");
+  let s1 = (await svc.verify(own("ada@example.org"), own(c1.view()), t0 + 2i64)).unwrap();
   expect(s1.name.view() == "ada", "the account's name is the address's first part");
-  expect(failed(svc.verify("ada@example.org", c1.view(), t0 + 3i64)), "a code cannot be used twice");
-  expect(failed(svc.requestCode("not an email", "10.0.0.1", t0)), "a non-address is refused");
-  let c2 = svc.requestCode("grace@example.org", "10.0.0.1", t0).unwrap();
+  expect(failed((await svc.verify(own("ada@example.org"), own(c1.view()), t0 + 3i64))), "a code cannot be used twice");
+  expect(failed((await svc.requestCode(own("not an email"), own("10.0.0.1"), t0))), "a non-address is refused");
+  let c2 = (await svc.requestCode(own("grace@example.org"), own("10.0.0.1"), t0)).unwrap();
   var k = 0i64;
-  while k < 5i64 { expect(failed(svc.verify("grace@example.org", "000000x", t0 + 1i64)), "a wrong answer counts"); k = k + 1i64; }
-  expect(failed(svc.verify("grace@example.org", c2.view(), t0 + 2i64)), "after 5 wrong answers the right one is refused");
-  expect(failed(svc.verify("alan@example.org", "123456", t0)), "an address with no code is refused");
+  while k < 5i64 { expect(failed((await svc.verify(own("grace@example.org"), own("000000x"), t0 + 1i64))), "a wrong answer counts"); k = k + 1i64; }
+  expect(failed((await svc.verify(own("grace@example.org"), own(c2.view()), t0 + 2i64))), "after 5 wrong answers the right one is refused");
+  expect(failed((await svc.verify(own("alan@example.org"), own("123456"), t0))), "an address with no code is refused");
   endCase();
 
   beginCase("expiry");
-  let c3 = svc.requestCode("alan@example.org", "10.0.0.1", t0).unwrap();
-  expect(failed(svc.verify("alan@example.org", c3.view(), t0 + 601i64)), "an expired code is refused");
-  let c3b = svc.requestCode("alan@example.org", "10.0.0.1", t0 + 700i64).unwrap();
-  expect(has(reason(svc.verify("alan@example.org", c3b.view(), t0 + 700i64 + 600i64)).view(), "expired"), "the refusal says it expired");
-  let c3c = svc.requestCode("alan@example.org", "10.0.0.1", t0 + 1400i64).unwrap();
-  expect(!failed(svc.verify("alan@example.org", c3c.view(), t0 + 1400i64 + 599i64)), "a code just inside its 10 minutes works");
+  let c3 = (await svc.requestCode(own("alan@example.org"), own("10.0.0.1"), t0)).unwrap();
+  expect(failed((await svc.verify(own("alan@example.org"), own(c3.view()), t0 + 601i64))), "an expired code is refused");
+  let c3b = (await svc.requestCode(own("alan@example.org"), own("10.0.0.1"), t0 + 700i64)).unwrap();
+  expect(has(reason((await svc.verify(own("alan@example.org"), own(c3b.view()), t0 + 700i64 + 600i64))).view(), "expired"), "the refusal says it expired");
+  let c3c = (await svc.requestCode(own("alan@example.org"), own("10.0.0.1"), t0 + 1400i64)).unwrap();
+  expect(!failed((await svc.verify(own("alan@example.org"), own(c3c.view()), t0 + 1400i64 + 599i64))), "a code just inside its 10 minutes works");
   endCase();
 
   beginCase("rate limit");
-  _ = svc.requestCode("rate@example.org", "10.0.0.1", t0).unwrap();
-  _ = svc.requestCode("rate@example.org", "10.0.0.1", t0 + 1i64).unwrap();
-  _ = svc.requestCode("rate@example.org", "10.0.0.1", t0 + 2i64).unwrap();
-  expect(failed(svc.requestCode("rate@example.org", "10.0.0.1", t0 + 3i64)), "a fourth code within a minute is refused");
-  expect(!failed(svc.requestCode("rate@example.org", "10.0.0.1", t0 + 70i64)), "and one a minute on is given");
+  _ = (await svc.requestCode(own("rate@example.org"), own("10.0.0.1"), t0)).unwrap();
+  _ = (await svc.requestCode(own("rate@example.org"), own("10.0.0.1"), t0 + 1i64)).unwrap();
+  _ = (await svc.requestCode(own("rate@example.org"), own("10.0.0.1"), t0 + 2i64)).unwrap();
+  expect(failed((await svc.requestCode(own("rate@example.org"), own("10.0.0.1"), t0 + 3i64))), "a fourth code within a minute is refused");
+  expect(!failed((await svc.requestCode(own("rate@example.org"), own("10.0.0.1"), t0 + 70i64))), "and one a minute on is given");
   endCase();
 
   beginCase("hourly limit per address");
   var h = 0i64;
-  while h < 5i64 { _ = svc.requestCode("hour@example.org", "10.0.0.2", t0 + h * 100i64).unwrap(); h = h + 1i64; }
-  let sixth = reason(svc.requestCode("hour@example.org", "10.0.0.2", t0 + 500i64));
+  while h < 5i64 { _ = (await svc.requestCode(own("hour@example.org"), own("10.0.0.2"), t0 + h * 100i64)).unwrap(); h = h + 1i64; }
+  let sixth = reason((await svc.requestCode(own("hour@example.org"), own("10.0.0.2"), t0 + 500i64)));
   expect(sixth.len() > 0usize, "the sixth code for one address within the hour is refused");
   expect(has(sixth.view(), "too many codes for this address") && has(sixth.view(), "52 minutes"), "and the refusal says why and for how many minutes");
-  expect(!failed(svc.requestCode("hour@example.org", "10.0.0.2", t0 + 3601i64)), "an hour after the first, one is given");
-  expect(!failed(svc.requestCode("other-hour@example.org", "10.0.0.2", t0 + 500i64)), "another address is not held up");
+  expect(!failed((await svc.requestCode(own("hour@example.org"), own("10.0.0.2"), t0 + 3601i64))), "an hour after the first, one is given");
+  expect(!failed((await svc.requestCode(own("other-hour@example.org"), own("10.0.0.2"), t0 + 500i64))), "another address is not held up");
   endCase();
 
   beginCase("hourly limit per client");
@@ -110,146 +363,212 @@ fn main() i32 {
     var who = String.from("c");
     who.appendUInt(u64.from(c));
     who.append("@example.org");
-    _ = svc.requestCode(who.view(), "10.9.9.9", t0 + c).unwrap();
+    _ = (await svc.requestCode(own(who.view()), own("10.9.9.9"), t0 + c)).unwrap();
     c = c + 1i64;
   }
-  let over = reason(svc.requestCode("c21@example.org", "10.9.9.9", t0 + 30i64));
+  let over = reason((await svc.requestCode(own("c21@example.org"), own("10.9.9.9"), t0 + 30i64)));
   expect(has(over.view(), "your connection"), "the 21st code from one client address within the hour is refused, with its reason");
-  expect(!failed(svc.requestCode("c21@example.org", "10.9.9.8", t0 + 30i64)), "another client address is not held up");
+  expect(!failed((await svc.requestCode(own("c21@example.org"), own("10.9.9.8"), t0 + 30i64))), "another client address is not held up");
   endCase();
 
   beginCase("refresh");
-  let r2 = svc.refresh(s1.refresh.view(), t0 + 10i64).unwrap();
+  let r2 = (await svc.refresh(own(s1.refresh.view()), t0 + 10i64)).unwrap();
   expect(r2.refresh != s1.refresh, "a refresh gives a new refresh token");
-  expect(failed(svc.refresh(s1.refresh.view(), t0 + 11i64)), "the spent one is refused");
-  expect(failed(svc.refresh(r2.refresh.view(), t0 + 12i64)), "and its coming back ended the new one too");
-  expect(failed(svc.refresh("not-a-token", t0 + 12i64)), "an unknown token is refused");
-  let c4 = svc.requestCode("ada@example.org", "10.0.0.1", t0 + 100i64).unwrap();
-  let s4 = svc.verify("ada@example.org", c4.view(), t0 + 101i64).unwrap();
-  expect(!failed(svc.refresh(s4.refresh.view(), t0 + 7776000i64 - 5i64)), "a refresh within its 90 days works");
-  let c5 = svc.requestCode("ada@example.org", "10.0.0.1", t0 + 200i64).unwrap();
-  let s5 = svc.verify("ada@example.org", c5.view(), t0 + 201i64).unwrap();
-  expect(failed(svc.refresh(s5.refresh.view(), t0 + 201i64 + 7776001i64)), "a refresh after its 90 days is refused");
+  expect(failed((await svc.refresh(own(s1.refresh.view()), t0 + 11i64))), "the spent one is refused");
+  expect(failed((await svc.refresh(own(r2.refresh.view()), t0 + 12i64))), "and its coming back ended the new one too");
+  expect(failed((await svc.refresh(own("not-a-token"), t0 + 12i64))), "an unknown token is refused");
+  let c4 = (await svc.requestCode(own("ada@example.org"), own("10.0.0.1"), t0 + 100i64)).unwrap();
+  let s4 = (await svc.verify(own("ada@example.org"), own(c4.view()), t0 + 101i64)).unwrap();
+  expect(!failed((await svc.refresh(own(s4.refresh.view()), t0 + 7776000i64 - 5i64))), "a refresh within its 90 days works");
+  let c5 = (await svc.requestCode(own("ada@example.org"), own("10.0.0.1"), t0 + 200i64)).unwrap();
+  let s5 = (await svc.verify(own("ada@example.org"), own(c5.view()), t0 + 201i64)).unwrap();
+  expect(failed((await svc.refresh(own(s5.refresh.view()), t0 + 201i64 + 7776001i64))), "a refresh after its 90 days is refused");
   endCase();
 
   beginCase("statements");
   var keys = Keyset.empty();
-  expectInt(i64.from(keys.addFromJwks(svc.jwks().view()).unwrap()), 1i64, "the service publishes its key");
+  expectInt(i64.from(keys.addFromJwks((await svc.jwks()).view()).unwrap()), 1i64, "the service publishes its key");
   let now = t0 + 300i64;
-  let c6 = svc.requestCode("ada@example.org", "10.0.0.1", now).unwrap();
-  let s6 = svc.verify("ada@example.org", c6.view(), now).unwrap();
-  let stA = svc.statementFor(s6.access.view(), "", "world-a", "nonce-1", now).unwrap();
+  let c6 = (await svc.requestCode(own("ada@example.org"), own("10.0.0.1"), now)).unwrap();
+  let s6 = (await svc.verify(own("ada@example.org"), own(c6.view()), now)).unwrap();
+  let stA = (await svc.statementFor(own(s6.access.view()), own(""), own("world-a"), own("nonce-1"), now)).unwrap();
   let a = checkStatement(stA.view(), &keys, "world-a", "nonce-1", now).unwrap();
-  let stA2 = svc.statementFor(s6.access.view(), "", "world-a", "nonce-2", now).unwrap();
+  let stA2 = (await svc.statementFor(own(s6.access.view()), own(""), own("world-a"), own("nonce-2"), now)).unwrap();
   let a2 = checkStatement(stA2.view(), &keys, "world-a", "nonce-2", now).unwrap();
-  let stB = svc.statementFor(s6.access.view(), "", "world-b", "nonce-1", now).unwrap();
+  let stB = (await svc.statementFor(own(s6.access.view()), own(""), own("world-b"), own("nonce-1"), now)).unwrap();
   let b = checkStatement(stB.view(), &keys, "world-b", "nonce-1", now).unwrap();
   expect(a.sub == a2.sub, "the same person in the same world has the same id");
   expect(a.sub != b.sub, "the same person in another world has another id");
   expect(a.name.view() == "ada" && !a.guest, "the statement carries the name and is not a guest's");
-  let cg = svc.requestCode("grace2@example.org", "10.0.0.1", now).unwrap();
-  let sg = svc.verify("grace2@example.org", cg.view(), now).unwrap();
-  let stG = svc.statementFor(sg.access.view(), "", "world-a", "nonce-1", now).unwrap();
+  let cg = (await svc.requestCode(own("grace2@example.org"), own("10.0.0.1"), now)).unwrap();
+  let sg = (await svc.verify(own("grace2@example.org"), own(cg.view()), now)).unwrap();
+  let stG = (await svc.statementFor(own(sg.access.view()), own(""), own("world-a"), own("nonce-1"), now)).unwrap();
   let g = checkStatement(stG.view(), &keys, "world-a", "nonce-1", now).unwrap();
   expect(g.sub != a.sub, "another person in the same world has another id");
   expect(failed(checkStatement(stA.view(), &keys, "world-b", "nonce-1", now)), "a statement for one world is refused by another");
-  expect(failed(svc.statementFor(stA.view(), "", "world-a", "nonce-1", now)), "a world statement is not an access token");
-  expect(failed(svc.statementFor(s6.access.view(), "", "world-a", "nonce-1", now + 601i64)), "an expired access token is refused");
+  expect(failed((await svc.statementFor(own(stA.view()), own(""), own("world-a"), own("nonce-1"), now))), "a world statement is not an access token");
+  expect(failed((await svc.statementFor(own(s6.access.view()), own(""), own("world-a"), own("nonce-1"), now + 601i64))), "an expired access token is refused");
   endCase();
 
   beginCase("first-party worlds");
-  expect(failed(svc.setFirstParty("https://x.com\n")), "a web address with no '/' after its host is refused");
-  expectInt(i64.from(svc.setFirstParty("# ours\nhttps://jondgoodwin.com/\n\ntest-world\n").unwrap()), 2i64, "two prefixes are taken");
-  let ours1 = idIn(&mut svc, &keys, s6.access.view(), "", "https://jondgoodwin.com/island", now);
-  let ours2 = idIn(&mut svc, &keys, s6.access.view(), "", "test-world", now);
-  let far1 = idIn(&mut svc, &keys, s6.access.view(), "", "https://one.example.net/w", now);
-  let far2 = idIn(&mut svc, &keys, s6.access.view(), "", "https://two.example.net/w", now);
+  expect(failed((await svc.setFirstParty(own("https://x.com\n")))), "a web address with no '/' after its host is refused");
+  expectInt(i64.from((await svc.setFirstParty(own("# ours\nhttps://jondgoodwin.com/\n\ntest-world\n"))).unwrap()), 2i64, "two prefixes are taken");
+  let ours1 = idOf(await svc.statementFor(own(s6.access.view()), own(""), own("https://jondgoodwin.com/island"), own("n"), now), &keys, "https://jondgoodwin.com/island", now);
+  let ours2 = idOf(await svc.statementFor(own(s6.access.view()), own(""), own("test-world"), own("n"), now), &keys, "test-world", now);
+  let far1 = idOf(await svc.statementFor(own(s6.access.view()), own(""), own("https://one.example.net/w"), own("n"), now), &keys, "https://one.example.net/w", now);
+  let far2 = idOf(await svc.statementFor(own(s6.access.view()), own(""), own("https://two.example.net/w"), own("n"), now), &keys, "https://two.example.net/w", now);
   expect(ours1 == ours2, "two of our worlds give one id");
   expect(far1 != far2, "two strangers' worlds give two ids");
   expect(far1 != ours1 && far2 != ours1, "and neither is ours");
-  expect(failed(svc.statementFor(s6.access.view(), "", "first-party", "n", now)), "no world may call itself by the shared sector's name");
+  expect(failed((await svc.statementFor(own(s6.access.view()), own(""), own("first-party"), own("n"), now))), "no world may call itself by the shared sector's name");
   endCase();
 
   beginCase("profiles");
   expect(s1.isNew && !s6.isNew, "only the answer that makes the account says it is new");
-  let kid = svc.addProfile(s6.access.view(), "Konner", "under13", now).unwrap();
-  let list = svc.profiles(s6.access.view(), now).unwrap();
+  let kid = (await svc.addProfile(own(s6.access.view()), own("Konner"), own("under13"), now)).unwrap();
+  let list = (await svc.profiles(own(s6.access.view()), now)).unwrap();
   expectInt(i64.from(list.len()), 2i64, "the holder's own and the child's");
   expect(list[0usize].own && list[0usize].aliasName.view() == "ada" && !list[1usize].own && list[1usize].aliasName.view() == "Konner", "the holder's own comes first");
-  let kidOurs = idIn(&mut svc, &keys, s6.access.view(), kid.id.view(), "test-world", now);
-  let kidFar = idIn(&mut svc, &keys, s6.access.view(), kid.id.view(), "https://one.example.net/w", now);
+  let kidOurs = idOf(await svc.statementFor(own(s6.access.view()), own(kid.id.view()), own("test-world"), own("n"), now), &keys, "test-world", now);
+  let kidFar = idOf(await svc.statementFor(own(s6.access.view()), own(kid.id.view()), own("https://one.example.net/w"), own("n"), now), &keys, "https://one.example.net/w", now);
   expect(kidOurs != ours1, "a child's id differs from its holder's in our world");
   expect(kidFar != far1, "and in a stranger's");
-  expect(failed(svc.addProfile(s6.access.view(), "konner", "adult", now)), "two profiles of one account cannot share an alias");
-  expect(failed(svc.addProfile(s6.access.view(), "Other", "teen", now)), "an unknown age band is refused");
-  expect(failed(svc.profiles("", now)), "listing without a token is refused");
-  expect(failed(svc.profiles("not.a.token", now)), "and with a wrong one");
-  expect(failed(svc.addProfile("not.a.token", "Other", "adult", now)), "adding with a wrong token is refused");
-  expect(failed(svc.updateProfile("not.a.token", kid.id.view(), "Other", "adult", now)), "changing with a wrong token is refused");
-  expect(failed(svc.statementFor("", kid.id.view(), "test-world", "n", now)), "a statement without a token is refused");
-  expect(failed(svc.updateProfile(sg.access.view(), kid.id.view(), "Stolen", "adult", now)), "another account's token cannot change a profile");
-  expect(failed(svc.statementFor(sg.access.view(), kid.id.view(), "test-world", "n", now)), "nor be given its statement");
+  expect(failed((await svc.addProfile(own(s6.access.view()), own("konner"), own("adult"), now))), "two profiles of one account cannot share an alias");
+  expect(failed((await svc.addProfile(own(s6.access.view()), own("Other"), own("teen"), now))), "an unknown age band is refused");
+  expect(failed((await svc.profiles(own(""), now))), "listing without a token is refused");
+  expect(failed((await svc.profiles(own("not.a.token"), now))), "and with a wrong one");
+  expect(failed((await svc.addProfile(own("not.a.token"), own("Other"), own("adult"), now))), "adding with a wrong token is refused");
+  expect(failed((await svc.updateProfile(own("not.a.token"), own(kid.id.view()), own("Other"), own("adult"), now))), "changing with a wrong token is refused");
+  expect(failed((await svc.statementFor(own(""), own(kid.id.view()), own("test-world"), own("n"), now))), "a statement without a token is refused");
+  expect(failed((await svc.updateProfile(own(sg.access.view()), own(kid.id.view()), own("Stolen"), own("adult"), now))), "another account's token cannot change a profile");
+  expect(failed((await svc.statementFor(own(sg.access.view()), own(kid.id.view()), own("test-world"), own("n"), now))), "nor be given its statement");
   endCase();
 
   beginCase("age bands");
-  let unsaid = svc.statementFor(s6.access.view(), "", "test-world", "n", now).unwrap();
+  let unsaid = (await svc.statementFor(own(s6.access.view()), own(""), own("test-world"), own("n"), now)).unwrap();
   let unsaidClaims = claims(unsaid.view());
   expect(has(unsaidClaims.view(), "\"ageBand\":\"under13\"") && has(unsaidClaims.view(), "\"young\":true"), "a profile with no band reads as under13 and young");
-  let child = svc.statementFor(s6.access.view(), kid.id.view(), "test-world", "n", now).unwrap();
+  let child = (await svc.statementFor(own(s6.access.view()), own(kid.id.view()), own("test-world"), own("n"), now)).unwrap();
   let c0 = checkStatement(child.view(), &keys, "test-world", "n", now).unwrap();
   expect(c0.young && c0.ageBand.view() == "under13" && c0.name.view() == "Konner", "an under13 profile's statement has its alias and is young");
-  expect(!failed(svc.updateProfile(s6.access.view(), list[0usize].id.view(), "", "adult", now)), "the holder sets their own band");
-  let grown = svc.statementFor(s6.access.view(), "", "test-world", "n", now).unwrap();
+  expect(!failed((await svc.updateProfile(own(s6.access.view()), own(list[0usize].id.view()), own(""), own("adult"), now))), "the holder sets their own band");
+  let grown = (await svc.statementFor(own(s6.access.view()), own(""), own("test-world"), own("n"), now)).unwrap();
   let grownClaims = claims(grown.view());
   expect(has(grownClaims.view(), "\"ageBand\":\"adult\"") && !has(grownClaims.view(), "young"), "an adult's statement has no young claim");
-  let after = svc.profiles(s6.access.view(), now).unwrap();
+  let after = (await svc.profiles(own(s6.access.view()), now)).unwrap();
   expect(after[0usize].aliasName.view() == "ada", "an empty alias left it as it was");
-  expect(!failed(svc.updateProfile(s6.access.view(), kid.id.view(), "Konner G", "", now)), "a rename");
-  let renamed = svc.statementFor(s6.access.view(), kid.id.view(), "test-world", "n", now).unwrap();
+  expect(!failed((await svc.updateProfile(own(s6.access.view()), own(kid.id.view()), own("Konner G"), own(""), now))), "a rename");
+  let renamed = (await svc.statementFor(own(s6.access.view()), own(kid.id.view()), own("test-world"), own("n"), now)).unwrap();
   let r0 = checkStatement(renamed.view(), &keys, "test-world", "n", now).unwrap();
   expect(r0.name.view() == "Konner G" && r0.young && r0.sub == c0.sub, "keeps the band and the id");
   endCase();
 
   beginCase("aliases");
-  expect(has(reason(svc.addProfile(s6.access.view(), "x", "adult", now)).view(), "2 to 24"), "one character is too few");
-  expect(has(reason(svc.addProfile(s6.access.view(), "abcdefghijklmnopqrstuvwxy", "adult", now)).view(), "2 to 24"), "25 are too many");
-  expect(has(reason(svc.addProfile(s6.access.view(), "ab\ncd", "adult", now)).view(), "control"), "a line break is refused");
-  expect(has(reason(svc.addProfile(s6.access.view(), "kid@home", "adult", now)).view(), "email"), "an email address is refused");
-  expect(has(reason(svc.addProfile(s6.access.view(), "(555) 123-4567", "adult", now)).view(), "phone"), "a phone number is refused");
-  expect(has(reason(svc.addProfile(s6.access.view(), "mysite.com", "adult", now)).view(), "web address"), "a web address is refused");
-  expect(!failed(svc.addProfile(s6.access.view(), "Mr. Cosmo 42", "adult", now)), "a good alias is taken");
-  expect(has(reason(svc.updateProfile(s6.access.view(), kid.id.view(), "www.kid", "", now)).view(), "web address"), "a rename is held to the same rules");
+  expect(has(reason((await svc.addProfile(own(s6.access.view()), own("x"), own("adult"), now))).view(), "2 to 24"), "one character is too few");
+  expect(has(reason((await svc.addProfile(own(s6.access.view()), own("abcdefghijklmnopqrstuvwxy"), own("adult"), now))).view(), "2 to 24"), "25 are too many");
+  expect(has(reason((await svc.addProfile(own(s6.access.view()), own("ab\ncd"), own("adult"), now))).view(), "control"), "a line break is refused");
+  expect(has(reason((await svc.addProfile(own(s6.access.view()), own("kid@home"), own("adult"), now))).view(), "email"), "an email address is refused");
+  expect(has(reason((await svc.addProfile(own(s6.access.view()), own("(555) 123-4567"), own("adult"), now))).view(), "phone"), "a phone number is refused");
+  expect(has(reason((await svc.addProfile(own(s6.access.view()), own("mysite.com"), own("adult"), now))).view(), "web address"), "a web address is refused");
+  expect(!failed((await svc.addProfile(own(s6.access.view()), own("Mr. Cosmo 42"), own("adult"), now))), "a good alias is taken");
+  expect(has(reason((await svc.updateProfile(own(s6.access.view()), own(kid.id.view()), own("www.kid"), own(""), now))).view(), "web address"), "a rename is held to the same rules");
   endCase();
 
   beginCase("statement size");
   var wide = String();
   var w = 0usize;
   while w < 24usize { wide.appendByte(240u8); wide.appendByte(159u8); wide.appendByte(152u8); wide.appendByte(128u8); w = w + 1usize; }
-  let big = svc.addProfile(s6.access.view(), wide.view(), "under13", now).unwrap();
+  let big = (await svc.addProfile(own(s6.access.view()), own(wide.view()), own("under13"), now)).unwrap();
   var url = String.from("https://jondgoodwin.com/");
   while url.len() < 100usize { url.append("w"); }
-  let longest = svc.statementFor(s6.access.view(), big.id.view(), url.view(), "AAAAAAAAAAAAAAAAAAAAAA", now).unwrap();
+  let longest = (await svc.statementFor(own(s6.access.view()), own(big.id.view()), own(url.view()), own("AAAAAAAAAAAAAAAAAAAAAA"), now)).unwrap();
   print <- "longest statement: "; print <- longest.len(); print <- " bytes\n";
   expect(longest.len() < 1000usize, "it fits the wire's 1000 bytes");
   endCase();
-  svc.close();
+  beginCase("twenty at once");
+  var many = List[actors.Future[String]]();
+  var q = 0usize;
+  while q < 20usize {
+    var client = String.from("10.7.0.");
+    client.appendUInt(u64.from(q));
+    many.push(Asker[E](svc).ask(numbered("many", q), client, t0 + 10000i64));
+    q = q + 1usize;
+  }
+  var given = 0i64;
+  var good = 0i64;
+  while many.len() > 0usize {
+    let who = numbered("many", many.len() - 1usize);
+    let code = await many.pop().unwrap();
+    if code.len() > 0usize {
+      given = given + 1i64;
+      if !failed(await svc.verify(who, code, t0 + 10001i64)) { good = good + 1i64; }
+    }
+  }
+  expectInt(given, 20i64, "twenty addresses asking at once are all given a code");
+  expectInt(good, 20i64, "and each code signs its own address in");
+  if file.len() > 0usize {
+    let stored = storedCodes(file.view());
+    expectInt(stored.0, 20i64, "twenty codes are stored");
+    expectInt(stored.1, 20i64, "one for each address");
+  }
+  endCase();
+
+  beginCase("six at once for one address");
+  var burst = List[actors.Future[String]]();
+  var j = 0usize;
+  while j < 6usize { burst.push(Asker[E](svc).ask(own("six@example.org"), own("10.8.0.1"), t0 + 20000i64)); j = j + 1usize; }
+  var burstGiven = 0i64;
+  while burst.len() > 0usize { let code = await burst.pop().unwrap(); if code.len() > 0usize { burstGiven = burstGiven + 1i64; } }
+  expectInt(burstGiven, 3i64, "the burst rule holds: three of six");
+  var early = 0i64;
+  while early < 3i64 { _ = (await svc.requestCode(own("late@example.org"), own("10.8.0.2"), t0 + 30000i64 + early * 100i64)).unwrap(); early = early + 1i64; }
+  var late = List[actors.Future[String]]();
+  var m = 0usize;
+  while m < 6usize { late.push(Asker[E](svc).ask(own("late@example.org"), own("10.8.0.2"), t0 + 30300i64)); m = m + 1usize; }
+  var lateGiven = 0i64;
+  while late.len() > 0usize { let code = await late.pop().unwrap(); if code.len() > 0usize { lateGiven = lateGiven + 1i64; } }
+  expectInt(lateGiven, 2i64, "the hourly rule holds: after three, two of six (five in the hour)");
+  endCase();
+  _ = await svc.close();
 
   beginCase("daily cap");
-  let file2 = String.from(root.join("b.db").view());
-  var cap = Accounts.open(file2.view()).unwrap();
-  cap.setMailCap(3i64);
-  _ = cap.requestCode("a@example.org", "10.1.1.1", t0).unwrap();
-  _ = cap.requestCode("b@example.org", "10.1.1.2", t0 + 1i64).unwrap();
-  _ = cap.requestCode("c@example.org", "10.1.1.3", t0 + 2i64).unwrap();
-  expect(!cap.takeCapNotice(), "nothing is logged before the cap refuses");
-  let capped = reason(cap.requestCode("d@example.org", "10.1.1.4", t0 + 3i64));
+  _ = (await cap.requestCode(own("a@example.org"), own("10.1.1.1"), t0)).unwrap();
+  _ = (await cap.requestCode(own("b@example.org"), own("10.1.1.2"), t0 + 1i64)).unwrap();
+  _ = (await cap.requestCode(own("c@example.org"), own("10.1.1.3"), t0 + 2i64)).unwrap();
+  expect(!(await cap.takeCapNotice()), "nothing is logged before the cap refuses");
+  let capped = reason((await cap.requestCode(own("d@example.org"), own("10.1.1.4"), t0 + 3i64)));
   expect(has(capped.view(), "try later"), "past the daily cap the next code is refused with 'try later'");
-  expect(cap.takeCapNotice(), "the cap's refusal is noted once");
-  _ = cap.requestCode("e@example.org", "10.1.1.5", t0 + 4i64);
-  expect(!cap.takeCapNotice(), "and not noted again");
-  expect(!failed(cap.requestCode("d@example.org", "10.1.1.4", t0 + 86400i64 + 3i64)), "a day on, codes are given again");
-  cap.close();
+  expect((await cap.takeCapNotice()), "the cap's refusal is noted once");
+  _ = (await cap.requestCode(own("e@example.org"), own("10.1.1.5"), t0 + 4i64));
+  expect(!(await cap.takeCapNotice()), "and not noted again");
+  expect(!failed((await cap.requestCode(own("d@example.org"), own("10.1.1.4"), t0 + 86400i64 + 3i64))), "a day on, codes are given again");
+  _ = await cap.close();
   endCase();
+
+    print <- "all checks ran over "; print <- (if file.len() > 0usize { "SqliteEngine" } else { "MemEngine" }); print <- "\n";
+  }
+}
+
+fn store[E: Engine](engine: E, mailCap: i64) AccountStore[E] {
+  var accounts = Accounts[E].open(engine).unwrap();
+  if mailCap > 0i64 { accounts.setMailCap(mailCap); }
+  AccountStore[E](accounts)
+}
+
+fn main() i32 {
+  let dir = fs.tempDir().unwrap();
+  let root = dir.path().join("db");
+  fs.makeDirAll(&root).unwrap();
+  let file = String.from(root.join("a.db").view());
+  let file2 = String.from(root.join("b.db").view());
+
+  let onSqlite = Checker[SqliteEngine]();
+  onSqlite.run(store[SqliteEngine](SqliteEngine.open(file.view()).unwrap(), 0i64), store[SqliteEngine](SqliteEngine.open(file2.view()).unwrap(), 3i64), String.from(file.view()));
+  actors.waitQuiet();
+
+  let inMemory = Checker[MemEngine]();
+  inMemory.run(store[MemEngine](MemEngine.open(), 0i64), store[MemEngine](MemEngine.open(), 3i64), String());
+  actors.waitQuiet();
 
   done()
 }
