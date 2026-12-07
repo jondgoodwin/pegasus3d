@@ -1,5 +1,6 @@
 # Sign-in test (W274): the account service, a server that trusts its keys, and headless browsers on loopback.
 # Cases: A signed in (admitted, named), B guest (admitted), C a statement for another world (refused), D no statement (refused after 900 steps).
+# W306: also the token's protected store, a refresh.txt moved into it, and a second sign-in from the store alone.
 # Usage: signin-test.ps1 [-Mutant admit-unverified]   (with the mutant the test must FAIL: D gets in). Build first: pegasus, pegasusserver, accountservice (debug).
 param([string]$Mutant = "")
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -30,6 +31,13 @@ function Wait-Exit($p, $secs) { if (-not $p.WaitForExit($secs * 1000)) { Write-H
 $fail = 0
 function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
 function Has($file, $pattern) { (Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet) }
+# What secretstore keeps as refresh.sec, read by .NET's own DPAPI with the same entropy (W306)
+Add-Type -AssemblyName $(if ($PSVersionTable.PSVersion.Major -ge 6) { "System.Security.Cryptography.ProtectedData" } else { "System.Security" })
+function Read-Token($dir) {
+  $e = [Text.Encoding]::ASCII.GetBytes("pegasus3d secretstore: refresh")
+  [Text.Encoding]::ASCII.GetString([Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes("$dir\refresh.sec"), $e, 'CurrentUser'))
+}
+function Holds($file, $text) { [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file)).Contains($text) }
 
 try {
   $aport = Get-Random -Minimum 8500 -Maximum 8900
@@ -55,7 +63,25 @@ try {
   Wait-Exit $si 30
   Set-Content "$out\signin.log" $siOut.Result
   Check "sign-in ended with the token kept" ($si.ExitCode -eq 0 -and (Has "$out\signin.log" "signed in as"))
+  $token = Read-Token "$out\dirA"
+  Check "the token is kept as refresh.sec, and no refresh.txt" ($token.Length -gt 20 -and -not (Test-Path "$out\dirA\refresh.txt"))
+  Check "refresh.sec does not hold the token's bytes" (-not (Holds "$out\dirA\refresh.sec" $token))
   Invoke-WebRequest "$url/jwks.json" -OutFile "$out\jwks.json" -UseBasicParsing
+  # First, a login from before the store (W306): a plain refresh.txt and no refresh.sec. One client against a server of its own signs
+  # in by it, and moves it into the store. A, below, then signs in from refresh.sec alone. (This cannot come after C: C spends a used
+  # token, and the service then ends every sign-in of the account.)
+  [IO.File]::WriteAllText("$out\dirA\refresh.txt", $token)
+  Remove-Item "$out\dirA\refresh.sec"
+  $port0 = $port + 1
+  $srv0 = Start-P "server0" $srvExe @("--port", "$port0", "--loopback", "--world", "worlds\first.ddd", "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "900")
+  if (-not (Wait-Line "$out\server0.log" "Serving on UDP port" 60)) { Write-Host "first server did not start"; exit 1 }
+  $m = Start-P "clientM" $exe @("--no-audio", "--join", "127.0.0.1:$port0", "--world", "worlds\first.ddd", "--steps", "200", "--stand", "--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA")
+  Wait-Exit $m 120
+  Wait-Exit $srv0 120
+  Check "a refresh.txt signs in by refresh" ((Has "$out\clientM.log" "answering the server as the signed-in person") -and (Has "$out\server0.log" "joined.*signed in as \S+ \([^,]+\)\s*$"))
+  Check "it was moved into refresh.sec and deleted" (-not (Test-Path "$out\dirA\refresh.txt") -and (Test-Path "$out\dirA\refresh.sec"))
+  $next = Read-Token "$out\dirA"
+  Check "the store holds the rotated token" ($next.Length -gt 20 -and $next -ne $token)
   if ($Mutant -ne "") { $env:PEGASUS_MUTANT = $Mutant }
   $world = "worlds\first.ddd"
   $srv = Start-P "server" $srvExe @("--port", "$port", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "1800")
@@ -77,6 +103,7 @@ try {
   Check "C refused: its statement is bad" (Has $sl "refused: its statement is bad")
   Check "D refused: no statement" (Has $sl "refused: no statement")
   Check "exactly two joined (A and B), got $joined" ($joined -eq 2)
+  Check "A signed in from refresh.sec alone" (Has "$out\clientA.log" "answering the server as the signed-in person")
 } catch { Write-Host "ERROR: $_"; $fail++ } finally {
   foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
   Remove-Item $env:PEGASUS_MESH_CACHE -Recurse -Force -ErrorAction SilentlyContinue
