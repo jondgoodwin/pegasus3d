@@ -16,7 +16,12 @@ import jose use *;
 
 const CODE_LIFE = 600i64;               // a code is good for 10 minutes
 const CODE_TRIES = 5i64;
-const CODES_PER_MINUTE = 3i64;
+const CODES_PER_MINUTE = 3i64;          // a burst guard, kept beside the hourly limits
+const CODES_PER_HOUR_EMAIL = 5i64;      // per email address
+const CODES_PER_HOUR_CLIENT = 20i64;    // per client address
+const HOUR = 3600i64;
+const DAY = 86400i64;
+const DEFAULT_MAIL_CAP = 500i64;        // codes (so mails) given in the last 24 hours, all addresses together
 const ACCESS_LIFE = 600i64;
 const REFRESH_LIFE = 7776000i64;        // 90 days
 const STATEMENT_LIFE = 300i64;
@@ -57,6 +62,16 @@ fn cleanEmail(email: &str) Option[String] {
   Some[String](out)
 }
 
+// "<prefix>N minutes", N rounded up, at least 1
+fn waitText(prefix: &str, seconds: i64) String {
+  var minutes = (seconds + 59i64) / 60i64;
+  if minutes < 1i64 { minutes = 1i64; }
+  var m = String.from(prefix);
+  m.appendUInt(u64.from(minutes));
+  m.append(if minutes == 1i64 { " minute" } else { " minutes" });
+  m
+}
+
 fn appendPadded(out: &mut String, n: u32) {
   var digits = String();
   digits.appendUInt(u64.from(n));
@@ -90,6 +105,9 @@ pub struct Accounts {
   secret: List[u8];
   key: SigningKey;
   keys: Keyset;
+  mailCap: i64;
+  capPending: bool;
+  capLogged: bool;
 
   /// Opens (makes, on first use) the database file 'path': its tables, its secret and its signing key
   pub fn open(path: &str) Result[Accounts, AnyError] {
@@ -98,31 +116,56 @@ pub struct Accounts {
     db.exec("create table if not exists accounts (id blob primary key, email text not null unique, display_name text not null, created integer not null)")?;
     db.exec("create table if not exists ways_in (account_id blob not null references accounts(id), kind text not null, subject text not null, primary key (kind, subject))")?;
     db.exec("create table if not exists codes (email text not null, code_hash blob not null, created integer not null, expires integer not null, attempts integer not null default 0, used integer not null default 0)")?;
+    db.exec("create table if not exists asks (email text not null, client text not null, created integer not null)")?;
     db.exec("create table if not exists refresh (token_hash blob primary key, account_id blob not null references accounts(id), expires integer not null, revoked integer not null default 0)")?;
     let secret = metaBlob(&mut db, "secret")?;
     let seed = metaBlob(&mut db, "signing-seed")?;
     let key = match SigningKey.fromSeed(seed.view()) { case let Some(k) { k } case is None[SigningKey] { return refusal[Accounts]("the signing seed is unreadable"); } };
     var keys = Keyset.empty();
     keys.add(KID, key.publicKey().view());
-    Ok[Accounts, AnyError](Accounts(db, secret, key, keys))
+    Ok[Accounts, AnyError](Accounts(db, secret, key, keys, DEFAULT_MAIL_CAP, false, false))
   }
 
   pub fn close(self: &mut) { db.close(); key.free(); }
+
+  /// Sets the most codes (mails) given in any 24 hours; the default is 500
+  pub fn setMailCap(self: &mut, n: i64) { mailCap = n; }
+
+  /// True once: the first time after the daily cap has refused a request, so the service logs that one line
+  pub fn takeCapNotice(self: &mut) bool {
+    if capPending && !capLogged { capLogged = true; return true; }
+    false
+  }
+
+  // (how many rows the query counts, the oldest 'created' among them); 'value' is bound first unless empty, then 'since'
+  fn countSince(self: &mut, sql: &str, value: &str, since: i64) Result[(i64, i64), AnyError] {
+    var q = db.prepare(sql)?;
+    var at = 1i32;
+    if value.len > 0usize { q.bindText(1i32, value)?; at = 2i32; }
+    q.bindInt(at, since)?;
+    q.step()?;
+    let n = q.colInt(0i32);
+    let oldest = q.colInt(1i32);
+    q.close();
+    Ok[(i64, i64), AnyError]((n, oldest))
+  }
 
   /// The key set (JWK set text) a world's server trusts
   pub fn jwks(self: &) String { Keyset.publish(key.publicKey().view(), KID) }
 
   /// The text of a new 6-digit code for 'email', to be given to the person (mailed; by this stand-in, printed). Refused when the
   /// address is not one, or 3 were already asked for in the last minute. An earlier unanswered code stops working.
-  pub fn requestCode(self: &mut, email: &str, now: i64) Result[String, AnyError] {
+  pub fn requestCode(self: &mut, email: &str, clientAddr: &str, now: i64) Result[String, AnyError] {
+    let client = if clientAddr.len == 0usize { "unknown" } else { clientAddr };
     let mail = match cleanEmail(email) { case let Some(m) { m } case is None[String] { return refusal[String]("that is not an email address"); } };
-    var cnt = db.prepare("select count(*) from codes where email = ?1 and created > ?2")?;
-    cnt.bindText(1i32, mail.view())?;
-    cnt.bindInt(2i32, now - 60i64)?;
-    cnt.step()?;
-    let recent = cnt.colInt(0i32);
-    cnt.close();
-    if recent >= CODES_PER_MINUTE { return refusal[String]("too many codes asked for this address; wait a minute"); } // CHECK:rate
+    let burst = self.countSince("select count(*), coalesce(min(created), 0) from codes where email = ?1 and created > ?2", mail.view(), now - 60i64)?;
+    if burst.0 >= CODES_PER_MINUTE { return refusal[String]("too many codes asked for this address; wait a minute"); } // CHECK:rate
+    let hourMail = self.countSince("select count(*), coalesce(min(created), 0) from asks where email = ?1 and created > ?2", mail.view(), now - HOUR)?;
+    if hourMail.0 >= CODES_PER_HOUR_EMAIL { return refusal[String](waitText("too many codes for this address; try again in ", hourMail.1 + HOUR - now).view()); } // CHECK:hourly
+    let hourClient = self.countSince("select count(*), coalesce(min(created), 0) from asks where client = ?1 and created > ?2", client, now - HOUR)?;
+    if hourClient.0 >= CODES_PER_HOUR_CLIENT { return refusal[String](waitText("too many codes asked for from your connection; try again in ", hourClient.1 + HOUR - now).view()); }
+    let today = self.countSince("select count(*) , 0 from asks where created > ?1", "", now - DAY)?;
+    if today.0 >= mailCap { capPending = true; return refusal[String]("the service cannot send more codes today; please try later"); } // CHECK:cap
     var old = db.prepare("update codes set used = 1 where email = ?1")?;
     old.bindText(1i32, mail.view())?;
     old.step()?;
@@ -138,6 +181,12 @@ pub struct Accounts {
     ins.bindInt(4i32, now + CODE_LIFE)?;
     ins.step()?;
     ins.close();
+    var ask = db.prepare("insert into asks (email, client, created) values (?1, ?2, ?3)")?;
+    ask.bindText(1i32, mail.view())?;
+    ask.bindText(2i32, client)?;
+    ask.bindInt(3i32, now)?;
+    ask.step()?;
+    ask.close();
     Ok[String, AnyError](digits)
   }
 
@@ -145,14 +194,15 @@ pub struct Accounts {
   /// against the code; the fifth locks it.
   pub fn verify(self: &mut, email: &str, code: &str, now: i64) Result[Session, AnyError] {
     let mail = match cleanEmail(email) { case let Some(m) { m } case is None[String] { return refusal[Session]("that is not an email address"); } };
-    var q = db.prepare("select rowid, code_hash, attempts from codes where email = ?1 and used = 0 and expires > ?2 order by rowid desc limit 1")?;
+    var q = db.prepare("select rowid, code_hash, attempts, expires from codes where email = ?1 and used = 0 order by rowid desc limit 1")?;
     q.bindText(1i32, mail.view())?;
-    q.bindInt(2i32, now)?;
     if !q.step()? { q.close(); return refusal[Session]("no live code for this address"); }
     let rowid = q.colInt(0i32);
     let want = q.colBlob(1i32);
     let attempts = q.colInt(2i32);
+    let expires = q.colInt(3i32);
     q.close();
+    if expires <= now { return refusal[Session]("that code has expired; ask for a new one"); } // CHECK:expiry
     if attempts >= CODE_TRIES { return refusal[Session]("that code is locked after too many wrong answers"); } // CHECK:tries
     if !constantTimeEq(want.view(), hashOf(code).view()) {
       var bump = db.prepare("update codes set attempts = attempts + 1 where rowid = ?1")?;

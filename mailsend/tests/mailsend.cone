@@ -1,0 +1,248 @@
+// mailsend: the SMTP client against a fake server (an actor on loopback that speaks the server side, with no TLS: the config's
+// plainForTest skips STARTTLS). The exact command sequence, the AUTH LOGIN lines, the message's headers, a body line that starts with
+// "." doubled (dot-stuffing), and a refusal at each step reported with the step's name and the reply code, and never the password.
+
+mod mailsendtest;
+
+import testing use *;
+import collections use *;
+import iobuf use IoBuf;
+import iocore use SocketAddr;
+import aio use Socket;
+import sync use Channel, Sender, Receiver;
+import actors;
+import mailsend use *;
+
+fn has(text: &str, part: &str) bool {
+  if part.len > text.len { return false; }
+  var i = 0usize;
+  while i + part.len <= text.len {
+    if text.slice(i, i + part.len) == part { return true; }
+    i = i + 1usize;
+  }
+  false
+}
+
+fn starts(text: &str, part: &str) bool { part.len <= text.len && text.slice(0usize, part.len) == part }
+
+// The server's script: what it has seen, and what it answers to each line
+struct Script {
+  failStep: String;
+  mode: u32;            // 0 commands, 1 expects the AUTH user line, 2 the password line, 3 message lines
+  done: bool;
+  transcript: String;   // the command lines, joined by "|"
+  data: String;         // the message lines, joined by "\n"
+
+  fn note(self: &uni, line: &str) {
+    if transcript.len() > 0usize { transcript.append("|"); }
+    transcript.append(line);
+  }
+
+  fn refuse(self: &uni, step: &str, reply: &str) String {
+    if failStep.view() == step { done = true; return String.from(reply); }
+    String()
+  }
+
+  // The reply to one line ("" when none is due)
+  fn answer(self: &uni, line: &str) String {
+    if mode == 3u32 {
+      if line == "." {
+        mode = 0u32;
+        let f = self.refuse("DATA body", "552 message refused\r\n");
+        if f.len() > 0usize { return f; }
+        return String.from("250 queued\r\n");
+      }
+      data.append(line);
+      data.append("\n");
+      return String();
+    }
+    self.note(line);
+    if mode == 1u32 { mode = 2u32; return String.from("334 UGFzc3dvcmQ6\r\n"); }
+    if mode == 2u32 {
+      mode = 0u32;
+      let f = self.refuse("AUTH password", "535 bad credentials\r\n");
+      if f.len() > 0usize { return f; }
+      return String.from("235 welcome\r\n");
+    }
+    if starts(line, "EHLO") { return String.from("250 fake\r\n"); }
+    if line == "AUTH LOGIN" { mode = 1u32; return String.from("334 VXNlcm5hbWU6\r\n"); }
+    if starts(line, "MAIL FROM") {
+      let f = self.refuse("MAIL FROM", "554 sender refused\r\n");
+      if f.len() > 0usize { return f; }
+      return String.from("250 ok\r\n");
+    }
+    if starts(line, "RCPT TO") {
+      let f = self.refuse("RCPT TO", "550 no such user\r\n");
+      if f.len() > 0usize { return f; }
+      return String.from("250 ok\r\n");
+    }
+    if line == "DATA" {
+      let f = self.refuse("DATA", "554 no data please\r\n");
+      if f.len() > 0usize { return f; }
+      mode = 3u32;
+      return String.from("354 go on\r\n");
+    }
+    if line == "QUIT" { done = true; return String.from("221 bye\r\n"); }
+    String.from("500 what\r\n")
+  }
+}
+
+// The first line (without its CRLF) in 'acc', taken out of it
+fn takeLine(acc: &mut List[u8]) Option[String] {
+  var e = 0usize;
+  while e + 1usize < acc.len() && !(acc[e] == '\r' && acc[e + 1usize] == '\n') { e = e + 1usize; }
+  if e + 1usize >= acc.len() { return None[String]; }
+  var line = String();
+  var k = 0usize;
+  while k < e { line.appendByte(acc[k]); k = k + 1usize; }
+  acc.remove(0usize, e + 2usize);
+  Some[String](line)
+}
+
+actor FakeSmtp {
+  sock: Socket;
+
+  pub async fn say(self, text: String) bool {
+    var b = IoBuf(text.len() + 1usize);
+    b.append(text.view());
+    match await sock.write(b) { case let Ok(n) { true } case let Err(e) { false } }
+  }
+
+  pub async fn serve(self, port: Sender[u16], failStep: String, logs: Sender[String]) {
+    let ls = match await aio.listen(SocketAddr.localhost(0u16)) { case let Ok(l) { l } case let Err(e) { return; } };
+    match await ls.localAddr() { case let Ok(a) { port.send(a.port()); } case let Err(e) { return; } }
+    var res = await ls.accept();
+    match &mut res { case var &mut Ok(c) { sock <-> *c; } case let &mut Err(e) { return; } }
+    _ = await self.say(String.from("220 fake ready\r\n"));
+    var script = Script(failStep, 0u32, false, String(), String());
+    var acc = List[u8]();
+    while !script.done {
+      match await sock.read(4096usize) {
+        case let Ok(b) {
+          if b.len() == 0usize { script.done = true; }
+          var k = 0usize;
+          while k < b.len() { acc.push(b.view()[k]); k = k + 1usize; }
+        }
+        case let Err(e) { script.done = true; }
+      }
+      var more = true;
+      while more && !script.done {
+        let got = takeLine(&mut acc);
+        match got {
+          case let Some(line) {
+            let r = script.answer(line.view());
+            if r.len() > 0usize { _ = await self.say(r); }
+          }
+          case is None[String] { more = false; }
+        }
+      }
+    }
+    logs.send(script.transcript.clone());
+    logs.send(script.data.clone());
+  }
+}
+
+// One client call, its outcome sent back as "OK" or the error's text
+actor Caller {
+  pub async fn go(self, cfg: MailConfig, to: String, subject: String, text: String, out: Sender[String]) {
+    let m = Mailer();
+    let r = await m.send(cfg, to, subject, text);
+    var t = String();
+    match r { case let Ok(ok) { t.append("OK"); } case let Err(e) { t <- e; } }
+    out.send(t);
+  }
+}
+
+struct Seen {
+  result: String;
+  transcript: String;
+  data: String;
+}
+
+fn take(rx: &mut Receiver[String]) String { rx.recv() || String() }
+
+// One mail through a fake server that refuses at 'failStep' ("" for none)
+fn scenario(failStep: &str, body: &str) Seen {
+  var ptx: Sender[u16];
+  var prx: Receiver[u16];
+  ptx, prx = Channel[u16].make();
+  var ltx: Sender[String];
+  var lrx: Receiver[String];
+  ltx, lrx = Channel[String].make();
+  var rtx: Sender[String];
+  var rrx: Receiver[String];
+  rtx, rrx = Channel[String].make();
+  let server = FakeSmtp(Socket.none());
+  server.serve(ptx, String.from(failStep), ltx);
+  let port = prx.recv() || 0u16;
+  var cfg = MailConfig(String.from("127.0.0.1"), port, String.from("ada"), String.from("s3cret"), String.from("Pegasus <noreply@example.org>"), true);
+  let caller = Caller();
+  caller.go(cfg, String.from("ada@example.org"), String.from("Hello there"), String.from(body), rtx);
+  let result = take(&mut rrx);
+  let transcript = take(&mut lrx);
+  let data = take(&mut lrx);
+  Seen(result, transcript, data)
+}
+
+fn main() i32 {
+  initAll();
+
+  beginCase("the message");
+  expect(dataBody("a\n.b\n").view() == "a\r\n..b\r\n.\r\n", "a body line that starts with a dot gets a second one");
+  expect(dataBody("x").view() == "x\r\n.\r\n", "a last line without a newline gets its CRLF, then the end marker");
+  expect(dataBody("one\r\n.\r\ntwo\r").view() == "one\r\n..\r\ntwo\r\n.\r\n", "a lone dot line is doubled and CR or CRLF end lines");
+  endCase();
+
+  beginCase("the settings");
+  let ok = MailConfig.parse("# comment\nSMTP_HOST=smtp.example.org\nSMTP_PORT=2525\nSMTP_USER=u@x\r\nSMTP_PASS=p=q\nSMTP_FROM=Pegasus <no@x.org>\nOTHER=1\n");
+  expect(!failedConfig(&ok), "five keys are a config");
+  match ok {
+    case let Ok(c) {
+      expect(c.host.view() == "smtp.example.org" && c.port == 2525u16 && c.user.view() == "u@x" && c.pass.view() == "p=q", "the keys are read, an = inside a value kept, a CR dropped");
+      expect(c.address().view() == "no@x.org", "the bare address is what is between < and >");
+    }
+    case let Err(e) {}
+  }
+  expect(failedConfig(&MailConfig.parse("SMTP_HOST=h\nSMTP_USER=u\nSMTP_PASS=p\n")), "a missing key is refused");
+  endCase();
+
+  beginCase("a mail");
+  let s = scenario("", "Your code is 123456.\n.hidden\nbye\n");
+  expect(s.result.view() == "OK", "the relay's 250 after DATA is a success");
+  expect(s.transcript.view() == "EHLO localhost|AUTH LOGIN|YWRh|czNjcmV0|MAIL FROM:<noreply@example.org>|RCPT TO:<ada@example.org>|DATA|QUIT", "the command sequence is exact, AUTH LOGIN sends the user and the password in base64");
+  expect(has(s.data.view(), "From: Pegasus <noreply@example.org>\nTo: ada@example.org\nSubject: Hello there\nDate: "), "the headers From, To, Subject, Date come first");
+  expect(has(s.data.view(), "Message-ID: <") && has(s.data.view(), "MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\n"), "and Message-ID, MIME-Version, Content-Type");
+  expect(has(s.data.view(), "\n\nYour code is 123456.\n..hidden\nbye\n"), "a blank line, then the body with the dot line doubled");
+  endCase();
+
+  beginCase("refusals");
+  let steps = List[String]();
+  var all = List[String]();
+  all.push(String.from("AUTH password"));
+  all.push(String.from("MAIL FROM"));
+  all.push(String.from("RCPT TO"));
+  all.push(String.from("DATA"));
+  all.push(String.from("DATA body"));
+  var codes = List[String]();
+  codes.push(String.from("535"));
+  codes.push(String.from("554"));
+  codes.push(String.from("550"));
+  codes.push(String.from("554"));
+  codes.push(String.from("552"));
+  var i = 0usize;
+  while i < all.len() {
+    let r = scenario(all[i].view(), "text\n");
+    var want = String.from("SMTP step ");
+    want.append(all[i].view());
+    want.append(" refused: reply ");
+    want.append(codes[i].view());
+    expect(has(r.result.view(), want.view()), all[i].view());
+    expect(!has(r.result.view(), "s3cret") && !has(r.result.view(), "czNjcmV0"), "the error never holds the password");
+    i = i + 1usize;
+  }
+  endCase();
+
+  done()
+}
+
+fn failedConfig(r: &Result[MailConfig, AnyError]) bool { match r { case let &Ok(c) { false } case let &Err(e) { true } } }
