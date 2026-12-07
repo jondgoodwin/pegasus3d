@@ -69,14 +69,17 @@ try {
   Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
   if (-not (Wait-Line "$out\server.log" "Serving on UDP port" 30)) { Write-Host "server did not start"; exit 1 }
   $cl = @("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "200", "--stand")
-  Copy-Item -Recurse "$out\dirA" "$out\dirC"   # a refresh token is spent once it is used, so C has its own copy, taken before A spends its own
-  Copy-Item -Recurse "$out\dirA" "$out\dirE"   # the same for E
+  # A refresh token is spent once it is used, and using it again ends every sign-in of the account. So the signed-in browsers
+  # (A, then E, then C) take it in turn: each starts only when the one before has kept its new token.
   $a = Start-P "clientA" $exe ($cl + @("--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA"))
   Start-Sleep -Milliseconds 1500
   $b = Start-P "clientB" $exe ($cl + @("--world-id", "test-world", "--signin-dir", "$out\dirB", "--guest"))
-  $c = Start-P "clientC" $exe ($cl + @("--world-id", "other-world", "--account-url", $url, "--signin-dir", "$out\dirC"))
   $d = Start-P "clientD" $exe (@("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "1400", "--stand", "--world-id", "test-world", "--signin-dir", "$out\dirD", "--no-statement"))
-  $e = Start-P "clientE" $exe ($cl + @("--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirE", "--profile", "Konner"))
+  [void](Wait-Line "$out\server.log" "joined: Ada L, adult" 20)
+  $e = Start-P "clientE" $exe ($cl + @("--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA", "--profile", "Konner"))
+  [void](Wait-Line "$out\server.log" "joined: Konner, young" 20)
+  Copy-Item -Recurse "$out\dirA" "$out\dirC"
+  $c = Start-P "clientC" $exe ($cl + @("--world-id", "other-world", "--account-url", $url, "--signin-dir", "$out\dirC"))
   foreach ($p in @($a, $b, $c, $d, $e)) { Wait-Exit $p 120 }
   Wait-Exit $srv 120
   $sl = "$out\server.log"
@@ -84,6 +87,7 @@ try {
   Check "A joined signed in, with its name" (Has $sl "joined.*signed in as \S+ \([^,]+\)\s*$")
   Check "B joined as a guest" (Has $sl "joined.*\(guest \w+, guest\)")
   Check "C refused: its statement is bad" (Has $sl "refused: its statement is bad")
+  Check "C's statement was a signed-in one, not a guest's" (Has "$out\clientC.log" "answering the server as the signed-in person")
   Check "D refused: no statement" (Has $sl "refused: no statement")
   Check "E joined as the child, young" (Has $sl "joined: Konner, young\s*$")
   Check "A joined with the alias and band the holder typed" (Has $sl "joined: Ada L, adult\s*$")
