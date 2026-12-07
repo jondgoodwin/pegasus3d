@@ -42,7 +42,11 @@ try {
   $psi.FileName = $exe; $psi.WorkingDirectory = $pg; $psi.UseShellExecute = $false
   $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
   $psi.Arguments = "--no-audio --signin ada@example.org --account-url $url --signin-dir `"$out\dirA`""
+  # .NET writes the console input encoding's preamble on a redirected stdin; where that is UTF-8 with a BOM (as on Jon's
+  # laptop, 6 Dec), the code arrived as BOM + digits and was refused. Type with no preamble.
+  $inEnc = [Console]::InputEncoding; [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false
   $si = [System.Diagnostics.Process]::Start($psi)
+  [Console]::InputEncoding = $inEnc
   $siOut = $si.StandardOutput.ReadToEndAsync()
   if (-not (Wait-Line "$out\account.log" "the code for ada@example.org is \d{6}\s*$" 20)) { Write-Host "no code printed"; exit 1 }
   $code = (Select-String -Path "$out\account.log" -Pattern "the code for ada@example.org is (\d{6})").Matches[0].Groups[1].Value
