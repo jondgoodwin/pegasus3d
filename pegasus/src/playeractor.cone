@@ -30,6 +30,9 @@ pub struct InputSample {
   pub down: bool;                   // W198: the pointer's button is down now (the mouse's left, the pad's south): going down on a card clicks it
   pub flyToggle: bool;              // W200: F (the pad's west button) went down since the last sample: the visitor's flight choice flips
   pub rise: f32;                    // the pad's shoulders: climb (+) and descend (-), -1 to 1
+  pub text: String;                // W262: the characters typed since the last sample (the browser's panel takes them when its field has the keys)
+  pub chromeKeys: u32;              // CK_...: Tab, Escape, Enter, Backspace went down
+  pub levels: u64;                  // W265: the buttons held now, as bits of inputmap.cone's deviceLevelName (keys, the mouse's left, the pad's buttons)
 }
 
 // The way the person walks and faces (the yaw Sim takes): on the desktop the mouse look's; in the headset (--xr) the head's,
@@ -158,20 +161,45 @@ actor Player {
   flying: bool;                     // the visitor's choice (F, the pad's west button, or in the headset the left X): Sim's Flier makes it into the body's samples
   seenFlyToggles: u64;              // the headset's toggles already taken
   flyAt: u64;                       // PEGASUS_FLY_AT=STEP, a headless run: the person flies from this step (a climb, a travel, a descent, a landing); 0: no
+  // The browser's panel (W262, chrome.cone): the person's places and the panel's state live here, in the person's own agent
+  chrome: Chrome;
+  probe: ChromeProbe;               // PEGASUS_CHROME_AT: a headless run opens the panel
+  chromeStamp: u64;                 // what Render was last told of the panel (so it is told only what changed)
+  chromeTold: bool;                 // Render has been told the panel open
+  // The input map (W265; inputmap.cone, data\input-bindings.map): the keys, buttons and sticks become actions, and the actions are carried out below
+  inputMap: InputMap;
+  mapped: bool;                     // the table was found and read (else the legacy key math stays)
+  mapSeq: u64;                      // the actions already shown in the readout
+  mapStack: String;                 // the stack text last shown
+  mapClockNs: u64;                  // when the first input came (the map's clock is milliseconds from it)
+  // The radial (W277, radial.cone) and the menu's QUIT
+  radial: Radial;
+  radialShown: u32;                 // the item lit that Render was last told (NO_LIT + 1: nothing told)
+  quitS: Sender[bool];              // the shell ends the window on this
 
   fn init(self: &new, render: Render, loader: Loader, audio: Audio, moves: StateWriter[MoveIntent],
-      looks: StateWriter[LookIntent], drawn: StateReader[DrawnFrame], rays: StateReader[HandRay], finished: Sender[i32], mutant: bool, xr: bool) {
+      looks: StateWriter[LookIntent], drawn: StateReader[DrawnFrame], rays: StateReader[HandRay], finished: Sender[i32], mutant: bool, xr: bool,
+      quitS: Sender[bool]) {
     var limit = 10000u64;
     let e = libc.getenv("PEGASUS_CROSS_LIMIT_MS");
     if (e as usize) != 0usize { limit = argNumber(e); }
     var flyStep = 0u64;
     let fe = libc.getenv("PEGASUS_FLY_AT");
     if (fe as usize) != 0usize { flyStep = argNumber(fe); }
+    var im = loadInputMap(0u32);
+    let ok = im.problem.len() == 0usize;
+    if !ok { print <- "input: the map is off (the legacy keys stay): ", im.problem.view(), "\n"; }
+    else {
+      let we = libc.getenv("PEGASUS_INPUT_WORLD");
+      if (we as usize) != 0usize { _ = applyWorldSpec(&mut im, argString(we).view()); }
+    }
     *self = Self(render, loader, audio, moves, looks, drawn, None[Sim], 0., -0.15, 0., true, false, mutant, ScriptPresses(), 0usize, false,
       rays, 0u64, xr, Zones(), 0u32, 1u32, finished, 0u64, String(),Crossing.idle(mutantIs("release-before-admit")), 0u32, 0u32, 0u64, 0u64,
       List[Receiver[bool]](), false, 0u64, 0u64, false, limit, 0u64,
       CardDecls(), 0u32, Click.idle(mutantIs("card-needs-hold")), NO_CARD, NO_CARD,List[String](), List[Back](), String(), Vec3(0., 0., 0.), 0.,
-      List[CardPress](), 0usize, 0u64, 0u32, List[String](), NO_CARD, false, 0u64, flyStep);
+      List[CardPress](), 0usize, 0u64, 0u32, List[String](), NO_CARD, false, 0u64, flyStep,
+      Chrome.make(chromeStorePath(), mutantIs("chrome-forward-kept")), ChromeProbe.fromEnv(), 0u64, false,
+      im, ok, 0u64, String(), 0u64, Radial.make(mutantIs("radial-centre-picks")), NO_LIT + 1u32, quitS);
   }
 
   // Scripted card presses for a headless run
@@ -204,6 +232,7 @@ actor Player {
     if world.len() > 0usize { loader.sounds(world.clone(), audio); loader.openWorld(world.clone(), s, role); }   // none: a client told its world's address by the server (Sim opens it)
     self.worldUrl = world.clone();
     visited.push(originOf(world.view()));
+    chrome.visit(world.view());
     zones.push(Zone(0u32, String(), s, loader, true, true, world.clone()));
     self.sim = Some[Sim](s);
   }
@@ -465,6 +494,7 @@ actor Player {
       mark(" Player inhabits the far zone, Render told\n", u64.from(crossTo));
       render.crossInto(crossTo);
       current = crossTo;
+      chrome.visit(self.urlOfZone(crossTo).view());
       if cardZone != crossTo { cards.clear(); hoverNow = NO_CARD; }   // (the far zone's own cards, if it said them, are kept)
       self.sim = Some[Sim](zones[to].sim);
       var line = String();
@@ -674,61 +704,83 @@ actor Player {
     selfactor.enter(current, c.to.clone(), c.arrival.clone(), nowNs);
   }
 
+  // W265's readout: one line when the last action resolved, or the stack of bands, changes (never for a stick's axis)
+  fn showInput(self: &mut) {
+    let stack = inputMap.stackText();
+    if inputMap.lastSeq != mapSeq || stack.view() != mapStack.view() {
+      mapSeq = inputMap.lastSeq;
+      mapStack = String.from(stack.view());
+      print <- "input: ", stack.view(), " | last: ", if inputMap.last.len() > 0usize { inputMap.last.view() } else { "(none)" }, "\n";
+    }
+  }
+
   fn sayFlight(self: &) {
     printStr(if flying { "player: flight on\n" } else { "player: flight off (the person comes down)\n" });
   }
 
   // The shell's input: intents, and a press aimed along the drawn frame
   pub async fn input(self, i: InputSample) {
-    yaw = yaw - i.dx * LOOK_PER_PIXEL;
-    pitch = pitch - i.dy * LOOK_PER_PIXEL;
+    // The browser's panel first (W262): on the desktop an open panel takes the mouse, the keys and the press (the look, the walk and the
+    // world's presses are left alone); in the headset it takes the trigger pulls aimed at it
+    var ray = rays.newest();
+    let panel = self.chromeStep(&i, &ray);
+    // the radial (W277) takes the look and the left stick while it is open: it reads them, then the map and the legacy sums see none
+    let spun = self.radialStep(&i, &ray);
+    if spun { ray.walk = 0.; ray.strafe = 0.; }
+    let off = (panel & 1u32) != 0u32;
+    let aimed = (panel & 2u32) != 0u32;
+    let pulled = ray.pulls != seenPulls;
+    let nowNs = u64.from(Instant.now().nanos());
+    // W265: what the devices ask. The input map makes it from the signals (data\input-bindings.map); unmapped, the legacy sums
+    // (legacyIntents) stand. While the panel is open it takes the desktop's mouse, keys and pad, so the map and the sums see none of them
+    // (the menu still gets Esc and Tab: they close it and switch the mode)
+    let still = off || spun;
+    let g = InputSample(if off { 0u32 } else { i.keys }, if still { 0. } else { i.dx }, if still { 0. } else { i.dy }, i.pressed && !off, if still { 0. } else { i.walk },
+      if still { 0. } else { i.strafe }, i.down && !off, i.flyToggle && !off, if off { 0. } else { i.rise }, String(), 0u32,
+      if off { i.levels & (deviceLevelBit("key.escape") | deviceLevelBit("key.tab")) } else { i.levels });
+    var t = legacyIntents(g.keys, g.dx, g.dy, g.walk, g.strafe, g.rise, ray.walk, ray.strafe, ray.rise, g.flyToggle, g.pressed);
+    if mapped {
+      feedDevices(&mut inputMap, &g, &ray, pulled);
+      inputMap.step(nowNs / 1000000u64);
+      t = intentsOf(&inputMap.out);
+      self.showInput();
+    }
+    yaw = yaw - t.lookX * LOOK_PER_PIXEL;
+    pitch = pitch - t.lookY * LOOK_PER_PIXEL;
     if pitch > MOST_PITCH { pitch = MOST_PITCH; }
     if pitch < 0. - MOST_PITCH { pitch = 0. - MOST_PITCH; }
     if xr {
       // the head's turn steers the walk, every poll (the mouse look is not read in a headset)
       looks.put(&LookIntent(steerYaw(xr, yaw, drawn.newest().yaw), pitch, eyeHeight));
-    } else if i.dx != 0. || i.dy != 0. { looks.put(&LookIntent(yaw, pitch, eyeHeight)); }
-    var f: f32 = 0.;
-    var r: f32 = 0.;
-    if (i.keys & HOLD_W) != 0u32 { f = f + 1.; }
-    if (i.keys & HOLD_S) != 0u32 { f = f - 1.; }
-    if (i.keys & HOLD_D) != 0u32 { r = r + 1.; }
-    if (i.keys & HOLD_A) != 0u32 { r = r - 1.; }
-    // a gamepad's left stick, and in the headset the left controller's (both walk where the look, or the head, faces)
-    let ray = rays.newest();
-    f = clampUnit(f + i.walk + ray.walk);
-    r = clampUnit(r + i.strafe + ray.strafe);
+    } else if t.lookX != 0. || t.lookY != 0. { looks.put(&LookIntent(yaw, pitch, eyeHeight)); }
+    let f = t.forward;
+    let r = t.strafe;
     // flight (W200): F, the pad's west button or (headset) the left X flips the choice; Space and C, the pad's shoulders or (headset) the
     // right stick's up and down climb and descend. Sim eases these into the samples (Flier); with flight off they change nothing
-    if i.flyToggle { flying = !flying; self.sayFlight(); }
+    if t.flight { flying = !flying; self.sayFlight(); }
     if ray.flyToggles != seenFlyToggles {
       if ((ray.flyToggles - seenFlyToggles) & 1u64) == 1u64 { flying = !flying; self.sayFlight(); }
       seenFlyToggles = ray.flyToggles;
     }
-    var up: f32 = 0.;
-    if (i.keys & HOLD_UP) != 0u32 { up = up + 1.; }
-    if (i.keys & HOLD_DOWN) != 0u32 { up = up - 1.; }
-    up = clampUnit(up + i.rise + ray.rise);
+    let up = t.rise;
     moves.put(&MoveIntent(f, r, flying, up));
     // A person's press acts on what they see (W218): a frame, or a headset ray, drawn from another zone than the one they are in (about a
     // frame after a crossing) points at nothing, for the world and for a card (Click.offFrame)
     let anyFrame = mutantIs("card-aim-any-frame");
-    if i.pressed {
+    if t.usePress {
       let d = drawn.newest();
       let along = Vec3(0. - sin(d.yaw) * cos(d.pitch), sin(d.pitch), 0. - cos(d.yaw) * cos(d.pitch));
       if anyFrame || d.zone == current { self.press(d.eye, along, d.displayNs); }
     }
     // In the headset: the trigger's pulls Render counted since the last look become presses along the controller's ray
     // (the ray is the one Render drew, the same pointer action as a mouse press; on the desktop the count stays 0)
-    let pulled = ray.pulls != seenPulls;
     if pulled {
       seenPulls = ray.pulls;
-      if ray.valid && (anyFrame || ray.zone == current) { self.press(ray.from, ray.along, ray.atNs); }
+      if !aimed && ray.valid && (anyFrame || ray.zone == current) { self.press(ray.from, ray.along, ray.atNs); }
     }
     // the pointer on a portal card (W198): the headset's controller ray, or the desktop's look; the button or trigger down (a press that
     // went down and up between two looks counts too). A look off the zone's own frame only records the button, whether or not the zone's
     // cards are known yet or a crossing is still ending
-    let nowNs = u64.from(Instant.now().nanos());
     if xr {
       let down = ray.valid && (ray.held || pulled);
       if click.offFrame(ray.zone, current, down, nowNs, anyFrame) {}
@@ -738,7 +790,7 @@ actor Player {
       }
     } else {
       let d = drawn.newest();
-      let down = i.down || i.pressed;
+      let down = g.down || g.pressed;
       if click.offFrame(d.zone, current, down, nowNs, anyFrame) {}
       else if cards.len() > 0usize {
         let along = Vec3(0. - sin(d.yaw) * cos(d.pitch), sin(d.pitch), 0. - cos(d.yaw) * cos(d.pitch));
@@ -783,6 +835,38 @@ actor Player {
         if t >= 60u64 && t < 240u64 { f = 1.; }
       }
       moves.put(&MoveIntent(f, 0., fly, rise));
+      // --chrome (PEGASUS_CHROME_AT=STEP): the panel opens in front of the eye, the typing goes in, and 30 steps later the address is gone to
+      if probe.at > 0u64 && d.step >= probe.at {
+        if !probe.opened {
+          probe.opened = true;
+          chrome.headLocked = true;
+          chrome.cursorOn = true;
+          chrome.cx = 300.;
+          chrome.cy = 200.;
+          if probe.building { inputMap.setMode(MODE_BUILDING); chrome.mode = inputMap.currentMode(); }
+          if probe.radial {
+            radial.begin();
+            radial.lit = probe.item;
+            if probe.item != NO_LIT {
+              let a = f32.from(probe.item) * 0.7853982;
+              radial.x = sin(a) * 100.;
+              radial.y = 0. - cos(a) * 100.;
+            }
+          } else {
+            chrome.open = true;
+            chrome.typing = true;
+            var k = 0usize;
+            while k < probe.typed.len() { chrome.typeByte(probe.typed.view()[k]); k = k + 1usize; }
+          }
+          chrome.bump();
+        }
+        chrome.place = headPlace(d.eye, d.yaw, d.pitch);
+        if probe.radial { self.radialTell(); } else { self.chromeTell(buttonAt(chrome.cx, chrome.cy, chrome.mode)); }
+        if probe.opened && !probe.went && probe.go.len() > 0usize && d.step >= probe.at + 30u64 {
+          probe.went = true;
+          self.travelTo(probe.go.clone(), u64.from(Instant.now().nanos()));
+        }
+      }
       // the look moves a little every tick, so each frame has a newer pose to read
       let wobble = 0.001 * f32.from(d.frame % 7u64);
       looks.put(&LookIntent(yaw, pitch + wobble, eyeHeight));
@@ -820,6 +904,217 @@ actor Player {
     }
     var e = ended;
     e <- true;
+  }
+
+  // Travel to an address the browser's panel gave (a bookmark, Back, Forward or the typed address): as a card's crossing does, without a card
+  fn travelTo(self: &mut, url: String, nowNs: u64) {
+    if url.len() == 0usize || cross.live { return; }
+    cardDownUntilNs = 0u64;
+    cardBlockZone = current;
+    placeUrl = String();
+    let far = farWorld(self.urlOfZone(current).view(), url.view());
+    var line = String();
+    line <- "player: the browser's panel travels to ", far.view(), "\n";
+    printStr(line.view());
+    let origin = originOf(far.view());
+    if !visited.contains(&origin) { visited.push(origin); }
+    selfactor.enter(current, far, String(), nowNs);
+  }
+
+  // Tell Render of the panel when what it shows changed (the desktop's panel also follows the head, so its frame counts)
+  fn chromeTell(self: &mut, hover: u32) {
+    if radial.open { return; }          // (the radial's own view is told by radialTell)
+    if !chrome.open {
+      if chromeTold { chromeTold = false; render.chrome(chrome.view(0u32)); }
+      return;
+    }
+    let d = drawn.newest();
+    var stamp = chrome.rev * 1000003u64 + u64.from(hover) * 7919u64 + (if chrome.cursorOn { 1u64 } else { 0u64 });
+    stamp = stamp + u64.from(u32.from(chrome.cx)) * 131u64 + u64.from(u32.from(chrome.cy)) * 17389u64;
+    if chrome.headLocked { stamp = stamp + d.frame * 104729u64; }
+    if chromeTold && stamp == chromeStamp { return; }
+    chromeTold = true;
+    chromeStamp = stamp;
+    render.chrome(chrome.view(hover));
+  }
+
+  // The browser's panel for this input sample. Returns bit 1: the desktop's panel is open and takes the mouse, keys and press; bit 2: the
+  // headset's ray is on the panel (a pull is a click on it and not a press in the world)
+  fn chromeStep(self: &mut, i: &InputSample, ray: &HandRay) u32 {
+    let d = drawn.newest();
+    let nowNs = u64.from(Instant.now().nanos());
+    var out = 0u32;
+    var hover = BTN_NONE;
+    var go = String();
+    if mapped {
+      // the settings' words: what the table binds, once
+      if chrome.help.len() == 0usize {
+        chrome.help.push(inputMap.bindingsOf("browser.menu"));
+        chrome.help.push(inputMap.bindingsOf("person.radial"));
+        chrome.help.push(inputMap.bindingsOf("browser.mode.toggle"));
+        chrome.help.push(inputMap.bindingsOf("browser.safe-space"));
+        chrome.bump();
+      }
+      let m = inputMap.currentMode();
+      if m != chrome.mode { chrome.mode = m; chrome.bump(); }
+      if self.actionSeen("browser.safe-space") { print <- "browser: safe space (placeholder)\n"; }
+      // browser.menu: Esc on the laptop, the left Menu button in the headset (and the pad's Start): the same input again closes
+      if self.actionSeen("browser.menu") && !radial.open {
+        if chrome.open { chrome.open = false; chrome.bump(); }
+        else {
+          chrome.open = true;
+          chrome.zone = current;
+          chrome.awayNs = 0u64;
+          if !xr {
+            chrome.headLocked = true;
+            chrome.cursorOn = true;
+            chrome.cx = 300.;
+            chrome.cy = 200.;
+          } else {
+            chrome.headLocked = false;
+            chrome.cursorOn = false;
+            if ray.leftValid { chrome.place = wristPlace(ray.left, d.eye); } else { chrome.place = headPlace(d.eye, d.yaw, d.pitch); }
+          }
+          chrome.bump();
+        }
+      }
+    }
+    if !xr {
+      if chrome.open {
+        out = 1u32;
+        chrome.place = headPlace(d.eye, d.yaw, d.pitch);
+        chrome.cx = chrome.cx + i.dx * 0.8;
+        chrome.cy = chrome.cy + i.dy * 0.8;
+        if chrome.cx < 0. { chrome.cx = 0.; }
+        if chrome.cy < 0. { chrome.cy = 0.; }
+        if chrome.cx > f32.from(PANEL_W) - 1. { chrome.cx = f32.from(PANEL_W) - 1.; }
+        if chrome.cy > f32.from(PANEL_H) - 1. { chrome.cy = f32.from(PANEL_H) - 1.; }
+        hover = buttonAt(chrome.cx, chrome.cy, chrome.mode);
+        if i.pressed { go = chrome.click(chrome.cx, chrome.cy); }
+        if chrome.typing {
+          var k = 0usize;
+          while k < i.text.len() { chrome.typeByte(i.text.view()[k]); k = k + 1usize; }
+          if (i.chromeKeys & CK_BACKSPACE) != 0u32 { chrome.backspace(); }
+          if (i.chromeKeys & CK_ENTER) != 0u32 { go = chrome.submit(); }
+        }
+      }
+    } else {
+      // the summon: the right hand's ray, pulled near the left grip (Render counts it in HandRay.summons, not in pulls)
+      if ray.summons != chrome.seenSummons {
+        chrome.seenSummons = ray.summons;
+        chrome.open = !chrome.open;
+        chrome.headLocked = false;
+        chrome.cursorOn = false;
+        chrome.zone = current;
+        chrome.awayNs = 0u64;
+        if chrome.open && ray.leftValid { chrome.place = wristPlace(ray.left, d.eye); }
+        if chrome.open && !ray.leftValid { chrome.open = false; }
+        chrome.bump();
+      }
+      if chrome.open {
+        if chrome.zone != current { chrome.open = false; }
+        if lookedAway(d.eye, d.yaw, d.pitch, chrome.place.centre, LOOK_AWAY_DEG) {
+          if chrome.awayNs == 0u64 { chrome.awayNs = nowNs; }
+          if nowNs - chrome.awayNs > LOOK_AWAY_NS { chrome.open = false; }
+        } else { chrome.awayNs = 0u64; }
+      }
+      if chrome.open && ray.valid {
+        let p = panelHit(ray.from, ray.along, &chrome.place);
+        chrome.cursorOn = p.hit;
+        if p.hit {
+          out = 2u32;
+          chrome.cx = p.x;
+          chrome.cy = p.y;
+          hover = buttonAt(p.x, p.y, chrome.mode);
+          if ray.pulls != chrome.seenPulls { go = chrome.click(p.x, p.y); }
+        }
+      }
+      chrome.seenPulls = ray.pulls;
+    }
+    if chrome.act != BTN_NONE { let b = chrome.act; chrome.act = BTN_NONE; self.carryOut(b); }
+    if go.len() > 0usize { self.travelTo(go, nowNs); }
+    self.chromeTell(hover);
+    out
+  }
+
+  // Whether the map made this action in its last step
+  fn actionSeen(self: &, name: &str) bool {
+    var k = 0usize;
+    while k < inputMap.out.len() {
+      if inputMap.out[k].name.view() == name { return true; }
+      k = k + 1usize;
+    }
+    false
+  }
+
+  // A menu button that is Player's to carry out (the mode switch, the person's own switches, safe space, quit); the rest are placeholders
+  fn carryOut(self: &mut, b: u32) {
+    if b == BTN_USING { inputMap.setMode(MODE_USING); chrome.mode = inputMap.currentMode(); chrome.bump(); }
+    else if b == BTN_BUILDING { inputMap.setMode(MODE_BUILDING); chrome.mode = inputMap.currentMode(); chrome.bump(); }
+    else if b == BTN_SAFE { print <- "browser: safe space (placeholder)\n"; }
+    else if b == BTN_MUTE { print <- "person: ", if chrome.muted { "muted" } else { "unmuted" }, "\n"; }
+    else if b == BTN_GUEST { print <- "person: guest ", if chrome.guest { "on" } else { "off" }, "\n"; }
+    else if b == BTN_QUIT { var q = quitS.clone(); q <- true; }
+    else { print <- "browser: ", cellLabel(b), " (placeholder)\n"; }
+  }
+
+  // The radial (W277): opens on person.radial when the menu is closed, takes the pointer or the stick while its button is down, and a
+  // release chooses. Returns true while it is open (the look and the walk are then left alone)
+  fn radialStep(self: &mut, i: &InputSample, ray: &HandRay) bool {
+    if !chrome.open && !radial.open && self.actionSeen("person.radial") {
+      let d = drawn.newest();
+      radial.begin();
+      chrome.headLocked = !xr;
+      chrome.cursorOn = false;
+      if xr && ray.leftValid { chrome.place = wristPlace(ray.left, d.eye); } else { chrome.place = headPlace(d.eye, d.yaw, d.pitch); }
+      chrome.bump();
+      self.radialTell();
+    }
+    if !chrome.open && !radial.open && self.actionSeen("person.radial.repeat") && radial.repeat() != NO_LIT { self.chose(radial.repeat()); }
+    if !radial.open { return false; }
+    if probe.radial && probe.opened { return true; }       // (a probe holds the radial open for its picture)
+    let d = drawn.newest();
+    if xr { radial.stick(ray.strafe, 0. - ray.walk); } else { radial.move(i.dx, i.dy); }
+    if !xr { chrome.place = headPlace(d.eye, d.yaw, d.pitch); }
+    if !inputMap.down(if xr { "xr.left.secondary" } else { "key.r" }) {
+      let item = radial.release();
+      radialShown = NO_LIT + 1u32;
+      chromeTold = false;
+      chrome.bump();
+      render.chrome(chrome.view(0u32));
+      if item != NO_LIT { self.chose(item); }
+      return false;
+    }
+    self.radialTell();
+    true
+  }
+
+  // An item of the radial was chosen
+  fn chose(self: &mut, item: u32) {
+    print <- "person: radial chose ", radialLabel(item), "\n";
+    if item == 0u32 { chrome.muted = !chrome.muted; print <- "person: ", if chrome.muted { "muted" } else { "unmuted" }, "\n"; }
+  }
+
+  // Tell Render of the radial when the item lit changes
+  fn radialTell(self: &mut) {
+    let moving = chrome.headLocked;
+    if radialShown == radial.lit && !moving && chromeTold { return; }
+    if radialShown != radial.lit { chrome.bump(); }
+    radialShown = radial.lit;
+    chromeTold = true;
+    var v = blankView();
+    v.open = true;
+    v.kind = KIND_RADIAL;
+    v.place = chrome.place;
+    v.rev = chrome.rev;
+    v.owner = String.from("BROWSER");
+    v.lit = radial.lit;
+    var n = 0u32;
+    while n < RADIAL_ITEMS { v.labels.push(String.from(radialLabel(n))); n = n + 1u32; }
+    v.cursor = true;
+    v.cursorX = 300. + radial.x;
+    v.cursorY = 200. + radial.y;
+    render.chrome(v);
   }
 
   fn press(self: &mut, from: Vec3, along: Vec3, atNs: u64) {
