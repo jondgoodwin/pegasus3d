@@ -4,7 +4,8 @@
 # W324: the holder sets a profile code (A then needs --lock; N, without it, sends no statement); F, an invited friend, opens an
 # invitation once on a second browser and joins as invited; a profile moves to another account; a server with --allow-guests takes G.
 # W306: also the token's protected store, a refresh.txt moved into it, and a second sign-in from the store alone.
-# Usage: signin-test.ps1 [-Mutant admit-unverified]   (with the mutant the test must FAIL: D gets in). Build first: pegasus, pegasusserver, accountservice (debug).
+# Usage: signin-test.ps1 [-Mutant admit-unverified|allow-guests]   (with a mutant the test must FAIL: D gets in; or the main server is
+# given --allow-guests and B gets in). Build first: pegasus, pegasusserver (release), accountservice (debug).
 param([string]$Mutant = "")
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $pg = Split-Path -Parent $here
@@ -122,7 +123,7 @@ try {
   Check "the store holds the rotated token" ($next.Length -gt 20 -and $next -ne $token)
   if ($Mutant -ne "") { $env:PEGASUS_MUTANT = $Mutant }
   $world = "worlds\first.ddd"
-  $srv = Start-P "server" $srvExe @("--port", "$port", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "4200")
+  $srv = Start-P "server" $srvExe @("--port", "$port", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "4200", $(if ($Mutant -eq "allow-guests") { "--allow-guests" }))
   Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
   if (-not (Wait-Line "$out\server.log" "Serving on UDP port" 30)) { Write-Host "server did not start"; exit 1 }
   $cl = @("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "200", "--stand")
