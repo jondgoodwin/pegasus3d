@@ -1,60 +1,28 @@
-# W152 HANDOVER (stopped by budget hold, 28 Nov ~19:00; started 18:39)
-Worktree C:\src\pegasus3d-wt-me, branch pegasus-me (from origin/master 31208fa). Brief: Incubator\3D Web\Sessions\brief-w152-me-client-2026-11-28.md.
-CEF bin and shim/out already copied from wt-lanel. Scratch scripts in C:\src\zz-w152\ (env.ps1, ctest.ps1, build.ps1: builds pegasus, pegasusserver, root via loaded-run).
+# W320 handover, lane 3325 (second). Also read C:\src\zz-lane-checkpoints\lane-3323.md (the design); this file says what is left.
 
-## Done (code written, committed unbuilt except conescript)
-- conescript: lexer N_VISITORS ("visitors"); understand: FieldInfo.client (lives: client), DeriveInfo.client, Calc.OccupiedAny (by: visitors, FOR REVIEW smallest form), readsBy(); settleDerives refuses a derive reading me/client field that sets a non-client field (msg "write lives: client on the field") and refuses mixing visitors with me/client; Vocabulary.meAnywhere (mutant switch); lower.cone lowers OccupiedAny like Occupied. `congo test` in conescript: 11/11 pass (log C:\src\zz-w152\conescript-test-1.log). `lives: client` was already parsed; lamp.ddd and guide worlds already say it.
-- pegasuscore: DeriveDecl.client (behaviour.cone, worldimage.cone; mutant PEGASUS_MUTANT=me-on-server sets vocab.meAnywhere in readImage and readPrefix); SimRules: deriveFor(step, clients, servers), derive() = both, senseNobody(), tintedAmount(), derivesCount(), clientEverywhere mutant field; simactor: client now makes SimRules (runs only client derives), server senses only declared clients (senseNobody + senseMore, undoing W145 "any visitor"), applyTints on all roles, client takeLooksFromView overlays its own tints (hash uses server looks so is unaffected).
-- simrulescheck: ANIM/TINT worlds got lives: client; new checkWhere (mutants me-on-server, client-on-server) wired into checkRules.
-- net-test.ps1 lamp expectation rewritten: server 400 cd, 0 tint changes, 0 look changes; clientA 400 cd 2 look changes; clientB 0 cd 1 look change; part hashes ok on both.
+## Done (committed WIP, NEVER COMPILED)
+- sheet.cone (3323). chrome.cone: KIND_SHEET, BTN_PROFILES (cell, label, rows, click sets act=BTN_PROFILES; a profile row sets act=BTN_MARK+i), Chrome.badge ("GUEST" or "alias\nPRIVATE"), Chrome.profiles, v.labels[0]=badge, guest now means badge is guest (Player sets chrome.guest with badge).
+- chromeart.cone: paintSheet, PRIVATE word, alias beside "YOU", headset dim plane (shadeMat).
+- renderactor.cone chrome behaviour: window sheet -> stripArt.hang, else chromeArt.
+- strip.cone: hang(), sheet texture + dimmed world, two-line badge, STRIP_IDENTITY, escDoes + ESC_* consts, checkStripLayout(mutant, escMutant).
+- signin.cone: pub SignNews{kind,text}, NEWS_*, Signer.tellTo/sheetCode/sheetVerify/sheetName/listProfiles/choose, 60 s access cache, NEWS_LOCK/GUEST/PRIVATE from statementFor.
 
-## Not done
-- pegasus/pegasusserver/root builds NEVER completed (first run killed at hold; likely compile errors to fix: Cone syntax in checkWhere/whereWorld, `String.from("multi-line")`, naming). Run C:\src\zz-w152\build.ps1 via loaded-run (gate waits happen).
-- Run: --checks (and mutants me-on-server, client-on-server must give WRONG), press run, net-test.ps1 lamp/glide/rejoin with -ServerExe <abs path>, conformance with --guide C:\src\pegasus3d-wt-lanel\guidebrowser\build\release\guidebrowser.exe, tools\nativecheck\run.ps1, guide browser checkhashes.py/checkworlds.py (conescript changed). Headset check before every run.
-- Check unverified assumptions: client `person.feet` is the predicted body; client rules.slots static (a derive watching a server-moved part would be wrong on a client: note FOR REVIEW).
-- Update pegasus\doc\actors\sim.md "What exists today", merge origin/master, write report to Incubator\3D Web\Sessions\lane-w152-me-client-report-2026-11-28.md. No push.
-## Public names
-N_VISITORS, `by: visitors`, Calc.OccupiedAny, FieldInfo.client, DeriveInfo.client, Vocabulary.meAnywhere, DeriveDecl.client, SimRules.deriveFor/senseNobody/tintedAmount/derivesCount/clientEverywhere, mutants me-on-server, client-on-server.
-Sun Dec  6 19:51:12 EST 2026
-# W303 HANDOVER (first lane stopped at ~120k context; brief: Incubator\3D Web\Sessions\brief-w303-signin-email-2026-12-06.md)
+## Left
+1. playeractor.cone (line numbers before edits):
+   - fields at end of actor (l.215) + init (l.244-252): sheet: Sheet (Sheet.down()), signer: Option[Signer], newsR: Option[Receiver[SignNews]], service: String, sheetStamp. Behaviour identity(signer, receiver, service). Drain with `(&mut r).tryRecv()` (see dropReports l.385) in input() and script().
+   - struct Zone (l.89) add server, worldId; Zone(...) at l.286 (zone 0: start.net.address / start.net.worldId when start.net.role==SIM_CLIENT) and l.437. startZone (l.400): client zone sets st.net.statements=Some[Statements](signer) (let s: Statements = signer) and st.net.worldId (crossed server worlds have none today: report it). enter() l.479: if reloading, server = current zone's server.
+   - News: GUEST/PRIVATE -> chrome.badge, chrome.guest, bump; print "browser: badge: <alias> private" / "browser: badge: guest" on change (mutant `badge-ignores-statement`: keep GUEST). CODE_SENT -> sheet CODE; NEW -> NAME; SIGNED_IN -> sheet.close, signer.choose already done by chooser, then reload(now) if current zone has server (note: choose() itself sends SIGNED_IN); REFUSED -> sheet back to its stage with text; LOCK -> if busy stop(); sheet LOCK with text; PROFILES -> chrome.profiles = lines.
+   - input() l.909: if sheet.up { sheetStep (i.text->sheet.typeByte, CK_BACKSPACE erase, CK_ENTER/OK submit, i.sheetAt+sheetButtonAt(i.sheetX,i.sheetY,stage), headset panelHit+ray.pulls); seenPulls=ray.pulls; seenFlyToggles=ray.flyToggles; moves.put(zero); stripTell; return } unless mutantIs("sheet-lets-world-in"). press() l.1337 and cardLook refuse when sheet.up unless that mutant. Opening sheet closes menu; send render.chrome(sheet.view(service, headPlace(d.eye,d.yaw,d.pitch), hover)) on rev change (headset: every frame not needed); on close send render.chrome(chrome.view(0)).
+   - Submit per stage: EMAIL signer.sheetCode(entry), keep email; CODE sheetVerify(email,entry); NAME: OK not used, band button sheetName(entry, sheetBand(i)); LOCK signer.choose(String(), entry); then stage WAIT. CANCEL closes.
+   - carryOut l.1268: BTN_GUEST -> open sheet EMAIL (replace guest print); BTN_PROFILES -> signer.listProfiles(); BTN_MARK+i with chrome.listKind==BTN_PROFILES -> signer.choose(chrome.profiles[i], String()). stripPress l.632: STRIP_IDENTITY -> guest: open sheet; else menuAsked + listProfiles, listKind=BTN_PROFILES. stripTell l.649: identity = chrome.badge, include in stamp s.
+   - InputSample (l.24) add sheetAt: bool, sheetX: f32, sheetY: f32 (constructors l.933 and pegasus.cone l.694). Esc/level for menu state: change quitS to Sender[u32] to shell (SHELL_QUIT=1, MENU_OPEN=2, MENU_SHUT=3, SHEET_UP=4, SHEET_DOWN=5), send on change.
+2. chrome.cone ~l.540: `pub const CK_CANCEL = 16u32;` (check nothing else uses 16).
+3. pegasus.cone: Signer for every run (l.495-503 only SIM_CLIENT; keep netStart.statements client-only and honour noStatement); Channel[SignNews]; player.identity(signer, r, accountUrl); signer.tellTo(s). Shell loop (l.655-800): drain the u32 channel; Esc (l.707-712) use escDoes(sheetUp, menuOpen, pointerHeld, fullView): CANCEL_SHEET -> sample.chromeKeys|=CK_CANCEL, continue; CLOSE_MENU -> fall through to map; RELEASE; LEAVE_FULL; OPEN_MENU -> pointerHeld=true fall through. Sheet up: pointerHeld=false; left click -> sample.sheetAt, canvas px = (mouse - sheetRect(w,h,STRIP_PX or 0).x/y) / r.w*PANEL_W.
+   --checks (about l.537-542): add checkSheet(mutantIs("sheet-not-frame")); checkStripLayout now takes (…, mutantIs("esc-ignores-menu")).
+4. accounts/src/accounts.cone tryLock (~l.476): "the profile code is wrong; N tries left"; fifth says waitText "too many wrong profile codes; try again in ..". Both must contain "profile code" (signin.cone matches on it). Check accounts tests for old string.
+5. Tests: env PEGASUS_SHEET="STEP,email", PEGASUS_SHEET_CODE_FILE, PEGASUS_SHEET_NAME=alias,band, PEGASUS_SHEET_LOCK, added to `scripted` (pegasus.cone ~l.675). pegasus/tools/sheet-test.ps1 modelled on signin-test.ps1: server --allow-guests, client --join; assert badge private + server "signed in as"; run with --press while sheet up does nothing; mutants badge-ignores-statement, sheet-lets-world-in. PNG shots (PEGASUS_STRIP=1; --shot writes BMP) of code stage and badge -> Sessions\w320-*.png. signin-test.ps1 and pegasus.exe --checks pass. Build with `pwsh -File pegasus/build.ps1` (accountservice, pegasusserver too).
+6. Report Sessions\lane-w320-signin-sheet-report-2026-12-07.md with new public names; commit, no push.
 
-## Done
-- Worktree C:\src\pegasus3d-wt-w303, branch w303-signin-email, from master 8faf881. W274's 8 commits cherry-picked
-  (d09d5e5..w274-sign-in). Conflicts resolved in pegasuscore/src/netplay.cone (NetStart: journal, journalEvery THEN keys,
-  worldId, statements; whole() = ..., String(), String(), 25u32, None[Keyset], String(), None[Statements]) and
-  pegasusserver/src/pegasusserver.cone (Network gets snapEvery then accountKeys, worldId: Network(false,false,0u32,0u32,0u32,25u32,String(),String());
-  arg parsing keeps --journal, --journal-snapshot-every, --account-keys, --world-id). NOT YET COMPILED after the resolution:
-  build pegasuscore/pegasusserver/pegasus and run signin-test.ps1 (+ -Mutant admit-unverified, must fail) and --checks first.
-- Built sqlite lib once: `powershell -File sqlite\build-lib.ps1` (out\ is untracked; needed in each new worktree). Then
-  `powershell -File build-w274.ps1 accounts test` passes (29 checks) on the new branch. build-w274.ps1 PKG [congo args] builds with C:\src\cone.
-- mailsend\congo.toml and mailsend\src\mailsend.cone WRITTEN, NEVER COMPILED. Design: MailConfig (parse KEY=value text, address(),
-  copy(), plainForTest switch), pure fns dataBody (dot-stuffing line has `// CHECK:dotstuff`) and buildMessage, actor Link
-  (socket + Option[tls.Session]; put/reply/startTls; absorb/wireOut/takeReply plain fns), actor Mailer.send(cfg,to,subject,text)
-  -> Result[bool,AnyError] with talk/command behaviours (errors "mail: SMTP step X refused: reply NNN text"). Expect compile fixes:
-  actor behaviours calling self.x() awaits, `is Some`/`unwrap` on Option[AnyError], `String().view() as &Array[u8]` in startTls
-  (use a real empty array), match on &mut Option field syntax, `_ = await`, aio.resolve signature, IoBuf.append/slice use.
-  tls.Session API (sans-IO): feed, transmit(buf.whole()), write, read, pending, isOpen, isFailed, wantsVerify/verifyNow;
-  the ClientHello is ready at creation. aio: aio.resolve(host, port), aio.connect(addr), Socket.read(room)/write(IoBuf), await only in actor behaviours.
-
-## Left (nothing below started)
-1. Compile mailsend; mailsend\tests\mailsend.cone: fake SMTP actor on loopback (aio.listen port 0, Channel results as in
-   C:\src\cone\packages\actorhttp\tests\body.cone), plainForTest=true; checks: command sequence, base64 AUTH, dot-stuffed body
-   ("\r\n..x"), a 554 at each step (AUTH password, MAIL FROM, RCPT TO, DATA, DATA body) reported with step and code, MailConfig.parse.
-   Mutant: `powershell -File mutant-w274.ps1 mailsend mailsend.cone` (removes the CHECK:dotstuff line; must be caught).
-2. accounts: limits. Existing: CODES_PER_MINUTE=3 (CHECK:rate), 5 tries (CHECK:tries), CODE_LIFE 600 s but expiry only in SQL
-   (`expires > ?2`): move to a line `if expires <= now { refusal } // CHECK:expiry` for the mutant. Add: 5 codes/hour/email, 20/hour/client
-   address (pass client address in; the service handler needs the peer address), daily mail cap (default 500, --mail-cap N; "try
-   later", log once), refusals say why with minutes ("too many codes for this address; try again in N minutes"). Tests in accounts\tests\accounts.cone.
-   Note the old 3/minute rule stays unless the brief's hourly numbers replace it (decide; mention in report).
-3. accountservice: `--smtp FILE` (read FILE by path only, MailConfig.parse; never print it): mail subject "Your Pegasus sign-in code: NNNNNN"
-   (one constant PRODUCT_NAME), body: code, expires in 10 minutes, ignore if you didn't ask. Without --smtp keep the console print.
-   Mailer actor used from Answerer.handle; the program's args are positional `[port [db]]` today, so parse the flags out first.
-   Add mailsend to the program's imports (packages resolve by sibling directory).
-4. One live send to jondgoodwin@gmail.com only (a sibling script of signin-test.ps1 or signin-test.ps1 with an -Smtp switch):
-   `--smtp C:\Users\jondg\.secrets\pegasus-smtp.env`; report the relay's 250 after DATA; never print the file. Exactly one mail.
-5. Final checks: pegasus.exe --checks, pegasusserver.exe --checks, signin-test.ps1 passes, -Mutant admit-unverified fails.
-6. Report: Incubator\3D Web\Sessions\lane-w303-signin-email-report-2026-12-06.md (measured results, stand-ins, new public names
-   (MailConfig, Reply, dataBody, buildMessage, Mailer, plus limits names), branch + head, not-verified items: inbox delivery is Jon's to confirm).
-## Judgement calls so far
-- Delivered as an actor (Mailer.send) because awaits live only in behaviours; "One call" is an awaited call.
-- Stopped no processes: none left running (the two background builds finished).
+## Judgement calls
+Sheet opens from badge/menu, not at startup; chooser shows 3 rows; headset dim is an opaque backdrop; no letter keyboard in headset; Esc: sheet, menu, release, full view, open; GUEST menu toggle replaced by sign-in.
+Note: a destructive-file hook blocks sed -i and scripted writes; use Edit/Write.
