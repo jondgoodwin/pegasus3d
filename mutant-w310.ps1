@@ -48,7 +48,7 @@ foreach ($m in "both", "outside", "notxn") {
   }
   [IO.File]::WriteAllText("$work\tests\accounts.cone", $test)
   # the copy runs one engine, so it expects that run's output
-  [IO.File]::WriteAllText("$work\tests\accounts.out", "longest statement: 599 bytes`nall checks ran over SqliteEngine`n84 checks passed in 15 cases`n")
+  [IO.File]::WriteAllText("$work\tests\accounts.out", "longest statement: 599 bytes`nall checks ran over SqliteEngine`n153 checks passed in 21 cases`n")
 
   Push-Location $work
   $out = python "$snap\tools\congo\congo.py" test 2>&1 | Out-String

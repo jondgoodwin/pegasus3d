@@ -8,6 +8,13 @@
 // An account holds profiles: its holder's own, made with it, and any the holder adds (a child's, say). A profile is an alias and an
 // age band and nothing else; it signs in through the holder's session. A statement is of one profile: its id, alias and age band.
 //
+// The holder may lock the account behind a profile code (4 to 8 digits): speaking as the holder's own profile, and adding or changing
+// profiles, then need it, and invitations and transfers require one. A refresh token may be of one profile only (scoped): it cannot
+// list or pick profiles or do anything the holder does. An invitation is a one-use link that makes a profile under the inviter,
+// signed in by a scoped token; at its expiry the profile is frozen (no statements) and may still be claimed for 90 days. A transfer
+// moves a profile to another account, both holders agreeing; its id stays, so every world's id of it does. A ban of an invited
+// profile is a strike on the inviting account.
+//
 // Three layers, top to bottom:
 //   this file          the operations, in the service's words, with no SQL
 //   store.cone         the store actor, which owns them and runs them one at a time: callers send and await
@@ -38,6 +45,15 @@ const STATEMENT_LIFE = 300i64;
 const KID = "k1";
 const ACCESS_AUD = "pegasus-account";
 const ACCESS_NONCE = "access";
+const SCOPED_NONCE = "scoped";          // an access token of one profile
+const LOCK_LEAST = 4usize;
+const LOCK_MOST = 8usize;
+const LOCK_TRIES = 5i64;
+const LOCK_WAIT = 900i64;               // 15 minutes
+const INVITE_DAYS_MOST = 30i64;
+const INVITES_OPEN_MOST = 3i64;
+const CLAIM_LIFE = 7776000i64;          // 90 days after an invited profile freezes
+const TRANSFER_LIFE = 604800i64;        // 7 days
 const FIRST_PARTY_SECTOR = "first-party";
 const ALIAS_LEAST = 2usize;             // characters, not bytes
 const ALIAS_MOST = 24usize;
@@ -56,6 +72,14 @@ pub struct Profile {
   pub aliasName: String;
   pub ageBand: String;              // one never given reads as "under13"
   pub own: bool;                    // the holder's own
+  pub invited: bool;                // made by this account's invitation, not claimed
+  pub frozen: bool;                 // an invitation that has lapsed: no statements
+}
+
+// Who an access token speaks for: an account, and the one profile it is limited to (empty: the holder)
+struct Bearer {
+  account: List[u8];
+  scope: List[u8];
 }
 
 pub alias Profiles = List[Profile];
@@ -361,7 +385,8 @@ pub struct Accounts[E: Engine] {
     }
     _ = engine.run(Query.CodeSpend, &with1(Value.int(rowid)))?; // CHECK:spend
     let found = self.accountFor(mail.view(), now)?;
-    self.session(found.0.view(), found.1, now)
+    var none = List[u8]();
+    self.session(found.0.view(), none.view(), found.1, now)
   }
 
   // The id of the account with this email, made if there is none; and whether it was made
@@ -425,12 +450,191 @@ pub struct Accounts[E: Engine] {
     Ok[bool, AnyError](rows.len() > 0usize)
   }
 
-  // The account (its id's bytes) an access token names, or why the token is not good
+  // Who an access token speaks for, or why the token is not good
+  fn bearer(self: &uni, access: &str, now: i64) Result[Bearer, AnyError] {
+    var scoped = false;
+    let who = match checkStatement(access, &keys, ACCESS_AUD, ACCESS_NONCE, now) {
+      case let Ok(v) { v }
+      case let Err(e) { scoped = true; checkStatement(access, &keys, ACCESS_AUD, SCOPED_NONCE, now)? }
+    };
+    let id = match unb64u(who.sub.view()) { case let Some(v) { v } case is None[List[u8]] { return refusal[Bearer]("the access token names no account"); } };
+    if self.nameOf(id.view()).len() == 0usize { return refusal[Bearer]("no such account"); }
+    var scope = List[u8]();
+    if scoped { scope = match unb64u(who.name.view()) { case let Some(v) { v } case is None[List[u8]] { return refusal[Bearer]("the access token names no profile"); } }; }
+    Ok[Bearer, AnyError](Bearer(id, scope))
+  }
+
+  // The account (its id's bytes) of a holder's access token; a token of one profile only is refused
   fn holderOf(self: &uni, access: &str, now: i64) Result[List[u8], AnyError] {
-    let who = checkStatement(access, &keys, ACCESS_AUD, ACCESS_NONCE, now)?;
-    let id = match unb64u(who.sub.view()) { case let Some(v) { v } case is None[List[u8]] { return refusal[List[u8]]("the access token names no account"); } };
-    if self.nameOf(id.view()).len() == 0usize { return refusal[List[u8]]("no such account"); }
-    Ok[List[u8], AnyError](id)
+    let who = self.bearer(access, now)?;
+    if who.scope.len() > 0usize { return refusal[List[u8]]("this sign-in is of one profile only"); } // CHECK:scope
+    Ok[List[u8], AnyError](Value.blob(who.account.view()).asBlob())
+  }
+
+  // Tries a profile code: false when the account has set none. A wrong one counts; the fifth makes every try wait 15 minutes.
+  // No code at all is refused without counting.
+  fn tryLock(self: &uni, account: &Array[u8], code: &str, now: i64) Result[bool, AnyError] {
+    let rows = engine.run(Query.LockGet, &with1(Value.blob(account)))?;
+    if rows.len() == 0usize { return Ok[bool, AnyError](false); }
+    let want = rows[0usize][0usize].asBlob();
+    var tries = rows[0usize][1usize].asInt();
+    var until = rows[0usize][2usize].asInt();
+    if until > now { return refusal[bool](waitText("too many wrong profile codes; try again in ", until - now).view()); } // CHECK:wait
+    if code.len == 0usize { return refusal[bool]("the holder's profile code is needed"); }
+    let right = constantTimeEq(want.view(), hashOf(code).view());
+    if right { tries = 0i64; } else {
+      tries = tries + 1i64;
+      if tries >= LOCK_TRIES { tries = 0i64; until = now + LOCK_WAIT; } // CHECK:locktries
+    }
+    _ = engine.run(Query.LockPut, &with4(Value.blob(account), Value.blob(want.view()), Value.int(tries), Value.int(until)))?;
+    if !right { return refusal[bool]("the profile code is wrong"); }
+    Ok[bool, AnyError](true)
+  }
+
+  // For what the lock guards once there is one
+  fn guarded(self: &uni, account: &Array[u8], code: &str, now: i64) Result[bool, AnyError] {
+    _ = self.tryLock(account, code, now)?;
+    Ok[bool, AnyError](true)
+  }
+
+  // For what cannot be done without one
+  fn locked(self: &uni, account: &Array[u8], code: &str, now: i64) Result[bool, AnyError] {
+    if !self.tryLock(account, code, now)? { return refusal[bool]("set a profile code first"); } // CHECK:needlock
+    Ok[bool, AnyError](true)
+  }
+
+  // Sets the holder's profile code; changing one needs the old one
+  fn setLock(self: &uni, access: &str, code: &str, old: &str, now: i64) Result[bool, AnyError] {
+    let account = self.holderOf(access, now)?;
+    var digits = code.len >= LOCK_LEAST && code.len <= LOCK_MOST;
+    var i = 0usize;
+    while i < code.len { if !isDigit(code[i]) { digits = false; } i = i + 1usize; }
+    if !digits { return refusal[bool]("a profile code is 4 to 8 digits"); }
+    _ = self.tryLock(account.view(), old, now)?; // CHECK:oldlock
+    _ = engine.run(Query.LockPut, &with4(Value.blob(account.view()), Value.blob(hashOf(code).view()), Value.int(0i64), Value.int(0i64)))?;
+    Ok[bool, AnyError](true)
+  }
+
+  // An invited profile's (inviting account, when it freezes); None for any other profile
+  fn invitedRow(self: &uni, profile: &Array[u8]) Result[Option[(List[u8], i64)], AnyError] {
+    let rows = engine.run(Query.InvitedOf, &with1(Value.blob(profile)))?;
+    if rows.len() == 0usize { return Ok[Option[(List[u8], i64)], AnyError](None); }
+    Ok[Option[(List[u8], i64)], AnyError](Some[(List[u8], i64)]((rows[0usize][0usize].asBlob(), rows[0usize][1usize].asInt())))
+  }
+
+  // A new one-use invitation's token, good for 'days'; the profile it makes freezes at the same time
+  fn makeInvite(self: &uni, access: &str, days: i64, ageBand: &str, code: &str, now: i64) Result[String, AnyError] {
+    let account = self.holderOf(access, now)?;
+    _ = self.locked(account.view(), code, now)?;
+    if days < 1i64 || days > INVITE_DAYS_MOST { return refusal[String]("an invitation lasts 1 to 30 days"); }
+    if !isBand(ageBand) { return badBand[String](); }
+    let open = engine.run(Query.InvitesOpen, &with2(Value.blob(account.view()), Value.int(now)))?;
+    if open[0usize][0usize].asInt() >= INVITES_OPEN_MOST { return refusal[String]("this account already has 3 invitations open"); } // CHECK:open
+    let token = b64u(randomBytes(16usize).view());
+    _ = engine.run(Query.InviteInsert, &with4(Value.blob(hashOf(token.view()).view()), Value.blob(account.view()), Value.text(ageBand), Value.int(now + days * DAY)))?;
+    Ok[String, AnyError](token)
+  }
+
+  // Opens an invitation: makes its profile, named 'aliasName', and gives a sign-in of that profile alone
+  fn openInvite(self: &uni, token: &str, aliasName: &str, now: i64) Result[Session, AnyError] {
+    engine.begin()?;
+    let out = self.takeInvite(token, aliasName, now);
+    self.finish[Session](out)
+  }
+
+  fn takeInvite(self: &uni, token: &str, aliasName: &str, now: i64) Result[Session, AnyError] {
+    let hash = hashOf(token);
+    let rows = engine.run(Query.InviteFind, &with1(Value.blob(hash.view())))?;
+    if rows.len() == 0usize { return refusal[Session]("that invitation is not known"); }
+    let account = rows[0usize][0usize].asBlob();
+    let band = rows[0usize][1usize].asText();
+    let expires = rows[0usize][2usize].asInt();
+    if rows[0usize][3usize].asInt() != 0i64 { return refusal[Session]("that invitation was already used"); } // CHECK:oneuse
+    if expires <= now { return refusal[Session]("that invitation has expired"); } // CHECK:linklapse
+    let name = checkedAlias(aliasName)?;
+    var none = List[u8]();
+    if self.aliasTaken(account.view(), name.view(), none.view())? { return refusal[Session]("that alias is taken; choose another"); }
+    let id = self.insertProfile(account.view(), name.view(), band.view(), false, now)?;
+    _ = engine.run(Query.InvitedInsert, &with3(Value.blob(id.view()), Value.blob(account.view()), Value.int(expires)))?;
+    _ = engine.run(Query.InviteUse, &with2(Value.blob(id.view()), Value.blob(hash.view())))?;
+    self.session(account.view(), id.view(), false, now)
+  }
+
+  // A one-use token by which another account may take this profile
+  fn makeTransfer(self: &uni, access: &str, profile: &str, code: &str, now: i64) Result[String, AnyError] {
+    let account = self.holderOf(access, now)?;
+    _ = self.locked(account.view(), code, now)?;
+    let id = self.heldProfile(account.view(), profile)?;
+    let own = self.ownProfile(account.view(), now)?;
+    if constantTimeEq(own.view(), id.view()) { return refusal[String]("the holder's own profile cannot be transferred"); } // CHECK:ownstays
+    let token = b64u(randomBytes(16usize).view());
+    _ = engine.run(Query.TransferInsert, &with4(Value.blob(hashOf(token.view()).view()), Value.blob(id.view()), Value.blob(account.view()), Value.int(now + TRANSFER_LIFE)))?;
+    Ok[String, AnyError](token)
+  }
+
+  // The receiving holder takes the profile. Its id stays, so every world's id of it does.
+  fn acceptTransfer(self: &uni, access: &str, token: &str, code: &str, now: i64) Result[Profile, AnyError] {
+    let account = self.holderOf(access, now)?;
+    _ = self.locked(account.view(), code, now)?;
+    _ = self.ownProfile(account.view(), now)?;
+    engine.begin()?;
+    let out = self.takeProfile(account.view(), token, now);
+    self.finish[Profile](out)
+  }
+
+  fn takeProfile(self: &uni, account: &Array[u8], token: &str, now: i64) Result[Profile, AnyError] {
+    let rows = engine.run(Query.TransferFind, &with1(Value.blob(hashOf(token).view())))?;
+    if rows.len() == 0usize { return refusal[Profile]("that transfer is not known"); }
+    let id = rows[0usize][0usize].asBlob();
+    let giver = rows[0usize][1usize].asBlob();
+    let expires = rows[0usize][2usize].asInt();
+    if rows[0usize][3usize].asInt() != 0i64 { return refusal[Profile]("that transfer was already used"); } // CHECK:spent
+    if expires <= now { return refusal[Profile]("that transfer has expired"); } // CHECK:translapse
+    if constantTimeEq(giver.view(), account) { return refusal[Profile]("that profile is already this account's"); } // CHECK:same
+    match self.invitedRow(id.view())? {
+      case let Some(inv) {
+        if inv.1 + CLAIM_LIFE <= now { return refusal[Profile]("too long has passed to claim that profile"); } // CHECK:claim
+      }
+      case is None[(List[u8], i64)] {}
+    }
+    let row = self.profileRow(id.view())?;
+    var none = List[u8]();
+    if self.aliasTaken(account, row.0.view(), none.view())? { return refusal[Profile]("this account already has a profile with that alias"); }
+    _ = engine.run(Query.TransfersEnd, &with1(Value.blob(id.view())))?;
+    _ = engine.run(Query.ProfileMove, &with2(Value.blob(account), Value.blob(id.view())))?; // CHECK:move
+    _ = engine.run(Query.InvitedDrop, &with1(Value.blob(id.view())))?; // CHECK:claimed
+    _ = engine.run(Query.InviteClose, &with1(Value.blob(id.view())))?;
+    _ = engine.run(Query.RefreshMove, &with2(Value.blob(account), Value.blob(id.view())))?;
+    let name = row.0.clone();
+    Ok[Profile, AnyError](Profile(b64u(id.view()), name, bandOf(row.1.view()), false, false, false))
+  }
+
+  // Records a ban of a profile; of an invited one, also a strike on the account that invited it (answers true then). No route
+  // reaches this yet: whoever runs a ban calls it.
+  fn recordBan(self: &uni, profile: &str, now: i64) Result[bool, AnyError] {
+    let id = match unb64u(profile) { case let Some(v) { v } case is None[List[u8]] { return refusal[bool]("no such profile"); } };
+    _ = self.profileRow(id.view())?;
+    engine.begin()?;
+    let out = self.strike(id.view(), now);
+    self.finish[bool](out)
+  }
+
+  fn strike(self: &uni, id: &Array[u8], now: i64) Result[bool, AnyError] {
+    _ = engine.run(Query.BanInsert, &with2(Value.blob(id), Value.int(now)))?;
+    match self.invitedRow(id)? {
+      case let Some(inv) {
+        _ = engine.run(Query.StrikeAdd, &with1(Value.blob(inv.0.view())))?; // CHECK:strike
+        Ok[bool, AnyError](true)
+      }
+      case is None[(List[u8], i64)] { Ok[bool, AnyError](false) }
+    }
+  }
+
+  // How many strikes the holder's account has
+  fn strikes(self: &uni, access: &str, now: i64) Result[i64, AnyError] {
+    let account = self.holderOf(access, now)?;
+    let rows = engine.run(Query.StrikesOf, &with1(Value.blob(account.view())))?;
+    Ok[i64, AnyError](if rows.len() > 0usize { rows[0usize][0usize].asInt() } else { 0i64 })
   }
 
   // The profiles of the account the access token names, the holder's own first
@@ -442,27 +646,35 @@ pub struct Accounts[E: Engine] {
     var i = 0usize;
     while i < rows.len() {
       let id = rows[i][0usize].asBlob();
-      out.push(Profile(b64u(id.view()), rows[i][1usize].asText(), bandOf(rows[i][2usize].asText().view()), rows[i][3usize].asInt() != 0i64));
+      var invited = false;
+      var frozen = false;
+      match self.invitedRow(id.view())? {
+        case let Some(inv) { invited = true; frozen = inv.1 <= now; }
+        case is None[(List[u8], i64)] {}
+      }
+      out.push(Profile(b64u(id.view()), rows[i][1usize].asText(), bandOf(rows[i][2usize].asText().view()), rows[i][3usize].asInt() != 0i64, invited, frozen));
       i = i + 1usize;
     }
     Ok[Profiles, AnyError](out)
   }
 
   // Adds a profile to the holder's account
-  fn addProfile(self: &uni, access: &str, aliasName: &str, ageBand: &str, now: i64) Result[Profile, AnyError] {
+  fn addProfile(self: &uni, access: &str, aliasName: &str, ageBand: &str, code: &str, now: i64) Result[Profile, AnyError] {
     let account = self.holderOf(access, now)?;
+    _ = self.guarded(account.view(), code, now)?; // CHECK:addlock
     _ = self.ownProfile(account.view(), now)?;
     let name = checkedAlias(aliasName)?;
     if !isBand(ageBand) { return badBand[Profile](); }
     var none = List[u8]();
     if self.aliasTaken(account.view(), name.view(), none.view())? { return refusal[Profile]("this account already has a profile with that alias"); }
     let id = self.insertProfile(account.view(), name.view(), ageBand, false, now)?;
-    Ok[Profile, AnyError](Profile(b64u(id.view()), name, String.from(ageBand), false))
+    Ok[Profile, AnyError](Profile(b64u(id.view()), name, String.from(ageBand), false, false, false))
   }
 
   // Changes a profile of the holder's account. An empty alias or age band leaves that one as it is.
-  fn updateProfile(self: &uni, access: &str, profile: &str, aliasName: &str, ageBand: &str, now: i64) Result[bool, AnyError] {
+  fn updateProfile(self: &uni, access: &str, profile: &str, aliasName: &str, ageBand: &str, code: &str, now: i64) Result[bool, AnyError] {
     let account = self.holderOf(access, now)?;
+    _ = self.guarded(account.view(), code, now)?; // CHECK:changelock
     let id = self.heldProfile(account.view(), profile)?;
     let had = self.profileRow(id.view())?;
     var name = had.0.clone();
@@ -483,52 +695,82 @@ pub struct Accounts[E: Engine] {
     }
   }
 
-  // A new refresh token and access token for the account
-  fn session(self: &uni, id: &Array[u8], isNew: bool, now: i64) Result[Session, AnyError] {
+  // A new refresh token and access token for the account; 'scope' not empty: for that profile alone
+  fn session(self: &uni, id: &Array[u8], scope: &Array[u8], isNew: bool, now: i64) Result[Session, AnyError] {
     let raw = b64u(randomBytes(32usize).view());
-    _ = engine.run(Query.RefreshInsert, &with3(Value.blob(hashOf(raw.view()).view()), Value.blob(id), Value.int(now + REFRESH_LIFE)))?;
-    let own = self.ownProfile(id, now)?;
-    let row = self.profileRow(own.view())?;
+    let hash = hashOf(raw.view());
+    _ = engine.run(Query.RefreshInsert, &with3(Value.blob(hash.view()), Value.blob(id), Value.int(now + REFRESH_LIFE)))?;
+    let scoped = scope.len > 0usize;
+    if scoped { _ = engine.run(Query.ScopeInsert, &with2(Value.blob(hash.view()), Value.blob(scope)))?; }
+    let of = if scoped { Value.blob(scope).asBlob() } else { self.ownProfile(id, now)? };
+    let row = self.profileRow(of.view())?;
     let name = row.0.clone();
-    let access = makeStatement(&key, KID, false, &Statement(String.from(ACCESS_AUD), b64u(id), String.from(name.view()), String.from(ACCESS_NONCE), now + ACCESS_LIFE, false, String(), false));
+    // a scoped access token's name claim is its profile's id
+    let claim = if scoped { b64u(scope) } else { String.from(name.view()) };
+    let access = makeStatement(&key, KID, false, &Statement(String.from(ACCESS_AUD), b64u(id), claim, String.from(if scoped { SCOPED_NONCE } else { ACCESS_NONCE }), now + ACCESS_LIFE, false, String(), false, false));
     Ok[Session, AnyError](Session(raw, access, name, isNew))
   }
 
-  // A spent refresh token came back: every refresh token of its account is ended, and the answer is a refusal
-  fn revokeFamily(self: &uni, id: &Array[u8]) Result[Session, AnyError] {
-    _ = engine.run(Query.RefreshRevokeAll, &with1(Value.blob(id)))?;
-    refusal[Session]("that refresh token was already used; every sign-in of the account is ended")
+  // A spent refresh token came back: every refresh token of its family (the holder's, or the one profile's) is ended, and the
+  // answer is a refusal
+  fn revokeFamily(self: &uni, id: &Array[u8], scope: &Array[u8]) Result[Session, AnyError] {
+    if scope.len > 0usize { _ = engine.run(Query.RefreshRevokeScope, &with1(Value.blob(scope)))?; }
+    else { _ = engine.run(Query.RefreshRevokeHolder, &with1(Value.blob(id)))?; }
+    refusal[Session]("that refresh token was already used; every sign-in of its kind is ended")
   }
 
-  // Trades a refresh token for a new session; the token is spent. One already spent revokes every refresh token of its account.
+  // Trades a refresh token for a new session; the token is spent. One already spent revokes its family.
   fn refresh(self: &uni, token: &str, now: i64) Result[Session, AnyError] {
     let found = engine.run(Query.RefreshFind, &with1(Value.blob(hashOf(token).view())))?;
     if found.len() == 0usize { return refusal[Session]("the refresh token is not known"); }
     let id = found[0usize][0usize].asBlob();
     let expires = found[0usize][1usize].asInt();
     let revoked = found[0usize][2usize].asInt();
-    if revoked != 0i64 { return self.revokeFamily(id.view()); } // CHECK:reuse
+    let scopes = engine.run(Query.ScopeFind, &with1(Value.blob(hashOf(token).view())))?;
+    var scope = List[u8]();
+    if scopes.len() > 0usize { scope = scopes[0usize][0usize].asBlob(); }
+    if revoked != 0i64 { return self.revokeFamily(id.view(), scope.view()); } // CHECK:reuse
     if expires <= now { return refusal[Session]("the refresh token has expired"); }
     _ = engine.run(Query.RefreshSpend, &with1(Value.blob(hashOf(token).view())))?;
-    self.session(id.view(), false, now)
+    self.session(id.view(), scope.view(), false, now)
   }
 
-  // A world's statement of a profile of the account the access token names ('profile' empty: the holder's own): for world 'world',
-  // carrying 'nonce' (the server's challenge), the profile's id for that world, its alias and its age band
-  fn statementFor(self: &uni, access: &str, profile: &str, world: &str, nonce: &str, now: i64) Result[String, AnyError] {
-    let account = self.holderOf(access, now)?;
+  // A world's statement of a profile ('profile' empty: the one the token is of, else the holder's own): for world 'world',
+  // carrying 'nonce' (the server's challenge), the profile's id for that world, its alias and its age band. 'code' is the
+  // holder's profile code, needed to speak as the holder once one is set.
+  fn statementFor(self: &uni, access: &str, profile: &str, world: &str, nonce: &str, code: &str, now: i64) Result[String, AnyError] {
+    let who = self.bearer(access, now)?;
     // a world that is not ours and calls itself by the shared sector's name would otherwise be given our worlds' ids
     if world == FIRST_PARTY_SECTOR { return refusal[String]("that is not a world's id"); }
-    let id = if profile.len == 0usize { self.ownProfile(account.view(), now)? } else { self.heldProfile(account.view(), profile)? };
+    let scoped = who.scope.len() > 0usize;
+    var id = List[u8]();
+    if scoped {
+      id = Value.blob(who.scope.view()).asBlob();
+      if profile.len > 0usize && b64u(id.view()).view() != profile { return refusal[String]("this sign-in is of one profile only"); } // CHECK:pinned
+    } else {
+      let own = self.ownProfile(who.account.view(), now)?;
+      id = if profile.len == 0usize { Value.blob(own.view()).asBlob() } else { self.heldProfile(who.account.view(), profile)? };
+      if constantTimeEq(own.view(), id.view()) { _ = self.guarded(who.account.view(), code, now)?; } // CHECK:switch
+    }
+    var invited = false;
+    match self.invitedRow(id.view())? {
+      case let Some(inv) {
+        invited = true; // CHECK:invited
+        if !scoped { return refusal[String]("an invited profile signs in only where its invitation was opened"); } // CHECK:borrow
+        if inv.1 <= now { return refusal[String]("this invitation has lapsed: the profile is frozen"); } // CHECK:frozen
+      }
+      case is None[(List[u8], i64)] {}
+    }
     let row = self.profileRow(id.view())?;
     let band = bandOf(row.1.view());
-    let young = band.view() == "under13";
+    var young = band.view() == "under13";
+    if invited && band.view() != "adult" { young = true; } // CHECK:young
     // this profile's key for ids is the secret and the profile; a sector's id of it is from that
     let personKey = hmacSha256(secret.view(), id.view());
     var pk = List[u8]();
     var i = 0usize;
     while i < 32usize { pk.push(personKey[i]); i = i + 1usize; }
     let sub = worldPersonId(pk.view(), self.sectorOf(world).view());
-    Ok[String, AnyError](makeStatement(&key, KID, false, &Statement(String.from(world), sub, row.0.clone(), String.from(nonce), now + STATEMENT_LIFE, false, band, young)))
+    Ok[String, AnyError](makeStatement(&key, KID, false, &Statement(String.from(world), sub, row.0.clone(), String.from(nonce), now + STATEMENT_LIFE, false, band, young, invited)))
   }
 }
