@@ -138,12 +138,14 @@ function Classify($moves, $clientOut, $serverOut, $disk, $shown, $after) {
     if ($after[$m[0]] -eq $want) { continue }
     $sent = @(@($piece, $square) | ForEach-Object { $re = "^presslog sent step \d+ part .*$_"; @($cl -match $re).Count })
     $got = @(@($piece, $square) | ForEach-Object { $re = "^presslog received step (\d+) part .*$_"; $hit = @($sl -match $re) | Select-Object -First 1; if ($hit -match $re) { $Matches[1] } else { '-' } })
-    $glide = $null
+    # (the piece's LAST glide is what the server applied: an earlier one to the square, overridden since, is no loss)
+    $glide = $null; $last = $null
     foreach ($line in $sl) {
       if ($line -match "^presslog glide step (\d+) slot (\d+) part \S*pieces\.$([regex]::Escape($m[0]))\.\S* to (\S+) (\S+)") {
-        if ([math]::Abs([double]$Matches[3] - [double]$x) -lt 0.05 -and [math]::Abs([double]$Matches[4] - [double]$z) -lt 0.05) { $glide = @{ step = [int]$Matches[1]; slot = $Matches[2] } }
+        $last = @{ step = [int]$Matches[1]; slot = $Matches[2]; x = [double]$Matches[3]; z = [double]$Matches[4] }
       }
     }
+    if ($last -and [math]::Abs($last.x - [double]$x) -lt 0.05 -and [math]::Abs($last.z - [double]$z) -lt 0.05) { $glide = $last }
     $out = $shown | ForEach-Object { $_[$m[0]] -eq $want }
     $facts = "clicks sent $($sent -join '/'), received at server step $($got -join '/'), snapshot held the move: $(@($out) -join '/'), after restart at $($after[$m[0]])"
     if (-not $glide) {
@@ -317,6 +319,16 @@ try {
   $s = Start-Server $dir $udp '' 0 $false
   $nj = Board-Now $join 'nj2'
   Check 'without --journal a restarted server starts the board afresh (the old path)' ($nj.Count -eq 0)
+  Kill-Server $s
+
+  # --- F (W318): each pick-up leaves the client in the same step as its put-down, as a stall delivers them
+  $s = Start-Server $dir $udp '' 8 $false
+  $together = @(); $k = 0
+  foreach ($m in $game[0..2]) { $at = 120 + 30 * $k++; $together += @('--press-part', "$at,pieces.$($m[0]).body", '--press-part', "$at,squares.sq[$($m[1])]") }
+  $null = Finish (Start-Client 'together' ($join + @('--steps', '300') + $together)) 90
+  $tg = Board-Now $join 'together2'
+  Say-Board 'after clicks sent in pairs' $tg (Expected $game[0..2])
+  Check 'a pick-up and its put-down that reach the server together still make the move' (Same $tg (Expected $game[0..2]))
   Kill-Server $s
   }
 }
