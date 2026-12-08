@@ -1,28 +1,51 @@
-# W320 handover, lane 3325 (second). Also read C:\src\zz-lane-checkpoints\lane-3323.md (the design); this file says what is left.
+# W322 handover (lane 3345, 8 Dec 2026). STILL NOTHING BUILT OR TESTED: expect compile errors.
+Report goes to `Incubator\3D Web\Sessions\lane-w322-portal-doorway-report-2026-12-08.md`. Don't push.
+A hook refuses `sed -i` and python writes: edit with Read + Edit.
 
-## Done (committed WIP, NEVER COMPILED)
-- sheet.cone (3323). chrome.cone: KIND_SHEET, BTN_PROFILES (cell, label, rows, click sets act=BTN_PROFILES; a profile row sets act=BTN_MARK+i), Chrome.badge ("GUEST" or "alias\nPRIVATE"), Chrome.profiles, v.labels[0]=badge, guest now means badge is guest (Player sets chrome.guest with badge).
-- chromeart.cone: paintSheet, PRIVATE word, alias beside "YOU", headset dim plane (shadeMat).
-- renderactor.cone chrome behaviour: window sheet -> stripArt.hang, else chromeArt.
-- strip.cone: hang(), sheet texture + dimmed world, two-line badge, STRIP_IDENTITY, escDoes + ESC_* consts, checkStripLayout(mutant, escMutant).
-- signin.cone: pub SignNews{kind,text}, NEWS_*, Signer.tellTo/sheetCode/sheetVerify/sheetName/listProfiles/choose, 60 s access cache, NEWS_LOCK/GUEST/PRIVATE from statementFor.
+## Done (lanes 3339 + 3345)
+- Merge of w271 with -X ours (conflicts: chrome.cone, chromeart.cone, pegasus.cone, playeractor.cone: W277 rebuilt the menu
+  W271 added to). Report them.
+- chrome.cone: complete (portal, scroll, standing, places, Doorway, DoorView, ChromeProbe portal/tab/scroll/doorAt/padAt,
+  checkChrome updated with scroll/store/doorway checks, takes a 4th filter-mutant arg).
+- playeractor.cone: complete (Back moved to chrome; chrome.places; padStep wired + walkOk bit 4; doorChoose, openAhead,
+  doorStep, doorShut, wholeOf, travelWhole, resumeAt; SHELL_DOOR_UP/DOWN; stick scroll; door script PEGASUS_DOOR_AT /
+  PEGASUS_DOOR_SLOW; probe portal page; keepPlace in quit; standing from NEWS_PRIVATE/INVITED).
+- pegasus.cone: SHELL_DOOR_*, Esc goes to the map when a door is up, wheel -> CK_SCROLL_*, `scripted` env, checkChrome arg.
+- signin.cone: NEWS_INVITED + statedInvited (uses j.boolOr; check that spelling compiles against json).
 
 ## Left
-1. playeractor.cone (line numbers before edits):
-   - fields at end of actor (l.215) + init (l.244-252): sheet: Sheet (Sheet.down()), signer: Option[Signer], newsR: Option[Receiver[SignNews]], service: String, sheetStamp. Behaviour identity(signer, receiver, service). Drain with `(&mut r).tryRecv()` (see dropReports l.385) in input() and script().
-   - struct Zone (l.89) add server, worldId; Zone(...) at l.286 (zone 0: start.net.address / start.net.worldId when start.net.role==SIM_CLIENT) and l.437. startZone (l.400): client zone sets st.net.statements=Some[Statements](signer) (let s: Statements = signer) and st.net.worldId (crossed server worlds have none today: report it). enter() l.479: if reloading, server = current zone's server.
-   - News: GUEST/PRIVATE -> chrome.badge, chrome.guest, bump; print "browser: badge: <alias> private" / "browser: badge: guest" on change (mutant `badge-ignores-statement`: keep GUEST). CODE_SENT -> sheet CODE; NEW -> NAME; SIGNED_IN -> sheet.close, signer.choose already done by chooser, then reload(now) if current zone has server (note: choose() itself sends SIGNED_IN); REFUSED -> sheet back to its stage with text; LOCK -> if busy stop(); sheet LOCK with text; PROFILES -> chrome.profiles = lines.
-   - input() l.909: if sheet.up { sheetStep (i.text->sheet.typeByte, CK_BACKSPACE erase, CK_ENTER/OK submit, i.sheetAt+sheetButtonAt(i.sheetX,i.sheetY,stage), headset panelHit+ray.pulls); seenPulls=ray.pulls; seenFlyToggles=ray.flyToggles; moves.put(zero); stripTell; return } unless mutantIs("sheet-lets-world-in"). press() l.1337 and cardLook refuse when sheet.up unless that mutant. Opening sheet closes menu; send render.chrome(sheet.view(service, headPlace(d.eye,d.yaw,d.pitch), hover)) on rev change (headset: every frame not needed); on close send render.chrome(chrome.view(0)).
-   - Submit per stage: EMAIL signer.sheetCode(entry), keep email; CODE sheetVerify(email,entry); NAME: OK not used, band button sheetName(entry, sheetBand(i)); LOCK signer.choose(String(), entry); then stage WAIT. CANCEL closes.
-   - carryOut l.1268: BTN_GUEST -> open sheet EMAIL (replace guest print); BTN_PROFILES -> signer.listProfiles(); BTN_MARK+i with chrome.listKind==BTN_PROFILES -> signer.choose(chrome.profiles[i], String()). stripPress l.632: STRIP_IDENTITY -> guest: open sheet; else menuAsked + listProfiles, listKind=BTN_PROFILES. stripTell l.649: identity = chrome.badge, include in stamp s.
-   - InputSample (l.24) add sheetAt: bool, sheetX: f32, sheetY: f32 (constructors l.933 and pegasus.cone l.694). Esc/level for menu state: change quitS to Sender[u32] to shell (SHELL_QUIT=1, MENU_OPEN=2, MENU_SHUT=3, SHEET_UP=4, SHEET_DOWN=5), send on change.
-2. chrome.cone ~l.540: `pub const CK_CANCEL = 16u32;` (check nothing else uses 16).
-3. pegasus.cone: Signer for every run (l.495-503 only SIM_CLIENT; keep netStart.statements client-only and honour noStatement); Channel[SignNews]; player.identity(signer, r, accountUrl); signer.tellTo(s). Shell loop (l.655-800): drain the u32 channel; Esc (l.707-712) use escDoes(sheetUp, menuOpen, pointerHeld, fullView): CANCEL_SHEET -> sample.chromeKeys|=CK_CANCEL, continue; CLOSE_MENU -> fall through to map; RELEASE; LEAVE_FULL; OPEN_MENU -> pointerHeld=true fall through. Sheet up: pointerHeld=false; left click -> sample.sheetAt, canvas px = (mouse - sheetRect(w,h,STRIP_PX or 0).x/y) / r.w*PANEL_W.
-   --checks (about l.537-542): add checkSheet(mutantIs("sheet-not-frame")); checkStripLayout now takes (…, mutantIs("esc-ignores-menu")).
-4. accounts/src/accounts.cone tryLock (~l.476): "the profile code is wrong; N tries left"; fifth says waitText "too many wrong profile codes; try again in ..". Both must contain "profile code" (signin.cone matches on it). Check accounts tests for old string.
-5. Tests: env PEGASUS_SHEET="STEP,email", PEGASUS_SHEET_CODE_FILE, PEGASUS_SHEET_NAME=alias,band, PEGASUS_SHEET_LOCK, added to `scripted` (pegasus.cone ~l.675). pegasus/tools/sheet-test.ps1 modelled on signin-test.ps1: server --allow-guests, client --join; assert badge private + server "signed in as"; run with --press while sheet up does nothing; mutants badge-ignores-statement, sheet-lets-world-in. PNG shots (PEGASUS_STRIP=1; --shot writes BMP) of code stage and badge -> Sessions\w320-*.png. signin-test.ps1 and pegasus.exe --checks pass. Build with `pwsh -File pegasus/build.ps1` (accountservice, pegasusserver too).
-6. Report Sessions\lane-w320-signin-sheet-report-2026-12-07.md with new public names; commit, no push.
+1. renderactor.cone ~line 1885, beside `pad`: `pub async fn door(self, view: DoorView) { core.chromeArt.tellDoor(view); }`.
+2. chromeart.cone:
+   - struct ChromeArt (~323) lacks the pad fields the merge dropped: add `pad: PadView; padMesh: MeshHandle; padMat, padLitMat:
+     MaterialHandle; padMade: bool` (init PadView(false, Vec3(0.,0.,0.), 1., false), none..., false); tellPad/drawPad/the
+     draw() call are already there.
+   - add `door: DoorView; doorMat: MaterialHandle; doorMade: bool`, tellDoor, drawDoor (call next to drawPad in draw, before
+     `if !view.open`): own Mesh.plane(1,1.), glowing material from FRAME_R/G/B (a `pub fn doorColour()`), two posts and a
+     lintel via CardArt.place(right, up, normal, centre, halfW, halfH) with right=(cos yaw,0,-sin yaw), normal=(sin yaw,0,
+     cos yaw), DOOR_HALF_W/DOOR_HIGH; brighter when held; list.dontCastShadow() after each add.
+   - paintPortal (~260): widen filter box and rows to x 592 (portalButtonAt already does), show v.rowStands[i] at the right,
+     "n more" from v.scrollAt/v.rowsAll, end with c.strip(v.owner.view(), v.hover == BTN_CLOSE); c.frame().
+     Also check the menu paints a PORTAL button where buttonAt gives BTN_PORTAL (500,222); the merge may have dropped it.
+3. cardart.cone checkTrust (line 294): assert nearFrame of doorColour (world card pictures are refused it; world geometry
+   is NOT checked: say so in the report).
+4. Build (see how tools\sheet-test.ps1 finds it; builds through loaded-run.ps1 -LrBuild -LrLane <N>), `pegasus.exe --checks`
+   exit 0 (313 ok lines on W320).
+5. New tools\door-test.ps1 (model sheet-test.ps1): seed PEGASUS_BROWSER_FILE with "bookmark <url>" + "place x y z yaw <url>"
+   (mm, mrad; check chrome.load), run with PEGASUS_DOOR_AT=STEP, expect "player: door run: arrived, feet X Z cm" near the
+   seeded place; PEGASUS_DOOR_SLOW=MS makes stepping in early (expect "stepped into the doorway" then "through the doorway"
+   and a "ready" crossing). Mutants resume-at-arrival and door-lets-in-early must fail. The script ends the door run only
+   when current != 0.
+6. Two PNGs into Sessions: portal scrolled (PEGASUS_CHROME_AT=5 PEGASUS_CHROME_PAGE=portal PEGASUS_CHROME_TAB=2
+   PEGASUS_CHROME_SCROLL=n, --stand --shot-after N --shot FILE gives BMP; convert) and the doorway (PEGASUS_DOOR_AT with
+   PEGASUS_DOOR_SLOW large so it stays open; note the script walks into it, so shoot early).
+7. Report.
 
-## Judgement calls
-Sheet opens from badge/menu, not at startup; chooser shows 3 rows; headset dim is an opaque backdrop; no letter keyboard in headset; Esc: sheet, menu, release, full view, open; GUEST menu toggle replaced by sign-in.
-Note: a destructive-file hook blocks sed -i and scripted writes; use Edit/Write.
+## For the report
+- Resume for server worlds WAITS: W313 not merged; no flag added.
+- "shared" standing has no source yet.
+- Judgement calls: choosing the world you are in just closes the panel; the menu's own mark/history rows travel at once
+  (with resume), only the portal page opens a doorway; a doorway held longer than the crossing limit closes.
+- New public names: BTN_PORTAL/BROWSER/QUERY/TAB/ROW, PAGE_*, TAB_*, MOST_ROWS, MOST_DIRECTORY, PAD_*, CK_SCROLL_*,
+  STAND_*, standingWord, WorldStanding(s), Back/Backs (moved), DOOR_*, Doorway, DoorView, PadView, portalButtonAt,
+  Chrome.{openPortal,hit,portalRows,scrollBy,standingOf,noteStanding,keepPlace}, SHELL_DOOR_UP/DOWN, NEWS_INVITED,
+  Render.pad/door, ChromeArt.tellPad/tellDoor, Player.openAhead (check against git diff).
