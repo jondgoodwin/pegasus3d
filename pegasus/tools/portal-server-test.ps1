@@ -17,7 +17,8 @@
 param([int]$Runs = 3, [switch]$Latency, [string]$ServerHost = 'localhost')
 $here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
-$srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'
+$srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'
+if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
@@ -87,6 +88,7 @@ try {
     $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $folder, '--world-url', "$base/portalsb.ddd", '--loopback', '--steps', '3600') `
       -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$tag.err") -PassThru -WindowStyle Hidden
     $script:procs += $p
+    if (-not (Wait-Text $so "Serving on UDP port $port" 30)) { Write-Host "FAIL: the server did not start: $srvExe (output: $so)"; exit 1 }
     [pscustomobject]@{ proc = $p; out = $so }
   }
   # --- 1 and 2: the crossing, with a second client already in B
