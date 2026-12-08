@@ -7,10 +7,16 @@
 //   POST /verify     {"email":E,"code":C}         answers {"refresh","access","name","new"}; the account is made on the first answer
 //   POST /refresh    {"refresh":R}                answers a new {"refresh","access","name","new"}; R is spent
 //   POST /statement  {"world":W,"nonce":N}        with "Authorization: Bearer ACCESS": the signed statement for world W of the holder,
-//                                                 or, with "profile":P, of that profile
-//   GET  /profiles                                (Bearer) {"profiles":[{"profile","alias","ageBand","own"}]}
-//   POST /profiles   {"alias":A,"ageBand":B}      (Bearer) adds a profile; B is under13, 13to17 or adult
-//   POST /profiles/update {"profile":P,"alias":A,"ageBand":B}   (Bearer) changes one; an empty A or B is left as it is
+//                                                 or, with "profile":P, of that profile; "lock":L is the holder's code, needed
+//                                                 for the holder's own once a code is set
+//   GET  /profiles                                (Bearer) {"profiles":[{"profile","alias","ageBand","own","invited","frozen"}]}
+//   POST /profiles   {"alias":A,"ageBand":B}      (Bearer) adds a profile; B is under13, 13to17 or adult ("lock":L once set)
+//   POST /profiles/update {"profile":P,"alias":A,"ageBand":B}   (Bearer) changes one; an empty A or B is left as it is ("lock")
+//   POST /lock       {"code":L,"old":O}           (Bearer) sets the holder's profile code, 4 to 8 digits; O is the one it replaces
+//   POST /invites    {"days":D,"ageBand":B,"lock":L}   (Bearer) a one-use invitation of D days (1 to 30): {"invite"}
+//   POST /invites/open {"invite":T,"alias":A}     (no sign-in) makes the invited profile: a session of that profile only
+//   POST /transfers  {"profile":P,"lock":L}       (Bearer) a one-use token by which another account may take P: {"transfer"}
+//   POST /transfers/accept {"transfer":T,"lock":L}   (Bearer, the receiving holder) takes the profile; answers it
 //   GET  /jwks.json                               the public key set a world's server trusts
 //
 // Errors answer {"error":REASON} with 400 (or 401 for a bad token, 429 for too many codes asked for).
@@ -118,6 +124,8 @@ fn profileJson(p: &Profile) Json {
   j.set("alias", Json.fromText(p.aliasName.view()));
   j.set("ageBand", Json.fromText(p.ageBand.view()));
   j.set("own", Json.fromBool(p.own));
+  j.set("invited", Json.fromBool(p.invited));
+  j.set("frozen", Json.fromBool(p.frozen));
   j
 }
 
@@ -229,17 +237,55 @@ actor Answerer is HttpHandler {
         case let Err(e) { return errorReply(401u16, e); }
       }
     }
+    if path.view() == "/invites/open" {
+      // no sign-in: the invitation is the credential
+      match await store.openInvite(field(&body, "invite"), field(&body, "alias"), now) {
+        case let Ok(s) { return sessionReply(&s); }
+        case let Err(e) { return errorReply(400u16, e); }
+      }
+    }
+    if path.view() == "/lock" || path.view() == "/invites" || path.view() == "/transfers" || path.view() == "/transfers/accept" {
+      let token = bearerOf(auth.view());
+      // a bad token, or one of a single profile, is 401; anything wrong with what is asked is 400
+      match await store.holderOf(String.from(token.view()), now) { case let Ok(id) {} case let Err(e) { return errorReply(401u16, e); } }
+      var j = Json.newObject();
+      if path.view() == "/lock" {
+        match await store.setLock(token, field(&body, "code"), field(&body, "old"), now) {
+          case let Ok(done) { j.set("set", Json.fromBool(done)); }
+          case let Err(e) { return errorReply(400u16, e); }
+        }
+        return jsonReply(200u16, &j);
+      }
+      if path.view() == "/invites" {
+        match await store.makeInvite(token, body.i64Or("days", 0i64), field(&body, "ageBand"), field(&body, "lock"), now) {
+          case let Ok(link) { j.set("invite", Json.fromText(link.view())); }
+          case let Err(e) { return errorReply(400u16, e); }
+        }
+        return jsonReply(200u16, &j);
+      }
+      if path.view() == "/transfers" {
+        match await store.makeTransfer(token, field(&body, "profile"), field(&body, "lock"), now) {
+          case let Ok(link) { j.set("transfer", Json.fromText(link.view())); }
+          case let Err(e) { return errorReply(400u16, e); }
+        }
+        return jsonReply(200u16, &j);
+      }
+      match await store.acceptTransfer(token, field(&body, "transfer"), field(&body, "lock"), now) {
+        case let Ok(p) { let taken = profileJson(&p); return jsonReply(200u16, &taken); }
+        case let Err(e) { return errorReply(400u16, e); }
+      }
+    }
     if path.view() == "/profiles" || path.view() == "/profiles/update" {
       let token = bearerOf(auth.view());
       // a bad token is 401; anything wrong with what is asked is 400
       match await store.holderOf(String.from(token.view()), now) { case let Ok(id) {} case let Err(e) { return errorReply(401u16, e); } }
       if path.view() == "/profiles" {
-        match await store.addProfile(token, field(&body, "alias"), field(&body, "ageBand"), now) {
+        match await store.addProfile(token, field(&body, "alias"), field(&body, "ageBand"), field(&body, "lock"), now) {
           case let Ok(p) { let j = profileJson(&p); return jsonReply(200u16, &j); }
           case let Err(e) { return errorReply(400u16, e); }
         }
       }
-      match await store.updateProfile(token, field(&body, "profile"), field(&body, "alias"), field(&body, "ageBand"), now) {
+      match await store.updateProfile(token, field(&body, "profile"), field(&body, "alias"), field(&body, "ageBand"), field(&body, "lock"), now) {
         case let Ok(done) {
           var j = Json.newObject();
           j.set("updated", Json.fromBool(done));
@@ -250,7 +296,7 @@ actor Answerer is HttpHandler {
     }
     if path.view() == "/statement" {
       let token = bearerOf(auth.view());
-      match await store.statementFor(token, field(&body, "profile"), field(&body, "world"), field(&body, "nonce"), now) {
+      match await store.statementFor(token, field(&body, "profile"), field(&body, "world"), field(&body, "nonce"), field(&body, "lock"), now) {
         case let Ok(st) {
           var j = Json.newObject();
           j.set("statement", Json.fromText(st.view()));
