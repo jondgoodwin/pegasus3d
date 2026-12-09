@@ -1,9 +1,6 @@
-// The world journal: round trip, recovery after a clean close, a torn tail cut at every byte offset of the last step,
-// a bad checksum, a crash between writing a snapshot and rotating the log, a bad newest snapshot, an interrupted
-// trim, and sequence numbers that keep rising across restarts.
-//
-// The stream written: step s (1, 2, ...) is three records of kinds 10, 11, 12 and a payload that depends on s and
-// the record, then a commit; so the lsns of step s are 4s-3, 4s-2, 4s-1 (records) and 4s (commit).
+// The one-way reader of an old world journal (W387): the chess world's journal folders, written by pegasus-server --journal
+// of the master before it was retired (pegasus/tools/fixtures/chess-journal: a log only; chess-journal-snap: snapshots
+// every 2 committed steps), are read whole; a folder with nothing in it reads as nothing; a folder that is not there is an error.
 
 mod journal;
 
@@ -13,327 +10,38 @@ import path use Path;
 import fs;
 import worldjournal use *;
 
-// The payload of record r of step s: its length and bytes both depend on them
-fn payload(s: usize, r: usize) List[u8] {
-  var out = List[u8]();
-  let n = 5usize + (s * 3usize + r * 7usize) % 23usize;
-  var i = 0usize;
-  while i < n {
-    out.push(u8.from((s * 31usize + r * 17usize + i * 5usize) & 0xFFusize));
-    i = i + 1usize;
-  }
-  out
+fn fixture(name: &str) Path {
+  Path.from("..").join("pegasus").join("tools").join("fixtures").join(name)
 }
 
-fn addStep(j: &mut Journal, s: usize) {
-  var r = 0usize;
-  while r < 3usize {
-    let p = payload(s, r);
-    j.append(10u32 + u32.from(r), p.view()).unwrap();
-    r = r + 1usize;
-  }
-  j.commit().unwrap();
-}
-
-// Whether recovery gave exactly the records of steps from..=to, in order, with the lsns they had
-fn holdsSteps(rec: &Recovered, from: usize, to: usize) bool {
-  let want = if to >= from {(to - from + 1usize) * 3usize} else {0usize};
-  if rec.records.len() != want { return false; }
-  var k = 0usize;
-  var s = from;
-  while s <= to {
-    var r = 0usize;
-    while r < 3usize {
-      let got = &rec.records[k];
-      let p = payload(s, r);
-      if got.lsn != u64.from((s - 1usize) * 4usize + r + 1usize) { return false; }
-      if got.kind != 10u32 + u32.from(r) { return false; }
-      if !(got.data == p) { return false; }
-      k = k + 1usize;
-      r = r + 1usize;
-    }
-    s = s + 1usize;
-  }
-  true
-}
-
-// The path of the one log segment in a folder
-fn onlySegment(folder: &Path) Path {
-  var found = Path.from("");
-  let entries = fs.readDir(folder).unwrap();
-  var i = 0usize;
-  while i < entries.len() {
-    if entries[i].name.view().endsWith(".wal") { found = folder.join(entries[i].name.view()); }
-    i = i + 1usize;
-  }
-  found
-}
-
-fn fileBytes(p: &Path) List[u8] {
-  let text = fs.readFile(p).unwrap();
-  var out = List[u8]();
-  out.appendSlice(text.view());
-  out
-}
-
-fn writeBytes(p: &Path, data: &Array[u8]) {
-  fs.writeFile(p, data).unwrap();
-}
-
-// A journal in 'folder' holding 'steps' steps, closed
-fn makeLog(folder: &Path, steps: usize) {
-  var jRec = Recovered.empty(); var j = Journal.open(folder, &mut jRec).unwrap();
-  var s = 1usize;
-  while s <= steps {
-    addStep(&mut j, s);
-    s = s + 1usize;
-  }
-  j.close().unwrap();
-}
-
-fn testRoundTrip(root: &Path) {
-  beginCase("round trip");
-  let folder = root.join("roundtrip");
-  makeLog(&folder, 4usize);
-  var jRec = Recovered.empty(); var j = Journal.open(&folder, &mut jRec).unwrap();
-  expect(!jRec.hasSnapshot, "no snapshot");
-  expect(holdsSteps(&jRec, 1usize, 4usize), "four steps come back in order");
-  expectUInt(jRec.lastLsn, 16u64, "last lsn");
-  expectUInt(u64.from(jRec.droppedBytes), 0u64, "nothing dropped");
+fn testLogOnly() {
+  var rec = Recovered.empty();
+  expect(readJournal(&fixture("chess-journal"), &mut rec) is Ok, "the log-only journal reads");
+  expect(!rec.hasSnapshot, "it has no snapshot");
+  expect(rec.records.len() > 0usize, "it holds records");
+  expectUInt(u64.from(rec.droppedBytes), 0u64, "nothing torn");
+  expectUInt(u64.from(rec.badSnapshots), 0u64, "no bad snapshot");
   endCase();
 }
 
-fn testCleanClose(root: &Path) {
-  beginCase("clean close with a snapshot");
-  let folder = root.join("clean");
-  var jRec = Recovered.empty(); var j = Journal.open(&folder, &mut jRec).unwrap();
-  addStep(&mut j, 1usize);
-  addStep(&mut j, 2usize);
-  let state = payload(99usize, 1usize);
-  j.snapshot(state.view()).unwrap();
-  addStep(&mut j, 3usize);
-  j.close().unwrap();
-  var againRec = Recovered.empty(); var again = Journal.open(&folder, &mut againRec).unwrap();
-  expect(againRec.hasSnapshot, "snapshot found");
-  expectUInt(againRec.snapshotLsn, 8u64, "snapshot lsn is the last committed");
-  expect(againRec.snapshot == state, "snapshot bytes");
-  expect(holdsSteps(&againRec, 3usize, 3usize), "only the step after the snapshot is replayed");
-  expectUInt(againRec.lastLsn, 12u64, "last lsn");
+fn testSnapshots() {
+  var rec = Recovered.empty();
+  expect(readJournal(&fixture("chess-journal-snap"), &mut rec) is Ok, "the journal with snapshots reads");
+  expect(rec.hasSnapshot, "it has a snapshot");
+  expect(rec.snapshot.len() > 0usize, "the snapshot holds the state");
+  expectUInt(u64.from(rec.badSnapshots), 0u64, "no bad snapshot");
+  expect(rec.lastLsn >= rec.snapshotLsn, "the log goes on from the snapshot");
   endCase();
 }
 
-fn testTornTail(root: &Path) {
-  beginCase("torn tail");
-  let src = root.join("torn-src");
-  makeLog(&src, 3usize);
-  let seg = onlySegment(&src);
-  let bytes = fileBytes(&seg);
-  // the last step starts where step 2's commit record ends
-  // found by walking the headers: four records to a step
-  var stepStart = 0usize;
-  var walked = 0usize;
-  while walked < 8usize {
-    let len = usize.from(u32.from(bytes[stepStart + 4usize]) | (u32.from(bytes[stepStart + 5usize]) << 8u32));
-    stepStart = stepStart + 20usize + len;
-    walked = walked + 1usize;
-  }
-  expect(stepStart > 0usize && stepStart < bytes.len(), "the last step lies inside the file");
-  var cut = stepStart;
-  var allKept = true;
-  var allDropped = true;
-  var tailCleaned = true;
-  while cut < bytes.len() {
-    let f = root.join("torn-cut");
-    _ = fs.removeAll(&f);
-    fs.makeDirAll(&f).unwrap();
-    writeBytes(&f.join("log-0000000000000001.wal"), bytes.view().slice(0usize, cut));
-    var oRec = Recovered.empty(); var o = Journal.open(&f, &mut oRec).unwrap();
-    if !holdsSteps(&oRec, 1usize, 2usize) { allKept = false; }
-    if oRec.droppedBytes != cut - stepStart { allDropped = false; }
-    if oRec.lastLsn != 8u64 { allKept = false; }
-    // the file was trimmed, so a new step after it is read back whole
-    if cut % 11usize == 0usize {
-      addStep(&mut o, 3usize);
-      o.close().unwrap();
-      var o2Rec = Recovered.empty(); var o2 = Journal.open(&f, &mut o2Rec).unwrap();
-      if !holdsSteps(&o2Rec, 1usize, 3usize) { tailCleaned = false; }
-    } else {
-      o.close().unwrap();
-    }
-    cut = cut + 1usize;
-  }
-  expect(allKept, "every cut keeps exactly steps 1 and 2");
-  expect(allDropped, "every cut reports the dropped bytes");
-  expect(tailCleaned, "a step appended after a torn tail is not lost behind garbage");
-  // the whole file is all three steps
-  let f = root.join("torn-full");
-  fs.makeDirAll(&f).unwrap();
-  writeBytes(&f.join("log-0000000000000001.wal"), bytes.view());
-  var oRec = Recovered.empty(); var o = Journal.open(&f, &mut oRec).unwrap();
-  expect(holdsSteps(&oRec, 1usize, 3usize), "the uncut file keeps all three");
-  endCase();
-}
-
-fn testBadChecksum(root: &Path) {
-  beginCase("bad checksum");
-  let src = root.join("crc-src");
-  makeLog(&src, 3usize);
-  let seg = onlySegment(&src);
-  let bytes = fileBytes(&seg);
-  // flip a data byte of step 2's first record: its offset is the end of step 1 (4 records) plus the header
-  var pos = 0usize;
-  var n = 0usize;
-  while n < 4usize {
-    let len = usize.from(u32.from(bytes[pos + 4usize]) | (u32.from(bytes[pos + 5usize]) << 8u32));
-    pos = pos + 20usize + len;
-    n = n + 1usize;
-  }
-  var bad = bytes.clone();
-  bad.set(pos + 20usize, *bad[pos + 20usize] ^ 0x01u8);
-  let f = root.join("crc-bad");
-  fs.makeDirAll(&f).unwrap();
-  writeBytes(&f.join("log-0000000000000001.wal"), bad.view());
-  var oRec = Recovered.empty(); var o = Journal.open(&f, &mut oRec).unwrap();
-  expect(holdsSteps(&oRec, 1usize, 1usize), "a bad record stops recovery after step 1");
-  expectUInt(oRec.lastLsn, 4u64, "last lsn is step 1's commit");
-  expect(oRec.droppedBytes == bytes.len() - pos, "everything from the bad record is dropped");
-  // a flipped bit in a length, an lsn and the crc itself
-  var field = 0usize;
-  var allStop = true;
-  while field < 5usize {
-    var b2 = bytes.clone();
-    let at = if field == 0usize {pos} else if field == 1usize {pos + 5usize} else if field == 2usize {pos + 9usize} else if field == 3usize {pos + 17usize} else {pos + 19usize};
-    b2.set(at, *b2[at] ^ 0x10u8);
-    let g = root.join("crc-field");
-    _ = fs.removeAll(&g);
-    fs.makeDirAll(&g).unwrap();
-    writeBytes(&g.join("log-0000000000000001.wal"), b2.view());
-    var o2Rec = Recovered.empty(); var o2 = Journal.open(&g, &mut o2Rec).unwrap();
-    if !holdsSteps(&o2Rec, 1usize, 1usize) { allStop = false; }
-    field = field + 1usize;
-  }
-  expect(allStop, "a flipped bit in the crc, length, lsn or kind of a record stops recovery there");
-  endCase();
-}
-
-fn testSnapshotCrash(root: &Path) {
-  beginCase("crash between snapshot and rotate");
-  let folder = root.join("snapcrash");
-  var jRec = Recovered.empty(); var j = Journal.open(&folder, &mut jRec).unwrap();
-  addStep(&mut j, 1usize);
-  addStep(&mut j, 2usize);
-  let state = payload(77usize, 0usize);
-  j.writeSnapshot(state.view()).unwrap();
-  // the process dies here: the old log is whole, the snapshot is in place, no rotation
-  j.close().unwrap();
-  var oRec = Recovered.empty(); var o = Journal.open(&folder, &mut oRec).unwrap();
-  expect(oRec.hasSnapshot && oRec.snapshot == state, "the snapshot is used");
-  expectInt(i64.from(oRec.records.len()), 0i64, "the old log's records before the snapshot are not replayed");
-  expectUInt(oRec.lastLsn, 8u64, "last lsn is the snapshot's");
-  addStep(&mut o, 3usize);
-  o.close().unwrap();
-  var o2Rec = Recovered.empty(); var o2 = Journal.open(&folder, &mut o2Rec).unwrap();
-  expect(holdsSteps(&o2Rec, 3usize, 3usize), "a step after the crash is replayed on the snapshot");
-  expectUInt(o2Rec.snapshotLsn, 8u64, "same snapshot");
-  // a snapshot half written (a leftover temporary) is ignored and removed
-  writeBytes(&folder.join("snapshot.tmp"), payload(1usize, 1usize).view());
-  var o3Rec = Recovered.empty(); var o3 = Journal.open(&folder, &mut o3Rec).unwrap();
-  expect(!fs.exists(&folder.join("snapshot.tmp")), "a leftover temporary snapshot is removed");
-  expect(holdsSteps(&o3Rec, 3usize, 3usize), "and changes nothing");
-  endCase();
-}
-
-fn testBadSnapshot(root: &Path) {
-  beginCase("bad newest snapshot");
-  let folder = root.join("badsnap");
-  var jRec = Recovered.empty(); var j = Journal.open(&folder, &mut jRec).unwrap();
-  addStep(&mut j, 1usize);
-  let stateA = payload(50usize, 0usize);
-  j.snapshot(stateA.view()).unwrap();     // lsn 4
-  addStep(&mut j, 2usize);
-  let stateB = payload(51usize, 0usize);
-  j.snapshot(stateB.view()).unwrap();     // lsn 8
-  addStep(&mut j, 3usize);
-  j.close().unwrap();
-  // corrupt the newest snapshot's state
-  let snapB = folder.join("snap-0000000000000008.snap");
-  var b = fileBytes(&snapB);
-  let last = b.len() - 1usize;
-  b.set(last, *b[last] ^ 0xFFu8);
-  writeBytes(&snapB, b.view());
-  var oRec = Recovered.empty(); var o = Journal.open(&folder, &mut oRec).unwrap();
-  expectUInt(oRec.snapshotLsn, 4u64, "the older snapshot is used");
-  expect(oRec.snapshot == stateA, "its bytes");
-  expectUInt(u64.from(oRec.badSnapshots), 1u64, "one bad snapshot counted");
-  expect(holdsSteps(&oRec, 2usize, 3usize), "steps 2 and 3 replay on it, none lost");
-  endCase();
-}
-
-fn testInterruptedTrim(root: &Path) {
-  beginCase("interrupted trim");
-  let src = root.join("trim-src");
-  makeLog(&src, 2usize);
-  let bytes = fileBytes(&onlySegment(&src));
-  // the crash came after the trimmed copy was flushed and the segment removed, before the rename
-  let f = root.join("trim-new");
-  fs.makeDirAll(&f).unwrap();
-  writeBytes(&f.join("log-0000000000000001.wal.new"), bytes.view());
-  var oRec = Recovered.empty(); var o = Journal.open(&f, &mut oRec).unwrap();
-  expect(holdsSteps(&oRec, 1usize, 2usize), "the finished copy is taken");
-  // the crash came earlier: the segment is still there, and the copy may be partial
-  let g = root.join("trim-old");
-  fs.makeDirAll(&g).unwrap();
-  writeBytes(&g.join("log-0000000000000001.wal"), bytes.view());
-  writeBytes(&g.join("log-0000000000000001.wal.new"), bytes.view().slice(0usize, 30usize));
-  var o2Rec = Recovered.empty(); var o2 = Journal.open(&g, &mut o2Rec).unwrap();
-  expect(holdsSteps(&o2Rec, 1usize, 2usize), "the segment is kept and the partial copy dropped");
-  expect(!fs.exists(&g.join("log-0000000000000001.wal.new")), "the partial copy is removed");
-  endCase();
-}
-
-fn testSequenceNumbers(root: &Path) {
-  beginCase("sequence numbers across restarts");
-  let folder = root.join("restarts");
-  var s = 1usize;
-  var risen = true;
-  var expectNext = 1u64;
-  while s <= 6usize {
-    var oRec = Recovered.empty(); var o = Journal.open(&folder, &mut oRec).unwrap();
-    if oRec.lastLsn != expectNext - 1u64 { risen = false; }
-    var r = 0usize;
-    while r < 3usize {
-      let p = payload(s, r);
-      let lsn = o.append(10u32 + u32.from(r), p.view()).unwrap();
-      if lsn != expectNext { risen = false; }
-      expectNext = expectNext + 1u64;
-      r = r + 1usize;
-    }
-    o.commit().unwrap();
-    expectNext = expectNext + 1u64;       // the commit record's
-    if s == 3usize { o.snapshot(payload(5usize, 5usize).view()).unwrap(); }   // across a snapshot too
-    o.close().unwrap();
-    s = s + 1usize;
-  }
-  expect(risen, "each restart finds the last lsn and the next record gets the next one, snapshot or not");
-  var oRec = Recovered.empty(); var o = Journal.open(&folder, &mut oRec).unwrap();
-  expectUInt(oRec.lastLsn, 24u64, "six steps of four lsns");
-  endCase();
-}
-
-fn testKinds(root: &Path) {
-  beginCase("kinds and empty steps");
-  let folder = root.join("kinds");
-  var jRec = Recovered.empty(); var j = Journal.open(&folder, &mut jRec).unwrap();
-  let empty = List[u8]();
-  expect(j.append(0xFFFFFFF0u32, empty.view()) is Err, "a reserved kind is refused");
-  expect(j.commit() is Ok, "a commit with nothing to commit is Ok");
-  expectUInt(j.lastLsn(), 0u64, "and uses no lsn");
-  j.append(7u32, empty.view()).unwrap();   // an empty record
-  j.commit().unwrap();
-  j.close().unwrap();
-  var oRec = Recovered.empty(); var o = Journal.open(&folder, &mut oRec).unwrap();
-  expectInt(i64.from(oRec.records.len()), 1i64, "an empty record survives");
-  expectUInt(u64.from(oRec.records[0].data.len()), 0u64, "empty");
+fn testNothing(root: &Path) {
+  let folder = root.join("empty");
+  fs.makeDirAll(&folder).unwrap();
+  var rec = Recovered.empty();
+  expect(readJournal(&folder, &mut rec) is Ok, "an empty folder reads");
+  expect(!rec.hasSnapshot && rec.records.len() == 0usize, "as nothing");
+  var missing = Recovered.empty();
+  expect(readJournal(&root.join("nope"), &mut missing) is Err, "a folder that is not there is an error");
   endCase();
 }
 
@@ -341,14 +49,8 @@ fn main() i32 {
   let dir = fs.tempDir().unwrap();
   let root = dir.path().join("w");
   fs.makeDirAll(&root).unwrap();
-  testRoundTrip(&root);
-  testCleanClose(&root);
-  testTornTail(&root);
-  testBadChecksum(&root);
-  testSnapshotCrash(&root);
-  testBadSnapshot(&root);
-  testInterruptedTrim(&root);
-  testSequenceNumbers(&root);
-  testKinds(&root);
+  testLogOnly();
+  testSnapshots();
+  testNothing(&root);
   done()
 }
