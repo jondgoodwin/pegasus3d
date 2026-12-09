@@ -229,15 +229,14 @@ pub actor Sim {
   placeYaw: f32;
   flier: Flier;                     // W200: the visitor's flight, made into the samples the body rule takes (a client, and a whole run)
   flyStats: FlyStats;               // what that flight measured: the check fly lines
-  store: Option[ServerStore];       // W278: a server's journal of the rules' state (--journal), when it keeps one
-  named: Option[NamedStore];        // W311: or its SQLite store (--store); never both
+  named: Option[NamedStore];        // W311: a server's SQLite store of the rules' state (--store), when it keeps one
 
   pub fn init(self: &new, role: u32, render: RenderSink, audio: AudioSink, loader: Loader, start: SimStart, mutant: bool) {
     let prep = start.prepared;
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
       Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), String(), 0u64, false, 0u64, 0., 0u64, mutant, None[Published],
       NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
-      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[ServerStore], None[NamedStore]);
+      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[NamedStore]);
   }
 
   // Loader -> Sim (event): the world has the island's land: a client waits for its own bake before it compares definitions
@@ -378,18 +377,32 @@ pub actor Sim {
       if role == SIM_SERVER && io.net.store.len() > 0usize { shape = storeShapeOf(&behaviour); }   // (before the rules take it)
       rules = SimRules.makeFor(behaviour, false, true, role != SIM_SERVER);   // a server never runs the rendering's client units (D3)
       if role == SIM_SERVER && io.net.store.len() > 0usize {
-        // W311: as the journal below, kept by name
+        // W311: the world comes back where the store says, before anyone is admitted; a server asked to keep a store that
+        // cannot must not serve without one
+        // W387: an old journal folder beside a store file not yet there is looked for first (opening makes the file)
+        let oldJournal = oldJournalBeside(io.net.store.view());
         match NamedStore.open(io.net.store.view(), &shape, &mut rules, mutantIs("store-skip-recover")) {
           case let Some(s) { named = Some[NamedStore](s); }
           case is None[NamedStore] { print <- "pegasus-server: no store, no service\n"; libc.exit(1i32); }
         }
-      }
-      if role == SIM_SERVER && io.net.journal.len() > 0usize {
-        // W278: the world comes back where the journal says, before anyone is admitted; a server asked to keep a journal
-        // that cannot must not serve without one
-        match ServerStore.open(io.net.journal.view(), io.net.journalEvery, &mut rules, mutantIs("journal-skip-recover")) {
-          case let Some(s) { store = Some[ServerStore](s); }
-          case is None[ServerStore] { print <- "pegasus-server: no journal, no service\n"; libc.exit(1i32); }
+        if oldJournal.len() > 0usize {
+          // read once into the rules; the first write of the store (step 0) carries every value over; the folder is kept
+          // under a new name
+          match readOldJournal(oldJournal.view(), &mut rules, mutantIs("journal-migrate-empty")) {
+            case let Some(n) {}
+            case is None[u64] { print <- "pegasus-server: the old journal cannot be carried into the store; no service\n"; libc.exit(1i32); }
+          }
+          var held = named.take();
+          match &uni held {
+            case var &uni Some(s) { if !s.endStep(&mut rules, 0u64) { print <- "pegasus-server: the store failed; the server stops\n"; libc.exit(1i32); } }
+            else {}
+          }
+          named = held;
+          let moved = migratedName(oldJournal.view(), time.Timestamp.now().unixSeconds());
+          match fs.rename(&Path.from(oldJournal.view()), &Path.from(moved.view())) {
+            case is Ok { print <- "pegasus-server: the old journal is now in the store "; printStr(io.net.store.view()); print <- "; its folder is kept as "; printStr(moved.view()); print <- "\n"; }
+            case is Err { print <- "pegasus-server: the old journal is in the store but its folder could not be renamed; it would be read again only if the store is removed\n"; }
+          }
         }
       }
       if mutantIs("anim-never") { rules.anim.mutant = ANIM_MUTANT_NEVER; }
@@ -411,7 +424,6 @@ pub actor Sim {
       // (a world recovered from a journal stands away from its definition: the baseline is then the definition, so the first
       // step sees each recovered part as changed and a joiner is told)
       var recovered = false;
-      match &store { case var &Some(s) { recovered = true; } else {} }
       match &named { case var &Some(s) { recovered = true; } else {} }
       each p in &parts { defined.push(if recovered { p.placement } else { self.placeOf(p) }); definedMat.push(p.material); definedLook.push(p.look); }
       net.tracker = PartTracker.make(&defined, &definedMat, &definedLook, mutantIs("delta-vs-sent"));
@@ -724,10 +736,6 @@ pub actor Sim {
     self.derive();
     if role == SIM_SERVER {
       // W278: what this step committed is on disk before its snapshots say so
-      match &mut store {
-        case var &mut Some(s) { if !s.endStep(&mut rules, step) { print <- "pegasus-server: the journal failed; the server stops\n"; libc.exit(1i32); } }
-        else {}
-      }
       // taken out while it writes: the store's engine wants a unique borrow
       var held = named.take();
       match &uni held {
