@@ -83,6 +83,7 @@ alias Actions = List[Action];
 struct LaterPress {
   at: u64;                          // the step to admit it at
   action: Action;
+  mark: Applied;                    // W321: whose press, by (epoch, seq); seq 0: none to record
 }
 
 // W305: what the statement said of the person's age, logged at join ("joined: NAME, young"; else the band). Silent without a band.
@@ -240,13 +241,16 @@ pub actor Sim {
   store: Option[ServerStore];       // W278: a server's journal of the rules' state (--journal), when it keeps one
   named: Option[NamedStore];        // W311: or its SQLite store (--store); never both
   later: List[LaterPress];          // presses waiting for their step, in the order they came
+  marks: List[Applied];             // W321, server: the numbered presses in 'arrived', to be recorded as applied at the next admit
+  appliedNow: List[Applied];        // W321, server: the numbered presses this step applied; committed with the step
+  pressTab: List[Applied];          // W321, server: the newest press seq applied, by sender and epoch (the store's, and the guests' in memory only)
 
   pub fn init(self: &new, role: u32, render: RenderSink, audio: AudioSink, loader: Loader, start: SimStart, mutant: bool) {
     let prep = start.prepared;
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
       Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), String(), 0u64, false, 0u64, 0., 0u64, mutant, None[Published],
       NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
-      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[ServerStore], None[NamedStore], List[LaterPress]());
+      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[ServerStore], None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied]());
   }
 
   // Loader -> Sim (event): the world has the island's land: a client waits for its own bake before it compares definitions
@@ -389,7 +393,10 @@ pub actor Sim {
       if role == SIM_SERVER && io.net.store.len() > 0usize {
         // W311: as the journal below, kept by name
         match NamedStore.open(io.net.store.view(), &shape, &mut rules, mutantIs("store-skip-recover")) {
-          case let Some(s) { named = Some[NamedStore](s); }
+          case let Some(s) {
+            each p in &s.applied { pressTab.push(Applied(String.from(p.who.view()), p.epoch, p.seq)); }
+            named = Some[NamedStore](s);
+          }
           case is None[NamedStore] { print <- "pegasus-server: no store, no service\n"; libc.exit(1i32); }
         }
       }
@@ -738,12 +745,30 @@ pub actor Sim {
         else {}
       }
       // taken out while it writes: the store's engine wants a unique borrow
+      // W321: PEGASUS_PRESS_DIE_BEFORE=N ends the process after a press numbered N or more was applied and before its step was written
+      let dieBefore = nsEnv("PEGASUS_PRESS_DIE_BEFORE");
+      if dieBefore != 0u64 {
+        each m in &appliedNow {
+          if u64.from(m.seq) >= dieBefore { print <- "pegasus-server: dying at step "; print <- step; print <- " before its commit (PEGASUS_PRESS_DIE_BEFORE)\n"; libc.exit(9i32); }
+        }
+      }
       var held = named.take();
       match &uni held {
-        case var &uni Some(s) { if !s.endStep(&mut rules, step) { print <- "pegasus-server: the store failed; the server stops\n"; libc.exit(1i32); } }
+        case var &uni Some(s) { if !s.endStep(&mut rules, step, &appliedNow) { print <- "pegasus-server: the store failed; the server stops\n"; libc.exit(1i32); } }
         else {}
       }
       named = held;
+      // W321: what was written is applied. (Without --store there is no durability: the table lives as long as the process.)
+      let dieAfter = nsEnv("PEGASUS_PRESS_DIE_AFTER");
+      var dying = false;
+      each m in &appliedNow {
+        print <- "sim: press applied who="; printStr(m.who.view()); print <- " epoch="; print <- m.epoch; print <- " seq="; print <- m.seq; print <- " step="; print <- step; print <- "\n";
+        self.pressNote(m);
+        each r in &mut net.clients { if r.epoch == m.epoch && r.who.view() == m.who.view() && r.pressDone < m.seq { r.pressDone = m.seq; } }
+        if dieAfter != 0u64 && u64.from(m.seq) >= dieAfter { dying = true; }
+      }
+      appliedNow.clear();
+      if dying { print <- "pegasus-server: dying at step "; print <- step; print <- " after its commit, before its acknowledgement (PEGASUS_PRESS_DIE_AFTER)\n"; libc.exit(9i32); }
       self.sendSnapshots(); self.hangUps();
     }
     self.remember(atNs);
@@ -859,8 +884,13 @@ pub actor Sim {
     var wait = List[LaterPress]();
     wait <-> later;
     each w in &wait {
-      if w.at <= step { arrived.push(w.action); } else { later.push(LaterPress(w.at, w.action)); }
+      if w.at <= step {
+        arrived.push(w.action);
+        if w.mark.seq != 0u32 { marks.push(Applied(String.from(w.mark.who.view()), w.mark.epoch, w.mark.seq)); }
+      } else { later.push(LaterPress(w.at, w.action, Applied(String.from(w.mark.who.view()), w.mark.epoch, w.mark.seq))); }
     }
+    each m in &marks { appliedNow.push(Applied(String.from(m.who.view()), m.epoch, m.seq)); }
+    marks.clear();
     var got = Actions();
     got <-> arrived;
     each a in &got {
@@ -1002,6 +1032,7 @@ pub actor Sim {
       if says.version != NET_VERSION { self.refuse(k, "the wire version differs"); return; }
       // (the world's name is checked once the zone is loaded: serveJoins)
       net.clients[k].world = says.world.clone();
+      net.clients[k].epoch = says.epoch;
       net.clients[k].helloed = true;
       self.challenge(k);
     } else if says.tag == C_PREPARED {
@@ -1031,10 +1062,27 @@ pub actor Sim {
       if a.receiver != NO_PART && usize.from(a.receiver) >= parts.len() { a.receiver = NO_PART; }
       // W318: a stall can bring a person's pick-up and put-down together, and the handlers of one step read the world as it
       // began (W192), so a person's presses are admitted one a step, in the order they came
+      // W321: a numbered press at or below the newest taken from this sender and epoch is a resend of one already taken: dropped
+      let sq = says.seq;
+      if sq != 0u32 && sq <= net.clients[k].pressSeen && !mutantIs("press-no-dedupe") {
+        print <- "sim: press dropped: duplicate of person "; print <- net.clients[k].id; print <- " epoch "; print <- net.clients[k].epoch; print <- " seq "; print <- sq; print <- "\n";
+        return;
+      }
+      if sq > net.clients[k].pressSeen { net.clients[k].pressSeen = sq; }
+      var mark = Applied(String.from(net.clients[k].who.view()), net.clients[k].epoch, sq);
+      if net.clients[k].guest && sq != 0u32 {
+        // a guest has no durable name: what was applied from it is kept in memory only, and is known to the table at once
+        self.pressNote(&mark);
+        net.clients[k].pressDone = sq;
+        mark.seq = 0u32;
+      }
       var at = step + 1u64;
       if net.clients[k].pressFree > at && !mutantIs("presses-bunched") { at = net.clients[k].pressFree; }
       net.clients[k].pressFree = at + 1u64;
-      if at == step + 1u64 { arrived.push(a); } else { later.push(LaterPress(at, a)); }
+      if at == step + 1u64 {
+        arrived.push(a);
+        if mark.seq != 0u32 { marks.push(mark); }
+      } else { later.push(LaterPress(at, a, mark)); }
       if pressDiag() { self.pressLine("received", a.receiver); }
       net.clients[k].presses = net.clients[k].presses + 1u64;
     } else if says.tag == C_RESYNC {
@@ -1164,8 +1212,9 @@ pub actor Sim {
   // the client can check the version and the definition; the row holds no slot and no person, and is sent the shared snapshot
   // slowly until C_ADMIT
   fn stagePerson(self: &mut, i: usize) {
+    let had = self.pressKnown(i);
     let r = &mut net.clients[i];
-    sendReliable(&mut r.conn, &encodeWelcome(r.id, worldName.view(), person.feet, parts.len(), definitionSum(&parts, landSum), heldShapes.len()));
+    sendReliable(&mut r.conn, &encodeWelcome(r.id, worldName.view(), person.feet, parts.len(), definitionSum(&parts, landSum), heldShapes.len(), had));
     var sh = encodeShapes(&heldShapes);
     each m in &sh { sendReliable(&mut r.conn, m); }
     sendReliable(&mut r.conn, &encodeJoined());
@@ -1193,11 +1242,34 @@ pub actor Sim {
     printAgeClaims(r.id, r.name.view(), r.ageBand.view(), r.young);
   }
 
+  // W321: the table's newest press seq applied from 'who' in 'epoch' (0: none)
+  fn pressOf(self: &, who: &str, epoch: u64) u32 {
+    each t in &pressTab { if t.epoch == epoch && t.who.view() == who { return t.seq; } }
+    0u32
+  }
+
+  // W321: note that 'm' was applied
+  fn pressNote(self: &mut, m: &Applied) {
+    each t in &mut pressTab {
+      if t.epoch == m.epoch && t.who.view() == m.who.view() { if t.seq < m.seq { t.seq = m.seq; } return; }
+    }
+    pressTab.push(Applied(String.from(m.who.view()), m.epoch, m.seq));
+  }
+
+  // W321: a row that has said its epoch and whom it is knows what was applied from it before
+  fn pressKnown(self: &mut, i: usize) u32 {
+    let had = self.pressOf(net.clients[i].who.view(), net.clients[i].epoch);
+    net.clients[i].pressSeen = had;
+    net.clients[i].pressDone = had;
+    had
+  }
+
   // Row 'i' is let in: its welcome, the declarations as bulk, and Joined
   fn admitPerson(self: &mut, i: usize) {
+    let had = self.pressKnown(i);
     let r = &mut net.clients[i];
     r.person = PersonState(person.feet, 0.);
-    sendReliable(&mut r.conn, &encodeWelcome(r.id, worldName.view(), person.feet, parts.len(), definitionSum(&parts, landSum), heldShapes.len()));
+    sendReliable(&mut r.conn, &encodeWelcome(r.id, worldName.view(), person.feet, parts.len(), definitionSum(&parts, landSum), heldShapes.len(), had));
     var sh = encodeShapes(&heldShapes);
     each m in &sh { sendReliable(&mut r.conn, m); }
     sendReliable(&mut r.conn, &encodeJoined());
