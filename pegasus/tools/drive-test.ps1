@@ -14,6 +14,7 @@ function Run-Script($name, $world, $extra) {
     -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; Write-Host "TIMEOUT: $name" }
   Check "$name ran to its end" ((Test-Path $log) -and (Select-String -Path $log -Pattern 'drive: done' -Quiet) -and $p.ExitCode -eq 0)
+  Check "$name: the window's Vulkan run printed no validation error" (-not (Select-String -Path "$log.err" -Pattern 'Vulkan error' -Quiet))
   $log
 }
 function Lines($log, $pat) { @(Select-String -Path $log -Pattern $pat | ForEach-Object { $_.Line }) }
@@ -40,6 +41,14 @@ $l = Run-Script 'back' 'worlds\portala.ddd' @()
 Check 'back: the person crossed to portalb' ((Lines $l 'player: crossing to').Count -ge 1)
 Check 'back: the click on the strip went to Back (button 1)' ((Lines $l 'shell: strip button 1').Count -ge 1)
 Check 'back: and the person came back to portala' ((Lines $l 'player: crossing to') -join ',' -match 'portalb.*portala')
+$env:PEGASUS_INPUT_WORLD = 'key.escape=world.x;key.f11=world.x;primary=world.jump'
+$l = Run-Script 'reserved' 'worlds\first.ddd' @()
+Remove-Item Env:PEGASUS_INPUT_WORLD
+Check 'reserved: the world was refused Esc' ((Lines $l 'input: refused: key.escape is a reserved input').Count -eq 1)
+Check 'reserved: and F11 (not a slot)' ((Lines $l 'input: refused: key.f11').Count -eq 1)
+Check 'reserved: a slot was bound' ((Lines $l 'input: the world binds primary').Count -eq 1)
+Check 'reserved: Esc and F11 still did the shell''s' ((Lines $l 'shell: (esc does|full view)') -join ',' -match 'does 3.*full view on.*does 4')
+
 # The portal page: bookmarks (portalb first, then 13 more so the list scrolls), the wheel, a row, the doorway
 $env:PEGASUS_BROWSER_FILE = Join-Path $out 'portal-person.txt'
 Set-Content $env:PEGASUS_BROWSER_FILE (@('bookmark worlds/portalb.ddd', 'place 3000 0 2000 0 worlds/portalb.ddd') + (1..13 | ForEach-Object { "bookmark worlds/filler$_.ddd" }))
