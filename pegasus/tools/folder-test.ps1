@@ -10,7 +10,8 @@
 param([string]$Url = 'https://ddd.jondgoodwin.com/pegasus/worlds/first.ddd')
 $here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
-$srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'
+$srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'
+if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
@@ -34,6 +35,7 @@ try {
     -RedirectStandardOutput "$tmp\s1.out" -RedirectStandardError "$tmp\s1.err" -PassThru -WindowStyle Hidden
   $procs += $s1
   Check 'folder server: serving' (Wait-Text "$tmp\s1.out" 'Serving on UDP port \d+' 30)   # (the whole line: the log is read while it is written)
+  if (-not (Select-String -Path "$tmp\s1.out" -Pattern 'Serving on UDP port \d+' -Quiet)) { Write-Output "FAIL: the server did not start: $srvExe"; exit 1 }
   $port1 = [int](Select-String -Path "$tmp\s1.out" -Pattern 'Serving on UDP port (\d+)' | Select-Object -First 1).Matches[0].Groups[1].Value
   $c =& $exe --join "127.0.0.1:$port1" --world-from-server --steps 400 2>&1 | Out-String
   Check 'folder server: the client was told the address, fetched from there, and joined' (($c -match [regex]::Escape("the server runs the world at $Url")) -and ($c -match 'answered over') -and ($c -match 'sim: joined as person 1'))
