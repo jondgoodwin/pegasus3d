@@ -17,7 +17,12 @@
 # -Mutant runs every server with PEGASUS_MUTANT=NAME; the run must then FAIL: journal-skip-recover (the server leaves the old journal unread),
 # created-glide-dropped (G: a created rule's glide is not started). fresh-held (F) is the test's own: the served world starts with a piece held.
 # Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
-param([string]$Mutant = '')
+#
+# (W318) Case A runs with PEGASUS_NETDIAG and says, for every move whose piece is not where it should be after a restart, which of
+# two things happened, from the records: cause 1, the click never became a move (not sent, not received, or the rules made no
+# glide of it), or cause 2, the server applied the move and the journal lost it (no record on disk, or on disk and not recovered).
+# -CaseA runs case A alone. -Mutant journal-skip-commit (one landed move never written) must be reported as cause 2.
+param([string]$Mutant = '', [switch]$CaseA)
 $here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'
@@ -143,6 +148,55 @@ function Journal-Records($jdir) {
 }
 function Newest($jdir, $pat) { Get-ChildItem $jdir -File -Filter $pat | Sort-Object Name | Select-Object -Last 1 }
 
+# The highest lsn the journal folder holds: its newest snapshot's, and the whole records of its log segments
+function Disk-Lsns($jdir) {
+  $have = @{}; $snap = [uint64]0
+  foreach ($f in @(Get-ChildItem $jdir -File -Filter 'snap-*.snap')) { $n = [Convert]::ToUInt64($f.BaseName.Substring(5), 16); if ($n -gt $snap) { $snap = $n } }
+  foreach ($f in @(Get-ChildItem $jdir -File -Filter 'log-*.wal')) {
+    $b = [System.IO.File]::ReadAllBytes($f.FullName); $o = 0
+    while ($o + 20 -le $b.Length) { $l = [int][BitConverter]::ToUInt32($b, $o + 4); if ($o + 20 + $l -gt $b.Length) { break }; $have[[BitConverter]::ToUInt64($b, $o + 8)] = $true; $o += 20 + $l }
+  }
+  [pscustomobject]@{ snap = $snap; records = $have }
+}
+# Each of 'moves' as the records of one server run tell it: the client's log, the server's, the journal as the kill left it
+# ('disk'), the boards the server sent before the kill ('shown') and the board after the restart ('after')
+function Classify($moves, $clientOut, $serverOut, $disk, $shown, $after) {
+  $cl = @(Get-Content $clientOut); $sl = @(Get-Content $serverOut)
+  foreach ($m in $moves) {
+    $piece = [regex]::Escape("pieces.$($m[0]).body"); $square = [regex]::Escape("squares.sq[$($m[1])]")
+    $want = (Spot-Of $m[1]); $x, $z = $want -split ','
+    if ($after[$m[0]] -eq $want) { continue }
+    $sent = @(@($piece, $square) | ForEach-Object { $re = "^presslog sent step \d+ part .*$_"; @($cl -match $re).Count })
+    $got = @(@($piece, $square) | ForEach-Object { $re = "^presslog received step (\d+) part .*$_"; $hit = @($sl -match $re) | Select-Object -First 1; if ($hit -match $re) { $Matches[1] } else { '-' } })
+    # (the piece's LAST glide is what the server applied: an earlier one to the square, overridden since, is no loss)
+    $glide = $null; $last = $null
+    foreach ($line in $sl) {
+      if ($line -match "^presslog glide step (\d+) slot (\d+) part \S*pieces\.$([regex]::Escape($m[0]))\.\S* to (\S+) (\S+)") {
+        $last = @{ step = [int]$Matches[1]; slot = $Matches[2]; x = [double]$Matches[3]; z = [double]$Matches[4] }
+      }
+    }
+    if ($last -and [math]::Abs($last.x - [double]$x) -lt 0.05 -and [math]::Abs($last.z - [double]$z) -lt 0.05) { $glide = $last }
+    $out = $shown | ForEach-Object { $_[$m[0]] -eq $want }
+    $facts = "clicks sent $($sent -join '/'), received at server step $($got -join '/'), snapshot held the move: $(@($out) -join '/'), after restart at $($after[$m[0]])"
+    if (-not $glide) {
+      $why = if ($sent[0] -eq 0 -or $sent[1] -eq 0) { 'the client did not send both clicks as aimed' }
+             elseif ($got[0] -eq '-' -or $got[1] -eq '-') { 'the server did not receive both clicks' }
+             elseif ($got[0] -eq $got[1]) { 'both clicks reached the server in one step: the put-down saw nothing held' }
+             else { 'received, but the rules started no glide to the square' }
+      "CLASS cause1: $($m[0]) to $($m[1]): $why; $facts"
+      continue
+    }
+    $lsns = @($sl | ForEach-Object { if ($_ -match "^presslog commit step (\d+) slot $($glide.slot) lsn (\d+)" -and [int]$Matches[1] -eq $glide.step) { [uint64]$Matches[2] } })
+    $onDisk = @($lsns | Where-Object { $disk.records.ContainsKey($_) -or $_ -le $disk.snap })
+    $where = if ($lsns.Count -eq 0) { 'no commit record was written' } elseif ($onDisk.Count -lt $lsns.Count) { "commit lsn $($lsns -join ',') is not on disk" } else { "commit lsn $($lsns -join ',') is on disk but was not recovered" }
+    "CLASS cause2: $($m[0]) to $($m[1]): applied at server step $($glide.step), $where (disk snapshot lsn $($disk.snap)); $facts"
+  }
+}
+function Report-Classes($lines, $board, $want) {
+  foreach ($l in @($lines)) { if ($l) { Write-Output "   $l" } }
+  if (-not (Same $board $want) -and -not @($lines | Where-Object { $_ })) { Write-Output '   CLASS neither: the board differs and no move of this run is away from its square' }
+}
+
 $game = @(@('wp[4]', 28), @('bp[4]', 36), @('whiteKnight2', 21), @('blackKnight', 42), @('whiteBishop2', 34), @('blackBishop', 41),
           @('wp[3]', 27), @('bp[3]', 35), @('whiteQueen', 31), @('blackQueen', 39))        # ten moves; no two pieces to one square
 
@@ -171,29 +225,43 @@ try {
 
   # --- A: six moves, kill, restart, the same board; four more, kill, restart, all ten
   $j1 = Join-Path $tmp 'j1'
+  $env:PEGASUS_NETDIAG = '1'
   $s = Start-Server $dir $udp $j1 8 $false
+  $s1 = $s
   $c = Start-Client 'play' ($join + @('--steps', '500') + (Moves-Args 120 $game[0..5]))
-  $null = Finish $c 90
-  $before = Board-Now $join 'before'
+  $c1 = $c
+  $played = Read-Board (Finish $c 90)
+  $before =Board-Now $join 'before'
   Say-Board 'before the kill' $before (Expected $game[0..5])
   Check 'before the kill the board is the six moves played' (Same $before (Expected $game[0..5]))
   Kill-Server $s
   Write-Output "   journal after six moves: $(Journal-Size $j1) bytes in $((Get-ChildItem $j1 -File).Count) files"
+  $disk1 = Disk-Lsns $j1
   $s = Start-Server $dir $udp $j1 8 $false
+  $s2 = $s
   $rec = Journal-Line $s
   Write-Output "   $rec"
   $after = Board-Now $join 'after'
+  $classes1 = @(Classify $game[0..5] $c1.out $s1.out $disk1 @($played, $before) $after)
+  Report-Classes $classes1 $after (Expected $game[0..5])
+  if (-not (Same $before $after) -and (Same $after (Expected $game[0..5]))) { Write-Output '   CLASS neither: the restart has all six moves; the board read before the kill did not' }
   Say-Board 'after the restart' $after $before
   Check 'after killing the server and starting it again on the same journal, the board equals the board before, move for move' (Same $after $before)
   $c = Start-Client 'play2' ($join + @('--steps', '400') + (Moves-Args 120 $game[6..9]))
-  $null = Finish $c 90
+  $c2 = $c
+  $played2 = Read-Board (Finish $c 90)
   Kill-Server $s
+  $disk2 = Disk-Lsns $j1
   $s = Start-Server $dir $udp $j1 8 $false
   $after2 = Board-Now $join 'after2'
+  $classes2 = @(Classify $game[6..9] $c2.out $s2.out $disk2 @(, $played2) $after2)
+  Report-Classes $classes2 $after2 $(if ($classes1) { $after2 } else { Expected $game })   # (a first-half loss is already classified)
   Say-Board 'after the second restart' $after2 (Expected $game)
   Check 'moves played after a recovery are kept across a second kill: all ten moves stand' (Same $after2 (Expected $game))
   Kill-Server $s
+  Remove-Item Env:\PEGASUS_NETDIAG
 
+  if (-not $CaseA) {
   # --- B: killed in the middle of the moves
   $j2 = Join-Path $tmp 'j2'
   $s = Start-Server $dir $udp $j2 8 $false
@@ -341,6 +409,17 @@ try {
   Write-Output "   never-moved piece picked up, killed, restarted: $($home2.Count) pieces away from the file $line"
   Check 'a piece that never moved and was held at the kill is back where the file puts it' ($home2.Count -eq 0)
   Kill-Server $s
+
+  # --- H (W318): each pick-up leaves the client in the same step as its put-down, as a stall delivers them
+  $s = Start-Server $dir $udp '' 8 $false
+  $together = @(); $k = 0
+  foreach ($m in $game[0..2]) { $at = 120 + 30 * $k++; $together += @('--press-part', "$at,pieces.$($m[0]).body", '--press-part', "$at,squares.sq[$($m[1])]") }
+  $null = Finish (Start-Client 'together' ($join + @('--steps', '300') + $together)) 90
+  $tg = Board-Now $join 'together2'
+  Say-Board 'after clicks sent in pairs' $tg (Expected $game[0..2])
+  Check 'a pick-up and its put-down that reach the server together still make the move' (Same $tg (Expected $game[0..2]))
+  Kill-Server $s
+  }
 }
 catch { Check "the test ran to its end (it stopped at line $($_.InvocationInfo.ScriptLineNumber): $_)" $false }
 finally {

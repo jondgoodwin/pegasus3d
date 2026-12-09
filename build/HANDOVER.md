@@ -1,60 +1,32 @@
-# W152 HANDOVER (stopped by budget hold, 28 Nov ~19:00; started 18:39)
-Worktree C:\src\pegasus3d-wt-me, branch pegasus-me (from origin/master 31208fa). Brief: Incubator\3D Web\Sessions\brief-w152-me-client-2026-11-28.md.
-CEF bin and shim/out already copied from wt-lanel. Scratch scripts in C:\src\zz-w152\ (env.ps1, ctest.ps1, build.ps1: builds pegasus, pegasusserver, root via loaded-run).
+# W321 HANDOVER (lane 3492 -> successor)
+Brief: C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\brief-w321-press-once-across-crash-2026-12-07.md. Report goes to Sessions\lane-w321-press-once-report-2026-12-07.md.
+Worktree C:\src\pegasus3d-wt-w321, branch w321-press-once. NOTHING COMPILED YET (machine is slow; sed/cat can take minutes).
+Hook blocks python/bash file-writing; use the Edit tool.
 
-## Done (code written, committed unbuilt except conescript)
-- conescript: lexer N_VISITORS ("visitors"); understand: FieldInfo.client (lives: client), DeriveInfo.client, Calc.OccupiedAny (by: visitors, FOR REVIEW smallest form), readsBy(); settleDerives refuses a derive reading me/client field that sets a non-client field (msg "write lives: client on the field") and refuses mixing visitors with me/client; Vocabulary.meAnywhere (mutant switch); lower.cone lowers OccupiedAny like Occupied. `congo test` in conescript: 11/11 pass (log C:\src\zz-w152\conescript-test-1.log). `lives: client` was already parsed; lamp.ddd and guide worlds already say it.
-- pegasuscore: DeriveDecl.client (behaviour.cone, worldimage.cone; mutant PEGASUS_MUTANT=me-on-server sets vocab.meAnywhere in readImage and readPrefix); SimRules: deriveFor(step, clients, servers), derive() = both, senseNobody(), tintedAmount(), derivesCount(), clientEverywhere mutant field; simactor: client now makes SimRules (runs only client derives), server senses only declared clients (senseNobody + senseMore, undoing W145 "any visitor"), applyTints on all roles, client takeLooksFromView overlays its own tints (hash uses server looks so is unaffected).
-- simrulescheck: ANIM/TINT worlds got lives: client; new checkWhere (mutants me-on-server, client-on-server) wired into checkRules.
-- net-test.ps1 lamp expectation rewritten: server 400 cd, 0 tint changes, 0 look changes; clientA 400 cd 2 look changes; clientB 0 cd 1 look change; part hashes ok on both.
+## Base (judgement call, say in report)
+Master had neither W311 (w311-world-store) nor W318 (w318-journal-flake) merged. Branch = w311-world-store + merge of w318 (conflict in simactor.cone: kept both `named` and `later` fields; ctor ends `None[NamedStore], List[LaterPress]()`).
 
-## Not done
-- pegasus/pegasusserver/root builds NEVER completed (first run killed at hold; likely compile errors to fix: Cone syntax in checkWhere/whereWorld, `String.from("multi-line")`, naming). Run C:\src\zz-w152\build.ps1 via loaded-run (gate waits happen).
-- Run: --checks (and mutants me-on-server, client-on-server must give WRONG), press run, net-test.ps1 lamp/glide/rejoin with -ServerExe <abs path>, conformance with --guide C:\src\pegasus3d-wt-lanel\guidebrowser\build\release\guidebrowser.exe, tools\nativecheck\run.ps1, guide browser checkhashes.py/checkworlds.py (conescript changed). Headset check before every run.
-- Check unverified assumptions: client `person.feet` is the predicted body; client rules.slots static (a derive watching a server-moved part would be wrong on a client: note FOR REVIEW).
-- Update pegasus\doc\actors\sim.md "What exists today", merge origin/master, write report to Incubator\3D Web\Sessions\lane-w152-me-client-report-2026-11-28.md. No push.
-## Public names
-N_VISITORS, `by: visitors`, Calc.OccupiedAny, FieldInfo.client, DeriveInfo.client, Vocabulary.meAnywhere, DeriveDecl.client, SimRules.deriveFor/senseNobody/tintedAmount/derivesCount/clientEverywhere, mutants me-on-server, client-on-server.
-Sun Dec  6 19:51:12 EST 2026
-# W303 HANDOVER (first lane stopped at ~120k context; brief: Incubator\3D Web\Sessions\brief-w303-signin-email-2026-12-06.md)
-
-## Done
-- Worktree C:\src\pegasus3d-wt-w303, branch w303-signin-email, from master 8faf881. W274's 8 commits cherry-picked
-  (d09d5e5..w274-sign-in). Conflicts resolved in pegasuscore/src/netplay.cone (NetStart: journal, journalEvery THEN keys,
-  worldId, statements; whole() = ..., String(), String(), 25u32, None[Keyset], String(), None[Statements]) and
-  pegasusserver/src/pegasusserver.cone (Network gets snapEvery then accountKeys, worldId: Network(false,false,0u32,0u32,0u32,25u32,String(),String());
-  arg parsing keeps --journal, --journal-snapshot-every, --account-keys, --world-id). NOT YET COMPILED after the resolution:
-  build pegasuscore/pegasusserver/pegasus and run signin-test.ps1 (+ -Mutant admit-unverified, must fail) and --checks first.
-- Built sqlite lib once: `powershell -File sqlite\build-lib.ps1` (out\ is untracked; needed in each new worktree). Then
-  `powershell -File build-w274.ps1 accounts test` passes (29 checks) on the new branch. build-w274.ps1 PKG [congo args] builds with C:\src\cone.
-- mailsend\congo.toml and mailsend\src\mailsend.cone WRITTEN, NEVER COMPILED. Design: MailConfig (parse KEY=value text, address(),
-  copy(), plainForTest switch), pure fns dataBody (dot-stuffing line has `// CHECK:dotstuff`) and buildMessage, actor Link
-  (socket + Option[tls.Session]; put/reply/startTls; absorb/wireOut/takeReply plain fns), actor Mailer.send(cfg,to,subject,text)
-  -> Result[bool,AnyError] with talk/command behaviours (errors "mail: SMTP step X refused: reply NNN text"). Expect compile fixes:
-  actor behaviours calling self.x() awaits, `is Some`/`unwrap` on Option[AnyError], `String().view() as &Array[u8]` in startTls
-  (use a real empty array), match on &mut Option field syntax, `_ = await`, aio.resolve signature, IoBuf.append/slice use.
-  tls.Session API (sans-IO): feed, transmit(buf.whole()), write, read, pending, isOpen, isFailed, wantsVerify/verifyNow;
-  the ClientHello is ready at creation. aio: aio.resolve(host, port), aio.connect(addr), Socket.read(room)/write(IoBuf), await only in actor behaviours.
-
-## Left (nothing below started)
-1. Compile mailsend; mailsend\tests\mailsend.cone: fake SMTP actor on loopback (aio.listen port 0, Channel results as in
-   C:\src\cone\packages\actorhttp\tests\body.cone), plainForTest=true; checks: command sequence, base64 AUTH, dot-stuffed body
-   ("\r\n..x"), a 554 at each step (AUTH password, MAIL FROM, RCPT TO, DATA, DATA body) reported with step and code, MailConfig.parse.
-   Mutant: `powershell -File mutant-w274.ps1 mailsend mailsend.cone` (removes the CHECK:dotstuff line; must be caught).
-2. accounts: limits. Existing: CODES_PER_MINUTE=3 (CHECK:rate), 5 tries (CHECK:tries), CODE_LIFE 600 s but expiry only in SQL
-   (`expires > ?2`): move to a line `if expires <= now { refusal } // CHECK:expiry` for the mutant. Add: 5 codes/hour/email, 20/hour/client
-   address (pass client address in; the service handler needs the peer address), daily mail cap (default 500, --mail-cap N; "try
-   later", log once), refusals say why with minutes ("too many codes for this address; try again in N minutes"). Tests in accounts\tests\accounts.cone.
-   Note the old 3/minute rule stays unless the brief's hourly numbers replace it (decide; mention in report).
-3. accountservice: `--smtp FILE` (read FILE by path only, MailConfig.parse; never print it): mail subject "Your Pegasus sign-in code: NNNNNN"
-   (one constant PRODUCT_NAME), body: code, expires in 10 minutes, ignore if you didn't ask. Without --smtp keep the console print.
-   Mailer actor used from Answerer.handle; the program's args are positional `[port [db]]` today, so parse the flags out first.
-   Add mailsend to the program's imports (packages resolve by sibling directory).
-4. One live send to jondgoodwin@gmail.com only (a sibling script of signin-test.ps1 or signin-test.ps1 with an -Smtp switch):
-   `--smtp C:\Users\jondg\.secrets\pegasus-smtp.env`; report the relay's 250 after DATA; never print the file. Exactly one mail.
-5. Final checks: pegasus.exe --checks, pegasusserver.exe --checks, signin-test.ps1 passes, -Mutant admit-unverified fails.
-6. Report: Incubator\3D Web\Sessions\lane-w303-signin-email-report-2026-12-06.md (measured results, stand-ins, new public names
-   (MailConfig, Reply, dataBody, buildMessage, Mailer, plus limits names), branch + head, not-verified items: inbox delivery is Jon's to confirm).
-## Judgement calls so far
-- Delivered as an actor (Mailer.send) because awaits live only in behaviours; "One call" is an awaited call.
-- Stopped no processes: none left running (the two background builds finished).
+## Done (uncommitted WIP commit follows this note)
+- worldstore: Query.AppliedAll/AppliedPut; sqlite table `applied(who,epoch,seq, pk(who,epoch))`; `Applied{who,epoch,seq}`; `Loaded.applied`; `WorldStore.endStepApplied(changes, presses)` (same transaction); tests MemEngine updated (M_APPLIED). TODO: add a roundtrip check in worldstore/tests/worldstore.cone.
+- netplay.cone wire (NET_VERSION 8): encodeHello(world, epoch); encodePress(a, epoch, seq); ClientSays.epoch/seq; encodeWelcome(..., pressApplied); ServerSays.pressApplied; personal part carries r.pressDone, PersonalSnap.press (read after ack); ClientRow.epoch/pressSeen/pressDone; NetStart.reconnect (whole() updated). netcheck.cone updated for hello/press.
+## NOT done: simactor.cone, namedstore.cone, pegasus.cone (CLI), playeractor, tests
+Callers still to fix (compile errors will list): simactor.cone encodeWelcome x2 (admitPerson ~1200, stagePerson ~1168) need pressApplied = lookup; encodeHello ~1329 needs epoch; encodePress ~1532 (admitClient) needs epoch,seq; PersonalSnap( ctor x2 (~1427, ~1546) need extra u32 field (after ack); NetState/Sim ctor needs new fields.
+Plan:
+1. Server (simactor.cone):
+   - field `pressTab: List[Applied]` (memory table, seeded from Loaded.applied: NamedStore.open must hand back `rec.applied`; see namedstore.cone open ~129) and `appliedNow: List[Applied]` (presses admitted this step).
+   - C_HELLO: r.epoch = says.epoch. At admitPerson/stagePerson: r.pressSeen = r.pressDone = lookup(r.who, r.epoch) (guest: lookup in memory only; guests' Applied are never put in appliedNow->store, memory only; unsigned (who=="") is durable, as test servers run without keys).
+   - C_PRESS (~1028): if says.seq != 0 && says.seq <= r.pressSeen => drop (print "sim: press dropped: duplicate" line, count) UNLESS mutant `press-no-dedupe`. Else r.pressSeen = seq. ALWAYS route through `later` (LaterPress gets who:String, epoch:u64, seq:u32 fields; at=step+1 same timing as arrived). In admit() when a LaterPress moves to arrived, push Applied(who,epoch,seq) to appliedNow and print "sim: press applied who=.. epoch=.. seq=.. step=.." (test counts these lines).
+   - stepOnce server block (~733): before named endStep: env PEGASUS_PRESS_DIE_BEFORE=N: if appliedNow has seq>=N, print and libc.exit(9). Pass appliedNow into NamedStore.endStep (new param) -> kept.endStepApplied(&now,&applied) (must commit even if `now` empty; fix the `if now.len()>0` guard). After success: for each Applied, set matching row.pressDone = max, update pressTab; clear appliedNow. Then env PEGASUS_PRESS_DIE_AFTER=N: die when pressDone>=N, BEFORE sendSnapshots (so the ack never goes out). Without --store/--journal: still do pressDone/pressTab (no durability; say so in report). --journal (ServerStore) not covered; say so.
+2. Client (simactor.cone): fields `epoch: u64` (random 64 bits at first open; use time/ASLR-free source, e.g. Instant nanos mixed), `pressNext: u32` (from 1), `ledger: List[HeldPress{seq, action, madeAtNs:i64}]`, `serverAt: SocketAddr` (store from run()), `rejoinAt: u64`.
+   - admitClient: seq=pressNext++, push ledger, send encodePress(&b, epoch, seq).
+   - personal snapshot (~1427): drop ledger entries seq<=p.press.
+   - Welcome (S_WELCOME handler): prune ledger seq<=says.pressApplied (mutant `press-resend-all` ignores this, to exercise server dedupe); after Joined/declared (clientReady where phase=JOINED) on a REJOIN: for each ledger entry in order: if age (now - madeAtNs) > TOO_LATE (5 s; no verb `tooLate` exists on master, say so) and mutant != `press-resend-stale` => drop it + notice: print "sim: notice: your last action didn't go through" and call io.browser.notice(zone, text) (add to BrowserSink pegasuscore.cone:73; Player (pegasus/src/playeractor.cone ~519) prints "player: notice: ..." and keeps `notice` string; actual wrist/strip drawing is not done, say so). else resend with same (epoch, seq). Mutant `press-no-resend`: skip resending.
+   - Reconnect (only if io.net.reconnect, client not prepared): in clientEvent Left (~1305): instead of PHASE_GONE-ends-run, set rejoinAt = step+60. In stepOnce: when rejoinAt!=0 && step>=rejoinAt: closeNet(); net = NetState.make(...mutant flags as in init); declaredFromServer=false; definesSent=false; resyncAsked=false; heldShapes.clear(); idleSteps=0; rejoining=true; openNet(serverAt); (if the server is not up yet the next Left sets rejoinAt again). clientReady already has everything for a second join when haveImage is true (check worldAsked stays true so Loader is not asked again; Welcome handler only opens world once). stepOnce line ~765 "net.phase==PHASE_GONE => endRun" must be skipped when reconnect. Ledger survives (Sim fields, not NetState).
+   - pegasus.cone CLI: `--reconnect` sets netStart.reconnect = true (~line 421 area; update the usage text at line 16-40 and the "unknown argument" message).
+3. Tests: new pegasus/tools/press-once-test.ps1 modelled on store-test.ps1 (chess `chessg` world, `--store`, `Start-Server`, `Kill-Server`, Moves-Args; client with `--join ... --reconnect --world-from-server --stand --steps N`):
+   T1 server started with env PEGASUS_PRESS_DIE_BEFORE=2 (dies applying 2nd press = put-down of 1st move); client plays move; test restarts server (no env) on same store; after client ends, Board-Now shows the move exactly once; server logs (both runs) have exactly one "press applied ... seq=2". Mutant client press-no-resend => move lost (board lacks it).
+   T2 PEGASUS_PRESS_DIE_AFTER=2: restart; client mutant-free: board right, one "press applied seq=2" line. Variant with client PEGASUS_MUTANT=press-resend-all: still once (server dedupe). Mutant combo press-resend-all + server press-no-dedupe => two "press applied seq=2" lines (FAIL expected).
+   T3 kill server, press made while down (--press-part at a later step), restart server >5 s after the press: client prints notice, does not resend (seq absent in server log). Mutant press-resend-stale => resent.
+   Also run: journal-test.ps1 (chess, --journal), store-test.ps1, gallery-store-test.ps1, `pegasus --checks`, `pegasus-server --checks` (see how W311 report ran them), worldstore test.
+   Build scripts: see pegasus/build.ps1 and pegasusserver/build.ps1 (release exe paths in store-test.ps1). The `tests` list for result.json: e.g. `pwsh -NoProfile -File pegasus\tools\press-once-test.ps1`, `pwsh -NoProfile -File pegasus\tools\store-test.ps1`.
+4. Report: Sessions\lane-w321-press-once-report-2026-12-07.md. New public names: wire fields (Hello.epoch, Press.epoch/seq, Welcome.pressApplied, Personal.press), NET_VERSION 8, table `applied`, Query.AppliedAll/AppliedPut, Applied, Loaded.applied, endStepApplied, NetStart.reconnect/--reconnect, env PEGASUS_PRESS_DIE_BEFORE/AFTER, mutants press-no-resend/press-no-dedupe/press-resend-all/press-resend-stale, BrowserSink.notice. Guests: memory only. Browser zones don't reconnect (no --reconnect for them): say so.

@@ -19,7 +19,7 @@
 // Every number is written most significant byte first. A message that does not
 // parse is dropped whole and counted: nothing from outside is trusted.
 
-pub const NET_VERSION = 7u32;    // the wire's version: bump it when anything here changes (7: the definition's sum holds each part's detail levels, W190 b)
+pub const NET_VERSION = 8u32;    // the wire's version: bump it when anything here changes (8: presses carry (epoch, seq), Hello the epoch, Welcome and the personal part what was applied, W321; 7:the definition's sum holds each part's detail levels, W190 b)
 
 // netmsg's latest-wins streams, by number
 pub const STREAM_INPUT = 1u32;      // client -> server: the unacknowledged input samples
@@ -574,6 +574,7 @@ pub struct ClientRow {
   pub gaps: u64;                    // sample numbers that never arrived
   pub firstMoveNs: i64;             // when its first moving sample was applied (0: none yet)
   pub presses: u64;
+  pub pressFree: u64;               // the first step its next press may be admitted at (W318: one press of a person a step)
   pub partsAck: u64;                // the newest part version it said it applied
   pub lastShared: usize;            // the bytes of the shared snapshot last sent it
   pub resync: bool;                 // it asked for a full snapshot: the next one carries every changed part
@@ -589,10 +590,13 @@ pub struct ClientRow {
   pub guest: bool;                  // the statement was a guest's (its device key's)
   pub ageBand: String;              // the statement's age band (empty: it said none)
   pub young: bool;                  // the statement said under13; nothing in a world acts on it yet
+  pub epoch: u64;                   // W321: the epoch its Hello named: the browser's random number for this world's connection (0: none said)
+  pub pressSeen: u32;               // the newest press seq taken from this sender and epoch: an older or equal one is a resend and is dropped
+  pub pressDone: u32;               // the newest press seq whose step was committed: what the personal part acknowledges
 
   pub fn make(id: u32, conn: Connection) ClientRow {
-    ClientRow(id, conn, PersonState(Vec3(0., 0., 0.), 0.), 0u32, BodySamples(), false, String(), false, 0u64, 0u64, 0u64, 0i64, 0u64, 0u64, 0usize, false, 0u64,
-      false, false, 0u64, String(), 0u64, false, String(), String(), false, String(), false)
+    ClientRow(id, conn, PersonState(Vec3(0., 0., 0.), 0.), 0u32, BodySamples(), false, String(), false, 0u64, 0u64, 0u64, 0i64, 0u64, 0u64, 0u64, 0usize, false, 0u64,
+      false, false, 0u64, String(), 0u64, false, String(), String(), false, String(), false, 0u64, 0u32, 0u32)
   }
 
   // The samples a packet carried: those newer than any held are kept
@@ -631,9 +635,9 @@ alias ClientRows = List[ClientRow];
 
 // ---- Encoding: client to server ----
 
-pub fn encodeHello(world: &str) List[u8] {
+pub fn encodeHello(world: &str, epoch: u64) List[u8] {
   var out = List[u8]();
-  putU8(&mut out, C_HELLO); putU32(&mut out, NET_VERSION); putStr(&mut out, world);
+  putU8(&mut out, C_HELLO); putU32(&mut out, NET_VERSION); putStr(&mut out, world); putU64(&mut out, epoch);
   out
 }
 
@@ -644,10 +648,12 @@ pub fn encodeDefines(parts: usize, sum: u64) List[u8] {
   out
 }
 
-pub fn encodePress(a: &Action) List[u8] {
+// A press, numbered: 'seq' counts from 1 within the connection's 'epoch' (W321)
+pub fn encodePress(a: &Action, epoch: u64, seq: u32) List[u8] {
   var out = List[u8]();
   putU8(&mut out, C_PRESS); putU32(&mut out, a.verb); putU32(&mut out, a.receiver);
   putVec3(&mut out, a.from); putVec3(&mut out, a.along); putU64(&mut out, a.madeNs);
+  putU64(&mut out, epoch); putU32(&mut out, seq);
   out
 }
 
@@ -699,18 +705,21 @@ pub struct ClientSays {
   pub parts: u32;                   // C_DEFINES: the client's part count
   pub sum: u64;                     // C_DEFINES: the client's definition sum
   pub text: String;                 // C_STATEMENT: the signed statement
+  pub epoch: u64;                   // C_HELLO, C_PRESS (W321): the connection's epoch
+  pub seq: u32;                     // C_PRESS: its number within the epoch, from 1
 }
 
 pub fn decodeClientSays(data: Bytes) ClientSays {
   var t = Take.make(data);
   let tag = t.r8();
-  var out = ClientSays(0u32, 0u32, String(), Action(0u32, NO_PART, Vec3(0., 0., 0.), Vec3(0., 0., 0.), 0u64, 0u32), 0u32, 0u64, String());
+  var out = ClientSays(0u32, 0u32, String(), Action(0u32, NO_PART, Vec3(0., 0., 0.), Vec3(0., 0., 0.), 0u64, 0u32), 0u32, 0u64, String(), 0u64, 0u32);
   if tag == C_DEFINES {
     out.parts = t.r32();
     out.sum = t.r64();
   } else if tag == C_HELLO {
     out.version = t.r32();
     out.world = t.rstr();
+    out.epoch = t.r64();
   } else if tag == C_PRESS {
     let verb = t.r32();
     let receiver = t.r32();
@@ -718,6 +727,8 @@ pub fn decodeClientSays(data: Bytes) ClientSays {
     let along = t.rvec3();
     let made = t.r64();
     out.action = Action(verb, receiver, from, along, made, ORIGIN_PERSON);
+    out.epoch = t.r64();
+    out.seq = t.r32();
   } else if tag == C_RESYNC {
   } else if tag == C_PREPARED {
   } else if tag == C_STATEMENT {
@@ -757,10 +768,12 @@ pub fn encodeRefused(why: &str) List[u8] {
   out
 }
 
-pub fn encodeWelcome(yourId: u32, world: &str, feet: Vec3, parts: usize, sum: u64, keys: usize) List[u8] {
+// 'pressApplied': the newest press seq the server applied from this sender and the epoch its Hello named (W321; 0: none)
+pub fn encodeWelcome(yourId: u32, world: &str, feet: Vec3, parts: usize, sum: u64, keys: usize, pressApplied: u32) List[u8] {
   var out = List[u8]();
   putU8(&mut out, S_WELCOME); putU32(&mut out, NET_VERSION); putU32(&mut out, yourId); putStr(&mut out, world);
   putVec3(&mut out, feet); putU32(&mut out, u32.from(parts)); putU64(&mut out, sum); putU32(&mut out, u32.from(keys));
+  putU32(&mut out, pressApplied);
   out
 }
 
@@ -853,6 +866,7 @@ pub fn encodePersonal(step: u64, r: &ClientRow) List[u8] {
   var out = List[u8]();
   putU64(&mut out, step);
   putU32(&mut out, r.lastApplied);
+  putU32(&mut out, r.pressDone);
   putVec3(&mut out, r.person.feet); putF32(&mut out, r.person.yaw);
   out
 }
@@ -870,16 +884,17 @@ pub struct ServerSays {
   pub keys: u32;
   pub shapes: ShapeTable;           // S_SHAPES
   pub nonce: String;                // S_CHALLENGE
+  pub pressApplied: u32;            // S_WELCOME (W321): the newest press seq applied from this sender and epoch
 }
 
 pub fn decodeServerSays(data: Bytes) ServerSays {
   var t = Take.make(data);
   let tag = t.r8();
-  var out = ServerSays(0u32, String(), 0u32, 0u32, String(), Vec3(0., 0., 0.), 0u32, 0u64, 0u32, ShapeTable(), String());
+  var out = ServerSays(0u32, String(), 0u32, 0u32, String(), Vec3(0., 0., 0.), 0u32, 0u64, 0u32, ShapeTable(), String(), 0u32);
   if tag == S_REFUSED {
     out.why = t.rstr();
   } else if tag == S_WELCOME {
-    out.version = t.r32(); out.yourId = t.r32(); out.world = t.rstr(); out.feet = t.rvec3(); out.parts = t.r32(); out.sum = t.r64(); out.keys = t.r32();
+    out.version = t.r32(); out.yourId = t.r32(); out.world = t.rstr(); out.feet = t.rvec3(); out.parts = t.r32(); out.sum = t.r64(); out.keys = t.r32(); out.pressApplied = t.r32();
   } else if tag == S_SHAPES {
     let n = t.r8();
     var i = 0u32;
@@ -950,6 +965,7 @@ fn takeTail(t: &mut Take, through: &mut u64, deltas: &mut PartDeltas, hash: &mut
 pub struct PersonalSnap {
   pub step: u64;
   pub ack: u32;
+  pub press: u32;                   // W321: the newest press seq applied and committed
   pub feet: Vec3;
   pub yaw: f32;
 }
@@ -958,6 +974,7 @@ pub fn decodePersonal(data: Bytes, out: &mut PersonalSnap) bool {
   var t = Take.make(data);
   out.step = t.r64();
   out.ack = t.r32();
+  out.press = t.r32();
   out.feet = t.rvec3();
   out.yaw = t.rf32();
   t.ok
@@ -1024,8 +1041,9 @@ pub struct NetStart {
   pub keys: Option[Keyset];         // server: the account service's public keys (--account-keys): each person must send a signed statement to be admitted; none: the old name-at-join way
   pub worldId: String;              // server: the audience a statement must name (--world-id); client: the audience it asks the statement for
   pub statements: Option[Statements]; // client: who answers the server's challenge with a statement; none: it answers nothing
+  pub reconnect: bool;              // client: when the connection ends, dial the server again and re-send the presses it did not acknowledge (--reconnect; W321)
 
-  pub fn whole() NetStart { NetStart(SIM_WHOLE, String(), 0u32, false, 0u32, 0u32, 0u32, false, true, false, String(), String(), 25u32, String(), None[Keyset], String(), None[Statements]) }
+  pub fn whole() NetStart { NetStart(SIM_WHOLE, String(), 0u32, false, 0u32, 0u32, 0u32, false, true, false, String(), String(), 25u32, String(), None[Keyset], String(), None[Statements], false) }
 }
 
 pub struct NetState {
