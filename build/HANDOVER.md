@@ -1,60 +1,50 @@
-# W152 HANDOVER (stopped by budget hold, 28 Nov ~19:00; started 18:39)
-Worktree C:\src\pegasus3d-wt-me, branch pegasus-me (from origin/master 31208fa). Brief: Incubator\3D Web\Sessions\brief-w152-me-client-2026-11-28.md.
-CEF bin and shim/out already copied from wt-lanel. Scratch scripts in C:\src\zz-w152\ (env.ps1, ctest.ps1, build.ps1: builds pegasus, pegasusserver, root via loaded-run).
+# W336 handover (lane 3450), 9 Dec 2026
 
-## Done (code written, committed unbuilt except conescript)
-- conescript: lexer N_VISITORS ("visitors"); understand: FieldInfo.client (lives: client), DeriveInfo.client, Calc.OccupiedAny (by: visitors, FOR REVIEW smallest form), readsBy(); settleDerives refuses a derive reading me/client field that sets a non-client field (msg "write lives: client on the field") and refuses mixing visitors with me/client; Vocabulary.meAnywhere (mutant switch); lower.cone lowers OccupiedAny like Occupied. `congo test` in conescript: 11/11 pass (log C:\src\zz-w152\conescript-test-1.log). `lives: client` was already parsed; lamp.ddd and guide worlds already say it.
-- pegasuscore: DeriveDecl.client (behaviour.cone, worldimage.cone; mutant PEGASUS_MUTANT=me-on-server sets vocab.meAnywhere in readImage and readPrefix); SimRules: deriveFor(step, clients, servers), derive() = both, senseNobody(), tintedAmount(), derivesCount(), clientEverywhere mutant field; simactor: client now makes SimRules (runs only client derives), server senses only declared clients (senseNobody + senseMore, undoing W145 "any visitor"), applyTints on all roles, client takeLooksFromView overlays its own tints (hash uses server looks so is unaffected).
-- simrulescheck: ANIM/TINT worlds got lives: client; new checkWhere (mutants me-on-server, client-on-server) wired into checkRules.
-- net-test.ps1 lamp expectation rewritten: server 400 cd, 0 tint changes, 0 look changes; clientA 400 cd 2 look changes; clientB 0 cd 1 look change; part hashes ok on both.
+Brief: C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\brief-w331-accounts-links-reset-device-2026-12-09.md
+Worktree C:\src\pegasus3d-wt-w336, branch w336-accounts-next (from w324-invites). Build/test: `pwsh -NoProfile -File build-w274.ps1 PKG test`
+(builds are slow, 5-11 min under load; run in background and read the output file). Hooks block `python - <<` file writes: use the Edit tool.
 
-## Not done
-- pegasus/pegasusserver/root builds NEVER completed (first run killed at hold; likely compile errors to fix: Cone syntax in checkWhere/whereWorld, `String.from("multi-line")`, naming). Run C:\src\zz-w152\build.ps1 via loaded-run (gate waits happen).
-- Run: --checks (and mutants me-on-server, client-on-server must give WRONG), press run, net-test.ps1 lamp/glide/rejoin with -ServerExe <abs path>, conformance with --guide C:\src\pegasus3d-wt-lanel\guidebrowser\build\release\guidebrowser.exe, tools\nativecheck\run.ps1, guide browser checkhashes.py/checkworlds.py (conescript changed). Headset check before every run.
-- Check unverified assumptions: client `person.feet` is the predicted body; client rules.slots static (a derive watching a server-moved part would be wrong on a client: note FOR REVIEW).
-- Update pegasus\doc\actors\sim.md "What exists today", merge origin/master, write report to Incubator\3D Web\Sessions\lane-w152-me-client-report-2026-11-28.md. No push.
-## Public names
-N_VISITORS, `by: visitors`, Calc.OccupiedAny, FieldInfo.client, DeriveInfo.client, Vocabulary.meAnywhere, DeriveDecl.client, SimRules.deriveFor/senseNobody/tintedAmount/derivesCount/clientEverywhere, mutants me-on-server, client-on-server.
-Sun Dec  6 19:51:12 EST 2026
-# W303 HANDOVER (first lane stopped at ~120k context; brief: Incubator\3D Web\Sessions\brief-w303-signin-email-2026-12-06.md)
+## Done (committed, NOT YET COMPILED except jose)
+- jose: `scrypt(password, salt, n, r, p, outLen) Option[List[u8]]` over EVP_PBE_scrypt; jose test passes (24 checks in 4 cases, RFC 7914 vector). jose.out updated.
+- accounts/src/engine.cone + sqliteengine.cone: new Queries LockDrop, DeviceInsert, DevicesPurge, DeviceByUser, DeviceByHash, DevicePoll,
+  DeviceAnswer, DeviceSpend, MissInsert, MissesSince; new tables `devices`, `misses` (SQL written, untested).
+- accounts/src/accounts.cone (never compiled yet; expect typos): pub `hashCode`, `codeMatches`, `codeIsOld` (scrypt format 52 bytes:
+  1,logN,r,p,salt16,hash32; old 32-byte SHA-256 still verifies, rehashed in tryLock on right entry; LOCK_LOG_N=14 untimed: measure,
+  aim ~50 ms, report); `FRESH_NONCE` access token from /verify (so "fresh sign-in younger than 10 min" = that token, which lives 10 min);
+  `Bearer.fresh`; `session(..., fresh, now)`; `resetLock(access, code, now)` (empty code clears + revokes own profile's scoped tokens);
+  `aboutInvite(token, now) -> InviteInfo`; device grant: `startDevice(now) -> DeviceStart`, `answerDevice(access, userCode, profile, code,
+  approve, client, now) -> bool`, `pollDevice(deviceCode, now) -> Session` (refusal text = RFC 8628 error word: authorization_pending,
+  slow_down, expired_token, access_denied, invalid_grant); `with5`, `userCodeOf`, pub structs InviteInfo, DeviceStart.
+  CHECK: markers for mutants: salt, rehash, resetscope, resetage, resetends, aboutclaimed, aboutlapsed, misslimit, slowdown, devicelock, once, devicescope.
 
-## Done
-- Worktree C:\src\pegasus3d-wt-w303, branch w303-signin-email, from master 8faf881. W274's 8 commits cherry-picked
-  (d09d5e5..w274-sign-in). Conflicts resolved in pegasuscore/src/netplay.cone (NetStart: journal, journalEvery THEN keys,
-  worldId, statements; whole() = ..., String(), String(), 25u32, None[Keyset], String(), None[Statements]) and
-  pegasusserver/src/pegasusserver.cone (Network gets snapEvery then accountKeys, worldId: Network(false,false,0u32,0u32,0u32,25u32,String(),String());
-  arg parsing keeps --journal, --journal-snapshot-every, --account-keys, --world-id). NOT YET COMPILED after the resolution:
-  build pegasuscore/pegasusserver/pegasus and run signin-test.ps1 (+ -Mutant admit-unverified, must fail) and --checks first.
-- Built sqlite lib once: `powershell -File sqlite\build-lib.ps1` (out\ is untracked; needed in each new worktree). Then
-  `powershell -File build-w274.ps1 accounts test` passes (29 checks) on the new branch. build-w274.ps1 PKG [congo args] builds with C:\src\cone.
-- mailsend\congo.toml and mailsend\src\mailsend.cone WRITTEN, NEVER COMPILED. Design: MailConfig (parse KEY=value text, address(),
-  copy(), plainForTest switch), pure fns dataBody (dot-stuffing line has `// CHECK:dotstuff`) and buildMessage, actor Link
-  (socket + Option[tls.Session]; put/reply/startTls; absorb/wireOut/takeReply plain fns), actor Mailer.send(cfg,to,subject,text)
-  -> Result[bool,AnyError] with talk/command behaviours (errors "mail: SMTP step X refused: reply NNN text"). Expect compile fixes:
-  actor behaviours calling self.x() awaits, `is Some`/`unwrap` on Option[AnyError], `String().view() as &Array[u8]` in startTls
-  (use a real empty array), match on &mut Option field syntax, `_ = await`, aio.resolve signature, IoBuf.append/slice use.
-  tls.Session API (sans-IO): feed, transmit(buf.whole()), write, read, pending, isOpen, isFailed, wantsVerify/verifyNow;
-  the ClientHello is ready at creation. aio: aio.resolve(host, port), aio.connect(addr), Socket.read(room)/write(IoBuf), await only in actor behaviours.
+## Left
+1. accounts/src/store.cone: add behaviours resetLock, aboutInvite, startDevice, answerDevice, pollDevice (each `accounts.X(...view())`).
+2. Compile accounts; fix errors. Update header comment of accounts.cone.
+3. accounts/tests/accounts.cone: MemEngine needs the 10 new Queries (new tables M_DEVICES: hash,user,created,expires,interval,last_poll,state,account,profile;
+   M_MISSES: client,created; LockDrop must really delete the row; M_TABLES 13->15). New cases: scrypt hash (two same codes differ via pub hashCode;
+   wrong refused; old SHA-256 via codeMatches/codeIsOld; rehash observed with a test-only decorator Engine recording LockPut blob length, first LockPut
+   rewritten to sha256), reset (fresh ok; refreshed access token refused; scoped refused; clear ends scoped sessions), link/about (names inviter; after
+   openInvite reveals nothing; lapsed nothing), device e2e (pending -> approve -> tokens; tokens refused by holderOf; second poll refused;
+   too-fast poll slow_down; 5 wrong user codes per client -> refused; denied; own profile needs lock code). Update accounts.out.
+4. accountservice/src/accountservice.cone: routes `POST /lock/reset {"code"}`, `POST /device`, `POST /device/token`, `POST /device/approve`
+   ({"user_code","profile","lock","approve"}), `GET /i/<token>` (HTML, escape alias; unknown -> same "not available" page), `GET /invites/about/<token>` (JSON, 404 when gone),
+   `GET /activate` (HTML+JS: email -> /code, /verify; user code; GET /profiles select; lock; confirm/deny). POST /invites also returns "link" =
+   base + "/i/" + token; flag `--public-url URL` (default http://127.0.0.1:PORT). HTML needs `import http use ResponseHead;`
+   `var head = ResponseHead.make(200u16); head.headers.add("Content-Type", "text/html; charset=utf-8"); HttpResponse.of(head, body)`;
+   add Cache-Control no-store, X-Frame-Options DENY, Referrer-Policy no-referrer. Client address for approve: clientOf(&req.peer). Dates: write a small epoch->UTC text fn.
+   NB POST routing currently reads a JSON body first for every POST and 400s on non-JSON; GET routes are before that.
+5. pegasusserver (pegasusserver/src/pegasusserver.cone ~l.103, 142, 210): add `--dev-names`; without `--account-keys` and without it, refuse to start
+   with a clear message (exit 2). Update signin-test.ps1 / other scripts that start a server without keys (grep `--world` starts: signin-test.ps1, mutant-w310?, tools) to pass --dev-names; usage text.
+6. Mutant script mutant-w336.ps1 (pattern of mutant-w324.ps1, Edit-Mutant on a copy of accounts): fixed salt (`randomBytes(LOCK_SALT_LEN); // CHECK:salt`),
+   resetage (`if !who.fresh`), reveal after claim (aboutclaimed), no scope on device tokens (devicescope), device code good twice (once). Run each; report.
+7. Run: `accounts test`, mutant-w274.ps1 accounts accounts.cone, mutant-w324.ps1, mutant-w310.ps1 (case counts change), signin-test.ps1, `pegasusserver --checks`, `pegasus --checks`.
+   Existing tests may check the access nonce / hash length of lock (grep "hashOf\|nonce" in tests).
+8. Report: Sessions\lane-w336-accounts-next-report-2026-12-09.md: measured scrypt ms, tests, judgement calls (below), new public names, words on the two pages.
 
-## Left (nothing below started)
-1. Compile mailsend; mailsend\tests\mailsend.cone: fake SMTP actor on loopback (aio.listen port 0, Channel results as in
-   C:\src\cone\packages\actorhttp\tests\body.cone), plainForTest=true; checks: command sequence, base64 AUTH, dot-stuffed body
-   ("\r\n..x"), a 554 at each step (AUTH password, MAIL FROM, RCPT TO, DATA, DATA body) reported with step and code, MailConfig.parse.
-   Mutant: `powershell -File mutant-w274.ps1 mailsend mailsend.cone` (removes the CHECK:dotstuff line; must be caught).
-2. accounts: limits. Existing: CODES_PER_MINUTE=3 (CHECK:rate), 5 tries (CHECK:tries), CODE_LIFE 600 s but expiry only in SQL
-   (`expires > ?2`): move to a line `if expires <= now { refusal } // CHECK:expiry` for the mutant. Add: 5 codes/hour/email, 20/hour/client
-   address (pass client address in; the service handler needs the peer address), daily mail cap (default 500, --mail-cap N; "try
-   later", log once), refusals say why with minutes ("too many codes for this address; try again in N minutes"). Tests in accounts\tests\accounts.cone.
-   Note the old 3/minute rule stays unless the brief's hourly numbers replace it (decide; mention in report).
-3. accountservice: `--smtp FILE` (read FILE by path only, MailConfig.parse; never print it): mail subject "Your Pegasus sign-in code: NNNNNN"
-   (one constant PRODUCT_NAME), body: code, expires in 10 minutes, ignore if you didn't ask. Without --smtp keep the console print.
-   Mailer actor used from Answerer.handle; the program's args are positional `[port [db]]` today, so parse the flags out first.
-   Add mailsend to the program's imports (packages resolve by sibling directory).
-4. One live send to jondgoodwin@gmail.com only (a sibling script of signin-test.ps1 or signin-test.ps1 with an -Smtp switch):
-   `--smtp C:\Users\jondg\.secrets\pegasus-smtp.env`; report the relay's 250 after DATA; never print the file. Exactly one mail.
-5. Final checks: pegasus.exe --checks, pegasusserver.exe --checks, signin-test.ps1 passes, -Mutant admit-unverified fails.
-6. Report: Incubator\3D Web\Sessions\lane-w303-signin-email-report-2026-12-06.md (measured results, stand-ins, new public names
-   (MailConfig, Reply, dataBody, buildMessage, Mailer, plus limits names), branch + head, not-verified items: inbox delivery is Jon's to confirm).
 ## Judgement calls so far
-- Delivered as an actor (Mailer.send) because awaits live only in behaviours; "One call" is an awaited call.
-- Stopped no processes: none left running (the two background builds finished).
+- "Fresh sign-in younger than 10 minutes" = access token with nonce "fresh" (given only by /verify; expires in 10 min, ACCESS_LIFE); refresh gives ordinary tokens.
+- Clearing the code ends scoped sessions of the holder's own profile (the code guards it); replacing does not end them.
+- Unknown/used device code -> `invalid_grant`; slow_down also adds 5 s to the stored interval (RFC 8628 3.5).
+- Device approval of an invited profile refused; own profile needs the profile code if set; other profiles need none.
+- user code alphabet BCDFGHJKLMNPQRSTVWXZ (20, no vowels).
+- Gap: nothing limits how many pending devices `POST /device` makes (expired ones are purged on each start).
