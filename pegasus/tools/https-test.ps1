@@ -9,6 +9,8 @@
 # The real-internet figures are tools\arrival-test.ps1 -Url. Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
 $here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
+$serverExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'    # the server is its own program (W149)
+if (-not (Test-Path -LiteralPath $serverExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($serverExe)) (build pegasusserver)"; exit 1 }
 $worlds = Join-Path $here '..\worlds'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
@@ -88,10 +90,10 @@ try {
   # 3
   Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue
   $srvOut = Join-Path $tmp 'srv.out'
-  $serverExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'    # the server is its own program (W149)
   $srvPegasus = Start-Process $serverExe -ArgumentList @('--port', '47713', '--world-dir', (Join-Path $worlds 'split'), '--world-url', "$base/split/first.world", '--loopback', '--dev-names', '--until-empty', '--steps', '900') `
     -RedirectStandardOutput $srvOut -RedirectStandardError (Join-Path $tmp 'srv.err') -PassThru -WindowStyle Hidden
   Start-Sleep -Seconds 4
+  if (-not ((Test-Path $srvOut) -and (Select-String -Path $srvOut -Pattern 'Serving on UDP port' -Quiet))) { Write-Output "FAIL: the server did not start: $serverExe"; exit 1 }
   $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache-client'
   $c = & $exe --no-audio --join 127.0.0.1:47713 --world-from-server --steps 400 2>&1 | Out-String
   Check 'connected: the client (no copy of the world) was told the address, fetched from there, and joined' (($c -match "the server runs the world at $([regex]::Escape($base))/split/first.world") -and ($c -match 'answered over') -and ($c -match 'sim: joined as person 1') -and ($c -match 'check join: .*: ok'))

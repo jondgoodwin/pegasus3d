@@ -4,7 +4,8 @@
 # Every run is silent (--no-audio). Prints ok/FAIL; stops what it started; exit 0 only if all passed.
 $here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
-$srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'
+$srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'
+if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $tmp = Join-Path $env:TEMP "card-server-test-$PID"
@@ -44,7 +45,7 @@ try {
     $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $dir, '--world-url', "$base/cardsserver.ddd", '--loopback, --dev-names', '--steps', '7200') -RedirectStandardOutput $so -RedirectStandardError "$so.err" -PassThru -WindowStyle Hidden
     $env:PEGASUS_PREPARED_LIMIT_STEPS = ''
     $script:procs += $p
-    $null = Wait-Text $so "Serving on UDP port $port" 30
+    if (-not (Wait-Text $so "Serving on UDP port $port" 30)) { Write-Host "FAIL: the server did not start: $srvExe (output: $so)"; exit 1 }
     [pscustomobject]@{ proc = $p; out = $so }
   }
   # 1. the card admits the person; the Home card releases them

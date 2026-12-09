@@ -1,50 +1,16 @@
-# W336 handover (lane 3450), 9 Dec 2026
-
-Brief: C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\brief-w331-accounts-links-reset-device-2026-12-09.md
-Worktree C:\src\pegasus3d-wt-w336, branch w336-accounts-next (from w324-invites). Build/test: `pwsh -NoProfile -File build-w274.ps1 PKG test`
-(builds are slow, 5-11 min under load; run in background and read the output file). Hooks block `python - <<` file writes: use the Edit tool.
-
-## Done (committed, NOT YET COMPILED except jose)
-- jose: `scrypt(password, salt, n, r, p, outLen) Option[List[u8]]` over EVP_PBE_scrypt; jose test passes (24 checks in 4 cases, RFC 7914 vector). jose.out updated.
-- accounts/src/engine.cone + sqliteengine.cone: new Queries LockDrop, DeviceInsert, DevicesPurge, DeviceByUser, DeviceByHash, DevicePoll,
-  DeviceAnswer, DeviceSpend, MissInsert, MissesSince; new tables `devices`, `misses` (SQL written, untested).
-- accounts/src/accounts.cone (never compiled yet; expect typos): pub `hashCode`, `codeMatches`, `codeIsOld` (scrypt format 52 bytes:
-  1,logN,r,p,salt16,hash32; old 32-byte SHA-256 still verifies, rehashed in tryLock on right entry; LOCK_LOG_N=14 untimed: measure,
-  aim ~50 ms, report); `FRESH_NONCE` access token from /verify (so "fresh sign-in younger than 10 min" = that token, which lives 10 min);
-  `Bearer.fresh`; `session(..., fresh, now)`; `resetLock(access, code, now)` (empty code clears + revokes own profile's scoped tokens);
-  `aboutInvite(token, now) -> InviteInfo`; device grant: `startDevice(now) -> DeviceStart`, `answerDevice(access, userCode, profile, code,
-  approve, client, now) -> bool`, `pollDevice(deviceCode, now) -> Session` (refusal text = RFC 8628 error word: authorization_pending,
-  slow_down, expired_token, access_denied, invalid_grant); `with5`, `userCodeOf`, pub structs InviteInfo, DeviceStart.
-  CHECK: markers for mutants: salt, rehash, resetscope, resetage, resetends, aboutclaimed, aboutlapsed, misslimit, slowdown, devicelock, once, devicescope.
-
+# W335 handover (lane 3449, context passed 120k)
+Brief: C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\brief-w330-noise-package-2026-12-09.md. Worktree C:\src\pegasus3d-wt-w335, branch w335-noise.
+Run packages: `pwsh -NoProfile -File C:/src/zz-cone-module-tools/loaded-run.ps1 -LrBuild -LrLane <N> pwsh -NoProfile -File C:/src/zz-w335/run.ps1 <pkgdir> [congo args]` (run.ps1 sets LIB/CONEC/CONE_DEPS; congo test default).
+## Done (commit 233b028, plus later commit)
+- noise package (noise/src/noise.cone, tests/noise.cone, .out "31 checks passed in 4 cases"): cacophony NK vector passes byte for byte (6 msgs + hash), tamper refusals, RFC 4231/7748/SHA-256 checks. Gotchas: `new`, `initiator`, `responder` unusable as method names (so keyed, asInitiator, asResponder).
+- mutant-w335.ps1: none passes; split, nonce(BE), prologue, tag(ignored) all FAIL as wanted (log C:\src\zz-w335\mut.log).
+## Written, NOT yet compiled or run
+- pegasusserver/src/serverkey.cone (serverKey(dir): secretstore on Windows, 0600 file on Linux, refuses mode with any group/other bit, never replaces an unreadable key; checkServerKey(); manifestKeyLine "@serverkey KEY"), wired in pegasusserver.cone (imports noise, secretstore, fs, path, posix; flag --key-dir default "serverkey"; checks call checkServerKey; prints key line at start when serving --world-dir). Known doubt: `e.message()` in the Err arm of pegasusserver.cone (~line 263) is a guess for AnyError's text accessor: fix to what compiles (core has `text(self: &) &str` ~line 4904 of core.cone; or `print <- ... <- e`). Also need `noise` and `secretstore` visible to pegasusserver (registry folders ../.. should do it; build via pegasusserver/build.ps1 or run.ps1 pegasusserver build; `--checks` run).
 ## Left
-1. accounts/src/store.cone: add behaviours resetLock, aboutInvite, startDevice, answerDevice, pollDevice (each `accounts.X(...view())`).
-2. Compile accounts; fix errors. Update header comment of accounts.cone.
-3. accounts/tests/accounts.cone: MemEngine needs the 10 new Queries (new tables M_DEVICES: hash,user,created,expires,interval,last_poll,state,account,profile;
-   M_MISSES: client,created; LockDrop must really delete the row; M_TABLES 13->15). New cases: scrypt hash (two same codes differ via pub hashCode;
-   wrong refused; old SHA-256 via codeMatches/codeIsOld; rehash observed with a test-only decorator Engine recording LockPut blob length, first LockPut
-   rewritten to sha256), reset (fresh ok; refreshed access token refused; scoped refused; clear ends scoped sessions), link/about (names inviter; after
-   openInvite reveals nothing; lapsed nothing), device e2e (pending -> approve -> tokens; tokens refused by holderOf; second poll refused;
-   too-fast poll slow_down; 5 wrong user codes per client -> refused; denied; own profile needs lock code). Update accounts.out.
-4. accountservice/src/accountservice.cone: routes `POST /lock/reset {"code"}`, `POST /device`, `POST /device/token`, `POST /device/approve`
-   ({"user_code","profile","lock","approve"}), `GET /i/<token>` (HTML, escape alias; unknown -> same "not available" page), `GET /invites/about/<token>` (JSON, 404 when gone),
-   `GET /activate` (HTML+JS: email -> /code, /verify; user code; GET /profiles select; lock; confirm/deny). POST /invites also returns "link" =
-   base + "/i/" + token; flag `--public-url URL` (default http://127.0.0.1:PORT). HTML needs `import http use ResponseHead;`
-   `var head = ResponseHead.make(200u16); head.headers.add("Content-Type", "text/html; charset=utf-8"); HttpResponse.of(head, body)`;
-   add Cache-Control no-store, X-Frame-Options DENY, Referrer-Policy no-referrer. Client address for approve: clientOf(&req.peer). Dates: write a small epoch->UTC text fn.
-   NB POST routing currently reads a JSON body first for every POST and 400s on non-JSON; GET routes are before that.
-5. pegasusserver (pegasusserver/src/pegasusserver.cone ~l.103, 142, 210): add `--dev-names`; without `--account-keys` and without it, refuse to start
-   with a clear message (exit 2). Update signin-test.ps1 / other scripts that start a server without keys (grep `--world` starts: signin-test.ps1, mutant-w310?, tools) to pass --dev-names; usage text.
-6. Mutant script mutant-w336.ps1 (pattern of mutant-w324.ps1, Edit-Mutant on a copy of accounts): fixed salt (`randomBytes(LOCK_SALT_LEN); // CHECK:salt`),
-   resetage (`if !who.fresh`), reveal after claim (aboutclaimed), no scope on device tokens (devicescope), device code good twice (once). Run each; report.
-7. Run: `accounts test`, mutant-w274.ps1 accounts accounts.cone, mutant-w324.ps1, mutant-w310.ps1 (case counts change), signin-test.ps1, `pegasusserver --checks`, `pegasus --checks`.
-   Existing tests may check the access nonce / hash length of lock (grep "hashOf\|nonce" in tests).
-8. Report: Sessions\lane-w336-accounts-next-report-2026-12-09.md: measured scrypt ms, tests, judgement calls (below), new public names, words on the two pages.
-
+1. Compile pegasusserver, run `--checks` (via congo run, not a direct exe ... per protocol use congo run -- --checks), add a mutant for MUT:mode in serverkey.cone (Linux only meaningful).
+2. Browser side: manifest line `@serverkey KEY [NEXTKEY]` (decided format; judgement call). In pegasuscore/src/worldfetch.cone: manifestEntries and manifestFault must skip lines starting "@serverkey" (else 4-field fault); add pub fn serverKeysFrom(loc, text) -> keys + note: accept if loc starts https://; if http:// to loopback (localhost, 127.x, [::1]) accept and print a warning; otherwise (http non-loopback, or a disk path) ignore and print that it is ignored. Validate each key as 43 base64url chars. In Loader (loaderactor.cone openWorld, after manifestFault passes, ~line 486) store keys in a Loader field and add `pub async fn serverKeys(self) List[String]`. Check in worldfetchcheck.cone with a mutant (accept-anything) per brief; run `pegasus.exe --checks` equivalent (see how pegasus --checks is run: pegasus package) and `pegasusserver --checks`.
+3. Linux: try C:\Users\jondg\MyDrive\Incubator\Cloud\CLOUD.md and the linuxq route (needs a pushed head; brief says do not push -> if it needs a push, say not reachable/ask); report OpenSSL version and the 0644 refusal there; else say not reachable.
+4. Measure: seal+open of 200 bytes mean over 100k, and handshake time (add a timing case in a small test or example; laptop; give CPU load).
+5. Report to Sessions\lane-w335-noise-package-report-2026-12-09.md listing new public names: noise: protocolName, randomBytes, zeroize, sha256, hmacSha256, Derived{first,second,third}, hkdf, publicKeyOf, dh, KeyPair{generate,fromSecret,publicKey,secretBytes}, CipherState{keyed,hasKey,counter,setCounter,seal,open,sealAt,openAt}, Transport{send,recv}, HandshakeState{asInitiator,asResponder,withEphemeral,finished,writeMessage,readMessage,handshakeHash,split}; server flag --key-dir; manifest line @serverkey; (browser fn names when added).
 ## Judgement calls so far
-- "Fresh sign-in younger than 10 minutes" = access token with nonce "fresh" (given only by /verify; expires in 10 min, ACCESS_LIFE); refresh gives ordinary tokens.
-- Clearing the code ends scoped sessions of the holder's own profile (the code guards it); replacing does not end them.
-- Unknown/used device code -> `invalid_grant`; slow_down also adds 5 s to the stored interval (RFC 8628 3.5).
-- Device approval of an invited profile refused; own profile needs the profile code if set; other profiles need none.
-- user code alphabet BCDFGHJKLMNPQRSTVWXZ (20, no vowels).
-- Gap: nothing limits how many pending devices `POST /device` makes (expired ones are purged on each start).
+Option results (not Result) for refusals; keys as List[u8] zeroed in `final`; HMAC/HKDF written here over EVP SHA-256; sealAt/openAt added for the packet layer's own counters; manifest entry spelled `@serverkey` line; key file raw 32 bytes; default --key-dir "serverkey" (relative).
