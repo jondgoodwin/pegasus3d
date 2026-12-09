@@ -34,7 +34,7 @@ foreach ($m in "none", "split", "nonce", "prologue", "tag") {
     "prologue" { $src = Edit-Mutant $src "sym.mixHash(prologue);             // MUT:prologue" "" }
     "tag" { $src = Edit-Mutant $src "&mut n) > 0i32; }   // MUT:tag" "&mut n) > 0i32 || true; }" }
   }
-  Set-Content -NoNewline "$work\src\noise.cone" $src
+  [IO.File]::WriteAllText("$work\src\noise.cone", $src)
   Push-Location $work
   $out = python "$snap\tools\congo\congo.py" test 2>&1 | Out-String
   $code = $LASTEXITCODE
