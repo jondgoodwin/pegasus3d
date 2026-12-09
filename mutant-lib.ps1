@@ -5,6 +5,8 @@
 
 # Runs congo test in $dir with a time limit. Returns @{ Out; TimedOut }
 function Invoke-MutantTest([string]$dir, [string]$snap, [int]$limitSec = 900) {
+  # a loaded machine can need longer: MUTANT_LIMIT_SEC overrides the time allowed (a run past it is reported "timed out", never "caught")
+  if ($env:MUTANT_LIMIT_SEC) { $limitSec = [int]$env:MUTANT_LIMIT_SEC }
   $log = Join-Path $dir "congo-out.txt"
   $err = Join-Path $dir "congo-err.txt"
   $proc = Start-Process -FilePath python -ArgumentList "`"$snap\tools\congo\congo.py`"", "test" -WorkingDirectory $dir -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError $err
