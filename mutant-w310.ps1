@@ -4,6 +4,7 @@
 #   outside  only outside the actor (the transaction still holds the limits): passes
 #   notxn    only no transaction (the actor still runs them one at a time): passes
 # usage: mutant-w310.ps1
+. "$PSScriptRoot\mutant-lib.ps1"
 $snap = "C:\src\cone"
 $env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
 $env:PATH = "$env:PATH;C:\src\cone\deps\openssl"
@@ -50,12 +51,11 @@ foreach ($m in "both", "outside", "notxn") {
   # the copy runs one engine, so it expects that run's output
   [IO.File]::WriteAllText("$work\tests\accounts.out", "longest statement: 599 bytes`nall checks ran over SqliteEngine`n153 checks passed in 21 cases`n")
 
-  Push-Location $work
-  $out = python "$snap\tools\congo\congo.py" test 2>&1 | Out-String
-  Pop-Location
+  $run = Invoke-MutantTest $work $snap 900
+  $out = $run.Out
+  $verdict = Get-MutantVerdict $run "accounts" "burst rule holds|hourly rule holds"
   $clean = $out -match 'test accounts \.\.\. ok'
-  $limits = $out -match 'test accounts \.\.\. FAILED' -and $out -match 'burst rule holds|hourly rule holds'
-  if ($m -eq "both") { if ($limits) { Write-Host "mutant $m : caught" } else { Write-Host "mutant $m : SURVIVED (or did not run)"; $wrong++ } }
+  if ($m -eq "both") { if ($verdict -eq "caught") { Write-Host "mutant $m : caught" } else { Write-Host "mutant $m : $verdict"; $wrong++ } }
   else { if ($clean) { Write-Host "mutant $m : passes (as expected)" } else { Write-Host "mutant $m : FAILED unexpectedly"; $wrong++ } }
   if (-not $clean) { $out -split "`n" | Where-Object { $_ -match 'rule holds|checks passed|at once|^Error' } | Select-Object -First 12 | ForEach-Object { Write-Host "    $_" } }
 }
