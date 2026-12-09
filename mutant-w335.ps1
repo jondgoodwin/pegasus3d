@@ -24,17 +24,17 @@ foreach ($m in "none", "split", "nonce", "prologue", "tag") {
   $work = Join-Path "C:\src\zz-w335" "mut-$m"
   if (Test-Path $work) { Remove-Item -Recurse -Force $work }
   New-Item -ItemType Directory $work | Out-Null
-  Copy-Item -Recurse "$PSScriptRoot\noise\src" "$work\src"
-  Copy-Item -Recurse "$PSScriptRoot\noise\tests" "$work\tests"
-  Copy-Item "$PSScriptRoot\noise\congo.toml" "$work\congo.toml"
-  $src = (Get-Content -Raw "$work\src\noise.cone").Replace("`r`n", "`n")
+  Copy-Item -Recurse "$PSScriptRoot\noiseprotocol\src" "$work\src"
+  Copy-Item -Recurse "$PSScriptRoot\noiseprotocol\tests" "$work\tests"
+  Copy-Item "$PSScriptRoot\noiseprotocol\congo.toml" "$work\congo.toml"
+  $src = (Get-Content -Raw "$work\src\noiseprotocol.cone").Replace("`r`n", "`n")
   switch ($m) {
     "split" { $src = Edit-Mutant $src "Transport(toResponder, toInitiator)) } else { Some[Transport](Transport(toInitiator, toResponder))" "Transport(toInitiator, toResponder)) } else { Some[Transport](Transport(toResponder, toInitiator))" }
     "nonce" { $src = Edit-Mutant $src "(8u64 * u64.from(i))" "(8u64 * u64.from(7usize - i))" }
     "prologue" { $src = Edit-Mutant $src "sym.mixHash(prologue);             // MUT:prologue" "" }
     "tag" { $src = Edit-Mutant $src "&mut n) > 0i32; }   // MUT:tag" "&mut n) > 0i32 || true; }" }
   }
-  [IO.File]::WriteAllText("$work\src\noise.cone", $src)
+  [IO.File]::WriteAllText("$work\src\noiseprotocol.cone", $src)
   Push-Location $work
   $out = python "$snap\tools\congo\congo.py" test 2>&1 | Out-String
   $code = $LASTEXITCODE
