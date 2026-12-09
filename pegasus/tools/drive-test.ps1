@@ -40,6 +40,14 @@ $l = Run-Script 'back' 'worlds\portala.ddd' @()
 Check 'back: the person crossed to portalb' ((Lines $l 'player: crossing to').Count -ge 1)
 Check 'back: the click on the strip went to Back (button 1)' ((Lines $l 'shell: strip button 1').Count -ge 1)
 Check 'back: and the person came back to portala' ((Lines $l 'player: crossing to') -join ',' -match 'portalb.*portala')
+# The portal page: bookmarks (portalb first, then 13 more so the list scrolls), the wheel, a row, the doorway
+$env:PEGASUS_BROWSER_FILE = Join-Path $out 'portal-person.txt'
+Set-Content $env:PEGASUS_BROWSER_FILE (@('bookmark worlds/portalb.ddd', 'place 3000 0 2000 0 worlds/portalb.ddd') + (1..13 | ForEach-Object { "bookmark worlds/filler$_.ddd" }))
+$l = Run-Script 'portal' 'worlds\portala.ddd' @()
+Remove-Item Env:PEGASUS_BROWSER_FILE
+Check 'portal: a doorway opened to portalb' ((Lines $l 'a doorway opens to worlds/portalb.ddd').Count -ge 1)
+Check 'portal: the person stepped into it and went through' ((Lines $l 'through the doorway').Count -ge 1)
+
 # The sign-in sheet, by clicks and keys, against a local account service and a server that takes guests
 $root = Split-Path -Parent $pg
 $procs = @()
