@@ -1,0 +1,15 @@
+# W387 handover (lane 3581, 9 Dec): nothing applied to the source tree yet
+Worktree C:/src/pegasus3d-wt-w387, branch w387-retire-journal, from master 4ac1e4a (W346 is in it).
+Coverage check done by reading: store-test.ps1 has A, B, E, F, G (gallery-store-test the gallery cases; worldstore/killtest.ps1 the kill test). The journal's C and D (snapshot/torn files) are journal-file cases the store has no counterpart of (SQLite does that).
+## Drafts (in w387-drafts/, NOT yet in the tree; uncompiled)
+- worldjournal.cone: replaces worldjournal/src/worldjournal.cone with a read-only reader `readJournal(&Path, &mut Recovered)`; no writer.
+- journalmigrate.cone: goes in pegasuscore/src: oldJournalBeside(storeFile) (folder `journal` beside the store file, only when the store file does not exist), readOldJournal(folder, rules, leave) applies snapshot+records to rules, migratedName(folder, secs).
+- gen-journal.ps1: store-test's case A with `--journal`; run with the MASTER-built server+exe (build in the worktree at master source: `pegasusserver/build.ps1`, `pegasus/build.ps1` via loaded-run.ps1 -LrBuild -LrLane N; the first build was still waiting on a gate when the lane was stopped) to produce a chess journal fixture -> commit as pegasus/tools/fixtures/chess-journal.
+## Plan
+1. Build master; run gen-journal.ps1 (edit its paths); commit the fixture. Do this BEFORE any source change.
+2. Apply the drafts. Remove serverstore.cone (move sjSameVec into namedstore.cone), --journal and --journal-snapshot-every (a given --journal prints a refusal naming --store and exits), netplay.cone journal/journalEvery, simactor `store` field and its endStep, pegasuscore.cone import (use Recovered, Record, readJournal). worldjournal tests/examples/killtest.ps1, build-w268.ps1, mutant-w268.ps1 go; new worldjournal test reads the fixture.
+3. simactor: when --store FILE and oldJournalBeside(FILE) is not empty: after NamedStore.open, readOldJournal(folder, rules, mutantIs("journal-migrate-empty")); then named.endStep(rules, 0) (writes everything; step 0 is a checkpoint step); then fs.rename folder -> migratedName(folder, Timestamp.now().unixSeconds()); say so. None -> exit 1.
+4. store-test.ps1: add case H (copy fixture as `journal` beside a new store file, start server, board == the fixture's moves; second restart still same, journal.migrated-* exists, no `journal`). Mutant journal-migrate-empty must fail H.
+5. git mv journal-test.ps1 -> remove (store-test covers); gallery-journal-test.ps1 -> remove; update docs: browser/SERVER.md, pegasus/doc/actors/server.md, sim.md, comments in simrules/simslots/netplay/namedstore, README mentions.
+6. Under load run store-test case B 10 times; any k=-1 is a durability bug: stop and report. Then W346's list, `pegasus.exe --checks`, `pegasusserver --checks`, merge to master, push, write Sessions\lane-w387-retire-journal-report-2026-12-09.md with the master hash.
+Notes: machine is slow (gate running; builds waited >60 min). Hook blocks python file writes in Bash: use Edit/Write.

@@ -1,0 +1,133 @@
+# The chess world's server comes back where it was, from its SQLite store (W311): journal-test.ps1 ported to pegasus-server --store.
+#   pwsh tools\store-test.ps1 [-Mutant NAME]
+# A. moves played, the server killed by its id, started again on the same store: the board equals the board before, move for move;
+#    more moves, killed again, all there.
+# B. a kill in the middle of a game's moves: after the restart the board is a whole number of the moves played, in order.
+# E. without --store a restarted server starts the board afresh.
+# (The journal test's C and D are about the journal's own files.)
+# -Mutant runs every server with PEGASUS_MUTANT=NAME; the run must then FAIL: store-skip-recover (the old store is left unread).
+# Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
+param([string]$Mutant = '')
+$here = 'C:/src/pegasus3d-wt-w387/pegasus/tools'
+$exe = Join-Path $here '..\build\release\pegasus.exe'
+$srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'
+$worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
+$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
+
+$tmp = Join-Path $env:TEMP "store-test-$PID"
+$certs = Join-Path $tmp 'certs'
+New-Item -ItemType Directory -Force $tmp | Out-Null
+$null = & (Join-Path $here 'selfsigned.ps1') $certs
+$env:PEGASUS_TEST_TRUST_CA = Join-Path $certs 'cert.pem'
+$env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
+$failed = 0
+$procs = @()
+$serial = 0
+function Check($what, $ok) { if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
+function Wait-Text($file, $pattern, $secs) {
+  $end = (Get-Date).AddSeconds($secs)
+  while ((Get-Date) -lt $end) { if ((Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet)) { return $true }; Start-Sleep -Milliseconds 150 }
+  $false
+}
+function Free-Udp { $u = New-Object System.Net.Sockets.UdpClient 0; $p = $u.Client.LocalEndPoint.Port; $u.Close(); $p }
+
+# A server on 'port' with the store file 'db' (empty: none)
+function Start-Server($dir, $port, $db) {
+  $script:serial++
+  $so = Join-Path $tmp "s-$script:serial.out"
+  if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
+  $a = @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/chessg.ddd", '--loopback')
+  if ($db -ne '') { $a += @('--journal', $db, '--journal-snapshot-every', '20') }
+  $p = Start-Process $srvExe -ArgumentList $a -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$script:serial.err") -PassThru -WindowStyle Hidden
+  Remove-Item Env:\PEGASUS_MUTANT -ErrorAction SilentlyContinue
+  $script:procs += $p
+  $null = Wait-Text $so "Serving on UDP port $port" 30
+  [pscustomobject]@{ proc = $p; out = $so }
+}
+function Start-Client($tag, [string[]]$argv) {
+  $script:serial++
+  $so = Join-Path $tmp "c-$tag-$script:serial.out"
+  $p = Start-Process $exe -ArgumentList (@('--no-audio') + $argv) -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "c-$tag-$script:serial.err") -PassThru -WindowStyle Hidden
+  $script:procs += $p
+  [pscustomobject]@{ proc = $p; out = $so }
+}
+function Finish($c, $secs) {
+  if (-not $c.proc.WaitForExit($secs * 1000)) { Write-Output "   TIMEOUT pid $($c.proc.Id)" | Out-Host; Stop-Process -Id $c.proc.Id -Force }
+  Get-Content $c.out -Raw
+}
+function Kill-Server($s) { Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue; $null = $s.proc.WaitForExit(5000) }
+
+function Moves-Args($from, $moves) {
+  $a = @(); $step = $from
+  foreach ($m in $moves) {
+    $a += @('--press-part', "$step,pieces.$($m[0]).body"); $step += 15
+    $a += @('--press-part', "$step,squares.sq[$($m[1])]"); $step += 15
+  }
+  $a
+}
+function Spot-Of($square) { '{0:0.00},{1:0.00}' -f (-1.75 + 0.5 * ($square % 8)), (1.75 - 0.5 * [math]::Floor($square / 8)) }
+function Expected($moves) { $h = @{}; foreach ($m in $moves) { $h[$m[0]] = Spot-Of $m[1] }; $h }
+function Read-Board($text) {
+  $h = @{}
+  foreach ($m in [regex]::Matches($text, 'final part \S*?pieces\.(\S+?)\.body at \(([-\d.]+), ([-\d.]+), ([-\d.]+)\)')) {
+    $h[$m.Groups[1].Value] = '{0:0.00},{1:0.00}' -f [double]$m.Groups[2].Value, [double]$m.Groups[4].Value
+  }
+  $h
+}
+function Same($seen, $want) {
+  if ($seen.Count -ne $want.Count) { return $false }
+  foreach ($k in $want.Keys) { if ($seen[$k] -ne $want[$k]) { return $false } }
+  $true
+}
+function Say-Board($who, $seen, $want) {
+  $wrong = @($want.Keys | Where-Object { $seen[$_] -ne $want[$_] } | Sort-Object | ForEach-Object { "$_ at $($seen[$_]) not $($want[$_])" })
+  $extra = @($seen.Keys | Where-Object { -not $want.ContainsKey($_) } | Sort-Object)
+  Write-Output "   $who sees $($seen.Count) pieces moved (expected $($want.Count))$(if ($wrong) { '; wrong: ' + ($wrong -join ', ') })$(if ($extra) { '; unexpected: ' + ($extra -join ', ') })"
+}
+# How many of the first moves of 'moves' the board 'seen' is exactly (-1: it is no prefix of them)
+function Prefix-Of($seen, $moves) {
+  for ($k = $moves.Count; $k -ge 0; $k--) { if (Same $seen (Expected @($moves[0..($k - 1)] | Where-Object { $_ }))) { return $k } }
+  -1
+}
+# A joining client's board: it joins, stands, and reads what the server says
+function Board-Now($join, $tag) { $c = Start-Client $tag ($join + @('--steps', '240')); $t = Finish $c 60; Read-Board $t }
+$game = @(@('wp[4]', 28), @('bp[4]', 36), @('whiteKnight2', 21), @('blackKnight', 42), @('whiteBishop2', 34), @('blackBishop', 41),
+          @('wp[3]', 27), @('bp[3]', 35), @('whiteQueen', 31), @('blackQueen', 39))        # ten moves; no two pieces to one square
+
+try {
+  $dir = Join-Path $tmp 'w'
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  $udp = Free-Udp
+  $a = (Get-Content (Join-Path $worlds 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: chessg' -replace '(?m)^part portala\b', 'part chessa' -replace 'at: \(16, 0, 5\.6\)', 'at: (3, 0, 5.6)'
+  Set-Content -Path (Join-Path $dir 'chessa.ddd') -Value $a -NoNewline
+  $g = (Get-Content (Join-Path $worlds 'chess.ddd') -Raw) -replace '(?m)^part chess\b', 'part chessg' -replace 'worldState\(file: "chess\.state\.ddd"\)', "worldState(server: `"localhost:$udp`")"
+  $g = $g -replace 'eye: 3\.2 m', 'eye: 24 m'
+  Set-Content -Path (Join-Path $dir 'chessg.ddd') -Value $g -NoNewline
+  Copy-Item (Join-Path $worlds 'chess.state.ddd') (Join-Path $dir 'chessg.state.ddd')
+  $out = Join-Path $tmp 'f.out'
+  $file = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), $dir, '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
+    -RedirectStandardOutput $out -RedirectStandardError (Join-Path $tmp 'f.err') -PassThru -WindowStyle Hidden
+  $procs += $file
+  $fport = 0
+  for ($i = 0; $i -lt 50 -and $fport -eq 0; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'on (\d+)')) { $fport = [int]$Matches[1] } }
+  if ($fport -eq 0) { Write-Output 'FAIL: the file server did not start'; exit 3 }
+  $script:base = "https://127.0.0.1:$fport"
+  $join = @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand')
+
+  # --- A: six moves, kill, restart, the same board; four more, kill, restart, all ten
+  $j1 = Join-Path $tmp 'j1.db'
+  $s = Start-Server $dir $udp $j1
+  $c = Start-Client 'play' ($join + @('--steps', '500') + (Moves-Args 120 $game[0..5]))
+  $null = Finish $c 90
+  $before = Board-Now $join 'before'
+  Say-Board 'before the kill' $before (Expected $game[0..5])
+  Check 'before the kill the board is the six moves played' (Same $before (Expected $game[0..5]))
+  Kill-Server $s
+  Copy-Item -Recurse $j1 C:/src/zz-lanes/3581/chess-journal
+  Get-ChildItem -Recurse C:/src/zz-lanes/3581/chess-journal | Out-Host
+}
+finally {
+  foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+  if ($env:STORE_LOGS) { New-Item -ItemType Directory -Force $env:STORE_LOGS | Out-Null; Copy-Item (Join-Path $tmp '*.out'), (Join-Path $tmp '*.err') $env:STORE_LOGS -Force }
+  Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+}

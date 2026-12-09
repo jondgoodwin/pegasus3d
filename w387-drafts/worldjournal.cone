@@ -1,0 +1,262 @@
+// The world journal's reader (W387). The server's old save (`--journal DIR`, W278) was a folder of
+//   - log segments, 'log-<first lsn, 16 hex digits>.wal': records one after another, each
+//         crc32c u32 | length u32 | lsn u64 | kind u32 | the data bytes      (little-endian, 20 bytes before the data)
+//     where the crc covers everything after itself. An lsn (log sequence number) is given to every record, counts
+//     up from 1 and never repeats.
+//   - snapshots, 'snap-<lsn, 16 hex digits>.snap': the whole state as of one lsn:
+//         magic u32 | lsn u64 | length u64 | crc32c u32 | the state bytes     (the crc covers lsn, length and state)
+// A step is its records and then a commit record. Only whole committed steps are given back: a torn, corrupt or
+// uncommitted tail is dropped.
+//
+// Nothing writes a journal any more. This package only reads one, once, so that the server can carry an old world over
+// into its store (pegasuscore's journalmigrate.cone). It changes nothing in the folder.
+//
+//   var rec = Recovered.empty();
+//   readJournal(&folder, &mut rec)?;     // 'rec' now holds the newest good snapshot and the committed records after it
+
+mod worldjournal;
+
+import collections use *;
+import path use Path;
+import fs;
+
+const commitKind = 0xFFFFFFFFu32;
+const headerLen = 20usize;
+const snapHeaderLen = 24usize;
+const snapMagic = 0x4E534A57u32;
+
+// -------- crc32c --------
+
+// CRC32C (Castagnoli, polynomial 0x1EDC6F41, reflected 0x82F63B78; the check value of "123456789" is E3069283), by
+// a byte-at-a-time table made once.
+pub struct Crc32c {
+  table: List[u32];
+
+  pub fn make() Crc32c {
+    var t = List[u32].withCapacity(256usize);
+    var n = 0u32;
+    while n < 256u32 {
+      var c = n;
+      var k = 0u32;
+      while k < 8u32 {
+        c = if (c & 1u32) != 0u32 {0x82F63B78u32 ^ (c >> 1u32)} else {c >> 1u32};
+        k = k + 1u32;
+      }
+      t.push(c);
+      n = n + 1u32;
+    }
+    Crc32c(t)
+  }
+
+  // The crc of data[from, to), continuing from 'crc' (0 to start)
+  pub fn update(self: &, crc: u32, data: &Array[u8], from: usize, to: usize) u32 {
+    var c = crc ^ 0xFFFFFFFFu32;
+    var i = from;
+    while i < to {
+      c = *self.table[usize.from((c ^ u32.from(data[i])) & 0xFFu32)] ^ (c >> 8u32);
+      i = i + 1usize;
+    }
+    c ^ 0xFFFFFFFFu32
+  }
+}
+
+// -------- bytes --------
+
+fn getU32(d: &Array[u8], at: usize) u32 {
+  u32.from(d[at]) | (u32.from(d[at + 1usize]) << 8u32) | (u32.from(d[at + 2usize]) << 16u32) | (u32.from(d[at + 3usize]) << 24u32)
+}
+
+fn getU64(d: &Array[u8], at: usize) u64 {
+  u64.from(getU32(d, at)) | (u64.from(getU32(d, at + 4usize)) << 32u64)
+}
+
+// The number in a name like 'log-00000000000000ff.wal' after 'prefix', or None when the name is not that shape
+fn lsnOfName(name: &str, prefix: &str, suffix: &str) Option[u64] {
+  if !name.startsWith(prefix) || !name.endsWith(suffix) { return None[u64]; }
+  if name.len() != prefix.len() + 16usize + suffix.len() { return None[u64]; }
+  let digits: &Array[u8] = name.slice(prefix.len(), prefix.len() + 16usize);
+  var n = 0u64;
+  var i = 0usize;
+  while i < 16usize {
+    let c = digits[i];
+    var d = 0u64;
+    if c >= 48u8 && c <= 57u8 { d = u64.from(c - 48u8); }
+    else if c >= 97u8 && c <= 102u8 { d = u64.from(c - 87u8); }
+    else { return None[u64]; }
+    n = (n << 4u64) | d;
+    i = i + 1usize;
+  }
+  Some[u64](n)
+}
+
+// -------- what reading gives back --------
+
+// One record of a committed step
+pub struct Record {
+  pub lsn: u64;
+  pub kind: u32;
+  pub data: List[u8];
+}
+
+alias Records = List[Record];
+
+// What the journal held
+pub struct Recovered {
+  // Whether a good snapshot was found, and if so its lsn and its state bytes
+  pub hasSnapshot: bool;
+  pub snapshotLsn: u64;
+  pub snapshot: List[u8];
+  // Every committed record after the snapshot, in order (commit records are not among them)
+  pub records: Records;
+  // The lsn of the last committed record (the snapshot's lsn when the log holds nothing past it)
+  pub lastLsn: u64;
+  // How many bytes of log were dropped as torn, corrupt or uncommitted, and how many snapshot files were bad
+  pub droppedBytes: usize;
+  pub badSnapshots: usize;
+
+  // A Recovered that holds nothing, for 'readJournal' to fill
+  pub fn empty() Recovered { Recovered(false, 0u64, List[u8](), Records(), 0u64, 0usize, 0usize) }
+}
+
+// -------- scanning a segment --------
+
+struct ScanState {
+  expect: u64;      // the lsn the next record must have; 0 until the first record has been seen
+  nextKeep: u64;    // the lsn the next record kept (after the snapshot) must have
+  lastLsn: u64;     // the lsn of the last committed record
+  clean: bool;      // false once a segment ended in something that is not a whole committed step
+}
+
+// Walk one segment's bytes, adding each committed record after 'snapLsn' to 'out'. Answers how many bytes are whole
+// committed steps; 'st.clean' says whether the bytes ended there. A record is taken only if it fits, its crc is
+// right and its lsn follows the one before. The records of a step are held back until its commit record is seen.
+fn scanSegment(crc: &Crc32c, data: &Array[u8], snapLsn: u64, st: &mut ScanState, out: &mut Records) usize {
+  var pos = 0usize;
+  var good = 0usize;
+  var staged = Records();
+  var going = true;
+  while going {
+    if pos == data.len { break; }
+    if data.len - pos < headerLen { going = false; continue; }
+    let len = usize.from(getU32(data, pos + 4usize));
+    if len > data.len - pos - headerLen { going = false; continue; }
+    let stored = getU32(data, pos);
+    let end = pos + headerLen + len;
+    let computed = crc.update(0u32, data, pos + 4usize, end);
+    if stored != computed { going = false; continue; }   // CHECK:crc
+    let lsn = getU64(data, pos + 8usize);
+    let kind = getU32(data, pos + 16usize);
+    if st.expect != 0u64 && lsn != st.expect { going = false; continue; }
+    st.expect = lsn + 1u64;
+    if lsn > snapLsn {
+      if lsn != st.nextKeep { going = false; continue; }   // a hole after the snapshot: nothing past it can be applied
+      st.nextKeep = lsn + 1u64;
+      if kind == commitKind {
+        out.appendList(staged);
+        staged = Records();
+        st.lastLsn = lsn;
+        good = end;
+      } else {
+        var body = List[u8].withCapacity(len);
+        body.appendSlice(data.slice(pos + headerLen, end));
+        staged.push(Record(lsn, kind, body));
+      }
+    } else if kind == commitKind {
+      good = end;
+    }
+    pos = end;
+  }
+  st.clean = pos == data.len && staged.isEmpty();
+  if st.clean { good = pos; }
+  good
+}
+
+// The bytes of a file, or an error
+fn readBytesOf(p: &Path) Result[List[u8], AnyError] {
+  let text = fs.readFile(p)?;
+  var out = List[u8].withCapacity(text.len());
+  out.appendSlice(text.view());
+  Ok[List[u8], AnyError](out)
+}
+
+// -------- reading a folder --------
+
+// Read the journal in 'folder' into 'rec' (which should be empty): the newest snapshot whose crc is good, then the log
+// from the oldest segment on, until something is not a whole committed step. Changes nothing in the folder. (A segment
+// that a trim left as 'log-....wal.new', with the segment it replaced gone, is read as that segment.)
+pub fn readJournal(folder: &Path, rec: &mut Recovered) Result[void, AnyError] {
+  let crc = Crc32c.make();
+  let entries = fs.readDir(folder)?;
+  var snaps = List[u64]();
+  var segs = List[u64]();
+  var i = 0usize;
+  while i < entries.len() {
+    let name = entries[i].name.view();
+    if name.endsWith(".wal.new") {
+      let base = name.slice(0usize, name.len() - 4usize);
+      if !fs.exists(&folder.join(base)) {
+        match lsnOfName(base, "log-", ".wal") { case let Some(n) { segs.push(n); } else { } }
+      }
+    } else {
+      match lsnOfName(name, "snap-", ".snap") { case let Some(n) { snaps.push(n); } else { } }
+      match lsnOfName(name, "log-", ".wal") { case let Some(n) { segs.push(n); } else { } }
+    }
+    i = i + 1usize;
+  }
+  snaps.sort();
+  segs.sort();
+  // the newest snapshot whose crc is good
+  var s = snaps.len();
+  while s > 0usize && !rec.hasSnapshot {
+    s = s - 1usize;
+    let lsn = *snaps[s];
+    let bytes = readBytesOf(&folder.join(snapName(lsn).view()))?;
+    let d = bytes.view();
+    var good = false;
+    if d.len >= snapHeaderLen && getU32(d, 0usize) == snapMagic && getU64(d, 4usize) == lsn {
+      let len = getU64(d, 12usize);
+      if len == u64.from(d.len - snapHeaderLen) {
+        let stored = getU32(d, 20usize);
+        var c = crc.update(0u32, d, 4usize, 20usize);
+        c = crc.update(c, d, snapHeaderLen, d.len);
+        good = c == stored;
+      }
+    }
+    if good {
+      rec.hasSnapshot = true;
+      rec.snapshotLsn = lsn;
+      rec.snapshot.appendSlice(d.slice(snapHeaderLen, d.len));
+    } else {
+      rec.badSnapshots = rec.badSnapshots + 1usize;
+    }
+  }
+  var st = ScanState(0u64, rec.snapshotLsn + 1u64, rec.snapshotLsn, true);
+  var k = 0usize;
+  while k < segs.len() && st.clean {
+    var file = logName(*segs[k]);
+    if !fs.exists(&folder.join(file.view())) { file.append(".new"); }
+    let bytes = readBytesOf(&folder.join(file.view()))?;
+    let good = scanSegment(&crc, bytes.view(), rec.snapshotLsn, &mut st, &mut rec.records);
+    if !st.clean { rec.droppedBytes = rec.droppedBytes + (bytes.len() - good); }
+    k = k + 1usize;
+  }
+  rec.lastLsn = st.lastLsn;
+  Ok[void, AnyError](nil)
+}
+
+fn snapName(lsn: u64) String { hexName("snap-", lsn, ".snap") }
+fn logName(lsn: u64) String { hexName("log-", lsn, ".wal") }
+
+fn hexName(prefix: &str, lsn: u64, suffix: &str) String {
+  var s = String.from(prefix);
+  var shift = 60u64;
+  while true {
+    let d = (lsn >> shift) & 15u64;
+    let digit = if d < 10u64 {48u8 + u8.from(d)} else {87u8 + u8.from(d)};
+    s.appendBytes(mem.sliceFromParts(&digit as *u8, 1usize));
+    if shift == 0u64 { break; }
+    shift = shift - 4u64;
+  }
+  s.append(suffix);
+  s
+}
