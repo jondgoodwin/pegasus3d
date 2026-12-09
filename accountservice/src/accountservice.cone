@@ -17,8 +17,19 @@
 //   POST /invites/open {"invite":T,"alias":A}     (no sign-in) makes the invited profile: a session of that profile only
 //   POST /transfers  {"profile":P,"lock":L}       (Bearer) a one-use token by which another account may take P: {"transfer"}
 //   POST /transfers/accept {"transfer":T,"lock":L}   (Bearer, the receiving holder) takes the profile; answers it
+//   POST /lock/reset {"code":L}                   (Bearer, a sign-in younger than 10 minutes) sets or, when L is empty, clears the profile code,
+//                                                 without the old one: the proof is a fresh email sign-in
+//   GET  /i/<token>                               (no sign-in) the page an invitation link opens: who invites and until when; no more once the
+//                                                 invitation is used or lapsed (one "not available" page for every case)
+//   GET  /invites/about/<token>                   the same as JSON {"inviter","ageBand","expires"}; 404 {"error"} once gone
+//   POST /device                                  (no sign-in) a headset begins: {"device_code","user_code","verification_uri","expires_in","interval"}
+//   POST /device/token {"device_code":D}          the headset polls: the session as /verify answers it, or 400 {"error":W} with W an RFC 8628
+//                                                 word (authorization_pending, slow_down, expired_token, access_denied, invalid_grant)
+//   POST /device/approve {"user_code":U,"profile":P,"lock":L,"approve":B}   (Bearer) the person confirms (or denies) on /activate
+//   GET  /activate                                the page where the person types the code the headset shows
 //   GET  /jwks.json                               the public key set a world's server trusts
 //
+// --public-url URL is the address the links and the activation page are given (default http://127.0.0.1:PORT).
 // Errors answer {"error":REASON} with 400 (or 401 for a bad token, 429 for too many codes asked for).
 
 mod accountservice;
@@ -33,7 +44,8 @@ import iocore use SocketAddr;
 import json use Json;
 import actors;
 import actorhttp use Server, ServerConfig, HttpRoutes, HttpHandler, HttpRequest, HttpResponse;
-import accounts use AccountStore, SqliteStore, SqliteEngine, openSqlite, Session, Profile;
+import http use ResponseHead;
+import accounts use AccountStore, SqliteStore, SqliteEngine, openSqlite, Session, Profile, InviteInfo, DeviceStart;
 import sync use Mutex, Arc;
 import jose use nowSeconds;
 import mailsend use Mailer, MailConfig;
@@ -50,7 +62,7 @@ fn positionals() List[String] {
   var i = 0usize;
   while i < args.len() {
     let a = args[i].view();
-    if a == "--smtp" || a == "--mail-cap" || a == "--first-party" { i = i + 2usize; } else { out.push(String.from(a)); i = i + 1usize; }
+    if a == "--smtp" || a == "--mail-cap" || a == "--first-party" || a == "--public-url" { i = i + 2usize; } else { out.push(String.from(a)); i = i + 1usize; }
   }
   out
 }
@@ -118,6 +130,140 @@ fn sessionReply(s: &Session) HttpResponse {
   jsonReply(200u16, &j)
 }
 
+// A page. Never cached, never framed, no referrer sent; the content policy lets the page run only its own inline script,
+// and reach only this service (the invitation page runs none)
+fn htmlReply(status: u16, body: String, scripts: bool) HttpResponse {
+  var h = ResponseHead.make(status);
+  h.headers.add("Content-Type", "text/html; charset=utf-8");
+  h.headers.add("Cache-Control", "no-store");
+  h.headers.add("X-Frame-Options", "DENY");
+  h.headers.add("Referrer-Policy", "no-referrer");
+  if scripts {
+    h.headers.add("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'");
+  } else {
+    h.headers.add("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+  }
+  HttpResponse.of(h, body)
+}
+
+// Text safe to put between tags or inside a quoted attribute
+fn escapeHtml(s: &str) String {
+  var out = String();
+  var i = 0usize;
+  while i < s.len {
+    let c = s[i];
+    if c == 38u8 { out.append("&amp;"); }
+    else if c == 60u8 { out.append("&lt;"); }
+    else if c == 62u8 { out.append("&gt;"); }
+    else if c == 34u8 { out.append("&quot;"); }
+    else if c == 39u8 { out.append("&#39;"); }
+    else { out.appendByte(c); }
+    i = i + 1usize;
+  }
+  out
+}
+
+// "YYYY-MM-DD" (UTC) of seconds since 1970 (days to civil date, after H. Hinnant)
+fn dateText(secs: i64) String {
+  var days = secs / 86400i64;
+  if secs < 0i64 && secs % 86400i64 != 0i64 { days = days - 1i64; }
+  let z = days + 719468i64;
+  var era = z / 146097i64;
+  if z < 0i64 && z % 146097i64 != 0i64 { era = era - 1i64; }
+  let doe = z - era * 146097i64;
+  let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64;
+  let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64);
+  let mp = (5i64 * doy + 2i64) / 153i64;
+  let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64;
+  var m = mp + 3i64;
+  if mp >= 10i64 { m = mp - 9i64; }
+  var y = yoe + era * 400i64;
+  if m <= 2i64 { y = y + 1i64; }
+  var t = String();
+  t.appendUInt(u64.from(y));
+  t.append("-");
+  if m < 10i64 { t.append("0"); }
+  t.appendUInt(u64.from(m));
+  t.append("-");
+  if d < 10i64 { t.append("0"); }
+  t.appendUInt(u64.from(d));
+  t
+}
+
+fn pageHead(title: &str) String {
+  var s = String.from("<!DOCTYPE html>\n<html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>");
+  s.append(escapeHtml(title).view());
+  s.append("</title><style>body{font-family:sans-serif;max-width:32em;margin:2em auto;padding:0 1em}input,select,button{font-size:1em;margin:.3em 0}</style></head><body>\n");
+  s
+}
+
+// What an invitation link opens. Every reason an invitation is gone (unknown, used, lapsed) shows the same page
+fn invitePage(info: &InviteInfo) String {
+  var s = pageHead(PRODUCT_NAME);
+  s.append("<h1>You are invited</h1>\n<p>");
+  s.append(escapeHtml(info.inviter.view()).view());
+  s.append(" has invited you to ");
+  s.append(escapeHtml(PRODUCT_NAME).view());
+  s.append(", as a profile for an ");
+  s.append(escapeHtml(info.ageBand.view()).view());
+  s.append(" age band. The invitation is open until ");
+  s.append(dateText(info.expires).view());
+  s.append(" (UTC) and works once.</p>\n<p>Open the app or headset and choose &ldquo;Use an invitation&rdquo;; this page is only the invitation&rsquo;s address, and it asks for nothing.</p>\n</body></html>\n");
+  s
+}
+
+fn gonePage() String {
+  var s = pageHead("Invitation not available");
+  s.append("<h1>This invitation is not available</h1>\n<p>It may have been used, or it may have lapsed. Ask whoever sent it for a new one.</p>\n</body></html>\n");
+  s
+}
+
+// Where a person types the code a headset shows: sign in by email, choose the profile, confirm or deny
+fn activatePage() String {
+  var s = pageHead("Sign in a headset");
+  s.append("<h1>Sign in a headset</h1>\n");
+  s.append("<div id='step1'><p>Sign in with your email, then type the code the headset shows.</p>\n");
+  s.append("<input id='email' type='email' placeholder='your email' autocomplete='email'> <button onclick='sendCode()'>Send me a code</button><br>\n");
+  s.append("<input id='code' inputmode='numeric' placeholder='the 6-digit code' autocomplete='one-time-code'> <button onclick='signIn()'>Sign in</button></div>\n");
+  s.append("<div id='step2' style='display:none'><p>Code on the headset:</p>\n");
+  s.append("<input id='user' placeholder='XXXX-XXXX' autocapitalize='characters' autocomplete='off'><br>\n");
+  s.append("<label>Profile for the headset: <select id='profile'></select></label><br>\n");
+  s.append("<input id='lock' type='password' inputmode='numeric' placeholder='profile code, if you set one' autocomplete='off'><br>\n");
+  s.append("<button onclick='answer(true)'>Confirm</button> <button onclick='answer(false)'>Deny</button></div>\n");
+  s.append("<p id='msg' role='status'></p>\n<script>\n");
+  s.append("var tok='';\n");
+  s.append("function $(i){return document.getElementById(i);}\n");
+  s.append("function say(t){$('msg').textContent=t;}\n");
+  s.append("function post(path,obj,auth){var h={'Content-Type':'application/json'};if(auth){h['Authorization']='Bearer '+tok;}\n");
+  s.append("  return fetch(path,{method:'POST',headers:h,body:JSON.stringify(obj)}).then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});});}\n");
+  s.append("function sendCode(){post('/code',{email:$('email').value}).then(function(r){say(r.ok?'A code was sent to your email.':(r.j.error||'failed'));});}\n");
+  s.append("function signIn(){post('/verify',{email:$('email').value,code:$('code').value}).then(function(r){\n");
+  s.append("  if(!r.ok){say(r.j.error||'failed');return;}\n");
+  s.append("  tok=r.j.access;\n");
+  s.append("  fetch('/profiles',{headers:{'Authorization':'Bearer '+tok}}).then(function(p){return p.json();}).then(function(j){\n");
+  s.append("    var sel=$('profile');sel.textContent='';\n");
+  s.append("    (j.profiles||[]).forEach(function(p){if(p.invited){return;}var o=document.createElement('option');o.value=p.profile;o.textContent=p.alias;sel.appendChild(o);});\n");
+  s.append("    $('step2').style.display='block';say('Signed in.');});});}\n");
+  s.append("function answer(yes){post('/device/approve',{user_code:$('user').value,profile:$('profile').value,lock:$('lock').value,approve:yes},true).then(function(r){\n");
+  s.append("  say(r.ok?(yes?'The headset is signed in.':'The headset was refused.'):(r.j.error||'failed'));});}\n");
+  s.append("</script>\n</body></html>\n");
+  s
+}
+
+// The address the links and the activation page are given: --public-url, or this machine's own address and port
+fn publicBase() String {
+  let given = flagValue("--public-url");
+  if given.len() > 0usize {
+    var t = String.from(given.view());
+    while t.len() > 0usize && t.view()[t.len() - 1usize] == '/' { t = String.from(t.view().slice(0usize, t.len() - 1usize)); }
+    return t;
+  }
+  let args = positionals();
+  var t = String.from("http://127.0.0.1:");
+  if args.len() >= 2usize { t.append(args[1usize].view()); } else { t.append("8480"); }
+  t
+}
+
 fn profileJson(p: &Profile) Json {
   var j = Json.newObject();
   j.set("profile", Json.fromText(p.id.view()));
@@ -153,10 +299,48 @@ actor Answerer is HttpHandler {
   store: SqliteStore;
   mailer: Mailer;
   cfg: Option[MailConfig];
+  publicUrl: String;
 
   pub async fn handle(self, var req: HttpRequest) HttpResponse {
     let path = String.from(req.path());
     let method = String.from(req.methodName());
+    if method.view() == "GET" && path.view() == "/activate" { return htmlReply(200u16, activatePage(), true); }
+    if method.view() == "GET" && path.view().startsWith("/i/") {
+      // the invitation is the credential, so the page names only who invites; an unknown, used or lapsed one is one and the same page
+      match await store.aboutInvite(String.from(path.view().sliceFrom(3usize)), nowSeconds()) {
+        case let Ok(info) { return htmlReply(200u16, invitePage(&info), false); }
+        case let Err(e) { return htmlReply(404u16, gonePage(), false); }
+      }
+    }
+    if method.view() == "GET" && path.view().startsWith("/invites/about/") {
+      match await store.aboutInvite(String.from(path.view().sliceFrom(15usize)), nowSeconds()) {
+        case let Ok(info) {
+          var j = Json.newObject();
+          j.set("inviter", Json.fromText(info.inviter.view()));
+          j.set("ageBand", Json.fromText(info.ageBand.view()));
+          j.set("expires", Json.fromI64(info.expires));
+          return jsonReply(200u16, &j);
+        }
+        case let Err(e) { return errorReply(404u16, e); }
+      }
+    }
+    if method.view() == "POST" && path.view() == "/device" {
+      // no body and no sign-in: a headset begins
+      match await store.startDevice(nowSeconds()) {
+        case let Ok(d) {
+          var uri = String.from(publicUrl.view());
+          uri.append("/activate");
+          var j = Json.newObject();
+          j.set("device_code", Json.fromText(d.deviceCode.view()));
+          j.set("user_code", Json.fromText(d.userCode.view()));
+          j.set("verification_uri", Json.fromText(uri.view()));
+          j.set("expires_in", Json.fromI64(d.expiresIn));
+          j.set("interval", Json.fromI64(d.interval));
+          return jsonReply(200u16, &j);
+        }
+        case let Err(e) { return errorReply(400u16, e); }
+      }
+    }
     if method.view() == "GET" && path.view() == "/jwks.json" { return HttpResponse.bytes(200u16, await store.jwks()); }
     if method.view() == "GET" && path.view() == "/profiles" {
       let given = String.from(req.header("Authorization") as &str);
@@ -237,6 +421,13 @@ actor Answerer is HttpHandler {
         case let Err(e) { return errorReply(401u16, e); }
       }
     }
+    if path.view() == "/device/token" {
+      // the headset polls with its secret code; a refusal is the RFC 8628 word, so the headset knows whether to wait
+      match await store.pollDevice(field(&body, "device_code"), now) {
+        case let Ok(s) { return sessionReply(&s); }
+        case let Err(e) { return errorReply(400u16, e); }
+      }
+    }
     if path.view() == "/invites/open" {
       // no sign-in: the invitation is the credential
       match await store.openInvite(field(&body, "invite"), field(&body, "alias"), now) {
@@ -244,7 +435,7 @@ actor Answerer is HttpHandler {
         case let Err(e) { return errorReply(400u16, e); }
       }
     }
-    if path.view() == "/lock" || path.view() == "/invites" || path.view() == "/transfers" || path.view() == "/transfers/accept" {
+    if path.view() == "/lock" || path.view() == "/lock/reset" || path.view() == "/device/approve" || path.view() == "/invites" || path.view() == "/transfers" || path.view() == "/transfers/accept" {
       let token = bearerOf(auth.view());
       // a bad token, or one of a single profile, is 401; anything wrong with what is asked is 400
       match await store.holderOf(String.from(token.view()), now) { case let Ok(id) {} case let Err(e) { return errorReply(401u16, e); } }
@@ -256,9 +447,30 @@ actor Answerer is HttpHandler {
         }
         return jsonReply(200u16, &j);
       }
+      if path.view() == "/lock/reset" {
+        match await store.resetLock(token, field(&body, "code"), now) {
+          case let Ok(done) { j.set("set", Json.fromBool(done)); }
+          case let Err(e) { return errorReply(400u16, e); }
+        }
+        return jsonReply(200u16, &j);
+      }
+      if path.view() == "/device/approve" {
+        let client = clientOf(&req.peer);
+        match await store.answerDevice(token, field(&body, "user_code"), field(&body, "profile"), field(&body, "lock"), body.boolOr("approve", false), client, now) {
+          case let Ok(approved) { j.set("approved", Json.fromBool(approved)); }
+          case let Err(e) { return errorReply(400u16, e); }
+        }
+        return jsonReply(200u16, &j);
+      }
       if path.view() == "/invites" {
         match await store.makeInvite(token, body.i64Or("days", 0i64), field(&body, "ageBand"), field(&body, "lock"), now) {
-          case let Ok(link) { j.set("invite", Json.fromText(link.view())); }
+          case let Ok(link) {
+            j.set("invite", Json.fromText(link.view()));
+            var url = String.from(publicUrl.view());
+            url.append("/i/");
+            url.append(link.view());
+            j.set("link", Json.fromText(url.view()));
+          }
           case let Err(e) { return errorReply(400u16, e); }
         }
         return jsonReply(200u16, &j);
@@ -363,7 +575,7 @@ fn makeAnswerer() HttpHandler {
     }
     printStr("account-service: codes will be mailed\n");
   }
-  let a = Answerer(store, Mailer(), cfg);
+  let a = Answerer(store, Mailer(), cfg, publicBase());
   let r: HttpHandler = a;
   r
 }
