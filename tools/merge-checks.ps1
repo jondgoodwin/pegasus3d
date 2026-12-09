@@ -19,6 +19,11 @@ $py = (Get-Command python).Source
 
 $env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;$snap\deps\openssl"
 $env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;$snap\deps\openssl"
+# the test scripts' selfsigned.ps1 needs openssl on PATH: Git for Windows has one, whether or not the caller's PATH does
+if (-not (Get-Command openssl -ErrorAction SilentlyContinue)) {
+  $git = Get-Command git -ErrorAction SilentlyContinue
+  if ($git) { $gu = Join-Path (Split-Path (Split-Path $git.Source)) 'usr\bin'; if (Test-Path "$gu\openssl.exe") { $env:PATH = "$env:PATH;$gu" } }
+}
 $env:CONGO_HOME = "$tree\tools\congo-home"
 $env:CONEC = "$snap\build\x64-release\conec.exe"
 $env:CONESTD = "$snap\build\x64-release\conestd.lib"
