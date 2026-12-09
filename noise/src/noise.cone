@@ -1,0 +1,469 @@
+// noise: the Noise Protocol Framework (revision 34) pattern NK, `Noise_NK_25519_ChaChaPoly_SHA256`, over OpenSSL 3's EVP.
+//
+// NK: the initiator (the browser) knows the responder's (the world server's) static X25519 key beforehand; the initiator stays
+// anonymous at this layer.
+//     <- s
+//     ...
+//     -> e, es
+//     <- e, ee
+// Two messages, one round trip. Each may carry a payload (the first's is encrypted under a key only the server can derive, the
+// second's under both ephemerals too). `split` then gives one cipher per direction, and `handshakeHash` is the value a statement is
+// bound to (the "channel binding" of Noise's section 11.2).
+//
+// What is OpenSSL's: X25519 (EVP_PKEY_derive), ChaCha20-Poly1305 (the tag is checked inside OpenSSL's decrypt, never by a loop
+// here), SHA-256 (EVP_Digest) and the random source. HMAC and HKDF are written here as the Noise spec defines them (section 4.3,
+// HMAC-based, not OpenSSL's HKDF API). Keys and secrets are zeroed (OPENSSL_cleanse) when their holder dies.
+//
+// The cipher's nonce is 4 zero bytes then the 64-bit counter, little-endian (the spec's section 12.3 for ChaChaPoly).
+
+mod noise;
+
+import collections use *;
+
+extern {
+  fn @c RAND_bytes(buf: *u8, n: i32) i32;
+  fn @c OPENSSL_cleanse(p: *u8, n: usize);
+  fn @c EVP_PKEY_new_raw_private_key(kind: i32, engine: *u8, key: *u8, len: usize) *u8;
+  fn @c EVP_PKEY_new_raw_public_key(kind: i32, engine: *u8, key: *u8, len: usize) *u8;
+  fn @c EVP_PKEY_get_raw_public_key(pkey: *u8, pk: *u8, len: &mut usize) i32;
+  fn @c EVP_PKEY_free(pkey: *u8);
+  fn @c EVP_PKEY_CTX_new(pkey: *u8, engine: *u8) *u8;
+  fn @c EVP_PKEY_CTX_free(ctx: *u8);
+  fn @c EVP_PKEY_derive_init(ctx: *u8) i32;
+  fn @c EVP_PKEY_derive_set_peer(ctx: *u8, peer: *u8) i32;
+  fn @c EVP_PKEY_derive(ctx: *u8, key: *u8, len: &mut usize) i32;
+  fn @c EVP_sha256() *u8;
+  fn @c EVP_Digest(data: *u8, count: usize, md: *u8, size: *u8, kind: *u8, engine: *u8) i32;
+  fn @c EVP_chacha20_poly1305() *u8;
+  fn @c EVP_CIPHER_CTX_new() *u8;
+  fn @c EVP_CIPHER_CTX_free(ctx: *u8);
+  fn @c EVP_CIPHER_CTX_ctrl(ctx: *u8, kind: i32, arg: i32, ptr: *u8) i32;
+  fn @c EVP_EncryptInit_ex(ctx: *u8, cipher: *u8, engine: *u8, key: *u8, iv: *u8) i32;
+  fn @c EVP_EncryptUpdate(ctx: *u8, out: *u8, outl: &mut i32, input: *u8, inl: i32) i32;
+  fn @c EVP_EncryptFinal_ex(ctx: *u8, out: *u8, outl: &mut i32) i32;
+  fn @c EVP_DecryptInit_ex(ctx: *u8, cipher: *u8, engine: *u8, key: *u8, iv: *u8) i32;
+  fn @c EVP_DecryptUpdate(ctx: *u8, out: *u8, outl: &mut i32, input: *u8, inl: i32) i32;
+  fn @c EVP_DecryptFinal_ex(ctx: *u8, out: *u8, outl: &mut i32) i32;
+}
+
+const NID_X25519 = 1034i32;
+const CTRL_GET_TAG = 16i32;              // EVP_CTRL_AEAD_GET_TAG
+const CTRL_SET_TAG = 17i32;              // EVP_CTRL_AEAD_SET_TAG
+const TAG = 16usize;
+const MAX_COUNTER = 0xffffffffffffffffu64;   // reserved by the spec: never used as a nonce
+
+/// The protocol's name, hashed into the start of every handshake
+pub const protocolName = "Noise_NK_25519_ChaChaPoly_SHA256";
+
+// ---- bytes ----
+
+/// n bytes from OpenSSL's random source
+pub fn randomBytes(n: usize) List[u8] {
+  var out = List[u8]();
+  out.resize(n, 0u8);
+  if n > 0usize { RAND_bytes(out.viewMut() as *u8, i32.from(n)); }
+  out
+}
+
+/// Zeroes the bytes of 'b' where the compiler cannot drop the write
+pub fn zeroize(b: &mut List[u8]) {
+  if b.len() > 0usize { OPENSSL_cleanse(b.viewMut() as *u8, b.len()); }
+}
+
+fn copyOf(a: &Array[u8]) List[u8] {
+  var out = List[u8]();
+  var i = 0usize;
+  while i < a.len { out.push(a[i]); i = i + 1usize; }
+  out
+}
+
+fn cat(a: &Array[u8], b: &Array[u8]) List[u8] {
+  var out = copyOf(a);
+  var i = 0usize;
+  while i < b.len { out.push(b[i]); i = i + 1usize; }
+  out
+}
+
+fn zeros(n: usize) List[u8] {
+  var out = List[u8]();
+  out.resize(n, 0u8);
+  out
+}
+
+// ---- SHA-256, HMAC and HKDF (Noise section 4.3) ----
+
+/// SHA-256 of 'data' (32 bytes)
+pub fn sha256(data: &Array[u8]) List[u8] {
+  var out = zeros(32usize);
+  var scratch = zeros(1usize);                 // EVP_Digest wants a pointer even for no input
+  let p = if data.len > 0usize { data as *u8 } else { scratch.viewMut() as *u8 };
+  EVP_Digest(p, data.len, out.viewMut() as *u8, null, EVP_sha256(), null);
+  out
+}
+
+/// HMAC-SHA256 (RFC 2104) of 'data' under 'key', 32 bytes: H((K xor opad) || H((K xor ipad) || data)), the block 64 bytes
+pub fn hmacSha256(key: &Array[u8], data: &Array[u8]) List[u8] {
+  var k = if key.len > 64usize { sha256(key) } else { copyOf(key) };
+  k.resize(64usize, 0u8);
+  var ipad = zeros(64usize);
+  var opad = zeros(64usize);
+  var i = 0usize;
+  while i < 64usize { ipad[i] = k[i] ^ 0x36u8; opad[i] = k[i] ^ 0x5cu8; i = i + 1usize; }
+  let inner = sha256(cat(ipad.view(), data).view());
+  let out = sha256(cat(opad.view(), inner.view()).view());
+  zeroize(&mut k);
+  zeroize(&mut ipad);
+  zeroize(&mut opad);
+  out
+}
+
+/// What HKDF gives: two or three 32-byte outputs (the third is empty for the two-output form)
+pub struct Derived {
+  pub first: List[u8];
+  pub second: List[u8];
+  pub third: List[u8];
+
+  fn final(self: &uni) { zeroize(&mut first); zeroize(&mut second); zeroize(&mut third); }
+}
+
+/// The spec's HKDF(chaining_key, input_key_material, num_outputs) for 2 or 3 outputs
+pub fn hkdf(chainingKey: &Array[u8], input: &Array[u8], outputs: usize) Derived {
+  var temp = hmacSha256(chainingKey, input);
+  var one = List[u8](); one.push(1u8);
+  let o1 = hmacSha256(temp.view(), one.view());
+  var two = copyOf(o1.view()); two.push(2u8);
+  let o2 = hmacSha256(temp.view(), two.view());
+  var o3 = List[u8]();
+  if outputs >= 3usize {
+    var three = copyOf(o2.view()); three.push(3u8);
+    o3 = hmacSha256(temp.view(), three.view());
+    zeroize(&mut three);
+  }
+  zeroize(&mut temp);
+  zeroize(&mut two);
+  Derived(o1, o2, o3)
+}
+
+// ---- X25519 ----
+
+/// The public key of a 32-byte X25519 secret, none if the secret is not 32 bytes
+pub fn publicKeyOf(secret: &Array[u8]) Option[List[u8]] {
+  if secret.len != 32usize { return None[List[u8]]; }
+  let h = EVP_PKEY_new_raw_private_key(NID_X25519, null, secret as *u8, 32usize);
+  if h as usize == 0usize { return None[List[u8]]; }
+  var out = zeros(32usize);
+  var n = 32usize;
+  let ok = EVP_PKEY_get_raw_public_key(h, out.viewMut() as *u8, &mut n) == 1i32;
+  EVP_PKEY_free(h);
+  if !ok { return None[List[u8]]; }
+  Some[List[u8]](out)
+}
+
+/// The shared secret of X25519 between 'secret' and the other side's 'pub'; none if either is not 32 bytes or the result is
+/// all zero (a low-order point), which the Noise spec says to refuse
+pub fn dh(secret: &Array[u8], pk: &Array[u8]) Option[List[u8]] {
+  if secret.len != 32usize || pk.len != 32usize { return None[List[u8]]; }
+  let mine = EVP_PKEY_new_raw_private_key(NID_X25519, null, secret as *u8, 32usize);
+  if mine as usize == 0usize { return None[List[u8]]; }
+  let theirs = EVP_PKEY_new_raw_public_key(NID_X25519, null, pk as *u8, 32usize);
+  var out = zeros(32usize);
+  var ok = theirs as usize != 0usize;
+  var ctx: *u8 = null;
+  if ok { ctx = EVP_PKEY_CTX_new(mine, null); }
+  if ok { ok = ctx as usize != 0usize; }
+  if ok { ok = EVP_PKEY_derive_init(ctx) == 1i32; }
+  if ok { ok = EVP_PKEY_derive_set_peer(ctx, theirs) == 1i32; }
+  var n = 32usize;
+  if ok { ok = EVP_PKEY_derive(ctx, out.viewMut() as *u8, &mut n) == 1i32 && n == 32usize; }
+  if ctx as usize != 0usize { EVP_PKEY_CTX_free(ctx); }
+  if theirs as usize != 0usize { EVP_PKEY_free(theirs); }
+  EVP_PKEY_free(mine);
+  if ok {
+    var any = 0u8;
+    var i = 0usize;
+    while i < 32usize { any = any | out[i]; i = i + 1usize; }
+    ok = any != 0u8;
+  }
+  if !ok { zeroize(&mut out); return None[List[u8]]; }
+  Some[List[u8]](out)
+}
+
+/// An X25519 key pair; the secret is zeroed when it dies
+pub struct KeyPair {
+  secret: List[u8];
+  pk: List[u8];
+
+  pub fn generate() KeyPair { KeyPair.fromSecret(randomBytes(32usize).view()).unwrap() }
+
+  /// From a 32-byte secret (what 'secretBytes' gives back)
+  pub fn fromSecret(secret: &Array[u8]) Option[KeyPair] {
+    match publicKeyOf(secret) {
+      case let Some(p) { Some[KeyPair](KeyPair(copyOf(secret), p)) }
+      case is None[List[u8]] { None[KeyPair] }
+    }
+  }
+
+  pub fn publicKey(self: &) List[u8] { copyOf(pk.view()) }
+
+  /// A copy of the 32-byte secret: the caller keeps it as it keeps any secret, and 'zeroize's it when done
+  pub fn secretBytes(self: &) List[u8] { copyOf(secret.view()) }
+
+  fn final(self: &uni) { zeroize(&mut secret); }
+}
+
+// ---- ChaCha20-Poly1305 ----
+
+// The 12-byte nonce: 4 zero bytes, then the counter, little-endian
+fn nonceBytes(counter: u64) List[u8] {
+  var iv = zeros(12usize);
+  var i = 0usize;
+  while i < 8usize {
+    iv[4usize + i] = u8.from((counter >> (8u64 * u64.from(i))) & 255u64);   // MUT:nonce
+    i = i + 1usize;
+  }
+  iv
+}
+
+// ciphertext || 16-byte tag; empty on an OpenSSL failure
+fn aeadSeal(key: &Array[u8], counter: u64, ad: &Array[u8], plain: &Array[u8]) List[u8] {
+  var out = zeros(plain.len + TAG);
+  let iv = nonceBytes(counter);
+  let ctx = EVP_CIPHER_CTX_new();
+  var n = 0i32;
+  var scratch = zeros(1usize);
+  var ok = EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), null, key as *u8, iv.view() as *u8) == 1i32;
+  if ok && ad.len > 0usize { ok = EVP_EncryptUpdate(ctx, null, &mut n, ad as *u8, i32.from(ad.len)) == 1i32; }
+  if ok && plain.len > 0usize {
+    ok = EVP_EncryptUpdate(ctx, out.viewMut() as *u8, &mut n, plain as *u8, i32.from(plain.len)) == 1i32;
+  }
+  if ok { ok = EVP_EncryptFinal_ex(ctx, scratch.viewMut() as *u8, &mut n) == 1i32; }
+  if ok { ok = EVP_CIPHER_CTX_ctrl(ctx, CTRL_GET_TAG, 16i32, out.viewMut().sliceMut(plain.len, plain.len + TAG) as *u8) == 1i32; }
+  EVP_CIPHER_CTX_free(ctx);
+  if !ok { out.clear(); }
+  out
+}
+
+// The plaintext, or none when the tag does not verify (OpenSSL's DecryptFinal says so)
+fn aeadOpen(key: &Array[u8], counter: u64, ad: &Array[u8], sealed: &Array[u8]) Option[List[u8]] {
+  if sealed.len < TAG { return None[List[u8]]; }
+  let len = sealed.len - TAG;
+  var out = zeros(len + 1usize);
+  let iv = nonceBytes(counter);
+  let ctx = EVP_CIPHER_CTX_new();
+  var n = 0i32;
+  var ok = EVP_DecryptInit_ex(ctx, EVP_chacha20_poly1305(), null, key as *u8, iv.view() as *u8) == 1i32;
+  if ok && ad.len > 0usize { ok = EVP_DecryptUpdate(ctx, null, &mut n, ad as *u8, i32.from(ad.len)) == 1i32; }
+  if ok && len > 0usize {
+    ok = EVP_DecryptUpdate(ctx, out.viewMut() as *u8, &mut n, sealed as *u8, i32.from(len)) == 1i32;
+  }
+  if ok { ok = EVP_CIPHER_CTX_ctrl(ctx, CTRL_SET_TAG, 16i32, sealed.slice(len, sealed.len) as *u8) == 1i32; }
+  var tagged = false;
+  if ok { tagged = EVP_DecryptFinal_ex(ctx, out.viewMut().sliceMut(len, len + 1usize) as *u8, &mut n) > 0i32; }   // MUT:tag
+  EVP_CIPHER_CTX_free(ctx);
+  if !ok || !tagged { zeroize(&mut out); return None[List[u8]]; }
+  out.resize(len, 0u8);
+  Some[List[u8]](out)
+}
+
+/// The spec's CipherState: a key and a counter. Sealing and opening advance the counter. A cipher with no key (the start of a
+/// handshake) passes bytes through.
+pub struct CipherState {
+  key: List[u8];
+  n: u64;
+
+  /// A cipher under the 32-byte 'key', its counter at 0
+  pub fn keyed(key: &Array[u8]) CipherState { CipherState(copyOf(key), 0u64) }
+
+  fn bare() CipherState { CipherState(List[u8](), 0u64) }
+
+  pub fn hasKey(self: &) bool { key.len() == 32usize }
+
+  /// The counter the next 'seal' and 'open' use
+  pub fn counter(self: &) u64 { n }
+
+  /// Sets the counter (a receiver that tracks its own window sets it before 'open')
+  pub fn setCounter(self: &mut, counter: u64) { n = counter; }
+
+  /// ciphertext || tag of 'plain' with 'ad' authenticated, under the counter, which then advances; none with no key or if the
+  /// counter is used up
+  pub fn seal(self: &mut, ad: &Array[u8], plain: &Array[u8]) Option[List[u8]] {
+    let r = self.sealAt(n, ad, plain);
+    if r is Some { n = n + 1u64; }
+    r
+  }
+
+  /// The plaintext, or none if the tag fails (the counter then stays)
+  pub fn open(self: &mut, ad: &Array[u8], sealed: &Array[u8]) Option[List[u8]] {
+    let r = self.openAt(n, ad, sealed);
+    if r is Some { n = n + 1u64; }
+    r
+  }
+
+  /// 'seal' under a counter the caller names, the cipher's own left as it is (a packet layer's own sequence number)
+  pub fn sealAt(self: &, counter: u64, ad: &Array[u8], plain: &Array[u8]) Option[List[u8]] {
+    if key.len() != 32usize || counter == MAX_COUNTER { return None[List[u8]]; }
+    let out = aeadSeal(key.view(), counter, ad, plain);
+    if out.len() == 0usize { return None[List[u8]]; }
+    Some[List[u8]](out)
+  }
+
+  /// 'open' under a counter the caller names
+  pub fn openAt(self: &, counter: u64, ad: &Array[u8], sealed: &Array[u8]) Option[List[u8]] {
+    if key.len() != 32usize || counter == MAX_COUNTER { return None[List[u8]]; }
+    aeadOpen(key.view(), counter, ad, sealed)
+  }
+
+  fn final(self: &uni) { zeroize(&mut key); }
+}
+
+// ---- the symmetric state ----
+
+struct SymmetricState {
+  ck: List[u8];
+  h: List[u8];
+  cs: CipherState;
+
+  fn start(name: &str) SymmetricState {
+    let b: &Array[u8] = name;
+    var h = if b.len <= 32usize { copyOf(b) } else { sha256(b) };
+    h.resize(32usize, 0u8);
+    SymmetricState(copyOf(h.view()), h, CipherState.bare())
+  }
+
+  fn mixHash(self: &mut, data: &Array[u8]) { h = sha256(cat(h.view(), data).view()); }
+
+  fn mixKey(self: &mut, input: &Array[u8]) {
+    let d = hkdf(ck.view(), input, 2usize);
+    ck = copyOf(d.first.view());
+    cs = CipherState.keyed(d.second.view());
+  }
+
+  fn encryptAndHash(self: &mut, plain: &Array[u8]) Option[List[u8]] {
+    if !cs.hasKey() { self.mixHash(plain); return Some[List[u8]](copyOf(plain)); }
+    match cs.seal(h.view(), plain) {
+      case let Some(c) { self.mixHash(c.view()); Some[List[u8]](c) }
+      case is None[List[u8]] { None[List[u8]] }
+    }
+  }
+
+  fn decryptAndHash(self: &mut, sealed: &Array[u8]) Option[List[u8]] {
+    if !cs.hasKey() { self.mixHash(sealed); return Some[List[u8]](copyOf(sealed)); }
+    match cs.open(h.view(), sealed) {
+      case let Some(p) { self.mixHash(sealed); Some[List[u8]](p) }
+      case is None[List[u8]] { None[List[u8]] }
+    }
+  }
+
+  fn final(self: &uni) { zeroize(&mut ck); }
+}
+
+/// The two ciphers after the handshake, as one side uses them: 'send' for what it sends, 'recv' for what it receives
+pub struct Transport {
+  pub send: CipherState;
+  pub recv: CipherState;
+}
+
+// ---- the handshake ----
+
+/// One side of a `Noise_NK_25519_ChaChaPoly_SHA256` handshake. The initiator writes, reads; the responder reads, writes.
+/// A message that cannot be taken (wrong turn, short, a failed tag, a bad key) gives none and leaves the handshake failed:
+/// make a new one.
+pub struct HandshakeState {
+  initiator: bool;
+  sym: SymmetricState;
+  sSecret: List[u8];          // the responder's static secret (the responder's own)
+  rs: List[u8];               // the responder's static public key (the initiator knows it; the responder's own)
+  eSecret: List[u8];
+  re: List[u8];               // the other side's ephemeral public key
+  step: i32;                  // messages done; 2 is finished, -1 is failed
+  forcedE: List[u8];          // a given ephemeral secret (the test vectors'), or empty for a random one
+
+  /// The initiator, who knows the responder's static public key 'rs' (32 bytes); 'prologue' is mixed in, both sides having it
+  pub fn asInitiator(prologue: &Array[u8], rs: &Array[u8]) Option[HandshakeState] {
+    if rs.len != 32usize { return None[HandshakeState]; }
+    var sym = SymmetricState.start(protocolName);
+    sym.mixHash(prologue);             // MUT:prologue
+    sym.mixHash(rs);
+    Some[HandshakeState](HandshakeState(true, sym, List[u8](), copyOf(rs), List[u8](), List[u8](), 0i32, List[u8]()))
+  }
+
+  /// The responder, holding the static secret 'secret' (32 bytes)
+  pub fn asResponder(prologue: &Array[u8], secret: &Array[u8]) Option[HandshakeState] {
+    match publicKeyOf(secret) {
+      case let Some(p) {
+        var sym = SymmetricState.start(protocolName);
+        sym.mixHash(prologue);
+        sym.mixHash(p.view());
+        Some[HandshakeState](HandshakeState(false, sym, copyOf(secret), p, List[u8](), List[u8](), 0i32, List[u8]()))
+      }
+      case is None[List[u8]] { None[HandshakeState] }
+    }
+  }
+
+  /// For the published test vectors only: use this 32-byte ephemeral secret rather than a random one
+  pub fn withEphemeral(self: &mut, secret: &Array[u8]) { forcedE = copyOf(secret); }
+
+  pub fn finished(self: &) bool { step == 2i32 }
+
+  fn fail(self: &mut) { step = -1i32; }
+
+  fn newEphemeral(self: &mut) Option[List[u8]] {
+    eSecret = if forcedE.len() == 32usize { copyOf(forcedE.view()) } else { randomBytes(32usize) };
+    publicKeyOf(eSecret.view())
+  }
+
+  /// The next message to send, carrying 'payload'; none when it is not this side's turn or something failed
+  pub fn writeMessage(self: &mut, payload: &Array[u8]) Option[List[u8]] {
+    let myTurn = if initiator { step == 0i32 } else { step == 1i32 };
+    if !myTurn { return None[List[u8]]; }
+    var out = List[u8]();
+    let ePub = match self.newEphemeral() { case let Some(p) { p } case is None[List[u8]] { self.fail(); return None[List[u8]]; } };
+    out = cat(out.view(), ePub.view());
+    sym.mixHash(ePub.view());
+    // initiator: es = DH(e, rs); responder: ee = DH(e, re)
+    let shared = if initiator { dh(eSecret.view(), rs.view()) } else { dh(eSecret.view(), re.view()) };
+    match shared {
+      case let Some(k) { sym.mixKey(k.view()); }
+      case is None[List[u8]] { self.fail(); return None[List[u8]]; }
+    }
+    match sym.encryptAndHash(payload) {
+      case let Some(c) { out = cat(out.view(), c.view()); }
+      case is None[List[u8]] { self.fail(); return None[List[u8]]; }
+    }
+    step = step + 1i32;
+    Some[List[u8]](out)
+  }
+
+  /// Takes the other side's next message; its payload, or none (and the handshake failed) if it cannot be taken
+  pub fn readMessage(self: &mut, message: &Array[u8]) Option[List[u8]] {
+    let myTurn = if initiator { step == 1i32 } else { step == 0i32 };
+    if !myTurn || message.len < 32usize { if step >= 0i32 { self.fail(); } return None[List[u8]]; }
+    re = copyOf(message.slice(0usize, 32usize));
+    sym.mixHash(re.view());
+    // responder: es = DH(s, re); initiator: ee = DH(e, re)
+    let shared = if initiator { dh(eSecret.view(), re.view()) } else { dh(sSecret.view(), re.view()) };
+    match shared {
+      case let Some(k) { sym.mixKey(k.view()); }
+      case is None[List[u8]] { self.fail(); return None[List[u8]]; }
+    }
+    match sym.decryptAndHash(message.slice(32usize, message.len)) {
+      case let Some(p) { step = step + 1i32; Some[List[u8]](p) }
+      case is None[List[u8]] { self.fail(); None[List[u8]] }
+    }
+  }
+
+  /// The handshake hash (32 bytes), the same on both sides once the messages are done; a statement is bound to it
+  pub fn handshakeHash(self: &) List[u8] { copyOf(sym.h.view()) }
+
+  /// The two ciphers, as this side uses them; none until the handshake is finished
+  pub fn split(self: &) Option[Transport] {
+    if step != 2i32 { return None[Transport]; }
+    let d = hkdf(sym.ck.view(), List[u8]().view(), 2usize);
+    let toResponder = CipherState.keyed(d.first.view());
+    let toInitiator = CipherState.keyed(d.second.view());
+    // MUT:split  (the two swapped)
+    if initiator { Some[Transport](Transport(toResponder, toInitiator)) } else { Some[Transport](Transport(toInitiator, toResponder)) }
+  }
+
+  fn final(self: &uni) { zeroize(&mut sSecret); zeroize(&mut eSecret); zeroize(&mut forcedE); }
+}
