@@ -86,6 +86,18 @@ struct LaterPress {
   mark: Applied;                    // W321: whose press, by (epoch, seq); seq 0: none to record
 }
 
+// W321, client: a press sent and not yet acknowledged (the personal part or a Welcome names the newest the server applied)
+struct HeldPress {
+  seq: u32;
+  action: Action;                   // as sent, its receiver already picked
+  sentNs: i64;                      // when the person made it, on the steady clock
+}
+
+// How old a held press may be and still be sent again after a rejoin (no verb has a `tooLate` on this branch's base: one limit for all)
+const PRESS_TOO_LATE_NS = 5000000000i64;
+// Steps a client waits after its connection ended before it dials the server again (--reconnect)
+const REJOIN_WAIT = 60u64;
+
 // W305: what the statement said of the person's age, logged at join ("joined: NAME, young"; else the band). Silent without a band.
 fn printAgeClaims(id: u32, name: &str, ageBand: &str, young: bool) {
   if ageBand.len == 0usize { return; }
@@ -244,13 +256,19 @@ pub actor Sim {
   marks: List[Applied];             // W321, server: the numbered presses in 'arrived', to be recorded as applied at the next admit
   appliedNow: List[Applied];        // W321, server: the numbered presses this step applied; committed with the step
   pressTab: List[Applied];          // W321, server: the newest press seq applied, by sender and epoch (the store's, and the guests' in memory only)
+  epoch: u64;                       // W321, client: this connection's epoch, random, chosen when it first dials (the Hello names it)
+  pressNext: u32;                   // W321, client: the seq of its next press, from 1
+  ledger: List[HeldPress];          // W321, client: the presses sent and not yet acknowledged, oldest first
+  dialAt: SocketAddr;               // W321, client: where the server is, to dial it again
+  rejoinWait: u64;                  // W321, client: calls left before it dials again (0: not waiting)
+  rejoining: bool;                  // W321, client: the join under way is a second one, so the held presses are sent again once it is in
 
   pub fn init(self: &new, role: u32, render: RenderSink, audio: AudioSink, loader: Loader, start: SimStart, mutant: bool) {
     let prep = start.prepared;
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
       Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), String(), 0u64, false, 0u64, 0., 0u64, mutant, None[Published],
       NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
-      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[ServerStore], None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied]());
+      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[ServerStore], None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied](), 0u64, 1u32, List[HeldPress](), SocketAddr.localhost(0u16), 0u64, false);
   }
 
   // Loader -> Sim (event): the world has the island's land: a client waits for its own bake before it compares definitions
@@ -634,6 +652,12 @@ pub actor Sim {
       net.refusedWhy = serverWhy.clone();
       net.phase = PHASE_REFUSED;
     } else {
+      if role == SIM_CLIENT {
+        dialAt = serverAt;
+        // a number of 64 bits that no other run of this browser to this world is likely to have chosen: the steady clock's nanoseconds, mixed
+        let nanos = u64.from(Instant.now().nanos());
+        epoch = (nanos << 20u64) | ((nanos >> 11u64) & 1048575u64) | 1u64;
+      }
       self.openNet(serverAt);
     }
     var next = Instant.now().nanos() + i64.from(STEP_NS);
@@ -678,6 +702,10 @@ pub actor Sim {
       if net.phase == PHASE_REFUSED { why = net.refusedWhy.clone(); }
       self.failPrepared(why.view());
       return;
+    }
+    if role == SIM_CLIENT && rejoinWait != 0u64 {
+      rejoinWait = rejoinWait - 1u64;
+      if rejoinWait == 0u64 { self.redial(); }
     }
     if role == SIM_CLIENT && !self.clientReady() { return; }   // before it is in, a client's steps are not counted
     var justAdmitted = false;
@@ -787,7 +815,7 @@ pub actor Sim {
     if role == SIM_SERVER && io.net.untilEmpty && net.everJoined && net.clients.len() == 0usize && step >= net.emptySince + EMPTY_STEPS {
       self.endRun();
     }
-    if role == SIM_CLIENT && net.phase == PHASE_GONE && !finishedSent {
+    if role == SIM_CLIENT && net.phase == PHASE_GONE && !finishedSent && rejoinWait == 0u64 && !io.net.reconnect {
       print <- "sim: the server's connection ended\n";
       self.endRun();
     }
@@ -1377,6 +1405,11 @@ pub actor Sim {
       case let Left(l) {
         if net.phase != PHASE_REFUSED { net.phase = PHASE_GONE; }
         print <- "sim: the connection ended\n";
+        if io.net.reconnect && !io.prepared && net.phase == PHASE_GONE {
+          // W321: dial again after a while; the presses held meanwhile are sent again once it is in
+          net.link = None[Connection];
+          rejoinWait = REJOIN_WAIT;
+        }
       }
       case var Message(m) {
         let data = m.data;
@@ -1398,7 +1431,7 @@ pub actor Sim {
     match &mut net.link {
       case var &mut Some(c) {
         if io.prepared { sendReliable(c, &encodePrepared()); }   // (W161) only prepared: nothing about the person goes until the admission
-        sendReliable(c, &encodeHello(worldName.view()));
+        sendReliable(c, &encodeHello(worldName.view(), epoch));
         sent = true;
       }
       else {}
@@ -1427,6 +1460,8 @@ pub actor Sim {
       net.wantSum = says.sum;
       net.wantKeys = says.keys;
       net.welcomed = true;
+      // W321: what the server had applied from this epoch before this connection (the mutant sends them all again)
+      if !mutantIs("press-resend-all") { self.pressAcked(says.pressApplied); }
       if io.net.fromServer && !worldAsked {
         // the world is fetched from the address the server gave, as it would from any address; the definition-sum check at
         // `clientReady` then holds this copy to the server's
@@ -1496,7 +1531,7 @@ pub actor Sim {
       }
       net.sharedGot = net.sharedGot + 1u64;
     } else if u32.from(stream) == STREAM_PERSONAL {
-      var p = PersonalSnap(0u64, 0u32, Vec3(0., 0., 0.), 0.);
+      var p = PersonalSnap(0u64, 0u32, 0u32, Vec3(0., 0., 0.), 0.);
       if !decodePersonal(data, &mut p) { net.malformed = net.malformed + 1u64; return; }
       net.personal = Some[PersonalSnap](p);
       net.personalGot = net.personalGot + 1u64;
@@ -1571,6 +1606,7 @@ pub actor Sim {
       net.predictor = Predictor.make(net.startFeet, mutantIs("no-replay"), mutantIs("stale-personal"));
       net.phase = PHASE_JOINED;
       declaredFromServer = true;
+      if rejoining { rejoining = false; self.resendHeld(); }
       print <- "sim: joined as person "; print <- net.myId; print <- ": "; print <- u64.from(parts.len()); print <- " parts from its own copy of the world and ";
       print <- u64.from(heldShapes.len()); print <- " shapes from the server\n";
       return true;
@@ -1592,6 +1628,60 @@ pub actor Sim {
     printStr(line.view());
   }
 
+  // W321, client: the server has applied the presses up to 'n' of this epoch: they are no longer held
+  fn pressAcked(self: &mut, n: u32) {
+    if ledger.len() == 0usize { return; }
+    var keep = List[HeldPress]();
+    each h in &ledger { if h.seq > n { keep.push(*h); } }
+    ledger = keep;
+  }
+
+  // W321, client: after a rejoin, the held presses go again in order with the same (epoch, seq), except those too old: the
+  // person is told those did not go through
+  fn resendHeld(self: &mut) {
+    let now = Instant.now().nanos();
+    var keep = List[HeldPress]();
+    var late = 0u32;
+    each h in &ledger {
+      if now - h.sentNs > PRESS_TOO_LATE_NS && !mutantIs("press-resend-stale") {
+        late = late + 1u32;
+        print <- "sim: press seq "; print <- h.seq; print <- " is too late to send again\n";
+      } else {
+        keep.push(*h);
+        if !mutantIs("press-no-resend") {
+          match &mut net.link {
+            case var &mut Some(c) { sendReliable(c, &encodePress(&h.action, epoch, h.seq)); }
+            else {}
+          }
+          print <- "sim: press seq "; print <- h.seq; print <- " sent again\n";
+        }
+      }
+    }
+    ledger = keep;
+    if late > 0u32 {
+      print <- "sim: notice: your last action didn't go through\n";
+      match &io.browser {
+        case let Some(b) { b.notice(io.zone, String.from("your last action didn't go through")); }
+        case is None[BrowserSink] {}
+      }
+    }
+  }
+
+  // W321, client: the connection ended and the wait is over: a new connection to the same server, to the same world, the same epoch
+  fn redial(self: &mut) {
+    self.closeNet();
+    net = NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared"));
+    declaredFromServer = false;
+    definesSent = false;
+    resyncAsked = false;
+    heldShapes.clear();
+    idleSteps = 0u64;
+    missAt = 0u64;
+    rejoining = true;
+    print <- "sim: dialling the server again\n";
+    self.openNet(dialAt);
+  }
+
   // Admit, on a client: a press is resolved against the pick shapes the server sent (where things were in the frame
   // the person saw) and forwarded as an event; nothing joins the local queue
   fn admitClient(self: &mut) {
@@ -1600,8 +1690,11 @@ pub actor Sim {
     each a in &got {
       var b = *a;
       if b.verb == VERB_PRESS && b.receiver == NO_PART { b.receiver = self.pick(b.from, b.along, b.madeNs); }
+      let seq = pressNext;
+      pressNext = pressNext + 1u32;
+      ledger.push(HeldPress(seq, b, Instant.now().nanos()));
       match &mut net.link {
-        case var &mut Some(c) { sendReliable(c, &encodePress(&b)); }
+        case var &mut Some(c) { sendReliable(c, &encodePress(&b, epoch, seq)); }
         else {}
       }
       net.pressesSent = net.pressesSent + 1u64;
@@ -1615,13 +1708,14 @@ pub actor Sim {
   // sample moves the predicted body at once and goes to the server with every sample not yet acknowledged
   fn moveClient(self: &mut) {
     var have = false;
-    var snap = PersonalSnap(0u64, 0u32, Vec3(0., 0., 0.), 0.);
+    var snap = PersonalSnap(0u64, 0u32, 0u32, Vec3(0., 0., 0.), 0.);
     match &net.personal {
       case let Some(p) { snap = *p; have = true; }
       else {}
     }
     if have {
       net.predictor.acknowledge(snap.ack, snap.feet, snap.yaw);
+      self.pressAcked(snap.press);
       net.personal = None[PersonalSnap];
     }
     var m = io.moves.newest();
