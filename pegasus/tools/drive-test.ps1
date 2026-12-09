@@ -36,5 +36,9 @@ Check 'fullview: the line is drawn, then gone after its fade' ($a -ne $b2)
 $l = Run-Script 'esc' 'worlds\first.ddd' @()
 Check 'esc: pointer released, then menu opens, then closes (in that order)' ((Lines $l 'shell: (pointer released|menu open|menu shut)') -join ',' -match 'pointer released.*menu open.*menu shut')
 Check 'esc: the first Esc is 3 (release), the second 5 (open), the third 2 (close)' ((Lines $l 'shell: esc does') -join ',' -match 'does 3.*does 5.*does 2')
+$l = Run-Script 'back' 'worlds\portala.ddd' @()
+Check 'back: the person crossed to portalb' ((Lines $l 'player: crossing to').Count -ge 1)
+Check 'back: the click on the strip went to Back (button 1)' ((Lines $l 'shell: strip button 1').Count -ge 1)
+Check 'back: and the person came back to portala' ((Lines $l 'player: crossing to') -join ',' -match 'portalb.*portala')
 if ($fail -gt 0) { Write-Host "$fail failed"; exit 1 }
 Write-Host 'all ok'
