@@ -43,7 +43,7 @@ function Start-Server($dir, $port, $jdir, $every, $die) {
   $so = Join-Path $tmp "s-$script:serial.out"
   if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
   if ($die) { $env:PEGASUS_JOURNAL_DIE = '1' }
-  $a = @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/chessg.ddd", '--loopback')
+  $a = @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/chessg.ddd", '--loopback, --dev-names')
   if ($jdir -ne '') { $a += @('--journal', $jdir, '--journal-snapshot-every', "$every") }
   $p = Start-Process $srvExe -ArgumentList $a -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$script:serial.err") -PassThru -WindowStyle Hidden
   Remove-Item Env:\PEGASUS_MUTANT -ErrorAction SilentlyContinue

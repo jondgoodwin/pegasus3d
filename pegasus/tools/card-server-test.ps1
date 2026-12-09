@@ -41,7 +41,7 @@ try {
   function Start-Server($tag, $limit) {
     $so = Join-Path $tmp "s-$tag.out"
     $env:PEGASUS_PREPARED_LIMIT_STEPS = $limit
-    $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $dir, '--world-url', "$base/cardsserver.ddd", '--loopback', '--steps', '7200') -RedirectStandardOutput $so -RedirectStandardError "$so.err" -PassThru -WindowStyle Hidden
+    $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $dir, '--world-url', "$base/cardsserver.ddd", '--loopback, --dev-names', '--steps', '7200') -RedirectStandardOutput $so -RedirectStandardError "$so.err" -PassThru -WindowStyle Hidden
     $env:PEGASUS_PREPARED_LIMIT_STEPS = ''
     $script:procs += $p
     $null = Wait-Text $so "Serving on UDP port $port" 30

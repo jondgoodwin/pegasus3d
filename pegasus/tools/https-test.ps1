@@ -89,7 +89,7 @@ try {
   Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue
   $srvOut = Join-Path $tmp 'srv.out'
   $serverExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'    # the server is its own program (W149)
-  $srvPegasus = Start-Process $serverExe -ArgumentList @('--port', '47713', '--world-dir', (Join-Path $worlds 'split'), '--world-url', "$base/split/first.world", '--loopback', '--until-empty', '--steps', '900') `
+  $srvPegasus = Start-Process $serverExe -ArgumentList @('--port', '47713', '--world-dir', (Join-Path $worlds 'split'), '--world-url', "$base/split/first.world", '--loopback', '--dev-names', '--until-empty', '--steps', '900') `
     -RedirectStandardOutput $srvOut -RedirectStandardError (Join-Path $tmp 'srv.err') -PassThru -WindowStyle Hidden
   Start-Sleep -Seconds 4
   $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache-client'
