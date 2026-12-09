@@ -63,6 +63,7 @@ Step 'build-pegasus' $congo $py @($congo, 'build', '--release') "$tree\pegasus"
 if (Test-Path $xrLoader) { Copy-Item $xrLoader "$tree\pegasus\build\release\" -Force }   # beside the exe, as pegasus\build.ps1 does
 Step 'build-server' $congo $py @($congo, 'build', '--release') "$tree\pegasusserver"
 if (Test-Path $srvExe) { Copy-Item $srvExe "$tree\pegasusserver\build\release\pegasus-server.exe" -Force }
+Step 'build-browser' $congo $py @($congo, 'build', '--release') "$tree\browser"
 Step 'build-accountservice' $congo $py @($congo, 'build') "$tree\accountservice"     # debug: signin-test starts build\debug\accountservice.exe
 # 2. the programs' own checks, by exit code
 Step 'checks-pegasus' $pegExe $pegExe @('--checks', '--no-audio') "$tree\pegasus"
@@ -72,5 +73,27 @@ foreach ($t in 'gallery-test', 'chess-test', 'journal-test', 'gallery-journal-te
   Step $t "$tree\pegasus\tools\$t.ps1" $pwsh @('-NoProfile', '-File', "$tree\pegasus\tools\$t.ps1") $tree
 }
 Step 'conformance' $guideExe $py @('-I', "$tree\pegasus\tools\conformance.py", '--pegasus', $pegExe, '--guide', $guideExe) $tree
+# 4. last: the island browser's own checks. One line is red on master (W389: ragdoll landing, browser\src\checks.cone:715): reported as
+# known, not a failure, only while it is the one and only NO line; any other NO line, a timeout or a missing exe fails.
+$brExe = "$tree\browser\build\release\browser.exe"
+$known = 'set down on the landing beach'
+$script:n++
+$log = Join-Path $LogDir ('{0:D2}-checks-browser.log' -f $script:n)
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$rc = 1
+if (-not (Test-Path -LiteralPath $brExe -PathType Leaf)) { "FAIL: missing $brExe" | Set-Content $log }
+else {
+  $p = Start-Process -FilePath $brExe -ArgumentList @('--checks') -WorkingDirectory "$tree\browser" -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden
+  $null = $p.Handle
+  if ($p.WaitForExit($limitMin * 60000)) { $p.WaitForExit(); $rc = $p.ExitCode }
+  else { & taskkill /T /F /PID $p.Id *> $null; $rc = 124; "TIMEOUT after $limitMin min, stopped pid $($p.Id)" | Add-Content $log }
+  if (Test-Path "$log.err") { $e = Get-Content "$log.err" -Raw; if ($e) { "--- stderr ---`n$e" | Add-Content $log }; Remove-Item "$log.err" -Force }
+  if ($null -eq $rc) { $rc = 1 }
+}
+$noLines = @(Get-Content $log | Where-Object { $_ -match ': NO\s*$' })
+$other = @($noLines | Where-Object { $_ -notlike "*$known*" })
+$knownRed = ($rc -ne 0 -and $rc -ne 124 -and $noLines.Count -eq 1 -and $other.Count -eq 0)
+Write-Output ('{0,-22} exit {1,-4} {2,6:N1}s  {3}{4}' -f 'checks-browser', $rc, $sw.Elapsed.TotalSeconds, $log, $(if ($knownRed) { '  (known red: W389, one line)' } else { '' }))
+if ($rc -ne 0 -and -not $knownRed) { Write-Output 'merge-checks: FAIL at checks-browser'; exit 1 }
 Write-Output ('merge-checks: PASS ({0:N0}s)' -f ((Get-Date) - $t0).TotalSeconds)
 exit 0
