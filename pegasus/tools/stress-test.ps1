@@ -47,7 +47,7 @@ function Get-CpuByProcess {
   foreach ($p in Get-Process) { try { $h[$p.Id] = [pscustomobject]@{ name = $p.ProcessName; s = $p.TotalProcessorTime.TotalSeconds } } catch {} }
   $h
 }
-function Get-Outsiders { Get-Process browser, guidebrowser, pegasus, pegasus-server -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited -and $_.Path -notlike 'C:\src\pegasus3d-wt-*' } }
+function Get-Outsiders { Get-Process browser, guidebrowser, pegasus, pegasus-server, pegasusserver -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited -and $_.Path -notlike 'C:\src\pegasus3d-wt-*' } }
 
 $server = $null
 if ($Condition -eq 'slowed') {
@@ -81,7 +81,7 @@ try {
     }
     $a = Get-Busy; Start-Sleep -Milliseconds 1500; $b = Get-Busy
     $before = [math]::Round(100.0 * ($b.busy - $a.busy) / [math]::Max(1, $b.total - $a.total), 1)
-    $alongside = @(Get-Process pegasus, pegasus-server, browser, guidebrowser, conec, congo, ninja, cmake, link -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited } | ForEach-Object { "$($_.ProcessName):$($_.Id)" }) -join ' '
+    $alongside = @(Get-Process pegasus, pegasus-server, pegasusserver, browser, guidebrowser, conec, congo, ninja, cmake, link -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited } | ForEach-Object { "$($_.ProcessName):$($_.Id)" }) -join ' '
     $gpu = (& nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader 2>$null) -join ';'
     $arg = @('--world', $Url, '--keys-from', $worldPath, '--no-audio')
     if ($Headless) { $arg += @('--steps', '900') } else { $arg += @('--shot', $bmp) }

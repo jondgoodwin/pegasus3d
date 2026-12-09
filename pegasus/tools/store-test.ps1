@@ -162,6 +162,47 @@ try {
   Check 'a kill in the middle of a game leaves a whole number of the moves played, in order, and more than two' ($k -ge 3)
   Kill-Server $s
 
+  # --- F (W312, W346 over the store): a fresh world: its created rule has no piece held, so nothing moves
+  $j3 = Join-Path $tmp 'j3.db'
+  $s = Start-Server $dir $udp $j3
+  $fresh = Board-Now $join 'fresh'
+  Write-Output "   a new world after a client's 240 steps: $($fresh.Count) pieces away from the file"
+  Check 'a new chess world on a store: no part moves' ($fresh.Count -eq 0)
+  Kill-Server $s
+
+  # --- G: killed between pick-up and put-down; the world's created rule, run on the start from the store, puts the piece back
+  $j4 = Join-Path $tmp 'j4.db'
+  $s = Start-Server $dir $udp $j4
+  $piece = $game[0][0]
+  $c = Start-Client 'hold' ($join + @('--steps', '400') + (Moves-Args 120 @(, $game[0])) + @('--press-part', "200,pieces.$piece.body"))
+  $null = Finish $c 90
+  Kill-Server $s
+  $s = Start-Server $dir $udp $j4
+  $back = Board-Now $join 'back'
+  Say-Board 'after the restart' $back (Expected @(, $game[0]))
+  Check 'after the restart from the store the held piece rests on its square (the board is the one move)' (Same $back (Expected @(, $game[0])))
+  $y = [regex]::Match((Get-Content (Get-ChildItem $tmp -Filter 'c-back-*.out' | Select-Object -Last 1).FullName -Raw), "pieces\.$([regex]::Escape($piece))\.body at \([-\d.]+, ([-\d.]+),").Groups[1].Value
+  Write-Output "   the client shows the piece's body at y $y"
+  Kill-Server $s
+  $s = Start-Server $dir $udp $j4
+  $c = Start-Client 'empty' ($join + @('--steps', '300', '--press-part', "120,squares.sq[44]"))   # a square clicked with nothing held
+  $null = Finish $c 60
+  $again = Board-Now $join 'again'
+  Check 'a second restart changes nothing: the same board, and a click on a square moves no piece' (Same $again $back)
+  Kill-Server $s
+
+  # --- G2: a piece that never moved, picked up, then the kill: after the restart no piece is away from the file
+  $j5 = Join-Path $tmp 'j5.db'
+  $s = Start-Server $dir $udp $j5
+  $c = Start-Client 'hold2' ($join + @('--steps', '300', '--press-part', "120,pieces.whiteQueen.body"))
+  $null = Finish $c 90
+  Kill-Server $s
+  $s = Start-Server $dir $udp $j5
+  $home2 = Board-Now $join 'home'
+  Write-Output "   never-moved piece picked up, killed, restarted: $($home2.Count) pieces away from the file"
+  Check 'a piece that never moved and was held at the kill is back where the file puts it' ($home2.Count -eq 0)
+  Kill-Server $s
+
   # --- E: no store
   $s = Start-Server $dir $udp ''
   $c = Start-Client 'nj' ($join + @('--steps', '300') + (Moves-Args 120 $game[0..1]))

@@ -11,7 +11,7 @@ param([switch]$Shot, [string]$Keep = '')
 $here = Split-Path -Parent $PSCommandPath
 $exe = (Resolve-Path (Join-Path $here '..\build\release\pegasus.exe')).Path
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
-$others = Get-Process browser, guidebrowser, pegasus, pegasus-server -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited -and $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
+$others = Get-Process browser, guidebrowser, pegasus, pegasus-server, pegasusserver -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited -and $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
 if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }
 
 $dir = Join-Path $env:TEMP "uses-test-$PID"
