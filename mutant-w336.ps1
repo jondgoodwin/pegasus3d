@@ -26,7 +26,7 @@ function Drop-Check([string]$text, [string]$name) {
 
 $mutants = [ordered]@{
   salt        = { param($s) Edit-Mutant $s "let salt = randomBytes(LOCK_SALT_LEN); // CHECK:salt" "var salt = List[u8](); while salt.len() < LOCK_SALT_LEN { salt.push(7u8); } // CHECK:salt" }
-  rehash      = { param($s) Edit-Mutant $s "if codeIsOld(want.view()) { kept = hashCode(code); }" "if false { kept = hashCode(code); }" }
+  rehash      = { param($s) Edit-Mutant $s "if codeIsOld(want.view()) { kept = hashCode(code, lockLogN); }" "if false { kept = hashCode(code, lockLogN); }" }
   resetage    = { param($s) Drop-Check $s "resetage" }
   resetscope  = { param($s) Drop-Check $s "resetscope" }
   resetends   = { param($s) Drop-Check $s "resetends" }
