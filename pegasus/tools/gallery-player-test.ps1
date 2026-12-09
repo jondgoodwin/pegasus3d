@@ -66,7 +66,7 @@ function Start-Server($dir, $port, $db, $keys) {
 function Start-Shooter($tag, $signin, [string[]]$presses, $steps) {
   $script:serial++
   $so = Join-Path $tmp "c-$tag-$script:serial.out"
-  $argv = @('--no-audio', '--world', "$base/gallerya.ddd", '--steps', "$steps", '--no-proximity', '--cross-at', '60', '--world-id', 'test-world') + $signin
+  $argv = @('--no-audio', '--join', "127.0.0.1:$udp", '--world', "$base/galleryg.ddd", '--steps', "$steps", '--stand', '--world-id', 'test-world') + $signin
   foreach ($p in $presses) { $argv += @('--press-part', $p) }
   $p = Start-Process $exe -ArgumentList $argv -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "c-$tag-$script:serial.err") -PassThru -WindowStyle Hidden
   $script:procs += $p
@@ -192,6 +192,6 @@ try {
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
   if ($env:STORE_LOGS) { New-Item -ItemType Directory -Force $env:STORE_LOGS | Out-Null; Copy-Item (Join-Path $tmp '*.out'), (Join-Path $tmp '*.err'), (Join-Path $tmp '*.log') $env:STORE_LOGS -Force }
-  Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+  if (-not $env:KEEP_TMP) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue } else { Write-Output "kept $tmp" }
 }
 if ($failed -eq 0) { Write-Output 'gallery-player-test: all passed'; exit 0 } else { Write-Output "gallery-player-test: $failed FAILED"; exit 1 }
