@@ -1,0 +1,273 @@
+// The world server's store on SQLite (W311, `--store FILE`): what serverstore.cone (`--journal`) keeps, kept by NAME in the
+// `worldstore` package, so a world whose fields or parts are reordered or added to is still read right.
+//
+// What is written when:
+//   - COMMITTED, in one transaction at the end of each step that changed any, before the step's snapshots go out: every
+//     field's value, where each glide a rule started will leave its piece, and every place field's word that changed
+//     (a place field changes only by a step function's `set`; the gallery's score is one),
+//   - CHECKPOINTED, every STEP_HZ steps when changed: the offsets of the parts no glide carries.
+//
+// A part is known by its path in the world's tree (the root is "."), a field of a part below the root by "path.name".
+//
+// (The `worldstore` and `sqlite` imports are in pegasuscore.cone, the module's designated file.)
+
+const PLACE_WORDS = 3usize;
+
+fn nsText(text: &str) String { String.from(text) }
+
+// 'name', or 'name#2' and so on when it is already in 'taken'
+fn nsUnique(taken: &List[String], name: String) String {
+  var n = 1u32;
+  var cand = name.clone();
+  var clash = true;
+  while clash {
+    clash = false;
+    each t in &*taken { if t.view() == cand.view() { clash = true; } }
+    if clash {
+      n = n + 1u32;
+      cand = name.clone();
+      cand <- "#", n;
+    }
+  }
+  cand
+}
+
+// What the world is called and what it holds, as the store keys it. The three flags are the checks' mutants
+pub fn storeShapeOf(b: &Behaviour) WorldShape {
+  let byPosition = mutantIs("store-by-position");
+  let partAsSlot = mutantIs("store-part-slot");
+  var name = String();
+  if b.frames.len() > 0usize { name = b.frames[0usize].name.clone(); }
+  var shape = WorldShape.empty(name.view());
+  var s = 0usize;
+  while s < b.frames.len() {
+    var path = String();
+    var at = s;
+    while usize.from(b.frames[at].parent) != at && at != 0usize {
+      var longer = b.frames[at].name.clone();
+      if path.len() > 0usize { longer <- ".", path.view(); }
+      path = longer;
+      at = usize.from(b.frames[at].parent);
+    }
+    if path.len() == 0usize { path = nsText("."); }
+    let unique = nsUnique(&shape.parts, path);
+    shape.parts.push(unique);
+    s = s + 1usize;
+  }
+  var names = List[String]();
+  var i = 0usize;
+  while i < b.fields.len() {
+    let f = &b.fields[i];
+    var key = String();
+    let slot = usize.from(f.slot);
+    if slot != 0usize && slot < shape.parts.len() { key <- shape.parts[slot].view(), "."; }
+    key <- f.name.view();
+    if byPosition { key = String(); key <- "f", i; }
+    key = nsUnique(&names, key);
+    names.push(key.clone());
+    var type = nsText("number");
+    if f.kind == FIELD_TRUTH { type = nsText("truth"); }
+    else if f.kind == FIELD_PART && !partAsSlot { type = nsText("part"); }
+    else if f.kind == FIELD_TEXT { type = nsText("text"); }
+    shape.fields.push(FieldSpec(key, type, f.kept));
+    i = i + 1usize;
+  }
+  each p in &b.placeNames { shape.places.push(p.clone()); }
+  shape
+}
+
+// A number from the environment (0 when it is not there)
+fn nsEnv(name: &str) u64 {
+  var n = String.from(name);
+  let p = libc.getenv(n.cstr());
+  if (p as usize) == 0usize { return 0u64; }
+  let text = String.fromCStr(cstr.fromPtr(p));
+  let t = text.view();
+  var v = 0u64;
+  var i = 0usize;
+  while i < t.len { if t[i] >= '0' && t[i] <= '9' { v = v * 10u64 + u64.from(t[i] - '0'); } i = i + 1usize; }
+  v
+}
+
+pub struct NamedStore {
+  kept: WorldStore[SqliteEngine];
+  fields: List[u64];                // what the store holds, by field: the value's bits
+  offsets: List[Vec3];              // by slot
+  pwords: List[u64];                // the place fields' words
+  partField: List[bool];            // by field: it holds a part
+  places: usize;                    // how many place fields each slot has
+  placeAtCheckpoint: bool;          // the check's mutant `store-place-checkpoint`
+  dieAfter: u64;                    // PEGASUS_STORE_DIE=N: end the process N steps after a part field is first committed
+  dieAt: u64;                       // the step to end at (0: not yet known)
+  timing: u64;                      // PEGASUS_STORE_TIMING=N: say what each N commits cost (1: each 600)
+  costs: List[u64];                 // microseconds, one per step that committed
+
+  fn applyChange(self: &mut, rules: &mut SimRules, c: &Change) {
+    if c.kind == CHANGE_FIELD {
+      if c.at < self.fields.len() {
+        rules.setField(c.at, f64.fromBits(c.x));
+        self.fields.set(c.at, c.x);
+      }
+    } else if c.kind == CHANGE_OFFSET {
+      if c.at < self.offsets.len() {
+        let v = Vec3(f32.from(f64.fromBits(c.x)), f32.from(f64.fromBits(c.y)), f32.from(f64.fromBits(c.z)));
+        rules.slots.setOffset(u32.from(c.at), v);
+        self.offsets.set(c.at, v);
+      }
+    } else {
+      let i = (c.at * self.places + c.place) * PLACE_WORDS + c.word;
+      if c.place < self.places && c.word < PLACE_WORDS && i < self.pwords.len() {
+        rules.setPfieldWord(i, c.x);
+        self.pwords.set(i, c.x);
+      }
+    }
+  }
+
+  // Open the store in 'file' for the world 'shape' describes, and bring 'rules' to what it holds, before anyone is
+  // admitted. None if it cannot be used (the caller then does not serve). 'ignoreOld' is the check's mutant
+  // (`store-skip-recover`): the old values are left unread.
+  pub fn open(file: &str, shape: &WorldShape, rules: &mut SimRules, ignoreOld: bool) Option[NamedStore] {
+    let t0 = Instant.now().nanos();
+    var found = Loaded.empty();
+    let engine = match SqliteEngine.open(file) {
+      case let Ok(e) { e }
+      case let Err(e) { var why = String(); why <- e; print <- "pegasus-server: store "; printStr(file); print <- " cannot be opened: "; printStr(why.view()); print <- "\n"; return None[NamedStore]; }
+    };
+    match WorldStore[SqliteEngine].open(engine, shape, &mut found) {
+      case let Ok(kept) {
+        var st = NamedStore(kept, List[u64](), List[Vec3](), List[u64](), List[bool](), shape.places.len(),
+          mutantIs("store-place-checkpoint"), nsEnv("PEGASUS_STORE_DIE"), 0u64, nsEnv("PEGASUS_STORE_TIMING"), List[u64]());
+        var i = 0usize;
+        while i < rules.fieldCount() {
+          st.fields.push(rules.fieldValue(i).bits());
+          st.partField.push(i < shape.fields.len() && shape.fields[i].type.view() == "part");
+          i = i + 1usize;
+        }
+        i = 0usize;
+        while i < rules.slots.count() { st.offsets.push(rules.slots.offsetOf(u32.from(i))); i = i + 1usize; }
+        i = 0usize;
+        while i < rules.pfieldCount() { st.pwords.push(rules.pfieldWord(i)); i = i + 1usize; }
+        each line in &found.lines { print <- "pegasus-server: store: "; printStr(line.view()); print <- "\n"; }
+        if !ignoreOld { each c in &found.changes { st.applyChange(rules, c); } }
+        rules.slots.refresh();
+        let us = (Instant.now().nanos() - t0) / 1000i64;
+        print <- "pegasus-server: store "; printStr(file); print <- ": ";
+        if ignoreOld { print <- "(left unread by the mutant) "; }
+        print <- u64.from(found.changes.len()); print <- " values in "; print <- u64.from(us); print <- " us\n";
+        if found.changes.len() > 0usize {
+          i = 0usize;
+          while i < st.fields.len() && i < shape.fields.len() {
+            if shape.fields[i].stored {
+              print <- "store: field "; printStr(shape.fields[i].name.view()); print <- " = ";
+              let v = f64.fromBits(*st.fields[i]);
+              if *st.partField[i] {
+                if v >= 0. && v < f64.from(shape.parts.len()) { printStr(shape.parts[usize.from(v)].view()); } else { print <- "none"; }
+              } else { print <- v; }
+              print <- "\n";
+            }
+            i = i + 1usize;
+          }
+        }
+        Some[NamedStore](st)
+      }
+      case let Err(e) {
+        var why = String(); why <- e;
+        print <- "pegasus-server: store "; printStr(file); print <- ": "; printStr(why.view()); print <- "\n";
+        None[NamedStore]
+      }
+    }
+  }
+
+  fn noteWord(self: &mut, i: usize, w: u64, out: &mut List[Change]) {
+    let at = i / PLACE_WORDS;
+    out.push(Change.ofWord(at / self.places, at % self.places, i % PLACE_WORDS, w));
+    self.pwords.set(i, w);
+  }
+
+  fn noteOffset(self: &mut, slot: usize, v: Vec3, out: &mut List[Change]) {
+    out.push(Change.ofOffset(slot, f64.from(v.x).bits(), f64.from(v.y).bits(), f64.from(v.z).bits()));
+    self.offsets.set(slot, v);
+  }
+
+  fn placeChanges(self: &mut, rules: &mut SimRules, out: &mut List[Change]) {
+    var i = 0usize;
+    while i < self.pwords.len() {
+      let w = rules.pfieldWord(i);
+      if w != *self.pwords[i] { self.noteWord(i, w, out); }
+      i = i + 1usize;
+    }
+  }
+
+  // The end of a step. False: the store failed, and the server must stop (it cannot keep its word)
+  pub fn endStep(self: &uni, rules: &mut SimRules, step: u64) bool {
+    var now = List[Change]();
+    var namesPart = false;
+    var i = 0usize;
+    while i < self.fields.len() {
+      let bits = rules.fieldValue(i).bits();
+      if bits != *self.fields[i] {
+        now.push(Change.ofField(i, bits));
+        self.fields.set(i, bits);
+        if *self.partField[i] { namesPart = true; }
+      }
+      i = i + 1usize;
+    }
+    let landed = rules.slots.takeLanded();
+    each l in &landed {
+      let s = usize.from(l.slot);
+      if s < self.offsets.len() && !sjSameVec(*self.offsets[s], l.offset) { self.noteOffset(s, l.offset, &mut now); }
+    }
+    if !self.placeAtCheckpoint { self.placeChanges(rules, &mut now); }
+    if now.len() > 0usize {
+      let t0 = Instant.now().nanos();
+      match self.kept.endStep(&now) {
+        case let Ok(u) {}
+        case let Err(e) { return false; }
+      }
+      if self.timing != 0u64 { self.cost(u64.from((Instant.now().nanos() - t0) / 1000i64)); }
+    }
+    if step % 60u64 == 0u64 {
+      var later = List[Change]();
+      i = 0usize;
+      while i < self.offsets.len() {
+        let slot = u32.from(i);
+        if !rules.slots.glidingSlot(slot) && !sjSameVec(*self.offsets[i], rules.slots.offsetOf(slot)) {
+          self.noteOffset(i, rules.slots.offsetOf(slot), &mut later);
+        }
+        i = i + 1usize;
+      }
+      if self.placeAtCheckpoint { self.placeChanges(rules, &mut later); }
+      match self.kept.checkpoint(&later) {
+        case let Ok(u) {}
+        case let Err(e) { return false; }
+      }
+    }
+    if self.dieAfter != 0u64 {
+      if namesPart && self.dieAt == 0u64 { self.dieAt = step + self.dieAfter; }
+      if self.dieAt != 0u64 && step >= self.dieAt {
+        print <- "pegasus-server: store: dying at step "; print <- step; print <- " (PEGASUS_STORE_DIE)\n";
+        libc.exit(9i32);
+      }
+    }
+    true
+  }
+
+  // One commit's cost; every 600 of them (or the window asked for), their mean, 99th percentile and longest
+  fn cost(self: &mut, us: u64) {
+    self.costs.push(us);
+    let window = if self.timing > 1u64 { usize.from(self.timing) } else { 600usize };
+    if self.costs.len() < window { return; }
+    var sorted = List[u64]();
+    var total = 0u64;
+    each c in &self.costs {
+      total = total + *c;
+      sorted.push(*c);
+      var k = sorted.len() - 1usize;
+      while k > 0usize && *sorted[k - 1usize] > *c { sorted.set(k, *sorted[k - 1usize]); k = k - 1usize; }
+      sorted.set(k, *c);
+    }
+    print <- "pegasus-server: store: "; print <- u64.from(window); print <- " commits, mean "; print <- total / u64.from(window); print <- " us, p99 "; print <- *sorted[(window * 99usize - 1usize) / 100usize];
+    print <- " us, max "; print <- *sorted[window - 1usize]; print <- " us\n";
+    self.costs.clear();
+  }
+}

@@ -1,0 +1,434 @@
+// worldstore: what a world's server keeps of its world (W311; `Incubator\3D Web\WI\world-store-design-2026-12-07.md`,
+// items 1-5). Four operations, with no SQL in them: open, endStep, checkpoint, close. Beneath them an Engine (engine.cone).
+//
+// Everything is keyed by NAME. The caller describes its world as it is now (a WorldShape: fields, place fields and parts,
+// each in the caller's own order); the store's `schema` table gives each name a number of its own, and rows hold those
+// numbers, never the caller's positions or slots. So reordering or adding in the world cannot misread what is kept.
+//
+// At open the shape is compared with the schema:
+//   - a name that is new is added, one that is gone is retired (its rows move to the retired_ tables),
+//   - a name whose type changed refuses the whole open, naming it, with nothing changed,
+//   - and before anything is changed a copy of the store is made beside it.
+// A field whose type is "part" holds a slot in the world; the store keeps the target part's number, and a target that is
+// no longer in the world comes back as -1 (references are weak), with a line saying so.
+
+mod worldstore;
+
+import collections use *;
+import time use *;
+import sqlite use *;
+
+const FORMAT = 1i64;
+
+/// A field as the world declares it now: its name, its type ("number", "truth", "part" or "text"), and whether it is kept
+pub struct FieldSpec {
+  pub name: String;
+  pub type: String;
+  pub stored: bool;
+}
+
+/// The world as it is now. Every index a Change uses is a position in one of these lists.
+pub struct WorldShape {
+  pub name: String;
+  pub parts: List[String];          // each part's path in the world's tree, by slot
+  pub fields: List[FieldSpec];
+  pub places: List[String];         // the place fields' names (each holds three words, per part)
+
+  pub fn empty(name: &str) WorldShape { WorldShape(String.from(name), List[String](), List[FieldSpec](), List[String]()) }
+}
+
+pub const CHANGE_FIELD = 0u8;       // 'at' a field, 'x' the bits of its f64 value (a part field: the slot, -1 for none)
+pub const CHANGE_OFFSET = 1u8;      // 'at' a slot; 'x', 'y', 'z' the bits of where it stands
+pub const CHANGE_WORD = 2u8;        // 'at' a slot, 'place' a place field, 'word' 0..2 of it, 'x' its bits
+
+/// One stored value, changed or recovered
+pub struct Change {
+  pub kind: u8;
+  pub at: usize;
+  pub place: usize;
+  pub word: usize;
+  pub x: u64;
+  pub y: u64;
+  pub z: u64;
+
+  pub fn ofField(f: usize, bits: u64) Change { Change(CHANGE_FIELD, f, 0usize, 0usize, bits, 0u64, 0u64) }
+  pub fn ofOffset(slot: usize, x: u64, y: u64, z: u64) Change { Change(CHANGE_OFFSET, slot, 0usize, 0usize, x, y, z) }
+  pub fn ofWord(slot: usize, k: usize, w: usize, bits: u64) Change { Change(CHANGE_WORD, slot, k, w, bits, 0u64, 0u64) }
+}
+
+/// What an open found: the values to put into the world, and lines worth telling whoever runs the server
+pub struct Loaded {
+  pub changes: List[Change];
+  pub lines: List[String];
+
+  pub fn empty() Loaded { Loaded(List[Change](), List[String]()) }
+}
+
+// One row of the schema (or of the retired one)
+struct Entry {
+  num: i64;
+  kind: String;                     // "field", "pfield" or "part"
+  name: String;
+  type: String;
+}
+
+fn refusal[T](why: &str) Result[T, AnyError] { Err[T, AnyError](AnyError.msg(why)) }
+
+fn with1(a: Value) Values { var v = List[Value](); v.push(a); v }
+fn with2(a: Value, b: Value) Values { var v = with1(a); v.push(b); v }
+fn with4(a: Value, b: Value, c: Value, d: Value) Values { var v = with2(a, b); v.push(c); v.push(d); v }
+fn none() Values { List[Value]() }
+
+fn entries(rows: &Rows) List[Entry] {
+  var out = List[Entry]();
+  var i = 0usize;
+  while i < rows.len() {
+    out.push(Entry(rows[i][0usize].asInt(), rows[i][1usize].asText(), rows[i][2usize].asText(), rows[i][3usize].asText()));
+    i = i + 1usize;
+  }
+  out
+}
+
+// "yyyymmdd-hhmmss", UTC
+fn stamp() String {
+  let secs = Timestamp.now().unixSeconds();
+  let day = secs / 86400i64;
+  let left = secs % 86400i64;
+  // days since 1970-01-01 to a civil date (H. Hinnant's algorithm)
+  let z = day + 719468i64;
+  let era = z / 146097i64;
+  let doe = z - era * 146097i64;
+  let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64;
+  let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64);
+  let mp = (5i64 * doy + 2i64) / 153i64;
+  let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64;
+  let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 };
+  let y = yoe + era * 400i64 + (if m <= 2i64 { 1i64 } else { 0i64 });
+  var out = String();
+  out <- y;
+  two(&mut out, m); two(&mut out, d);
+  out <- "-";
+  two(&mut out, left / 3600i64); two(&mut out, (left / 60i64) % 60i64); two(&mut out, left % 60i64);
+  out
+}
+fn two(out: &mut String, n: i64) { if n < 10i64 { out.appendByte('0'); } *out <- n; }
+
+// The shape's names of one kind, with their types
+fn wanted(shape: &WorldShape) List[Entry] {
+  var out = List[Entry]();
+  var i = 0usize;
+  while i < shape.fields.len() {
+    if shape.fields[i].stored { out.push(Entry(-1i64, String.from("field"), shape.fields[i].name.clone(), shape.fields[i].type.clone())); }
+    i = i + 1usize;
+  }
+  i = 0usize;
+  while i < shape.places.len() { out.push(Entry(-1i64, String.from("pfield"), shape.places[i].clone(), String.from("vector"))); i = i + 1usize; }
+  i = 0usize;
+  while i < shape.parts.len() { out.push(Entry(-1i64, String.from("part"), shape.parts[i].clone(), String.from("part"))); i = i + 1usize; }
+  out
+}
+
+fn find(list: &List[Entry], kind: &str, name: &str) Option[usize] {
+  var i = 0usize;
+  while i < list.len() {
+    if list[i].kind.view() == kind && list[i].name.view() == name { return Some[usize](i); }
+    i = i + 1usize;
+  }
+  None[usize]
+}
+
+// Why a stored field or place field cannot be read by this world: its name now means another type. "" when it can
+fn typeChange(old: &Entry, shape: &WorldShape, stored: &List[Entry]) String {
+  var why = String();
+  if old.kind.view() == "part" { return why; }
+  var now = String();
+  var i = 0usize;
+  var isPlace = false;
+  while i < shape.places.len() { if shape.places[i].view() == old.name.view() { isPlace = true; } i = i + 1usize; }
+  var isField = String();
+  i = 0usize;
+  while i < shape.fields.len() { if shape.fields[i].name.view() == old.name.view() { isField = shape.fields[i].type.clone(); } i = i + 1usize; }
+  if old.kind.view() == "field" {
+    if isField.len() > 0usize { if isField.view() != old.type.view() { now = isField.clone(); } }
+    else if isPlace && (find(stored, "pfield", old.name.view()) is None) { now = String.from("a place field"); }
+  } else if !isPlace && isField.len() > 0usize && (find(stored, "field", old.name.view()) is None) {
+    now = isField.clone();
+  }
+  if now.len() > 0usize {
+    why <- "the field '", old.name.view(), "' was ", if old.kind.view() == "pfield" { "a place field" } else { old.type.view() },
+      " in the store and is now ", now.view(), " in the world: rename it, or start a new store";
+  }
+  why
+}
+
+/// An open store of one world, over an engine
+pub struct WorldStore[E: Engine] {
+  engine: E;
+  fieldNum: List[i64];              // by the shape's field, the store's number (-1: not kept)
+  fieldIsPart: List[bool];
+  partNum: List[i64];               // by slot
+  placeNum: List[i64];              // by place field
+
+  /// Opens the store for the world 'shape' describes: refuses another world's, another format's, or a changed type;
+  /// otherwise brings the schema to the shape (copying the store aside first if that changes anything) and leaves in
+  /// 'rec' every value the store holds for it
+  pub fn open(var engine: E, shape: &WorldShape, rec: &mut Loaded) Result[WorldStore[E], AnyError] {
+    var store = WorldStore[E](engine, List[i64](), List[bool](), List[i64](), List[i64]());
+    store.prepare(shape, rec)?;
+    store.recover(shape, rec)?;
+    Ok[WorldStore[E], AnyError](store)
+  }
+
+  // The schema made to fit the shape, and the numbers of the shape's names taken from it
+  fn prepare(self: &uni, shape: &WorldShape, rec: &mut Loaded) Result[void, AnyError] {
+    let format = engine.run(Query.MetaGet, &with1(Value.text("format")))?;
+    let isNew = format.len() == 0usize;
+    if !isNew {
+      if format[0usize][0usize].asInt() != FORMAT { return refusal[void]("the store is of a format this server does not read"); }
+      let world = engine.run(Query.MetaGet, &with1(Value.text("world")))?;
+      let name = if world.len() > 0usize { world[0usize][0usize].asText() } else { String() };
+      if name.view() != shape.name.view() {
+        var why = String();
+        why <- "the store is of the world '", name.view(), "', not '", shape.name.view(), "'";
+        return refusal[void](why.view());
+      }
+    }
+    let live = entries(&engine.run(Query.SchemaAll, &none())?);
+    let retired = entries(&engine.run(Query.RetiredAll, &none())?);
+    var want = wanted(shape);
+
+    // types first, before anything is copied or changed
+    var i = 0usize;
+    while i < live.len() {
+      let why = typeChange(&live[i], shape, &live);
+      if why.len() > 0usize { return refusal[void](why.view()); }
+      i = i + 1usize;
+    }
+    var gone = List[usize]();
+    i = 0usize;
+    while i < live.len() {
+      match find(&want, live[i].kind.view(), live[i].name.view()) {
+        case let Some(w) { want[w].num = live[i].num; }
+        case is None { gone.push(i); }
+      }
+      i = i + 1usize;
+    }
+    var next = 1i64;
+    i = 0usize;
+    while i < live.len() { if live[i].num >= next { next = live[i].num + 1i64; } i = i + 1usize; }
+    i = 0usize;
+    while i < retired.len() { if retired[i].num >= next { next = retired[i].num + 1i64; } i = i + 1usize; }
+    var added = 0usize;
+    i = 0usize;
+    while i < want.len() { if want[i].num < 0i64 { added = added + 1usize; } i = i + 1usize; }
+
+    if !isNew && (added > 0usize || gone.len() > 0usize) {
+      var suffix = String.from("before-");
+      suffix <- stamp().view();
+      let to = engine.copyAside(suffix.view())?;
+      var line = String();
+      line <- "the world changed (", added, " names new, ", gone.len(), " gone); the store as it was is copied to ", to.view();
+      rec.lines.push(line);
+      // a gone and a new field of one type may be a rename, which the store cannot know
+      i = 0usize;
+      while i < gone.len() {
+        let g = &live[gone[i]];
+        var w = 0usize;
+        while w < want.len() {
+          if g.kind.view() != "part" && want[w].num < 0i64 && want[w].kind.view() == g.kind.view() && want[w].type.view() == g.type.view() {
+            var l = String();
+            l <- "'", g.name.view(), "' is gone and '", want[w].name.view(), "' is new, both ", g.type.view(),
+              ": the new one starts at its default (a renamed field's old value is in retired_field)";
+            rec.lines.push(l);
+          }
+          w = w + 1usize;
+        }
+        i = i + 1usize;
+      }
+    }
+
+    engine.begin()?;
+    let done = self.upgrade(shape, &live, &gone, &mut want, next, isNew, rec);
+    match done {
+      case let Ok(u) { engine.commit()?; }
+      case let Err(e) { _ = engine.rollback(); return Err[void, AnyError](e); }
+    }
+
+    i = 0usize;
+    while i < shape.fields.len() {
+      var num = -1i64;
+      if shape.fields[i].stored {
+        match find(&want, "field", shape.fields[i].name.view()) { case let Some(w) { num = want[w].num; } case is None {} }
+      }
+      fieldNum.push(num);
+      fieldIsPart.push(shape.fields[i].type.view() == "part");
+      i = i + 1usize;
+    }
+    i = 0usize;
+    while i < want.len() {
+      if want[i].kind.view() == "part" { partNum.push(want[i].num); }
+      else if want[i].kind.view() == "pfield" { placeNum.push(want[i].num); }
+      i = i + 1usize;
+    }
+    Ok[void, AnyError](nil)
+  }
+
+  // Inside one transaction: the meta rows of a new store, the gone names retired, the new ones numbered
+  fn upgrade(self: &uni, shape: &WorldShape, live: &List[Entry], gone: &List[usize], want: &mut List[Entry], from: i64,
+      isNew: bool, rec: &mut Loaded) Result[void, AnyError] {
+    if isNew {
+      _ = engine.run(Query.MetaPut, &with2(Value.text("format"), Value.int(FORMAT)))?;
+      _ = engine.run(Query.MetaPut, &with2(Value.text("world"), Value.text(shape.name.view())))?;
+    }
+    var i = 0usize;
+    while i < gone.len() {
+      let g = &live[gone[i]];
+      let num = with1(Value.int(g.num));
+      if g.kind.view() == "field" { _ = engine.run(Query.RetireField, &num)?; }
+      else if g.kind.view() == "pfield" { _ = engine.run(Query.RetirePField, &num)?; }
+      else { _ = engine.run(Query.RetirePart, &num)?; }
+      _ = engine.run(Query.RetireSchema, &num)?;
+      i = i + 1usize;
+    }
+    // a part field whose target has just gone holds none
+    let fields = engine.run(Query.FieldAll, &none())?;
+    i = 0usize;
+    while i < fields.len() {
+      let num = fields[i][0usize].asInt();
+      let target = fields[i][1usize].asInt();
+      var holder = String();
+      var path = String();
+      var k = 0usize;
+      while k < live.len() {
+        if live[k].num == num && live[k].type.view() == "part" && live[k].kind.view() == "field" { holder = live[k].name.clone(); }
+        k = k + 1usize;
+      }
+      k = 0usize;
+      while k < gone.len() {
+        if live[gone[k]].num == target && live[gone[k]].kind.view() == "part" { path = live[gone[k]].name.clone(); }
+        k = k + 1usize;
+      }
+      if holder.len() > 0usize && path.len() > 0usize {
+        _ = engine.run(Query.FieldPut, &with2(Value.int(num), Value.int(-1i64)))?;
+        var l = String();
+        l <- "the field '", holder.view(), "' pointed at the part '", path.view(), "', which is no longer in the world: it is none";
+        rec.lines.push(l);
+      }
+      i = i + 1usize;
+    }
+    var next = from;
+    i = 0usize;
+    while i < want.len() {
+      if want[i].num < 0i64 {
+        _ = engine.run(Query.SchemaPut, &with4(Value.int(next), Value.text(want[i].kind.view()), Value.text(want[i].name.view()), Value.text(want[i].type.view())))?;
+        want[i].num = next;
+        next = next + 1i64;
+      }
+      i = i + 1usize;
+    }
+    Ok[void, AnyError](nil)
+  }
+
+  // Every value the store holds, as changes in the shape's positions
+  fn recover(self: &uni, shape: &WorldShape, rec: &mut Loaded) Result[void, AnyError] {
+    var top = 0i64;
+    var i = 0usize;
+    while i < partNum.len() { if *partNum[i] > top { top = *partNum[i]; } i = i + 1usize; }
+    i = 0usize;
+    while i < fieldNum.len() { if *fieldNum[i] > top { top = *fieldNum[i]; } i = i + 1usize; }
+    i = 0usize;
+    while i < placeNum.len() { if *placeNum[i] > top { top = *placeNum[i]; } i = i + 1usize; }
+    // by store number: the position in the shape's list, -1 for none (numbers are never shared between the kinds)
+    var at = List[i64]();
+    i = 0usize;
+    while i <= usize.from(top) { at.push(-1i64); i = i + 1usize; }
+    i = 0usize;
+    while i < partNum.len() { at.set(usize.from(*partNum[i]), i64.from(i)); i = i + 1usize; }
+    i = 0usize;
+    while i < fieldNum.len() { if *fieldNum[i] >= 0i64 { at.set(usize.from(*fieldNum[i]), i64.from(i)); } i = i + 1usize; }
+    i = 0usize;
+    while i < placeNum.len() { at.set(usize.from(*placeNum[i]), i64.from(i)); i = i + 1usize; }
+
+    let fields = engine.run(Query.FieldAll, &none())?;
+    i = 0usize;
+    while i < fields.len() {
+      let f = posOf(&at, fields[i][0usize].asInt());
+      if f >= 0i64 {
+        var bits = u64.from(fields[i][1usize].asInt());
+        if *fieldIsPart[usize.from(f)] { bits = f64.from(posOf(&at, fields[i][1usize].asInt())).bits(); }
+        rec.changes.push(Change.ofField(usize.from(f), bits));
+      }
+      i = i + 1usize;
+    }
+    let offsets = engine.run(Query.OffsetAll, &none())?;
+    i = 0usize;
+    while i < offsets.len() {
+      let s = posOf(&at, offsets[i][0usize].asInt());
+      if s >= 0i64 {
+        rec.changes.push(Change.ofOffset(usize.from(s), u64.from(offsets[i][1usize].asInt()), u64.from(offsets[i][2usize].asInt()), u64.from(offsets[i][3usize].asInt())));
+      }
+      i = i + 1usize;
+    }
+    let words = engine.run(Query.PFieldAll, &none())?;
+    i = 0usize;
+    while i < words.len() {
+      let s = posOf(&at, words[i][0usize].asInt());
+      let k = posOf(&at, words[i][1usize].asInt());
+      if s >= 0i64 && k >= 0i64 {
+        rec.changes.push(Change.ofWord(usize.from(s), usize.from(k), usize.from(words[i][2usize].asInt()), u64.from(words[i][3usize].asInt())));
+      }
+      i = i + 1usize;
+    }
+    Ok[void, AnyError](nil)
+  }
+
+  fn put(self: &uni, c: &Change) Result[void, AnyError] {
+    if c.kind == CHANGE_FIELD {
+      let num = *fieldNum[c.at];
+      if num < 0i64 { return Ok[void, AnyError](nil); }
+      var v = i64.from(c.x);
+      if *fieldIsPart[c.at] {
+        let slot = f64.fromBits(c.x);
+        v = if slot >= 0. && slot < f64.from(partNum.len()) { *partNum[usize.from(slot)] } else { -1i64 };
+      }
+      _ = engine.run(Query.FieldPut, &with2(Value.int(num), Value.int(v)))?;
+    } else if c.kind == CHANGE_OFFSET {
+      _ = engine.run(Query.OffsetPut, &with4(Value.int(*partNum[c.at]), Value.int(i64.from(c.x)), Value.int(i64.from(c.y)), Value.int(i64.from(c.z))))?;
+    } else {
+      _ = engine.run(Query.PFieldPut, &with4(Value.int(*partNum[c.at]), Value.int(*placeNum[c.place]), Value.int(i64.from(c.word)), Value.int(i64.from(c.x))))?;
+    }
+    Ok[void, AnyError](nil)
+  }
+
+  // The changes in one transaction: all of them kept once this returns Ok, or none
+  fn write(self: &uni, changes: &List[Change]) Result[void, AnyError] {
+    if changes.len() == 0usize { return Ok[void, AnyError](nil); }
+    engine.begin()?;
+    var i = 0usize;
+    while i < changes.len() {
+      match self.put(&changes[i]) {
+        case let Ok(u) {}
+        case let Err(e) { _ = engine.rollback(); return Err[void, AnyError](e); }
+      }
+      i = i + 1usize;
+    }
+    engine.commit()
+  }
+
+  /// What a step changed that must never be lost: kept, on disk, when this returns Ok
+  pub fn endStep(self: &uni, changes: &List[Change]) Result[void, AnyError] { self.write(changes) }
+
+  /// What may be a little old after a crash, written now and then
+  pub fn checkpoint(self: &uni, changes: &List[Change]) Result[void, AnyError] { self.write(changes) }
+
+  pub fn close(self: &uni) { engine.close(); }
+
+  /// The engine underneath, for an engine's own business (the tests read what their engine in memory holds)
+  pub fn under(self: &uni) &uni E { &uni self.engine }
+}
+
+// Where in the shape the store's number 'num' is, -1 when it is not there
+fn posOf(at: &List[i64], num: i64) i64 {
+  if num < 0i64 || usize.from(num) >= at.len() { return -1i64; }
+  *at[usize.from(num)]
+}
