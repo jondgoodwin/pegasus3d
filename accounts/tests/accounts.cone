@@ -14,6 +14,7 @@ import collections use *;
 import fs;
 import stdio use *;
 import jose use *;
+import cryptohash use *;
 import sqlite use *;
 import actors;
 import accounts use *;
@@ -67,7 +68,9 @@ const M_INVITED = 9usize;  // profile (0: dropped), inviting account, expires
 const M_TRANSFERS = 10usize; // token hash, profile, from, expires, used
 const M_BANS = 11usize;    // profile, created
 const M_STRIKES = 12usize; // account, count
-const M_TABLES = 13usize;
+const M_DEVICES = 13usize; // device hash, user code, created, expires, interval, last poll, state, account, profile
+const M_MISSES = 14usize;  // client, created
+const M_TABLES = 15usize;
 
 alias MemTables = List[Rows];
 
@@ -351,6 +354,59 @@ pub struct MemEngine is Engine {
         else { let v = Value.int(had[0usize][0usize].asInt() + 1i64); self.set(M_STRIKES, 0usize, &args[0usize], 1usize, &v); }
       }
       case is StrikesOf { out = self.found(M_STRIKES, 0usize, &args[0usize], 1usize, 2usize); }
+      case is LockDrop {
+        var keep = List[Values]();
+        var i = 0usize;
+        while i < tables[M_LOCKS].len() { if !same(&tables[M_LOCKS][i][0usize], &args[0usize]) { keep.push(rowOf(&tables[M_LOCKS][i])); } i = i + 1usize; }
+        tables[M_LOCKS] = keep;
+      }
+      case is DeviceInsert {
+        var r = rowOf(args);
+        r.push(Value.int(0i64)); r.push(Value.int(0i64));
+        r.push(Value.blob(List[u8]().view())); r.push(Value.blob(List[u8]().view()));
+        tables[M_DEVICES].push(r);
+      }
+      case is DevicesPurge {
+        var keep = List[Values]();
+        var i = 0usize;
+        while i < tables[M_DEVICES].len() { if tables[M_DEVICES][i][3usize].asInt() >= args[0usize].asInt() { keep.push(rowOf(&tables[M_DEVICES][i])); } i = i + 1usize; }
+        tables[M_DEVICES] = keep;
+      }
+      case is DeviceByUser {
+        var i = 0usize;
+        while i < tables[M_DEVICES].len() {
+          if same(&tables[M_DEVICES][i][1usize], &args[0usize]) {
+            var r = List[Value]();
+            r.push(copyOf(&tables[M_DEVICES][i][0usize])); r.push(copyOf(&tables[M_DEVICES][i][3usize])); r.push(copyOf(&tables[M_DEVICES][i][6usize]));
+            out.push(r);
+          }
+          i = i + 1usize;
+        }
+      }
+      case is DeviceByHash {
+        var i = 0usize;
+        while i < tables[M_DEVICES].len() {
+          if same(&tables[M_DEVICES][i][0usize], &args[0usize]) {
+            var r = List[Value]();
+            r.push(copyOf(&tables[M_DEVICES][i][3usize])); r.push(copyOf(&tables[M_DEVICES][i][6usize])); r.push(copyOf(&tables[M_DEVICES][i][5usize]));
+            r.push(copyOf(&tables[M_DEVICES][i][4usize])); r.push(copyOf(&tables[M_DEVICES][i][7usize])); r.push(copyOf(&tables[M_DEVICES][i][8usize]));
+            out.push(r);
+          }
+          i = i + 1usize;
+        }
+      }
+      case is DevicePoll {
+        self.set(M_DEVICES, 0usize, &args[0usize], 5usize, &args[1usize]);
+        self.set(M_DEVICES, 0usize, &args[0usize], 4usize, &args[2usize]);
+      }
+      case is DeviceAnswer {
+        self.set(M_DEVICES, 0usize, &args[0usize], 6usize, &args[1usize]);
+        self.set(M_DEVICES, 0usize, &args[0usize], 7usize, &args[2usize]);
+        self.set(M_DEVICES, 0usize, &args[0usize], 8usize, &args[3usize]);
+      }
+      case is DeviceSpend { let v = Value.int(3i64); self.set(M_DEVICES, 0usize, &args[0usize], 6usize, &v); }
+      case is MissInsert { tables[M_MISSES].push(rowOf(args)); }
+      case is MissesSince { out = self.counted(M_MISSES, 0usize, 1usize, args); }
     }
     Ok[Rows, AnyError](out)
   }
@@ -788,6 +844,7 @@ actor Holders[E: Engine] {
   let d3 = (await svc.verify(own("dana@example.org"), cd3, late1)).unwrap();
   expect(has(reason(await svc.acceptTransfer(d3.access.clone(), old, own("8765"), late1)).view(), "too long"), "90 days after it froze, it cannot be claimed");
   endCase();
+  _ = await Grants[E]().run(svc);
   _ = await svc.close();
 
   beginCase("daily cap");
@@ -806,6 +863,227 @@ actor Holders[E: Engine] {
 
     print <- "all checks ran over "; print <- (if file.len() > 0usize { "SqliteEngine" } else { "MemEngine" }); print <- "\n";
     true
+  }
+}
+
+fn sameBytes(a: &List[u8], b: &List[u8]) bool {
+  if a.len() != b.len() { return false; }
+  var i = 0usize;
+  while i < a.len() { if a[i] != b[i] { return false; } i = i + 1usize; }
+  true
+}
+
+// A profile code as it was kept before scrypt: SHA-256, no salt
+fn oldHashOf(code: &str) List[u8] {
+  let b: &Array[u8] = code;
+  let h = sha256(b);
+  var out = List[u8]();
+  var i = 0usize;
+  while i < 32usize { out.push(h[i]); i = i + 1usize; }
+  out
+}
+
+// The hash of a profile code: salted scrypt, its parameters with it, and the old form still read
+fn scryptChecks() {
+  beginCase("scrypt profile codes");
+  let h1 = hashCode("4321");
+  let h2 = hashCode("4321");
+  expectInt(i64.from(h1.len()), 52i64, "a kept code is format, 3 parameters, 16 of salt and 32 of hash");
+  expect(!sameBytes(&h1, &h2), "two profiles with the same code have different hashes");
+  expect(codeMatches(h1.view(), "4321"), "the code matches its hash");
+  expect(!codeMatches(h1.view(), "4322"), "another code does not");
+  expect(!codeMatches(h1.view(), ""), "nor an empty one");
+  let old = oldHashOf("4321");
+  expect(codeIsOld(old.view()) && !codeIsOld(h1.view()), "the old form is told from the new");
+  expect(codeMatches(old.view(), "4321") && !codeMatches(old.view(), "4322"), "an old SHA-256 hash still verifies");
+  var damaged = h1.clone();
+  damaged[1usize] = 40u8;
+  expect(!codeMatches(damaged.view(), "4321"), "a stored hash cannot ask for an absurd cost");
+  endCase();
+}
+
+// TEST ONLY: an engine that keeps the first profile code it is given the old way (SHA-256 of "4321"), and refuses any later write
+// of an old-form hash: so a code that is not rehashed at its next right entry is caught by the write
+pub struct OldFirst[E: Engine] is Engine {
+  inner: E;
+  puts: i64;
+
+  pub fn make(inner: E) OldFirst[E] { OldFirst[E](inner, 0i64) }
+
+  pub fn run(self: &uni, q: Query, args: &Values) Result[Rows, AnyError] {
+    if q == Query.LockPut {
+      puts = puts + 1i64;
+      if puts == 1i64 {
+        var changed = rowOf(args);
+        changed[1usize] = Value.blob(oldHashOf("4321").view());
+        return inner.run(q, &changed);
+      }
+      if args[1usize].asBlob().len() == 32usize { return Err[Rows, AnyError](AnyError.msg("an old-form hash was written again")); }
+    }
+    inner.run(q, args)
+  }
+
+  pub fn begin(self: &uni) Result[void, AnyError] { inner.begin() }
+  pub fn commit(self: &uni) Result[void, AnyError] { inner.commit() }
+  pub fn rollback(self: &uni) Result[void, AnyError] { inner.rollback() }
+  pub fn close(self: &uni) { inner.close(); }
+}
+
+actor Rehash[E: Engine] {
+  pub async fn run(self, svc: AccountStore[E]) bool {
+    beginCase("an old hash is rehashed at the next right entry");
+    let t = 8000000i64;
+    let w = "test-world";
+    let code = (await svc.requestCode(own("old@example.org"), own("10.6.0.1"), t)).unwrap();
+    let s = (await svc.verify(own("old@example.org"), code, t)).unwrap();
+    expect(!failed(await svc.setLock(s.access.clone(), own("4321"), own(""), t)), "a code is set (kept the old way by this engine)");
+    expect(failed(await svc.statementFor(s.access.clone(), own(""), own(w), own("n"), own(""), t)), "it is needed");
+    expect(!failed(await svc.statementFor(s.access.clone(), own(""), own(w), own("n"), own("4321"), t)), "the old hash verifies, and is written again as scrypt");
+    expect(!failed(await svc.statementFor(s.access.clone(), own(""), own(w), own("n"), own("4321"), t)), "and verifies so");
+    expect(has(reason(await svc.statementFor(s.access.clone(), own(""), own(w), own("n"), own("0000"), t)).view(), "wrong"), "a wrong code is refused");
+    expect(!failed(await svc.statementFor(s.access.clone(), own(""), own(w), own("n"), own("4321"), t)), "the right one still works");
+    endCase();
+    _ = await svc.close();
+    true
+  }
+}
+
+// Resetting a forgotten code, invitation links and the device grant
+actor Grants[E: Engine] {
+  pub async fn signIn(self, svc: AccountStore[E], email: String, client: String, now: i64) Session {
+    let code = (await svc.requestCode(email.clone(), client, now)).unwrap();
+    (await svc.verify(email, code, now)).unwrap()
+  }
+
+  pub async fn run(self, svc: AccountStore[E]) bool {
+    _ = await self.reset(svc);
+    _ = await self.links(svc);
+    _ = await self.device(svc);
+    true
+  }
+
+  pub async fn reset(self, svc: AccountStore[E]) bool {
+  let w = "test-world";
+
+  beginCase("resetting a forgotten profile code");
+  let r0 = 5000000i64;
+  let k = await self.signIn(svc, own("reset@example.org"), own("10.5.0.1"), r0);
+  expect(!failed(await svc.setLock(k.access.clone(), own("4321"), own(""), r0)), "a code is set");
+  expect(failed(await svc.statementFor(k.access.clone(), own(""), own(w), own("n"), own(""), r0)), "and is needed");
+  let kr = (await svc.refresh(k.refresh.clone(), r0 + 5i64)).unwrap();
+  expect(has(reason(await svc.resetLock(kr.access.clone(), own(""), r0 + 5i64)).view(), "sign in again"), "an access token from a refresh cannot reset it");
+  expect(failed(await svc.resetLock(k.access.clone(), own(""), r0 + 601i64)), "a sign-in older than 10 minutes cannot");
+  expect(failed(await svc.resetLock(own("not.a.token"), own(""), r0 + 5i64)), "nor can a wrong token");
+  expect(!(await svc.resetLock(k.access.clone(), own(""), r0 + 10i64)).unwrap(), "a fresh sign-in clears the code without the old one");
+  expect(!failed(await svc.statementFor(k.access.clone(), own(""), own(w), own("n"), own(""), r0 + 10i64)), "and none is needed");
+  expect(failed(await svc.resetLock(k.access.clone(), own("12"), r0 + 11i64)), "a new code of 2 digits is refused");
+  expect((await svc.resetLock(k.access.clone(), own("8765"), r0 + 12i64)).unwrap(), "a fresh sign-in sets a new code without the old one");
+  expect(failed(await svc.statementFor(k.access.clone(), own(""), own(w), own("n"), own("4321"), r0 + 13i64)), "the old code is no more");
+  expect(!failed(await svc.statementFor(k.access.clone(), own(""), own(w), own("n"), own("8765"), r0 + 13i64)), "the new one works");
+  let mine = (await svc.profiles(k.access.clone(), r0 + 13i64)).unwrap();
+  let ownId = mine[0usize].id.clone();
+  let dv = (await svc.startDevice(r0 + 20i64)).unwrap();
+  expect(has(reason(await svc.answerDevice(k.access.clone(), dv.userCode.clone(), ownId.clone(), own(""), true, own("10.5.0.1"), r0 + 21i64)).view(), "profile code is needed"), "a device for the holder's own profile needs its code");
+  expect((await svc.answerDevice(k.access.clone(), dv.userCode.clone(), ownId.clone(), own("8765"), true, own("10.5.0.1"), r0 + 22i64)).unwrap(), "and is approved with it");
+  let dtok = (await svc.pollDevice(dv.deviceCode.clone(), r0 + 30i64)).unwrap();
+  let inv = (await svc.makeInvite(k.access.clone(), 1i64, own("adult"), own("8765"), r0 + 40i64)).unwrap();
+  let pal = (await svc.openInvite(inv.clone(), own("Pal"), r0 + 41i64)).unwrap();
+  expect(has(reason(await svc.resetLock(pal.access.clone(), own(""), r0 + 42i64)).view(), "one profile only"), "an invited sign-in cannot reset it");
+  expect(has(reason(await svc.resetLock(dtok.access.clone(), own(""), r0 + 42i64)).view(), "one profile only"), "nor can a device's");
+  let k2 = await self.signIn(svc, own("reset@example.org"), own("10.5.0.1"), r0 + 100i64);
+  expect(!(await svc.resetLock(k2.access.clone(), own(""), r0 + 101i64)).unwrap(), "a fresh sign-in clears the code again");
+  expect(failed(await svc.refresh(dtok.refresh.clone(), r0 + 102i64)), "and that ends the device's sign-in");
+  expect(!failed(await svc.refresh(pal.refresh.clone(), r0 + 102i64)), "but not an invited profile's");
+  endCase();
+  true
+  }
+
+  pub async fn links(self, svc: AccountStore[E]) bool {
+  beginCase("invitation links");
+  let l0 = 6000000i64;
+  let h = await self.signIn(svc, own("linker@example.org"), own("10.5.1.1"), l0);
+  expect(!failed(await svc.setLock(h.access.clone(), own("4321"), own(""), l0)), "a code is set");
+  let tok = (await svc.makeInvite(h.access.clone(), 2i64, own("13to17"), own("4321"), l0)).unwrap();
+  let about = (await svc.aboutInvite(tok.clone(), l0 + 5i64)).unwrap();
+  expect(about.inviter.view() == "linker", "the link names the inviter");
+  expect(about.ageBand.view() == "13to17", "and the age band");
+  expectInt(about.expires, l0 + 172800i64, "and when it lapses");
+  let gone = reason(await svc.aboutInvite(own("nonsense"), l0));
+  expect(gone.len() > 0usize, "a token that is not known is refused");
+  let pal2 = (await svc.openInvite(tok.clone(), own("Pal"), l0 + 6i64)).unwrap();
+  expect(reason(await svc.aboutInvite(tok.clone(), l0 + 7i64)) == gone, "once claimed, the link says no more than an unknown one");
+  let tok2 = (await svc.makeInvite(h.access.clone(), 1i64, own("adult"), own("4321"), l0)).unwrap();
+  expect(!failed(await svc.aboutInvite(tok2.clone(), l0 + 86399i64)), "a link shows until it lapses");
+  expect(reason(await svc.aboutInvite(tok2.clone(), l0 + 86400i64)) == gone, "once lapsed, it says no more than an unknown one");
+  endCase();
+  true
+  }
+
+  pub async fn device(self, svc: AccountStore[E]) bool {
+  let w = "test-world";
+  beginCase("device grant");
+  let d0 = 7000000i64;
+  let client = "10.5.2.1";
+  let o = await self.signIn(svc, own("devowner@example.org"), own(client), d0);
+  let mine2 = (await svc.profiles(o.access.clone(), d0)).unwrap();
+  let ownId2 = mine2[0usize].id.clone();
+  let d1 = (await svc.startDevice(d0)).unwrap();
+  expectInt(i64.from(d1.userCode.len()), 9i64, "the user code is XXXX-XXXX");
+  expect(d1.userCode.view()[4usize] == '-', "with a dash in the middle");
+  expectInt(d1.expiresIn, 600i64, "it lasts 10 minutes");
+  expectInt(d1.interval, 5i64, "and is polled every 5 seconds");
+  expect(d1.deviceCode.len() >= 43usize, "the device code is long");
+  expect(reason(await svc.pollDevice(d1.deviceCode.clone(), d0 + 1i64)) == "authorization_pending", "pending until approved");
+  expect(reason(await svc.pollDevice(d1.deviceCode.clone(), d0 + 2i64)) == "slow_down", "a poll 1 second on is too soon");
+  expect(reason(await svc.pollDevice(d1.deviceCode.clone(), d0 + 12i64)) == "authorization_pending", "10 seconds on is in time (the interval grew by 5)");
+  var typed = String();
+  var ti = 0usize;
+  while ti < d1.userCode.len() { if d1.userCode.view()[ti] != '-' { typed.appendByte(d1.userCode.view()[ti]); } ti = ti + 1usize; }
+  expect((await svc.answerDevice(o.access.clone(), own(lower(typed.view()).view()), ownId2.clone(), own(""), true, own(client), d0 + 14i64)).unwrap(), "the code typed small with no dash is approved");
+  expect(reason(await svc.pollDevice(d1.deviceCode.clone(), d0 + 15i64)) == "slow_down", "polling too soon after approval is still slow_down");
+  let dtok2 = (await svc.pollDevice(d1.deviceCode.clone(), d0 + 30i64)).unwrap();
+  expect(has(reason(await svc.holderOf(dtok2.access.clone(), d0 + 30i64)).view(), "one profile only"), "the device's tokens are not the holder's");
+  expect(has(reason(await svc.profiles(dtok2.access.clone(), d0 + 30i64)).view(), "one profile only"), "and cannot list profiles");
+  expect(!failed(await svc.refresh(dtok2.refresh.clone(), d0 + 31i64)), "its refresh token works");
+  expect(reason(await svc.pollDevice(d1.deviceCode.clone(), d0 + 60i64)) == "invalid_grant", "a device code is good once");
+  expect(failed(await svc.answerDevice(o.access.clone(), d1.userCode.clone(), ownId2.clone(), own(""), true, own(client), d0 + 61i64)), "and its user code is answered once");
+  expect(reason(await svc.pollDevice(own("no-such-device-code"), d0 + 60i64)) == "invalid_grant", "an unknown device code is invalid_grant");
+
+  let d2 = (await svc.startDevice(d0 + 100i64)).unwrap();
+  expect(!(await svc.answerDevice(o.access.clone(), d2.userCode.clone(), own(""), own(""), false, own(client), d0 + 101i64)).unwrap(), "a device can be refused");
+  expect(reason(await svc.pollDevice(d2.deviceCode.clone(), d0 + 102i64)) == "access_denied", "and is told so");
+
+  let d3 = (await svc.startDevice(d0 + 200i64)).unwrap();
+  expect(reason(await svc.pollDevice(d3.deviceCode.clone(), d0 + 800i64)) == "expired_token", "after 10 minutes the device code is expired_token");
+  expect(failed(await svc.answerDevice(o.access.clone(), d3.userCode.clone(), ownId2.clone(), own(""), true, own(client), d0 + 801i64)), "and its user code is no more");
+
+  expect(!failed(await svc.setLock(o.access.clone(), own("4321"), own(""), d0 + 900i64)), "the owner sets a code");
+  let kid = (await svc.addProfile(o.access.clone(), own("Little"), own("under13"), own("4321"), d0 + 900i64)).unwrap();
+  let guestTok = (await svc.makeInvite(o.access.clone(), 1i64, own("adult"), own("4321"), d0 + 900i64)).unwrap();
+  let guest = (await svc.openInvite(guestTok.clone(), own("Guest"), d0 + 901i64)).unwrap();
+  var guestId = String();
+  let all2 = (await svc.profiles(o.access.clone(), d0 + 902i64)).unwrap();
+  var gi = 0usize;
+  while gi < all2.len() { if all2[gi].aliasName.view() == "Guest" { guestId = all2[gi].id.clone(); } gi = gi + 1usize; }
+  let d4 = (await svc.startDevice(d0 + 903i64)).unwrap();
+  expect(has(reason(await svc.answerDevice(o.access.clone(), d4.userCode.clone(), guestId.clone(), own(""), true, own(client), d0 + 904i64)).view(), "invited profile"), "an invited profile is not given to a device");
+  expect(failed(await svc.answerDevice(o.access.clone(), d4.userCode.clone(), own("nobody"), own(""), true, own(client), d0 + 904i64)), "nor a profile that is not the holder's");
+  expect(failed(await svc.answerDevice(o.access.clone(), d4.userCode.clone(), ownId2.clone(), own("0000"), true, own(client), d0 + 904i64)), "the holder's own profile needs the right code");
+  expect((await svc.answerDevice(o.access.clone(), d4.userCode.clone(), kid.id.clone(), own(""), true, own(client), d0 + 905i64)).unwrap(), "a child's profile needs none");
+  let dtok4 = (await svc.pollDevice(d4.deviceCode.clone(), d0 + 910i64)).unwrap();
+  expect(!failed(await svc.statementFor(dtok4.access.clone(), own(""), own(w), own("n"), own(""), d0 + 910i64)), "the device speaks as the child");
+  expect(failed(await svc.statementFor(dtok4.access.clone(), ownId2.clone(), own(w), own("n"), own("4321"), d0 + 910i64)), "and not as the holder's own profile");
+
+  let d5 = (await svc.startDevice(d0 + 1000i64)).unwrap();
+  let badUser = own("BBBB-BBBB");
+  var wrong = 0i64;
+  while wrong < 5i64 { expect(has(reason(await svc.answerDevice(o.access.clone(), badUser.clone(), kid.id.clone(), own(""), true, own("10.5.3.1"), d0 + 1001i64 + wrong)).view(), "not known"), "a wrong user code is refused"); wrong = wrong + 1i64; }
+  expect(has(reason(await svc.answerDevice(o.access.clone(), d5.userCode.clone(), kid.id.clone(), own(""), true, own("10.5.3.1"), d0 + 1010i64)).view(), "too many wrong device codes"), "after 5 wrong from one address, even the right one is refused");
+  expect(!failed(await svc.answerDevice(o.access.clone(), d5.userCode.clone(), kid.id.clone(), own(""), true, own("10.5.3.2"), d0 + 1011i64)), "but another address is not held up");
+  let d6 = (await svc.startDevice(d0 + 1700i64)).unwrap();
+  expect(!failed(await svc.answerDevice(o.access.clone(), d6.userCode.clone(), kid.id.clone(), own(""), true, own("10.5.3.1"), d0 + 1700i64)), "10 minutes on, the first address may try again");
+  endCase();
+  true
   }
 }
 
@@ -828,6 +1106,12 @@ fn main() i32 {
 
   let inMemory = Checker[MemEngine]();
   inMemory.run(store[MemEngine](MemEngine.open(), 0i64), store[MemEngine](MemEngine.open(), 3i64), String());
+  actors.waitQuiet();
+
+  scryptChecks();
+
+  let rehash = Rehash[OldFirst[MemEngine]]();
+  rehash.run(store[OldFirst[MemEngine]](OldFirst[MemEngine].make(MemEngine.open()), 0i64));
   actors.waitQuiet();
 
   done()
