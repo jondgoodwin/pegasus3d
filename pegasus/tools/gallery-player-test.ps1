@@ -132,12 +132,12 @@ try {
 
   # --- 1: three shooters at once; a refresh token is spent once, so each signed-in client starts after the one before kept its new one
   $s = Start-Server $dir $udp $db "$tmp\jwks.json"
-  $cA = Start-Shooter 'ada' $ada @('400,flock.b[12].body', '520,flock.b[37].body') 1500
+  $cA = Start-Shooter 'ada' $ada @('400,flock.b[12].body', '520,flock.b[37].body') 9000
   $null = Wait-Text $s.out 'signed in as' 40
   Start-Sleep -Milliseconds 1500
-  $cK = Start-Shooter 'konner' $konner @('420,flock.b[5].body', '540,flock.b[20].body', '660,flock.b[21].body') 1500
+  $cK = Start-Shooter 'konner' $konner @('420,flock.b[5].body', '540,flock.b[20].body', '660,flock.b[21].body') 9000
   $null = Wait-Text $s.out 'Konner' 40
-  $cG = Start-Shooter 'guest' $guest @('600,flock.b[44].body') 1500
+  $cG = Start-Shooter 'guest' $guest @('600,flock.b[44].body') 9000
   Start-Sleep -Seconds 40
   $pa = Players $cA; $pk = Players $cK; $pg2 = Players $cG
   Write-Output "   Ada's last line: $($pa.line)"
