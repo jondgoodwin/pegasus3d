@@ -172,8 +172,110 @@ fn keptSecret(dir: &str, name: &str) List[u8] {
   made
 }
 
+// What the Signer tells Player (W320): the badge and the sign-in sheet follow these
+pub const NEWS_GUEST = 1u32;        // a statement was sent as a guest
+pub const NEWS_PRIVATE = 2u32;      // one was sent as this profile ('text': its alias)
+pub const NEWS_LOCK = 3u32;         // the profile wants its code ('text': why)
+pub const NEWS_CODE_SENT = 4u32;
+pub const NEWS_NEW = 5u32;          // the account was just made: it wants an alias and an age band
+pub const NEWS_SIGNED_IN = 6u32;    // signed in, or another profile chosen: join again
+pub const NEWS_REFUSED = 7u32;      // ('text': why)
+pub const NEWS_PROFILES = 8u32;     // ('text': the account's aliases, one to a line)
+pub const NEWS_INVITED = 9u32;      // the profile just sent was made by an invitation (W322)
+
+pub struct SignNews {
+  pub kind: u32;
+  pub text: String;
+}
+
+fn holds(text: &str, part: &str) bool {
+  var i = 0usize;
+  while i + part.len() <= text.len() {
+    var k = 0usize;
+    while k < part.len() && text[i + k] == part[k] { k = k + 1usize; }
+    if k == part.len() { return true; }
+    i = i + 1usize;
+  }
+  false
+}
+
+// The "name" a statement carries (the profile's alias): the first of its dot-parted pieces that has one
+fn statedName(statement: &str) String {
+  var part = String();
+  var i = 0usize;
+  while i <= statement.len() {
+    if i == statement.len() || statement[i] == '.' {
+      match unb64u(part.view()) {
+        case let Some(v) {
+          var decoded = String();
+          decoded.appendBytes(v.view());
+          let name = textField(decoded.view(), "name");
+          if name.len() > 0usize { return name; }
+        }
+        case is None[List[u8]] {}
+      }
+      part = String();
+    } else { part.appendByte(statement[i]); }
+    i = i + 1usize;
+  }
+  String()
+}
+
+// Whether a statement says its profile was made by an invitation (W322)
+fn statedInvited(statement: &str) bool {
+  var part = String();
+  var i = 0usize;
+  while i <= statement.len() {
+    if i == statement.len() || statement[i] == '.' {
+      match unb64u(part.view()) {
+        case let Some(v) {
+          var decoded = String();
+          decoded.appendBytes(v.view());
+          let bytes: &Array[u8] = decoded.view();
+          match json.parse(bytes) {
+            case let Ok(j) { if j.boolOr("invited", false) { return true; } }
+            case let Err(e) {}
+          }
+        }
+        case is None[List[u8]] {}
+      }
+      part = String();
+    } else { part.appendByte(statement[i]); }
+    i = i + 1usize;
+  }
+  false
+}
+
+// Every alias in a GET /profiles answer, one to a line
+fn aliasLines(text: &str) String {
+  var out = String();
+  let bytes: &Array[u8] = text;
+  match json.parse(bytes) {
+    case let Ok(j) {
+      match j.get("profiles") {
+        case let Some(list) {
+          var i = 0usize;
+          while i < list.len() {
+            match list.at(i) {
+              case let Some(p) { match p.getText("alias") { case let Some(v) { out.append(v); out.appendByte(10u8); } case is None[&str] {} } }
+              case is None {}
+            }
+            i = i + 1usize;
+          }
+        }
+        case is None {}
+      }
+    }
+    case let Err(e) {}
+  }
+  out
+}
+
 actor Signer {
   poster: Poster;
+  news: Option[Sender[SignNews]];   // where Player hears of it (W320)
+  access: String;                   // the last access token, kept for a minute: a refresh token is single use
+  accessAt: Instant;
   accountUrl: String;               // the service's address, http://HOST:PORT
   dir: String;                      // where the token and the device's secrets are kept
   guest: bool;                      // never use a token: always a guest
@@ -181,7 +283,90 @@ actor Signer {
 
   lock: String;                     // --lock: the holder's profile code (empty: none given)
 
-  fn init(self: &new, accountUrl: String, dir: String, guest: bool, profile: String, lock: String) { *self = Self(Poster(), accountUrl, dir, guest, profile, lock); }
+  fn init(self: &new, accountUrl: String, dir: String, guest: bool, profile: String, lock: String) {
+    *self = Self(Poster(), None[Sender[SignNews]], String(), Instant.now(), accountUrl, dir, guest, profile, lock);
+  }
+
+  fn tell(self: &mut, kind: u32, text: String) {
+    match &mut news {
+      case var &mut Some(s) { _ = s.send(SignNews(kind, text)); }
+      else {}
+    }
+  }
+
+  pub async fn tellTo(self, to: Sender[SignNews]) {
+    news = Some[Sender[SignNews]](to);
+    // a kept token is shown on the badge only once a statement is sent; until then the person is a guest here
+  }
+
+  // The sheet's first step: ask for a code for 'email'
+  pub async fn sheetCode(self, email: String) {
+    var body = String.from("{");
+    addText(&uni body, "email", email.view());
+    body.append("}");
+    let a = await poster.post(self.endpoint("/code"), body, String());
+    if a.status == 200u32 { self.tell(NEWS_CODE_SENT, String()); }
+    else { self.tell(NEWS_REFUSED, self.why(&a)); }
+  }
+
+  fn why(self: &, a: &Answer) String {
+    if a.status == 0u32 { return String.from("the account service did not answer"); }
+    let e = textField(a.text.view(), "error");
+    if e.len() > 0usize { e } else { a.text.clone() }
+  }
+
+  pub async fn sheetVerify(self, email: String, code: String) {
+    var body = String.from("{");
+    addText(&uni body, "email", email.view());
+    addText(&uni body, "code", code.view());
+    body.append("}");
+    let a = await poster.post(self.endpoint("/verify"), body, String());
+    let token = textField(a.text.view(), "refresh");
+    if a.status == 200u32 && token.len() > 0usize && self.keepToken(token.view()) {
+      print <- "signin: signed in as "; printStr(textField(a.text.view(), "name").view()); print <- "\n";
+      guest = false;
+      profile = String();
+      lock = String();
+      access = textField(a.text.view(), "access");
+      accessAt = Instant.now();
+      var made = false;
+      let bytes: &Array[u8] = a.text.view();
+      match json.parse(bytes) {
+        case let Ok(j) { made = j.boolOr("new", false); }
+        case let Err(e) {}
+      }
+      self.tell(if made { NEWS_NEW } else { NEWS_SIGNED_IN }, String());
+    } else { self.tell(NEWS_REFUSED, self.why(&a)); }
+  }
+
+  // A new account's own alias and age band
+  pub async fn sheetName(self, called: String, band: String) {
+    let token = await self.newAccess();
+    let list = await poster.fetch(self.endpoint("/profiles"), token.clone());
+    var body = String.from("{");
+    addText(&uni body, "profile", profileId(list.text.view(), "").view());
+    addText(&uni body, "alias", called.view());
+    addText(&uni body, "ageBand", band.view());
+    body.append("}");
+    let a = await poster.post(self.endpoint("/profiles/update"), body, token);
+    if a.status == 200u32 { self.tell(NEWS_SIGNED_IN, String()); }
+    else { self.tell(NEWS_REFUSED, self.why(&a)); }
+  }
+
+  pub async fn listProfiles(self) {
+    let token = await self.newAccess();
+    if token.len() == 0usize { self.tell(NEWS_PROFILES, String()); return; }
+    let list = await poster.fetch(self.endpoint("/profiles"), token);
+    self.tell(NEWS_PROFILES, aliasLines(list.text.view()));
+  }
+
+  // Join as the profile 'called' from now on (empty: keep the one chosen), with its code 'withCode'
+  pub async fn choose(self, called: String, withCode: String) {
+    if called.len() > 0usize { profile = called; }
+    lock = withCode;
+    guest = false;
+    self.tell(NEWS_SIGNED_IN, String());
+  }
 
   // Keep the refresh token in the protected store; once it is there, a plain `refresh.txt` from before is deleted
   fn keepToken(self: &, token: &str) bool {
@@ -273,6 +458,7 @@ actor Signer {
 
   // A new access token from the kept refresh token, or "" when there is none or it was refused
   async fn newAccess(self) String {
+    if access.len() > 0usize && Instant.now() - accessAt < Duration.fromSeconds(60i64) { return access.clone(); }
     let token = self.keptToken();
     if token.len() == 0usize { return String(); }
     var rb = String.from("{\"refresh\":\"");
@@ -283,6 +469,8 @@ actor Signer {
     let access = textField(r.text.view(), "access");
     if r.status == 200u32 && fresh.len() > 0usize && access.len() > 0usize {
       _ = self.keepToken(fresh.view());      // the old one is spent: the new one is kept before anything else is done
+      self.access = access.clone();
+      accessAt = Instant.now();
       return access;
     }
     print <- "signin: the token was not accepted ("; printStr(r.text.view()); print <- ")\n";
@@ -388,7 +576,11 @@ actor Signer {
         sb.append("\"}");
         let s = await poster.post(self.endpoint("/statement"), sb, access);
         if s.status == 200u32 { text = textField(s.text.view(), "statement"); }
-        else { print <- "signin: the service would not sign a statement: "; printStr(s.text.view()); print <- "\n"; }
+        else {
+          print <- "signin: the service would not sign a statement: "; printStr(s.text.view()); print <- "\n";
+          let said = self.why(&s);
+          if holds(said.view(), "profile code") { self.tell(NEWS_LOCK, said); }
+        }
       }
     }
     if profile.len() > 0usize && text.len() == 0usize {
@@ -399,8 +591,15 @@ actor Signer {
       print <- "signin: signed in, but the service signed no statement; none is sent\n";
       return;
     }
-    if text.len() == 0usize { text = self.guestStatement(nonce.view(), worldId.view()); print <- "signin: answering the server as a guest\n"; }
-    else { print <- "signin: answering the server as the signed-in person\n"; }
+    if text.len() == 0usize {
+      text = self.guestStatement(nonce.view(), worldId.view());
+      print <- "signin: answering the server as a guest\n";
+      self.tell(NEWS_GUEST, String());
+    } else {
+      print <- "signin: answering the server as the signed-in person\n";
+      self.tell(NEWS_PRIVATE, statedName(text.view()));
+      if statedInvited(text.view()) { self.tell(NEWS_INVITED, String()); }
+    }
     sim.statementReady(text);
   }
 }

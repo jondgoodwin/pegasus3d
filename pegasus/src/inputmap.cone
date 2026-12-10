@@ -1,0 +1,810 @@
+// The input mapping layer (W265, a proof of concept of `WI\input-standard-proposal-2026-12-02.md`; the proposal is not agreed).
+// Four layers, as the proposal draws them:
+//   device  : named signals ("key.w", "xr.left.primary", "mouse.dx"), set each poll with InputMap.set; Player's hook is
+//             feedDevices below, which turns the shell's InputSample and Render's HandRay into signals;
+//   binding : a line of the table (data\input-bindings.map): which signal, in which form (press, release, tap, hold, axis, or a
+//             chord), in which mode and band, makes which action;
+//   action  : a named action with a value and the phase that fired it (Resolved), for Player to carry out;
+//   mode    : Using or Building, and the stack of seven bands in which the highest band with a binding for an input wins and
+//             the input stops there. Bands 1-5 are the browser's; a world reaches only band 6, by named slots.
+// Every binding and band is in the table, so a decision on the proposal changes a line, not code. This file has no GPU and
+// no actor: it is driven by inputcheck.cone (the --checks) and used by Player.
+
+pub const BAND_RESERVED = 1u32;
+pub const BAND_OVERLAY = 2u32;
+pub const BAND_TYPING = 3u32;
+pub const BAND_HELD = 4u32;
+pub const BAND_MODE = 5u32;
+pub const BAND_WORLD = 6u32;
+pub const BAND_BASE = 7u32;
+pub const MODE_ANY = 0u32;
+pub const MODE_USING = 1u32;
+pub const MODE_BUILDING = 2u32;
+pub const FORM_PRESS = 1u32;
+pub const FORM_RELEASE = 2u32;
+pub const FORM_TAP = 3u32;
+pub const FORM_HOLD = 4u32;
+pub const FORM_AXIS = 5u32;
+pub const TAP_MS = 300u64;               // a tap is down and up within this
+pub const HOLD_MS = 500u32;              // a hold is down for this, unless the table says "hold:2000"
+
+// the check mutants (PEGASUS_MUTANT): the lowest band wins; a world may bind a reserved input
+pub const MUT_LOWEST_WINS = 1u32;
+pub const MUT_WORLD_REACHES = 2u32;
+
+// One line of the table
+struct Binding {
+  profile: String;
+  mode: u32;
+  band: u32;
+  inputs: List[String];             // a chord's parts: the last is the trigger, the others must be down
+  form: u32;
+  ms: u32;                          // a hold's time
+  action: String;                   // (a slot's binding takes its action from the world)
+  value: f32;
+  when: String;                     // the context that must be on ("" none)
+  slot: String;                     // the world's slot this physical input stands for ("" none): band 6
+}
+
+// What a world bound a slot to, in one of its contexts ("" is the world's own base context)
+struct WorldBind { scope: String; slot: String; action: String; }
+
+// A held state: while 'input' is down (in the mode) the context is on
+struct ContextRule { mode: u32; input: String; scope: String; }
+
+// A signal's state between polls
+struct Level {
+  name: String;
+  value: f32;
+  down: bool;
+  downAt: u64;
+  fired: u32;                       // the longest hold that has fired in this press (a tap does not follow a hold)
+}
+
+// What the map made of the input: one action
+pub struct Resolved {
+  pub name: String;                 // "world.use", "browser.menu", "build.undo", "person.talk.send"
+  pub value: f32;
+  pub phase: u32;                   // FORM_...: the form that fired it
+  pub input: String;                // the signal
+  pub band: u32;
+}
+
+alias Bindings = List[Binding];
+alias WorldBinds = List[WorldBind];
+alias ContextRules = List[ContextRule];
+alias Levels = List[Level];
+alias Resolveds = List[Resolved];
+alias InputNames = List[String];
+
+pub struct InputMap {
+  binds: Bindings;
+  worlds: WorldBinds;
+  rules: ContextRules;
+  levels: Levels;
+  flags: InputNames;                     // contexts the browser switched on: "overlay", "typing", and any a hook names
+  held: InputNames;                      // the held states on now (rebuilt each step)
+  stack: InputNames;                     // the contexts the world switched on, oldest first
+  mode: u32;
+  canBuild: bool;                   // Building is on only where the person may build
+  mutant: u32;
+  pub problem: String;              // the table's first fault ("" none)
+  pub out: Resolveds;               // the actions of the last step
+  pub last: String;                 // the last action resolved that was not a stick's axis
+  pub lastSeq: u64;                 // how many there have been
+
+  pub fn make(mutant: u32) InputMap {
+    InputMap(Bindings(), WorldBinds(), ContextRules(), Levels(), InputNames(), InputNames(), InputNames(), MODE_USING, true, mutant, String(), Resolveds(), String(), 0u64)
+  }
+
+  // Read the table's text; a fault is in `problem` (and what was read before it stays)
+  pub fn load(self: &mut, text: &str) {
+    var number = 0u64;
+    var start = 0usize;
+    while start < text.len() && problem.len() == 0usize {
+      var line = String();
+      var i = start;
+      while i < text.len() && text[i] != '\n' { if text[i] != '\r' { line.appendByte(text[i]); } i = i + 1usize; }
+      start = i + 1usize;
+      number = number + 1u64;
+      var words = imWords(line.view());
+      if words.len() == 0usize || words[0usize].view()[0usize] == '#' { continue; }
+      let fault = self.addLine(&words);
+      if fault.len() > 0usize { problem <- "line ", number, ": ", fault.view(); }
+    }
+  }
+
+  fn addLine(self: &mut, w: &List[String]) String {
+    let head = w[0usize].view();
+    var fault = String();
+    if head == "bind" {
+      if w.len() < 7usize { fault.append("bind wants: profile mode band input form action [value] [when=context]"); return fault; }
+      let wantMode = imModeOf(w[2usize].view());
+      let wantBand = imBandOf(w[3usize].view());
+      if wantMode > 2u32 { fault <- "unknown mode ", w[2usize].view(); return fault; }
+      if wantBand == 0u32 { fault <- "unknown band ", w[3usize].view(); return fault; }
+      var b = Binding(String.from(w[1usize].view()), wantMode, wantBand, imSplit(w[4usize].view(), '+'), 0u32, 0u32, String.from(w[6usize].view()), 1., String(), String());
+      fault = self.setForm(&mut b, w[5usize].view());
+      var k = 7usize;
+      while k < w.len() && fault.len() == 0usize {
+        let word = w[k].view();
+        if word.len() > 5usize && imStartsWith(word, "when=") { b.when = imAfter(word, 5usize); }
+        else {
+          let v, ok = imNumber(word);
+          if ok { b.value = v; } else { fault <- "not a value or when=: ", word; }
+        }
+        k = k + 1usize;
+      }
+      if fault.len() == 0usize { binds.push(b); }
+    } else if head == "slot" {
+      if w.len() != 5usize { fault.append("slot wants: profile slot input form"); return fault; }
+      var b = Binding(String.from(w[1usize].view()), MODE_USING, BAND_WORLD, imSplit(w[3usize].view(), '+'), 0u32, 0u32, String(), 1., String(), String.from(w[2usize].view()));
+      fault = self.setForm(&mut b, w[4usize].view());
+      if fault.len() == 0usize { binds.push(b); }
+    } else if head == "slotdefault" {
+      if w.len() != 3usize { fault.append("slotdefault wants: slot action"); return fault; }
+      worlds.push(WorldBind(String(), String.from(w[1usize].view()), String.from(w[2usize].view())));
+    } else if head == "context" {
+      if w.len() != 5usize { fault.append("context wants: profile mode input context"); return fault; }
+      let ruleMode = imModeOf(w[2usize].view());
+      if ruleMode > 2u32 { fault <- "unknown mode ", w[2usize].view(); return fault; }
+      rules.push(ContextRule(ruleMode, String.from(w[3usize].view()), String.from(w[4usize].view())));
+    } else {
+      fault <- "not a directive: ", head;
+    }
+    fault
+  }
+
+  fn setForm(self: &, b: &mut Binding, word: &str) String {
+    var fault = String();
+    var name = String();
+    var ms = 0u32;
+    var i = 0usize;
+    while i < word.len() && word[i] != ':' { name.appendByte(word[i]); i = i + 1usize; }
+    if i < word.len() {
+      let v, ok = imNumber(imAfter(word, i + 1usize).view());
+      if !ok || v < 1. { fault <- "bad hold time in ", word; return fault; }
+      ms = u32.from(v);
+    }
+    if name.view() == "press" { b.form = FORM_PRESS; }
+    else if name.view() == "release" { b.form = FORM_RELEASE; }
+    else if name.view() == "tap" { b.form = FORM_TAP; }
+    else if name.view() == "hold" { b.form = FORM_HOLD; b.ms = if ms > 0u32 { ms } else { HOLD_MS }; }
+    else if name.view() == "axis" { b.form = FORM_AXIS; }
+    else { fault <- "unknown form ", word; }
+    fault
+  }
+
+  // ---- device layer: signals
+
+  // A signal's value now (a button is 0 or 1; a stick or the mouse's movement is its value)
+  pub fn set(self: &mut, name: &str, value: f32) {
+    var i = 0usize;
+    while i < levels.len() {
+      if levels[i].name.view() == name { levels[i].value = value; return; }
+      i = i + 1usize;
+    }
+    levels.push(Level(String.from(name), value, false, 0u64, 0u32));
+  }
+
+  // Whether the signal is held now (W277: the radial lets go when its button does)
+  pub fn down(self: &, name: &str) bool { self.isDown(name) }
+
+  // The inputs the table binds to an action, as a line of words: "browser.menu: key.escape xr.left.menu pad.start" (the settings show these)
+  pub fn bindingsOf(self: &, action: &str) String {
+    var s = String();
+    s <- action, ":";
+    var i = 0usize;
+    while i < binds.len() {
+      if binds[i].action.view() == action {
+        s <- " ";
+        var k = 0usize;
+        while k < binds[i].inputs.len() {
+          if k > 0usize { s <- "+"; }
+          s <- binds[i].inputs[k].view();
+          k = k + 1usize;
+        }
+      }
+      i = i + 1usize;
+    }
+    s
+  }
+
+  fn isDown(self: &, name: &str) bool {
+    var i = 0usize;
+    while i < levels.len() {
+      if levels[i].name.view() == name { return levels[i].down; }
+      i = i + 1usize;
+    }
+    false
+  }
+
+  // ---- mode and contexts
+
+  pub fn currentMode(self: &) u32 { mode }
+  pub fn modeName(self: &) &str { if mode == MODE_BUILDING { "building" } else { "using" } }
+  pub fn setMode(self: &mut, m: u32) { if m == MODE_USING || (m == MODE_BUILDING && canBuild) { mode = m; } }
+  pub fn setCanBuild(self: &mut, can: bool) { canBuild = can; if !can { mode = MODE_USING; } }
+
+  // The browser switches its own contexts ("overlay": a browser overlay is open; "typing": a text field has focus)
+  pub fn setFlag(self: &mut, name: &str, on: bool) {
+    var i = 0usize;
+    while i < flags.len() {
+      if flags[i].view() == name {
+        if !on { var rest = InputNames(); var k = 0usize; while k < flags.len() { if k != i { rest.push(String.from(flags[k].view())); } k = k + 1usize; } flags = rest; }
+        return;
+      }
+      i = i + 1usize;
+    }
+    if on { flags.push(String.from(name)); }
+  }
+
+  fn flagOn(self: &, name: &str) bool {
+    var i = 0usize;
+    while i < flags.len() { if flags[i].view() == name { return true; } i = i + 1usize; }
+    i = 0usize;
+    while i < held.len() { if held[i].view() == name { return true; } i = i + 1usize; }
+    false
+  }
+
+  fn modeFits(self: &, m: u32) bool { m == MODE_ANY || m == mode }
+
+  // ---- world layer: a world binds only slots
+
+  // A world binds one of band 6's named slots to an action of its own, in one of its contexts ("" is its base). The refusal
+  // message is returned (empty: accepted). A reserved input, a browser band's input, anything but a slot, and an action of
+  // the browser's or the person's are refused.
+  pub fn worldBind(self: &mut, scope: &str, slot: &str, action: &str) String {
+    var said = String();
+    if !self.isSlot(slot) {
+      let band = self.bandOfInput(slot);
+      if band > 0u32 && band < BAND_WORLD && (mutant & MUT_WORLD_REACHES) == 0u32 {
+        said <- "refused: ", slot, " is ", if band == BAND_RESERVED { "a reserved input" } else { "a browser input" }, " (band ", band, " ", imBandName(band), "); a world binds only slots (", self.slotNames().view(), ")";
+        return said;
+      }
+      if band > 0u32 && band < BAND_WORLD { worlds.push(WorldBind(String.from(scope), String.from(slot), String.from(action))); return said; }   // (the mutant)
+      said <- "refused: ", slot, " is not a slot; a world binds only slots (", self.slotNames().view(), "), the browser decides the input";
+      return said;
+    }
+    if !imStartsWith(action, "world.") {
+      said <- "refused: a world sends only world.* actions, not ", action;
+      return said;
+    }
+    var i = 0usize;
+    while i < worlds.len() {
+      if worlds[i].scope.view() == scope &&worlds[i].slot.view() == slot { worlds[i].action = String.from(action); return said; }
+      i = i + 1usize;
+    }
+    worlds.push(WorldBind(String.from(scope), String.from(slot), String.from(action)));
+    said
+  }
+
+  // A world switches one of its own contexts on or off (on foot, in a vehicle, its own menu): the later one on wins in band 6.
+  // The browser's contexts are not its to switch.
+  pub fn worldContext(self: &mut, name: &str, on: bool) String {
+    var said = String();
+    if name.len() == 0usize || name == "overlay" || name == "typing" || imStartsWith(name, "held.") || imStartsWith(name, "mode") || imStartsWith(name, "browser") {
+      said <- "refused: ", name, " is a browser context, a world switches only its own";
+      return said;
+    }
+    var i = 0usize;
+    while i < stack.len() {
+      if stack[i].view() == name {
+        if !on { var rest = InputNames(); var k = 0usize; while k < stack.len() { if k != i { rest.push(String.from(stack[k].view())); } k = k + 1usize; } stack = rest; }
+        return said;
+      }
+      i = i + 1usize;
+    }
+    if on { stack.push(String.from(name)); }
+    said
+  }
+
+  fn isSlot(self: &, name: &str) bool {
+    var i = 0usize;
+    while i < binds.len() { if binds[i].slot.len() > 0usize && binds[i].slot.view() == name { return true; } i = i + 1usize; }
+    false
+  }
+
+  fn slotNames(self: &) String {
+    var names = InputNames();
+    var i = 0usize;
+    while i < binds.len() {
+      if binds[i].slot.len() > 0usize {
+        var known = false;
+        var k = 0usize;
+        while k < names.len() { if names[k].view() == binds[i].slot.view() { known = true; } k = k + 1usize; }
+        if !known { names.push(String.from(binds[i].slot.view())); }
+      }
+      i = i + 1usize;
+    }
+    var s = String();
+    i = 0usize;
+    while i < names.len() { if i > 0usize { s.append(", "); } s.append(names[i].view()); i = i + 1usize; }
+    s
+  }
+
+  // The highest of bands 1-5 that binds this input in any mode (0: none): what a world may not touch
+  fn bandOfInput(self: &, name: &str) u32 {
+    var best = 0u32;
+    var i = 0usize;
+    while i < binds.len() {
+      if binds[i].band < BAND_WORLD && binds[i].inputs.len() > 0usize && binds[i].inputs[binds[i].inputs.len() - 1usize].view() == name && binds[i].band > best { best = binds[i].band; }
+      i = i + 1usize;
+    }
+    best
+  }
+
+  // What the world bound a slot to now: its newest context that binds it, else its base context's, else the browser's default
+  fn slotAction(self: &, slot: &str) String {
+    var k = stack.len();
+    while k > 0usize {
+      k = k - 1usize;
+      var i = 0usize;
+      while i < worlds.len() { if worlds[i].scope.view() == stack[k].view() && worlds[i].slot.view() == slot { return String.from(worlds[i].action.view()); } i = i + 1usize; }
+    }
+    var i = 0usize;
+    while i < worlds.len() { if worlds[i].scope.len() == 0usize && worlds[i].slot.view() == slot { return String.from(worlds[i].action.view()); } i = i + 1usize; }
+    String()
+  }
+
+  // ---- binding layer: which bindings answer an input now
+
+  // Whether binding b is on, for the signal
+  fn fits(self: &, b: usize, name: &str) bool {
+    let n = binds[b].inputs.len();
+    if n == 0usize || binds[b].inputs[n - 1usize].view() != name { return false; }
+    if !self.modeFits(binds[b].mode) { return false; }
+    let band = binds[b].band;
+    if band == BAND_OVERLAY && !self.flagOn("overlay") { return false; }
+    if band == BAND_TYPING && !self.flagOn("typing") { return false; }
+    if binds[b].when.len() > 0usize && !self.flagOn(binds[b].when.view()) { return false; }
+    if band == BAND_WORLD && (mode != MODE_USING || self.slotAction(binds[b].slot.view()).len() == 0usize) { return false; }
+    var k = 0usize;
+    while k + 1usize < n { if !self.isDown(binds[b].inputs[k].view()) { return false; } k = k + 1usize; }
+    true
+  }
+
+  // The bindings that answer a signal: those of the highest band that has one (the lowest, in the mutant), and of those a
+  // longer chord hides a shorter one
+  fn winners(self: &, name: &str) List[usize] {
+    var best = 0u32;
+    var list = List[usize]();
+    var b = 0usize;
+    while b < binds.len() {
+      if self.fits(b, name) {
+        let band = binds[b].band;
+        // band 1 (reserved) is the highest in force, base (7) the lowest: the lowest number wins; the mutant has the base answer first
+        let better = if (mutant & MUT_LOWEST_WINS) != 0u32 { band > best } else { best == 0u32 || band < best };
+        if better { best = band; list.clear(); }
+        if band == best { list.push(b); }
+      }
+      b = b + 1usize;
+    }
+    var longest = 1usize;
+    b = 0usize;
+    while b < list.len() { if binds[list[b]].inputs.len() > longest { longest = binds[list[b]].inputs.len(); } b = b + 1usize; }
+    if longest == 1usize { return list; }
+    var chords = List[usize]();
+    b = 0usize;
+    while b < list.len() { if binds[list[b]].inputs.len() == longest { chords.push(list[b]); } b = b + 1usize; }
+    chords
+  }
+
+  // ---- action layer: one step
+
+  // Resolve this poll's signals into actions (self.out). nowMs is any steady clock.
+  pub fn step(self: &mut, nowMs: u64) {
+    out.clear();
+    held.clear();
+    var c = 0usize;
+    while c < rules.len() {
+      if self.modeFits(rules[c].mode) && self.isDown(rules[c].input.view()) { held.push(String.from(rules[c].scope.view())); }
+      c = c + 1usize;
+    }
+    // (the held states are read from the levels as the last poll left them: one poll late, which no one can tell)
+    var i = 0usize;
+    while i < levels.len() {
+      let v = levels[i].value;
+      let isDown = v > 0.5 || v < -0.5;
+      if isDown || levels[i].down || v != 0. { self.runSignal(i, isDown, nowMs); }
+      i = i + 1usize;
+    }
+  }
+
+  fn runSignal(self: &mut, i: usize, isDown: bool, nowMs: u64) {
+    let name = String.from(levels[i].name.view());
+    let v = levels[i].value;
+    let was = levels[i].down;
+    let win = self.winners(name.view());
+    if win.len() == 0usize { levels[i].down = isDown; if isDown && !was { levels[i].downAt = nowMs; levels[i].fired = 0u32; } return; }
+    if isDown && !was {
+      levels[i].down = true;
+      levels[i].downAt = nowMs;
+      levels[i].fired = 0u32;
+      var k = 0usize;
+      while k < win.len() { if binds[win[k]].form == FORM_PRESS { self.emit(win[k], 1., FORM_PRESS, name.view()); } k = k + 1usize; }
+    }
+    if isDown {
+      let heldMs = nowMs - levels[i].downAt;
+      var k = 0usize;
+      while k < win.len() {
+        let ms = binds[win[k]].ms;
+        if binds[win[k]].form == FORM_HOLD && heldMs >= u64.from(ms) && levels[i].fired < ms {
+          levels[i].fired = ms;
+          self.emit(win[k], 1., FORM_HOLD, name.view());
+        }
+        k = k + 1usize;
+      }
+    }
+    if !isDown && was {
+      levels[i].down = false;
+      let heldMs = nowMs - levels[i].downAt;
+      var k = 0usize;
+      while k < win.len() {
+        let form = binds[win[k]].form;
+        if form == FORM_RELEASE { self.emit(win[k], 1., FORM_RELEASE, name.view()); }
+        if form == FORM_TAP && heldMs <= TAP_MS && levels[i].fired == 0u32 { self.emit(win[k], 1., FORM_TAP, name.view()); }
+        k = k + 1usize;
+      }
+    }
+    if v != 0. {
+      var k = 0usize;
+      while k < win.len() { if binds[win[k]].form == FORM_AXIS { self.emit(win[k], v, FORM_AXIS, name.view()); } k = k + 1usize; }
+    }
+  }
+
+  fn emit(self: &mut, b: usize, value: f32, phase: u32, input: &str) {
+    var action = String.from(binds[b].action.view());
+    if binds[b].slot.len() > 0usize { action = self.slotAction(binds[b].slot.view()); }
+    if action.len() == 0usize { return; }
+    let band = binds[b].band;
+    out.push(Resolved(String.from(action.view()), value * binds[b].value, phase, String.from(input), band));
+    if phase != FORM_AXIS {
+      // the browser's own action, switching the mode, is carried out here so the next input sees the new mode
+      if action.view() == "browser.mode.toggle" { self.setMode(if mode == MODE_USING { MODE_BUILDING } else { MODE_USING }); }
+      if action.view() == "browser.mode.building" { self.setMode(MODE_BUILDING); }
+      if action.view() == "browser.mode.using" { self.setMode(MODE_USING); }
+      last = String();
+      last <- action.view(), " ", imPhaseName(phase), " of ", input, " (band ", band, " ", imBandName(band), ")";
+      lastSeq = lastSeq + 1u64;
+    }
+  }
+
+  // ---- the readout
+
+  // The mode and the stack of bands in force, highest first: "using: reserved > mode > world(foot) > base"
+  pub fn stackText(self: &) String {
+    var s = String();
+    s <- self.modeName(), ": reserved";
+    if self.flagOn("overlay") { s.append(" > overlay"); }
+    if self.flagOn("typing") { s.append(" > typing"); }
+    if held.len() > 0usize { s.append(" > held("); var i = 0usize; while i < held.len() { if i > 0usize { s.append(","); } s.append(held[i].view()); i = i + 1usize; } s.append(")"); }
+    s <- " > mode(", self.modeName(), ")";
+    if mode == MODE_USING {
+      s.append(" > world(");
+      var i = 0usize;
+      while i < stack.len() { s <- stack[i].view(), ","; i = i + 1usize; }
+      s.append("own)");
+    }
+    s.append(" > base");
+    s
+  }
+}
+
+// ---- table-line helpers
+
+fn imWords(line: &str) List[String] {
+  var words = List[String]();
+  var word = String();
+  var i = 0usize;
+  while i < line.len() {
+    let c = line[i];
+    if c == ' ' || c == '\t' { if word.len() > 0usize { words.push(word); word = String(); } }
+    else { word.appendByte(c); }
+    i = i + 1usize;
+  }
+  if word.len() > 0usize { words.push(word); }
+  words
+}
+
+fn imSplit(text: &str, at: u8) List[String] {
+  var parts = List[String]();
+  var part = String();
+  var i = 0usize;
+  while i < text.len() {
+    if text[i] == at { parts.push(part); part = String(); } else { part.appendByte(text[i]); }
+    i = i + 1usize;
+  }
+  parts.push(part);
+  parts
+}
+
+fn imStartsWith(text: &str, prefix: &str) bool {
+  if text.len() < prefix.len() { return false; }
+  var i = 0usize;
+  while i < prefix.len() { if text[i] != prefix[i] { return false; } i = i + 1usize; }
+  true
+}
+
+fn imAfter(text: &str, from: usize) String {
+  var s = String();
+  var i = from;
+  while i < text.len() { s.appendByte(text[i]); i = i + 1usize; }
+  s
+}
+
+// A number such as -1, 1, 0.5; the second result says whether the text was one
+fn imNumber(text: &str) f32, bool {
+  var i = 0usize;
+  var negative = false;
+  if text.len() > 0usize && text[0usize] == '-' { negative = true; i = 1usize; }
+  if i >= text.len() { return 0., false; }
+  var whole: f32 = 0.;
+  var scale: f32 = 0.;
+  while i < text.len() {
+    let c = text[i];
+    if c == '.' { if scale != 0. { return 0., false; } scale = 1.; }
+    else if c >= '0' && c <= '9' {
+      let digit = f32.from(u32.from(c) - 48u32);
+      if scale == 0. { whole = whole * 10. + digit; }
+      else { scale = scale / 10.; whole = whole + digit * scale; }
+    } else { return 0., false; }
+    i = i + 1usize;
+  }
+  (if negative { 0. - whole } else { whole }), true
+}
+
+fn imModeOf(name: &str) u32 {
+  if name == "any" { return MODE_ANY; }
+  if name == "using" { return MODE_USING; }
+  if name == "building" { return MODE_BUILDING; }
+  9u32
+}
+
+fn imBandOf(name: &str) u32 {
+  if name == "reserved" { return BAND_RESERVED; }
+  if name == "overlay" { return BAND_OVERLAY; }
+  if name == "typing" { return BAND_TYPING; }
+  if name == "held" { return BAND_HELD; }
+  if name == "mode" { return BAND_MODE; }
+  if name == "world" { return BAND_WORLD; }
+  if name == "base" { return BAND_BASE; }
+  0u32
+}
+
+fn imBandName(band: u32) &str {
+  if band == BAND_RESERVED { return "reserved"; }
+  if band == BAND_OVERLAY { return "overlay"; }
+  if band == BAND_TYPING { return "typing"; }
+  if band == BAND_HELD { return "held"; }
+  if band == BAND_MODE { return "mode"; }
+  if band == BAND_WORLD { return "world"; }
+  "base"
+}
+
+fn imPhaseName(phase: u32) &str {
+  if phase == FORM_PRESS { return "press"; }
+  if phase == FORM_RELEASE { return "release"; }
+  if phase == FORM_TAP { return "tap"; }
+  if phase == FORM_HOLD { return "hold"; }
+  "axis"
+}
+
+// ---- device layer for Player: the shell's levels and Render's controller buttons become signals
+
+// The buttons the shell sends as bits of InputSample.levels, in order (bit 0 first)
+pub fn deviceLevelName(bit: u32) &str {
+  if bit == 0u32 { return "key.w"; }
+  if bit == 1u32 { return "key.a"; }
+  if bit == 2u32 { return "key.s"; }
+  if bit == 3u32 { return "key.d"; }
+  if bit == 4u32 { return "key.space"; }
+  if bit == 5u32 { return "key.c"; }
+  if bit == 6u32 { return "key.f"; }
+  if bit == 7u32 { return "key.tab"; }
+  if bit == 8u32 { return "key.e"; }
+  if bit == 9u32 { return "key.q"; }
+  if bit == 10u32 { return "key.z"; }
+  if bit == 11u32 { return "key.shift"; }
+  if bit == 12u32 { return "key.ctrl"; }
+  if bit == 13u32 { return "key.alt"; }
+  if bit == 14u32 { return "key.f2"; }
+  if bit == 15u32 { return "key.f3"; }
+  if bit == 16u32 { return "key.enter"; }
+  if bit == 17u32 { return "key.r"; }
+  if bit == 18u32 { return "key.h"; }
+  if bit == 19u32 { return "key.g"; }
+  if bit == 20u32 { return "key.l"; }
+  if bit == 21u32 { return "key.k"; }
+  if bit == 22u32 { return "key.delete"; }
+  if bit == 23u32 { return "key.left"; }
+  if bit == 24u32 { return "key.right"; }
+  if bit == 25u32 { return "mouse.left"; }
+  if bit == 26u32 { return "pad.south"; }
+  if bit == 27u32 { return "pad.west"; }
+  if bit == 28u32 { return "pad.east"; }
+  if bit == 29u32 { return "pad.start"; }
+  if bit == 30u32 { return "pad.select"; }
+  if bit == 31u32 { return "key.escape"; }
+  if bit == 32u32 { return "key.f11"; }
+  if bit == 33u32 { return "key.t"; }
+  ""
+}
+pub const DEVICE_LEVELS = 34u32;
+
+// The shell's bit for a signal's name (0: it sends none)
+pub fn deviceLevelBit(name: &str) u64 {
+  var bit = 0u32;
+  while bit < DEVICE_LEVELS {
+    if deviceLevelName(bit) == name { return 1u64 << u64.from(bit); }
+    bit = bit + 1u32;
+  }
+  0u64
+}
+
+// The signal of an SDL scancode the shell watches ("" none); the letters are SDL's A=4, and so on
+pub fn scancodeSignal(sc: u32) &str {
+  if sc == 26u32 { return "key.w"; }
+  if sc == 4u32 { return "key.a"; }
+  if sc == 22u32 { return "key.s"; }
+  if sc == 7u32 { return "key.d"; }
+  if sc == 44u32 { return "key.space"; }
+  if sc == 6u32 { return "key.c"; }
+  if sc == 9u32 { return "key.f"; }
+  if sc == 43u32 { return "key.tab"; }
+  if sc == 8u32 { return "key.e"; }
+  if sc == 20u32 { return "key.q"; }
+  if sc == 29u32 { return "key.z"; }
+  if sc == 225u32 || sc == 229u32 { return "key.shift"; }
+  if sc == 224u32 || sc == 228u32 { return "key.ctrl"; }
+  if sc == 226u32 || sc == 230u32 { return "key.alt"; }
+  if sc == 59u32 { return "key.f2"; }
+  if sc == 60u32 { return "key.f3"; }
+  if sc == 40u32 { return "key.enter"; }
+  if sc == 21u32 { return "key.r"; }
+  if sc == 11u32 { return "key.h"; }
+  if sc == 10u32 { return "key.g"; }
+  if sc == 15u32 { return "key.l"; }
+  if sc == 14u32 { return "key.k"; }
+  if sc == 76u32 { return "key.delete"; }
+  if sc == 80u32 { return "key.left"; }
+  if sc == 79u32 { return "key.right"; }
+  if sc == 41u32 { return "key.escape"; }
+  if sc == 68u32 { return "key.f11"; }
+  if sc == 23u32 { return "key.t"; }
+  ""
+}
+
+// A controller's buttons, as bits of HandRay.buttons (Render sets them): the left hand's six, then the right's
+pub fn xrButtonName(bit: u32) &str {
+  if bit == 0u32 { return "xr.left.primary"; }      // X
+  if bit == 1u32 { return "xr.left.secondary"; }    // Y
+  if bit == 2u32 { return "xr.left.grip"; }
+  if bit == 3u32 { return "xr.left.stickclick"; }
+  if bit == 4u32 { return "xr.left.menu"; }
+  if bit == 5u32 { return "xr.left.trigger"; }
+  if bit == 6u32 { return "xr.right.primary"; }     // A
+  if bit == 7u32 { return "xr.right.secondary"; }   // B
+  if bit == 8u32 { return "xr.right.grip"; }
+  if bit == 9u32 { return "xr.right.stickclick"; }
+  if bit == 10u32 { return "xr.right.menu"; }
+  if bit == 11u32 { return "xr.right.trigger"; }
+  ""
+}
+pub const XR_BUTTONS = 12u32;
+
+// What Player carries out each poll, as the sums of the actions the map made. These are today's: walking and climbing,
+// looking, the flight toggle and a press along the look.
+pub struct Intents {
+  pub forward: f32;
+  pub strafe: f32;
+  pub rise: f32;
+  pub lookX: f32;                   // the mouse's movement in pixels
+  pub lookY: f32;
+  pub flight: bool;                 // the flight toggle was pressed
+  pub usePress: bool;                    // the pointer's press
+}
+
+// The actions of a step as Intents (an action no one carries out yet, such as person.talk.send, is left to the readout)
+pub fn intentsOf(out: &Resolveds) Intents {
+  var t = Intents(0., 0., 0., 0., 0., false, false);
+  var i = 0usize;
+  while i < out.len() {
+    let n = out[i].name.view();
+    let v = out[i].value;
+    if n == "world.walk.forward" { t.forward = t.forward + v; }
+    else if n == "world.walk.strafe" { t.strafe = t.strafe + v; }
+    else if n == "world.rise" { t.rise = t.rise + v; }
+    else if n == "world.jump" && out[i].phase == FORM_AXIS { t.rise = t.rise + v; }    // (flight's climb, until worlds do something with a jump)
+    else if n == "world.look.x" { t.lookX = t.lookX + v; }
+    else if n == "world.look.y" { t.lookY = t.lookY + v; }
+    else if n == "world.flight.toggle" { t.flight = true; }
+    else if n == "world.use" && out[i].phase == FORM_PRESS && out[i].input.view() != "xr.trigger" { t.usePress = true; }    // (the headset's trigger presses along its ray: Player's pulls)
+    i = i + 1usize;
+  }
+  t.forward = clampUnit(t.forward);
+  t.strafe = clampUnit(t.strafe);
+  t.rise = clampUnit(t.rise);
+  t
+}
+
+// Today's input as Player read it before the map (kept as the fallback when no table is found, and as the check's reference)
+pub fn legacyIntents(keys: u32, dx: f32, dy: f32, walk: f32, strafe: f32, rise: f32, rayWalk: f32, rayStrafe: f32, rayRise: f32, flyToggle: bool, pressed: bool) Intents {
+  var f: f32 = 0.;
+  var r: f32 = 0.;
+  if (keys & HOLD_W) != 0u32 { f = f + 1.; }
+  if (keys & HOLD_S) != 0u32 { f = f - 1.; }
+  if (keys & HOLD_D) != 0u32 { r = r + 1.; }
+  if (keys & HOLD_A) != 0u32 { r = r - 1.; }
+  var up: f32 = 0.;
+  if (keys & HOLD_UP) != 0u32 { up = up + 1.; }
+  if (keys & HOLD_DOWN) != 0u32 { up = up - 1.; }
+  Intents(clampUnit(f + walk + rayWalk), clampUnit(r + strafe + rayStrafe), clampUnit(up + rise + rayRise), dx, dy, flyToggle, pressed)
+}
+
+// Find the table: PEGASUS_INPUT_MAP, else data\input-bindings.map under the folder the browser runs from or one above it
+pub fn inputTablePath() String {
+  let e = libc.getenv("PEGASUS_INPUT_MAP");
+  if (e as usize) != 0usize { return argString(e); }
+  var tries = List[String]();
+  tries.push(String.from("data\\input-bindings.map"));
+  tries.push(String.from("pegasus\\data\\input-bindings.map"));
+  tries.push(String.from("..\\data\\input-bindings.map"));
+  tries.push(String.from("..\\pegasus\\data\\input-bindings.map"));
+  var i = 0usize;
+  while i < tries.len() { if fs.exists(&Path.from(tries[i].view())) { return String.from(tries[i].view()); } i = i + 1usize; }
+  String()
+}
+
+// The map from the table (a mutant is for the checks); `problem` says what was wrong or missing
+pub fn loadInputMap(mutant: u32) InputMap {
+  var m = InputMap.make(mutant);
+  let path = inputTablePath();
+  if path.len() == 0usize { m.problem.append("no input table found (data\\input-bindings.map, or PEGASUS_INPUT_MAP)"); return m; }
+  match fs.readFile(&Path.from(path.view())) {
+    case let Ok(text) { m.load(text.view()); }
+    case let Err(e) { m.problem <- "cannot read ", path.view(); }
+  }
+  m
+}
+
+// A world's slot bindings from a spec "primary=world.jump;key.escape=world.x" (PEGASUS_INPUT_WORLD, for trying it by hand); each
+// refusal is printed, the number accepted is returned
+pub fn applyWorldSpec(m: &mut InputMap, spec: &str) usize {
+  var accepted = 0usize;
+  let pairs = imSplit(spec, ';');
+  var i = 0usize;
+  while i < pairs.len() {
+    let sides = imSplit(pairs[i].view(), '=');
+    if sides.len() == 2usize {
+      let said = m.worldBind("", sides[0usize].view(), sides[1usize].view());
+      if said.len() > 0usize { print <- "input: ", said.view(), "\n"; } else { accepted = accepted + 1usize; print <- "input: the world binds ", sides[0usize].view(), " to ", sides[1usize].view(), "\n"; }
+    }
+    i = i + 1usize;
+  }
+  accepted
+}
+
+// Player's hook: this poll's devices into the map's signals. The levels are the shell's (keys, mouse button, pad buttons);
+// the sticks, the mouse's movement and the headset's come as values.
+pub fn feedDevices(m: &mut InputMap, i: &InputSample, ray: &HandRay, pulled: bool) {
+  var bit = 0u32;
+  while bit < DEVICE_LEVELS {
+    m.set(deviceLevelName(bit), if (i.levels & (1u64 << u64.from(bit))) != 0u64 { 1. } else { 0. });
+    bit = bit + 1u32;
+  }
+  m.set("mouse.dx", i.dx);
+  m.set("mouse.dy", i.dy);
+  m.set("pad.lstick.y", i.walk);
+  m.set("pad.lstick.x", i.strafe);
+  m.set("pad.rise", i.rise);
+  m.set("xr.left.stick.y", ray.walk);
+  m.set("xr.left.stick.x", ray.strafe);
+  m.set("xr.right.stick.y", ray.rise);
+  m.set("xr.trigger", if pulled { 1. } else { 0. });
+  bit = 0u32;
+  while bit < XR_BUTTONS {
+    m.set(xrButtonName(bit), if (ray.buttons & (1u32 << bit)) != 0u32 { 1. } else { 0. });
+    bit = bit + 1u32;
+  }
+}

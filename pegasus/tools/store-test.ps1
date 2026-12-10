@@ -4,13 +4,17 @@
 #    more moves, killed again, all there.
 # B. a kill in the middle of a game's moves: after the restart the board is a whole number of the moves played, in order.
 # E. without --store a restarted server starts the board afresh.
-# (The journal test's C and D are about the journal's own files.)
-# -Mutant runs every server with PEGASUS_MUTANT=NAME; the run must then FAIL: store-skip-recover (the old store is left unread).
+# H. (W387) an old journal folder beside a store file not yet there is read into it once (fixtures\chess-journal, a log only;
+#    fixtures\chess-journal-snap, with snapshots): the board is its six moves, the folder is renamed journal.migrated-<time>.
+# (The retired journal test's C and D were about the journal's own files; the SQLite engine does that now.)
+# -Mutant runs every server with PEGASUS_MUTANT=NAME; the run must then FAIL: store-skip-recover (the old store is left unread),
+# journal-migrate-empty (the old journal is read and left out of the new store).
 # Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
 param([string]$Mutant = '')
 $here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'
+if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 
@@ -137,6 +141,26 @@ try {
   Say-Board 'after the second restart' $after2 (Expected $game)
   Check 'moves played after a recovery are kept across a second kill: all ten moves stand' (Same $after2 (Expected $game))
   Kill-Server $s
+
+  # --- H (W387): an old journal folder (written by the retired --journal, after six moves) beside a store file not yet there is
+  #     read into it once: the board is the six moves, the folder is kept as journal.migrated-<time>, and a restart still has them
+  foreach ($fx in @('chess-journal', 'chess-journal-snap')) {
+    $hd = Join-Path $tmp "h-$fx"
+    New-Item -ItemType Directory -Force $hd | Out-Null
+    Copy-Item -Recurse (Join-Path $here "fixtures\$fx") (Join-Path $hd 'journal')
+    $jh = Join-Path $hd 'world.db'
+    $s = Start-Server $dir $udp $jh
+    Write-Output ("   " + (Get-Content $s.out | Where-Object { $_ -match 'old journal' } | Select-Object -First 2) -join ' / ')
+    $mig = Board-Now $join 'migrated'
+    Say-Board "H $fx, after the migration" $mig (Expected $game[0..5])
+    Check "H $fx : the old journal's six moves stand in the new store" (Same $mig (Expected $game[0..5]))
+    Check "H $fx : the journal folder is kept as journal.migrated-*, not as journal" ((@(Get-ChildItem $hd -Directory -Filter 'journal.migrated-*').Count -eq 1) -and -not (Test-Path (Join-Path $hd 'journal')))
+    Kill-Server $s
+    $s = Start-Server $dir $udp $jh
+    $mig2 = Board-Now $join 'migrated2'
+    Check "H $fx : a restart on the store alone has the same board" (Same $mig2 (Expected $game[0..5]))
+    Kill-Server $s
+  }
 
   # --- B: killed in the middle of the moves
   $j2 = Join-Path $tmp 'j2.db'
