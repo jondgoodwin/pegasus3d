@@ -40,7 +40,7 @@ function Start-Server($dir, $port, $db) {
   $script:serial++
   $so = Join-Path $tmp "s-$script:serial.out"
   if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
-  $a = @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/chessg.ddd", '--loopback')
+  $a = @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/chessg.ddd", '--loopback', '--dev-names')
   if ($db -ne '') { $a += @('--store', $db) }
   $p = Start-Process $srvExe -ArgumentList $a -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$script:serial.err") -PassThru -WindowStyle Hidden
   Remove-Item Env:\PEGASUS_MUTANT -ErrorAction SilentlyContinue
