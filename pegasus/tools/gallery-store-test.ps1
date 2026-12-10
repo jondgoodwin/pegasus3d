@@ -1,22 +1,21 @@
-# The boids shooting gallery's server comes back where it was (W278, step 3): gallery.ddd run by pegasus-server --journal, killed, started again.
-#   pwsh tools\gallery-journal-test.ps1 [-Mutant NAME]
-# Built from gallery-test.ps1 (same worlds, helpers and reading of a client's end-of-run "final part" lines).
-# 1. a person crosses into the gallery and shoots two birds (one of them clicked twice); stays three seconds more than the
-#    checkpoint tier's second (the billboard's score is a place field, checkpointed, not committed: a kill within a second of the
-#    shot could lose the score; a bird being gone is a committed field and is not lost at all).
-# 2. the server process is killed by its id and started again on the same journal folder; a client joins: the same two birds
-#    are gone and the billboard says 002; the other 48 move.
-# 3. a second kill straight after the restart (nothing new written) and a third start: still the same.
-# -Mutant runs every server with PEGASUS_MUTANT=NAME; the run must then FAIL: journal-skip-recover (the old journal is left unread).
+# The boids shooting gallery's server comes back where it was, from its SQLite store (W311): gallery.ddd run by pegasus-server --store.
+#   pwsh tools\gallery-store-test.ps1 [-Mutant NAME]
+# gallery-store-test.ps1 ported to --store, with one part first:
+# 0. a bird is shot and the server ends itself two steps after the shot is committed (PEGASUS_STORE_DIE); the store file, read
+#    directly (store-dump.py), holds the bird's score word (a place field, committed every step). Restarted: the bird gone, 001.
+# 1-3. as the journal test: two birds shot, kill, restart (twice): the same birds gone and 002.
+# -Mutant runs every server with PEGASUS_MUTANT=NAME; the run must then FAIL: store-place-checkpoint (place fields only at a
+# checkpoint: part 0 fails), store-skip-recover (the old store is left unread).
 # Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
 param([string]$Mutant = '')
 $here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'
+if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 
-$tmp = Join-Path $env:TEMP "gallery-journal-test-$PID"
+$tmp = Join-Path $env:TEMP "gallery-store-test-$PID"
 $certs = Join-Path $tmp 'certs'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $null = & (Join-Path $here 'selfsigned.ps1') $certs
@@ -44,13 +43,14 @@ function Make-Worlds($dir, $port) {
   Copy-Item (Join-Path $worlds 'gallery.state.ddd') (Join-Path $dir 'galleryg.state.ddd')
 }
 
-function Start-Server($dir, $port, $jdir) {
+function Start-Server($dir, $port, $db, $die) {
   $script:serial++
   $so = Join-Path $tmp "s-$script:serial.out"
   if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
-  $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/galleryg.ddd", '--loopback', '--journal', $jdir, '--journal-snapshot-every', '200') `
+  if ($die) { $env:PEGASUS_STORE_DIE = "$die" }
+  $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/galleryg.ddd", '--loopback', '--store', $db) `
     -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$script:serial.err") -PassThru -WindowStyle Hidden
-  Remove-Item Env:\PEGASUS_MUTANT -ErrorAction SilentlyContinue
+  Remove-Item Env:\PEGASUS_MUTANT, Env:\PEGASUS_STORE_DIE -ErrorAction SilentlyContinue
   $script:procs += $p
   $null = Wait-Text $so "Serving on UDP port $port" 30
   [pscustomobject]@{ proc = $p; out = $so }
@@ -89,7 +89,7 @@ function Board-Now($udp, $tag) { $c = Start-Client $tag @('--join', "127.0.0.1:$
 
 try {
   $dir = Join-Path $tmp 'w'
-  $jdir = Join-Path $tmp 'journal'
+  $jdir = Join-Path $tmp 'gallery.db'
   $udp = Free-Udp
   Make-Worlds $dir $udp
   $out = Join-Path $tmp 'f.out'
@@ -101,8 +101,25 @@ try {
   if ($fport -eq 0) { Write-Output 'FAIL: the file server did not start'; exit 3 }
   $script:base = "https://127.0.0.1:$fport"
 
+  # --- 0: shoot one bird, the server ends itself two steps later; what is on disk then
+  $db0 = Join-Path $tmp 'die.db'
+  $s = Start-Server $dir $udp $db0 2
+  $c0 = Start-Client 'die' @('--world', "$base/gallerya.ddd", '--steps', '1100', '--no-proximity', '--cross-at', '60', '--cross-back-at', '700', '--press-part', '400,flock.b[12].body')
+  $null = $s.proc.WaitForExit(40000)
+  Check 'part 0: the server ended itself after committing the shot' $s.proc.HasExited
+  Kill-Server $s
+  Stop-Process -Id $c0.proc.Id -Force -ErrorAction SilentlyContinue
+  $rows = @(python (Join-Path $here 'store-dump.py') $db0)
+  $rows | Where-Object { $_ -match '^(field|pfield) ' } | Select-Object -First 8 | ForEach-Object { "   on disk: $_" }
+  Check 'part 0: on disk at the kill, the shot bird has its score word (life.z = 1)' (@($rows | Where-Object { $_ -match '^pfield flock\.b\[12\] life 2 \d+ 1\.0$' }).Count -eq 1)
+  $s = Start-Server $dir $udp $db0 0
+  $v = Board-Now $udp 'died'
+  Say-View 'after the death and restart, a joiner' $v
+  Check 'part 0: restarted, the shot bird is gone and the billboard says 001' (($v.down -eq 1) -and ($v.score -eq 1) -and (($v.downBirds -join ',') -eq '12'))
+  Kill-Server $s
+
   # --- 1: shoot two birds
-  $s = Start-Server $dir $udp $jdir
+  $s = Start-Server $dir $udp $jdir 0
   $c1 = Start-Client 'shoot' @('--world', "$base/gallerya.ddd", '--steps', '1100', '--no-proximity', '--cross-at', '60', '--cross-back-at', '700',
     '--press-part', '400,flock.b[12].body', '--press-part', '430,flock.b[12].body', '--press-part', '520,flock.b[37].body')
   $null = Finish $c1 60
@@ -115,20 +132,18 @@ try {
   $v0 = Board-Now $udp 'before'
   Say-View 'before the kill, a joiner' $v0
   Check 'before the kill: the two birds gone and the billboard says 002' (($v0.down -eq 2) -and ($v0.score -eq 2) -and (($v0.downBirds -join ',') -eq ($shot -join ',')))
-  $bytes = [int](Get-ChildItem $jdir -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
-  Write-Output "   journal: $bytes bytes"
   Kill-Server $s
 
-  # --- 2: started again on the same journal
-  $s2 = Start-Server $dir $udp $jdir
-  Write-Output ("   " + (Get-Content $s2.out | Where-Object { $_ -match 'pegasus-server: journal' } | Select-Object -First 1))
+  # --- 2: started again on the same store
+  $s2 = Start-Server $dir $udp $jdir 0
+  Write-Output ("   " + (Get-Content $s2.out | Where-Object { $_ -match 'pegasus-server: store' } | Select-Object -First 1))
   $v1 = Board-Now $udp 'after'
   Say-View 'after the restart, a joiner' $v1
   Check 'after the kill and restart: the same two birds gone, the billboard says 002, the other 48 fly' (($v1.down -eq 2) -and ($v1.score -eq 2) -and (($v1.downBirds -join ',') -eq ($shot -join ',')) -and ($v1.moved -eq 50))
   Kill-Server $s2
 
   # --- 3: killed again at once and started a third time
-  $s3 = Start-Server $dir $udp $jdir
+  $s3 = Start-Server $dir $udp $jdir 0
   $v2 = Board-Now $udp 'third'
   Say-View 'after a second restart, a joiner' $v2
   Check 'after a second restart: still the same two gone and 002' (($v2.down -eq 2) -and ($v2.score -eq 2) -and (($v2.downBirds -join ',') -eq ($shot -join ',')))
@@ -136,6 +151,7 @@ try {
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+  if ($env:STORE_LOGS) { New-Item -ItemType Directory -Force $env:STORE_LOGS | Out-Null; Copy-Item (Join-Path $tmp '*.out'), (Join-Path $tmp '*.err') $env:STORE_LOGS -Force }
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
-if ($failed -eq 0) { Write-Output 'gallery-journal-test: all passed'; exit 0 } else { Write-Output "gallery-journal-test: $failed FAILED"; exit 1 }
+if ($failed -eq 0) { Write-Output 'gallery-store-test: all passed'; exit 0 } else { Write-Output "gallery-store-test: $failed FAILED"; exit 1 }

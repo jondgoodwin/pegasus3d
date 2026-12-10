@@ -1,7 +1,7 @@
 # Build, test or run a package of this lane with the row-1298 compiler (C:\src\cone-wt-3385: sdl.Event as an enum), at below-normal priority.
 # usage: build-w329.ps1 PACKAGE [congo args...]   (default args: test)   e.g.  build-w329.ps1 browser check
 # Returns congo's exit code.
-$snap = "C:\src\cone-wt-3385"
+$snap = "C:\src\cone-wt-w329-2124"
 $env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
 $env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
 $env:CONGO_HOME = "$PSScriptRoot\tools\congo-home"

@@ -15,9 +15,10 @@
 //                              instance does; --impair puts a lossy relay in front (loss per 1000, ms, ms) and prints the relay's
 //                              port; --until-empty ends an instance once a client has joined and none is left; --steps N ends it
 //                              after N steps
-//   --journal DIR [--journal-snapshot-every N]   (W278) keeps the world's state in DIR (a log of each step's committed changes
-//                              and snapshots, `pegasuscore\src\serverstore.cone`): a server started on a DIR that has one comes back
-//                              where the world was, before it admits anyone. Without it nothing is kept, as before
+//   --store FILE               (W311) keeps the world's state in the SQLite file FILE (`pegasuscore\src\namedstore.cone`): a server
+//                              started on a FILE that has one comes back where the world was, before it admits anyone. Without it
+//                              nothing is kept. A folder `journal` (W278's save, retired in W387) beside a FILE that does not
+//                              yet exist is read into it once and renamed `journal.migrated-<time>`; `--journal` is refused
 //   pegasus-server --port PORT --world FILE [...]     a world's file on this machine only (a local test; no address for clients)
 //   pegasus-server --checks    the driven checks of the shared code (connected play, rules, picking, blend, cache, fetch)
 //
@@ -33,7 +34,12 @@ import actors;
 import sync use Channel, Sender, Receiver;
 import time use Duration;
 import pegasuscore use *;
-import jose use Keyset;
+import jose use Keyset, b64u;
+import noiseprotocol use KeyPair, randomBytes, zeroize;
+import secretstore;
+import fs;
+import path use Path;
+import posix;
 import conescript use interpretUnlessAsked;
 
 // Takes what Sim and the Loader send to a display and a sound, and drops it: a server draws and plays nothing
@@ -74,7 +80,7 @@ struct Instance {
   drawnW: StateWriter[DrawnFrame];
 }
 
-fn startInstance(world: &str, publishAs: &str, steps: u64, port: u32, base: &Network, journal: &str) Instance {
+fn startInstance(world: &str, publishAs: &str, steps: u64, port: u32, base: &Network, store: &str) Instance {
   var keys = 0usize;
   let text = readWorldNow(world);
   if text.len() > 0usize {
@@ -90,8 +96,7 @@ fn startInstance(world: &str, publishAs: &str, steps: u64, port: u32, base: &Net
   netStart.impairLatency = base.latency;
   netStart.impairJitter = base.jitter;
   netStart.worldUrl = String.from(publishAs);
-  netStart.journal = String.from(journal);          // (only the first instance keeps the journal: a changed world starts without one)
-  netStart.journalEvery = base.snapEvery;
+  netStart.store = String.from(store);              // (instance 0 only: a changed world starts without a store)
   if base.accountKeys.len() > 0usize {
     var ks = Keyset.empty();
     let jwks = readWorldNow(base.accountKeys.view());
@@ -100,6 +105,8 @@ fn startInstance(world: &str, publishAs: &str, steps: u64, port: u32, base: &Net
       case let Err(e) { print <- "pegasus-server: the account keys file holds no usable key set\n"; }
     }
     netStart.keys = Some[Keyset](ks);
+    netStart.allowGuests = base.allowGuests;
+    if base.allowGuests { print <- "pegasus-server: guests are admitted (--allow-guests)\n"; }
     netStart.worldId = if base.worldId.len() > 0usize { base.worldId.clone() } else { String.from(publishAs) };
   }
 
@@ -136,7 +143,7 @@ struct Network {
   loss: u32;
   latency: u32;
   jitter: u32;
-  snapEvery: u32;                      // --journal-snapshot-every: a snapshot of the journal every this many committed steps
+  allowGuests: bool;                  // W324: --allow-guests, for tests and local work (a server with keys refuses guests without it)
   accountKeys: String;                // W274: a file of the account service's public keys (a JWK set); none: people join by name, as before
   worldId: String;                    // W274: the audience a person's signed statement must name (default: the world's address)
 }
@@ -170,8 +177,9 @@ fn main(argc: i32, argv: **u8) i32 {
   var worldDir = String();
   var worldUrl = String();
   var port = 0u32;
-  var net = Network(false, false, 0u32, 0u32, 0u32, 25u32, String(), String());
-  var journalDir = String();
+  var net = Network(false, false, 0u32, 0u32, 0u32, false, String(), String());
+  var storeFile = String();
+  var keyDir = String.from("serverkey");           // --key-dir: where the server's X25519 key is kept (serverkey.cone)
   var a = 1;
   while a < argc {
     let arg = *(argv + usize.from(a));
@@ -192,11 +200,12 @@ fn main(argc: i32, argv: **u8) i32 {
     } else if argIs(arg, "--port") && a + 1 < argc {
       port = u32.from(argNumber(*(argv + usize.from(a + 1))));
       a = a + 1;
-    } else if argIs(arg, "--journal") && a + 1 < argc {
-      journalDir = argString(*(argv + usize.from(a + 1)));
-      a = a + 1;
-    } else if argIs(arg, "--journal-snapshot-every") && a + 1 < argc {
-      net.snapEvery = u32.from(argNumber(*(argv + usize.from(a + 1))));
+    } else if argIs(arg, "--journal") || argIs(arg, "--journal-snapshot-every") {
+      // W387: the journal is retired; a world's one save is the store
+      print <- "pegasus-server: --journal is gone; the world's save is --store FILE (a journal folder named journal beside a new store file is read into it once)\n";
+      return 2;
+    } else if argIs(arg, "--store") && a + 1 < argc {
+      storeFile = argString(*(argv + usize.from(a + 1)));
       a = a + 1;
     } else if argIs(arg, "--account-keys") && a + 1 < argc {
       net.accountKeys = argString(*(argv + usize.from(a + 1)));
@@ -204,6 +213,11 @@ fn main(argc: i32, argv: **u8) i32 {
     } else if argIs(arg, "--world-id") && a + 1 < argc {
       net.worldId = argString(*(argv + usize.from(a + 1)));
       a = a + 1;
+    } else if argIs(arg, "--key-dir") && a + 1 < argc {
+      keyDir = argString(*(argv + usize.from(a + 1)));
+      a = a + 1;
+    } else if argIs(arg, "--allow-guests") {
+      net.allowGuests = true;
     } else if argIs(arg, "--loopback") {
       net.loopback = true;
     } else if argIs(arg, "--until-empty") {
@@ -214,13 +228,15 @@ fn main(argc: i32, argv: **u8) i32 {
       net.jitter = u32.from(argNumber(*(argv + usize.from(a + 3))));
       a = a + 3;
     } else {
-      print <- "pegasus-server: unknown argument; use --port PORT --world-dir FOLDER --world-url URL [--steps N] [--loopback] [--until-empty] [--impair LOSS LATENCY JITTER] [--account-keys JWKS-FILE] [--world-id ID], or --world FILE, or --checks\n";
+      print <- "pegasus-server: unknown argument; use --port PORT --world-dir FOLDER --world-url URL [--steps N] [--loopback] [--until-empty] [--impair LOSS LATENCY JITTER] [--account-keys JWKS-FILE] [--world-id ID] [--allow-guests], or --world FILE, or --checks\n";
       return 2;
     }
     a = a + 1;
   }
   if checksOnly {
-    let ok = checkShared();
+    let shared = checkShared();
+    let keyOk = checkServerKey();
+    let ok = shared && keyOk;
     finalAll();
     return if ok { 0 } else { 1 };
   }
@@ -241,13 +257,26 @@ fn main(argc: i32, argv: **u8) i32 {
     print <- "pegasus-server: --world-dir FOLDER and --world-url ADDRESS (or --world FILE) are needed\n";
     return 2;
   }
+  // The server's key (made on the first start), for the world's manifest. A server serving only a file of this machine has no
+  // manifest to name it in
+  if publishAs.len() > 0usize {
+    match serverKey(keyDir.view()) {
+      case let Ok(k) {
+        print <- "pegasus-server: the server's key, for the world's manifest (a line of it): "; printStr(manifestKeyLine(&k).view()); print <- "\n";
+      }
+      case let Err(e) {
+        print <- "pegasus-server: "; print <- e; print <- "\n";
+        return 1;
+      }
+    }
+  }
   var text = readWorldNow(place.view());
   if text.len() == 0usize { print <- "pegasus-server: "; printStr(place.view()); print <- " cannot be read\n"; return 1; }
 
   var verdict = 0;
   {
     var instances = List[Instance]();
-    instances.push(startInstance(place.view(), publishAs.view(), steps, port, &net, journalDir.view()));
+    instances.push(startInstance(place.view(), publishAs.view(), steps, port, &net, storeFile.view()));
     print <- "pegasus-server: instance 0 serves "; printStr(place.view()); print <- "\n";
     var pending = String();                          // a changed text seen once: taken as the world's when the next look sees it again
     var running = true;

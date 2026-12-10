@@ -1,0 +1,126 @@
+// The world server's long-term X25519 key (W335): the static key of Noise NK, which the browser learns from the world's manifest
+// (its line `@serverkey KEY [NEXTKEY]`, base64url) and checks the server's proof against.
+//
+// The server makes the pair on its first start if it has none. The secret is kept
+//   - on Windows in `secretstore` (DPAPI, this user's scope), as the secret named "serverkey" in the key folder;
+//   - on Linux in the file KEYDIR/serverkey.key, made with mode 0600, 32 raw bytes. The server REFUSES to start on a file any
+//     other user can read or write (any of the group or other permission bits), or that is not 32 bytes: a key that someone else
+//     may have read is not a key.
+// It never makes a second key where a first is there but cannot be read (a changed store file, a file of the wrong size): that
+// would quietly change the server's identity under the manifest that names it, so it stops and says so.
+// This file is part of the pegasusserver module (the imports are in pegasusserver.cone).
+
+const KEY_SECRET_NAME = "serverkey";
+
+fn keyFault(why: &str) Result[KeyPair, AnyError] { Err[KeyPair, AnyError](AnyError.msg(why)) }
+
+fn keyFileOf(dir: &str) String {
+  var s = String.from(dir);
+  s.append("/serverkey.key");
+  s
+}
+
+// The permission bits of the file at 'file' (its st_mode's low nine), 0 if it cannot be seen
+fn permissionsOf(file: &str) u32 {
+  var st = posix.Stat(0u64, 0u64, 0u16, 0u32, 0u32, 0u32, 0u64, 0i64, 0i64, 0i64, 0i64);
+  let c = String.from(file);
+  if posix.stat(c.cstr(), &mut st) != 0i32 { return 0u32; }
+  u32.from(st.st_mode) & 511u32
+}
+
+// Windows: the key in secretstore
+fn keyOnWindows(dir: &str) Result[KeyPair, AnyError] {
+  match secretstore.get(dir, KEY_SECRET_NAME) {
+    case let Some(bytes) {
+      match KeyPair.fromSecret(bytes.view()) {
+        case let Some(k) { return Ok[KeyPair, AnyError](k); }
+        case is None[KeyPair] { return keyFault("the server key in the secret store is not a key; refusing to make another"); }
+      }
+    }
+    case is None[List[u8]] {}
+  }
+  var there = String.from(dir);
+  there.append("/serverkey.sec");
+  if fs.exists(&Path.from(there.view())) { return keyFault("the server key's store file cannot be read as this user's; refusing to make another"); }
+  let k = KeyPair.generate();
+  var secret = k.secretBytes();
+  let put = secretstore.put(dir, KEY_SECRET_NAME, secret.view());
+  zeroize(&mut secret);
+  if put is Err { return keyFault("cannot keep the new server key in the secret store"); }
+  Ok[KeyPair, AnyError](k)
+}
+
+// Linux (and any system with permission bits): the key in a 0600 file
+fn keyInFile(dir: &str) Result[KeyPair, AnyError] {
+  let file = keyFileOf(dir);
+  let path = Path.from(file.view());
+  if fs.exists(&path) {
+    if (permissionsOf(file.view()) & 63u32) != 0u32 {          // MUT:mode
+      return keyFault("the server key file can be read or written by others (its mode is not 0600); refusing to start. chmod 600 it, or remove it to make a new key");
+    }
+    match fs.readFile(&path) {
+      case let Ok(raw) {
+        let b: &Array[u8] = raw.view();
+        if b.len != 32usize { return keyFault("the server key file is not 32 bytes; refusing to make another"); }
+        match KeyPair.fromSecret(b) {
+          case let Some(k) { return Ok[KeyPair, AnyError](k); }
+          case is None[KeyPair] { return keyFault("the server key file holds no key"); }
+        }
+      }
+      case let Err(e) { return keyFault("cannot read the server key file"); }
+    }
+  }
+  if fs.makeDirAll(&Path.from(dir)) is Err { return keyFault("cannot make the server key folder"); }
+  // an empty file first, made private, and only then the secret written into it: it is never there with the default mode
+  if fs.writeFile(&path, List[u8]().view()) is Err { return keyFault("cannot make the server key file"); }
+  if fs.chmod(&path, 384u32) is Err { return keyFault("cannot set the server key file's mode to 0600"); }   // 0o600
+  let k = KeyPair.generate();
+  var secret = k.secretBytes();
+  let wrote = fs.writeFile(&path, secret.view());
+  zeroize(&mut secret);
+  if wrote is Err { return keyFault("cannot write the server key file"); }
+  if (permissionsOf(file.view()) & 63u32) != 0u32 { return keyFault("the new server key file is not private; refusing to start"); }
+  Ok[KeyPair, AnyError](k)
+}
+
+/// The server's key pair from the key folder 'dir', made there on the first start; an error says why the server must not start
+fn serverKey(dir: &str) Result[KeyPair, AnyError] {
+  #if #os == .windows {keyOnWindows(dir)} #else {keyInFile(dir)}
+}
+
+/// The line the world's manifest takes for this key (one key; a rotation lists the next after it)
+fn manifestKeyLine(k: &KeyPair) String {
+  var s = String.from("@serverkey ");
+  s.append(b64u(k.publicKey().view()).view());
+  s
+}
+
+// The driven checks of the key: made on the first start and the same on the next, a key file anyone else can read refused (where the
+// system has permission bits), a damaged one not replaced
+fn checkServerKey() bool {
+  var ok = true;
+  var dir = String.from("serverkey-check-");
+  dir.append(b64u(randomBytes(6usize).view()).view());
+  let first = serverKey(dir.view());
+  let again = serverKey(dir.view());
+  if first is Err || again is Err { print <- "serverkey: FAIL: the first start or the second did not give a key\n"; ok = false; }
+  else {
+    let one = manifestKeyLine(&first.unwrap());
+    let two = manifestKeyLine(&again.unwrap());
+    if one.view() != two.view() { print <- "serverkey: FAIL: the second start made another key\n"; ok = false; }
+  }
+  #if #os != .windows {
+    let file = keyFileOf(dir.view());
+    if permissionsOf(file.view()) != 384u32 { print <- "serverkey: FAIL: the key file is not mode 0600\n"; ok = false; }
+    _ = fs.chmod(&Path.from(file.view()), 420u32);               // 0o644
+    if serverKey(dir.view()) is Ok { print <- "serverkey: FAIL: a key file with mode 0644 was taken\n"; ok = false; }
+    _ = fs.chmod(&Path.from(file.view()), 416u32);               // 0o640
+    if serverKey(dir.view()) is Ok { print <- "serverkey: FAIL: a key file with mode 0640 was taken\n"; ok = false; }
+    _ = fs.chmod(&Path.from(file.view()), 384u32);
+    _ = fs.writeFile(&Path.from(file.view()), List[u8]().view());
+    if serverKey(dir.view()) is Ok { print <- "serverkey: FAIL: a key file of the wrong size was replaced\n"; ok = false; }
+  }
+  _ = fs.removeAll(&Path.from(dir.view()));
+  if ok { print <- "serverkey: checks passed\n"; }
+  ok
+}
