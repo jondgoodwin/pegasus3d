@@ -1,6 +1,7 @@
 # W324 mutant: a transfer that gives the profile a NEW id (a copy under the receiver) must FAIL the accounts tests, since every
 # world's id of the profile would change. Run on a copy of the accounts package. Needs sqlite3.lib on LIB (sqlite\build-lib.ps1).
 # usage: mutant-w324.ps1
+. "$PSScriptRoot\mutant-lib.ps1"
 $snap = "C:\src\cone"
 $env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl;$PSScriptRoot\sqlite\c\out"
 $env:PATH = "$env:PATH;C:\src\cone\deps\openssl"
@@ -27,11 +28,11 @@ $src = Edit-Mutant $src "    _ = engine.run(Query.ProfileMove, &with2(Value.blob
 $src = Edit-Mutant $src "Ok[Profile, AnyError](Profile(b64u(id.view()), name, bandOf(row.1.view()), false, false, false))" "Ok[Profile, AnyError](Profile(b64u(fresh.view()), name, bandOf(row.1.view()), false, false, false))"
 [IO.File]::WriteAllText("$work\src\accounts.cone", $src)
 
-Push-Location $work
-$out = python "$snap\tools\congo\congo.py" test 2>&1 | Out-String
-Pop-Location
-$caught = $out -match 'test accounts \.\.\. FAILED' -and $out -match 'keeps its id'
+$run = Invoke-MutantTest $work $snap 900
+$out = $run.Out
+$verdict = Get-MutantVerdict $run "accounts" "keeps its id"
+$caught = $verdict -eq "caught"
 $out -split "`n" | Where-Object { $_ -match 'keeps its id|same|checks passed|^Error|test accounts' } | Select-Object -First 12 | ForEach-Object { Write-Host "    $_" }
 if ($caught) { Write-Host "mutant newid : caught"; exit 0 }
-Write-Host "mutant newid : SURVIVED (or did not run)"
+Write-Host "mutant newid : $verdict"
 exit 1

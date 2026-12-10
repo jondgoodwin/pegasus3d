@@ -85,7 +85,7 @@ try {
 
   function Start-Server($folder, $port, $tag) {
     $so = Join-Path $tmp "s-$tag.out"
-    $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $folder, '--world-url', "$base/portalsb.ddd", '--loopback', '--steps', '3600') `
+    $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $folder, '--world-url', "$base/portalsb.ddd", '--loopback, --dev-names', '--steps', '3600') `
       -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$tag.err") -PassThru -WindowStyle Hidden
     $script:procs += $p
     if (-not (Wait-Text $so "Serving on UDP port $port" 30)) { Write-Host "FAIL: the server did not start: $srvExe (output: $so)"; exit 1 }
