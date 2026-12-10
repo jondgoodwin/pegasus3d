@@ -3,7 +3,6 @@
 # owner; approving needs the page's token; after approval the statement is issued and the person is mailed once; sign out of the other devices;
 # the approvals command. The owner's address here is a made-up one, never a real one.
 # usage: approved-live-test.ps1        (build first: accountservice, debug)
-param([switch]$Mutant)
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $here
 $exe = Join-Path $here "build\debug\accountservice.exe"
