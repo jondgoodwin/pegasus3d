@@ -40,10 +40,11 @@ function Start-Server($dir, $port, $db) {
   $script:serial++
   $so = Join-Path $tmp "s-$script:serial.out"
   if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
-  $a = @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/chessg.ddd", '--loopback')
+  $a = @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/chessg.ddd", '--loopback', '--dev-names')
   if ($db -ne '') { $a += @('--store', $db) }
+  $env:PEGASUS_PRESS_TOO_LATE_MS = '1000'   # W394: the world's created rules wait this long for the people in the store to come back; nobody does here
   $p = Start-Process $srvExe -ArgumentList $a -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$script:serial.err") -PassThru -WindowStyle Hidden
-  Remove-Item Env:\PEGASUS_MUTANT -ErrorAction SilentlyContinue
+  Remove-Item Env:\PEGASUS_MUTANT, Env:\PEGASUS_PRESS_TOO_LATE_MS -ErrorAction SilentlyContinue
   $script:procs += $p
   $null = Wait-Text $so "Serving on UDP port $port" 30
   [pscustomobject]@{ proc = $p; out = $so }

@@ -40,7 +40,7 @@ function Run($world, $db) {
   $script:serial++
   $so = Join-Path $tmp "s-$script:serial.out"
   if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
-  $p = Start-Process $srvExe -ArgumentList @('--world', $world, '--port', '0', '--loopback', '--steps', '90', '--store', $db) -RedirectStandardOutput $so -RedirectStandardError "$so.err" -PassThru -WindowStyle Hidden
+  $p = Start-Process $srvExe -ArgumentList @('--world', $world, '--port', '0', '--loopback', '--dev-names', '--steps', '90', '--store', $db) -RedirectStandardOutput $so -RedirectStandardError "$so.err" -PassThru -WindowStyle Hidden
   Remove-Item Env:\PEGASUS_MUTANT -ErrorAction SilentlyContinue
   if (-not $p.WaitForExit(60000)) { Stop-Process -Id $p.Id -Force; Write-Output "   TIMEOUT pid $($p.Id)" }
   (Get-Content $so -Raw) + (Get-Content "$so.err" -Raw)
