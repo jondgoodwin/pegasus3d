@@ -74,7 +74,7 @@ Step 'build-accountservice' $congo $py @($congo, 'build') "$tree\accountservice"
 Step 'checks-pegasus' $pegExe $pegExe @('--checks', '--no-audio') "$tree\pegasus"
 Step 'checks-server' $srvExe $srvExe @('--checks') "$tree\pegasusserver"
 # 3. the end-to-end scripts, then the guide worlds
-foreach ($t in 'gallery-test', 'chess-test', 'journal-test', 'gallery-journal-test', 'signin-test') {
+foreach ($t in 'gallery-test', 'chess-test', 'store-test', 'gallery-store-test', 'signin-test') {
   Step $t "$tree\pegasus\tools\$t.ps1" $pwsh @('-NoProfile', '-File', "$tree\pegasus\tools\$t.ps1") $tree
 }
 Step 'conformance' $guideExe $py @('-I', "$tree\pegasus\tools\conformance.py", '--pegasus', $pegExe, '--guide', $guideExe) $tree
