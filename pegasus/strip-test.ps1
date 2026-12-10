@@ -31,10 +31,13 @@ $held = @{ PEGASUS_HOLD_ADMIT = '1'; PEGASUS_STOP_AT = '1' }
 Confirm-Case 'stop, prepared' (Test-Stayed (Invoke-Case 'stop' $held @()))
 Confirm-Case 'stop, while building' (Test-Stayed (Invoke-Case 'early' $held @('--no-proximity')))
 Confirm-Case 'mutant stop-does-nothing fails it' (-not (Test-Stayed (Invoke-Case 'mut-stop' ($held + @{ PEGASUS_MUTANT = 'stop-does-nothing' }) @())))
-# NOT RUN since the merge (W391, 10 Dec): the stop now comes at the crossing's first busy step, before the far world's builds start, and
-# they finish within 25 ms when the mesh cache is warm, so this case could not see the mutant (it only "failed" by the message differing).
-# A stop that lands mid-build needs a hook that holds the far world's builds; until then this mutant is not covered by this script.
-"strip-test mutant retired-world-delivers fails it: SKIPPED (known gap, see the comment)"
+# The far world's builds are held (PEGASUS_HOLD_FAR_BUILDS_MS, test only: without it they finish within 25 ms of a warm mesh cache, before
+# the stop lands), so the stop comes first; the retired world must then deliver nothing, which its resident key count shows. The mutant
+# retired-world-delivers lets the held builds run on and deliver.
+# (no proximity: the far world is fetched at the mouth, step 709; the stop at 730 falls inside the 1.5 s hold, after the world was opened)
+$slow = @{ PEGASUS_HOLD_ADMIT = '1'; PEGASUS_STOP_AT = '730'; PEGASUS_HOLD_FAR_BUILDS_MS = '1500' }
+Confirm-Case 'stop, far builds held: the retired world delivers nothing' (Test-Stayed (Invoke-Case 'retired' $slow @('--no-proximity')))
+Confirm-Case 'mutant retired-world-delivers fails it' (-not (Test-Stayed (Invoke-Case 'mut-retired' ($slow + @{ PEGASUS_MUTANT = 'retired-world-delivers' }) @('--no-proximity'))))
 $back = Invoke-Case 'back' @{ PEGASUS_BACK_AT = '120' } @()
 Confirm-Case 'back crosses to the first world, where the person left it' ($back -match 'back to where the person left' -and $back -match 'travels to worlds/portala\.ddd' -and $back -match 'inhabits zone 2')
 "logs in $out"
