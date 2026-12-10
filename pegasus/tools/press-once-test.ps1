@@ -144,6 +144,10 @@ try {
   Say-Board 'A mutant press-no-resend' $r.board $want
   Check 'A mutant (no resend): the move is lost, so this test sees the loss' (-not (Same $r.board $want))
 
+  $r = Run-Case 'an' @{ PEGASUS_PRESS_DIE_BEFORE = '2' } $long 1 @{ PEGASUS_MUTANT = 'created-no-wait'; PEGASUS_PRESS_TOO_LATE_MS = '120000' }
+  Say-Board 'A mutant created-no-wait' $r.board $want
+  Check 'A mutant (created rules at once after the restart): the held piece is put back, the re-sent put-down finds nothing held, the move is lost' (-not (Same $r.board $want))
+
   # --- B: die after the commit, before the acknowledgement
   $r = Run-Case 'b' @{ PEGASUS_PRESS_DIE_AFTER = '2' } $long 1
   Say-Board 'B' $r.board $want
@@ -165,6 +169,32 @@ try {
   $m = @{ PEGASUS_PRESS_TOO_LATE_MS = '1500'; PEGASUS_MUTANT = 'press-resend-stale' }
   $r = Run-Case 'cm' @{ PEGASUS_PRESS_DIE_BEFORE = '1' } $m 5
   Check 'C mutant (resend a stale press): it is sent and the move happens, so this test sees it' (Same $r.board $want)
+
+  # --- D (W394): the holder does not come back. The store has an `applied` row (the pick-up), so after the restart the world's
+  # `created` rules wait out the resume window, then put the held piece back on its square. A client that comes after the window
+  # sees nothing moved. Mutant (server created-no-wait): the rules run at once, with no wait logged.
+  function Run-Holder($name, $srvVars2) {
+    $db = Join-Path $tmp "$name.db"
+    $s1 = Start-Server $script:dir $script:udp $db @{ PEGASUS_PRESS_DIE_AFTER = '1' }
+    $c = Start-Client $name ($script:join + @('--steps', '600') + (Moves-Args 120 $script:move))      # no --reconnect: it does not come back
+    $null = $s1.proc.WaitForExit(60000)
+    if (-not $s1.proc.HasExited) { Write-Output "   the server did not end by its own hand ($name)"; Kill-Server $s1 }
+    $null = Finish $c 60
+    $s2 = Start-Server $script:dir $script:udp $db $srvVars2
+    Start-Sleep -Seconds 5                                           # past the window of 3 s
+    $board = Board-Now $script:join "$name-after"
+    Kill-Server $s2
+    [pscustomobject]@{ board = $board; servers = @($s1, $s2) }
+  }
+  $win = @{ PEGASUS_PRESS_TOO_LATE_MS = '3000' }
+  $r = Run-Holder 'd' $win
+  Say-Board 'D' $r.board @{}
+  Check 'D: the restarted server says its created rules wait for people to come back' (@(Select-String -Path $r.servers[1].out -Pattern 'created rules wait 3000 ms for people to come back').Count -eq 1)
+  Check 'D: the holder did not come back, so after the window the created rules ran' (@(Select-String -Path $r.servers[1].out -Pattern 'created rules run: the window has passed').Count -eq 1)
+  Check 'D: the held piece is back on its square (nothing moved)' ($r.board.Count -eq 0)
+  $win2 = @{ PEGASUS_PRESS_TOO_LATE_MS = '3000'; PEGASUS_MUTANT = 'created-no-wait' }
+  $r = Run-Holder 'dm' $win2
+  Check 'D mutant (created at once): no wait is logged, so this test sees it' (@(Select-String -Path $r.servers[1].out -Pattern 'created rules wait').Count -eq 0)
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
