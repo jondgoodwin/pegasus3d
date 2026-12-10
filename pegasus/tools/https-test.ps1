@@ -90,7 +90,7 @@ try {
   # 3
   Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue
   $srvOut = Join-Path $tmp 'srv.out'
-  $srvPegasus = Start-Process $serverExe -ArgumentList @('--port', '47713', '--world-dir', (Join-Path $worlds 'split'), '--world-url', "$base/split/first.world", '--loopback', '--until-empty', '--steps', '900') `
+  $srvPegasus = Start-Process $serverExe -ArgumentList @('--port', '47713', '--world-dir', (Join-Path $worlds 'split'), '--world-url', "$base/split/first.world", '--loopback', '--dev-names', '--until-empty', '--steps', '900') `
     -RedirectStandardOutput $srvOut -RedirectStandardError (Join-Path $tmp 'srv.err') -PassThru -WindowStyle Hidden
   Start-Sleep -Seconds 4
   if (-not ((Test-Path $srvOut) -and (Select-String -Path $srvOut -Pattern 'Serving on UDP port' -Quiet))) { Write-Output "FAIL: the server did not start: $serverExe"; exit 1 }
