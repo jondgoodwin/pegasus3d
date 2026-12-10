@@ -1,0 +1,37 @@
+# W319, driven headless: the strip's stop and Back. Each stop case has a mutant that must fail it.
+#   pwsh pegasus\strip-test.ps1        (after pegasus\build.ps1)
+$ErrorActionPreference = 'Stop'
+Set-Location $PSScriptRoot
+$env:PATH = "C:\libs\SDL3-3.4.16\lib\x64;$env:PATH"
+$out = Join-Path $env:TEMP "pegasus-strip-test"
+New-Item -ItemType Directory -Force $out | Out-Null
+$env:PEGASUS_BROWSER_FILE = Join-Path $out "person.txt"
+$bad = 0
+
+function Invoke-Case($name, $vars, $more) {
+  Remove-Item $env:PEGASUS_BROWSER_FILE -ErrorAction SilentlyContinue
+  foreach ($k in $vars.Keys) { Set-Item "env:$k" $vars[$k] }
+  try { $text = & .\build\release\pegasus.exe --world worlds/portala.ddd --cross-at 60 --steps 900 @more 2>&1 | Out-String }
+  finally { foreach ($k in $vars.Keys) { Remove-Item "env:$k" } }
+  Set-Content (Join-Path $out "$name.log") $text
+  $text
+}
+
+# The person stays in the first world, and none of the second world's keys stay resident (the first world alone has 80)
+function Test-Stayed($text) {
+  $text -match 'the person is in zone 0 again' -and $text -notmatch 'the person inhabits zone' -and $text -match '\b80 keys resident'
+}
+
+function Confirm-Case($name, $ok) {
+  if ($ok) { "strip-test ${name}: ok" } else { "strip-test ${name}: FAILED"; $script:bad = 1 }
+}
+
+$held = @{ PEGASUS_HOLD_ADMIT = '1'; PEGASUS_STOP_AT = '1' }
+Confirm-Case 'stop, prepared' (Test-Stayed (Invoke-Case 'stop' $held @()))
+Confirm-Case 'stop, while building' (Test-Stayed (Invoke-Case 'early' $held @('--no-proximity')))
+Confirm-Case 'mutant stop-does-nothing fails it' (-not (Test-Stayed (Invoke-Case 'mut-stop' ($held + @{ PEGASUS_MUTANT = 'stop-does-nothing' }) @())))
+Confirm-Case 'mutant retired-world-delivers fails it' (-not (Test-Stayed (Invoke-Case 'mut-deliver' ($held + @{ PEGASUS_MUTANT = 'retired-world-delivers' }) @('--no-proximity'))))
+$back = Invoke-Case 'back' @{ PEGASUS_BACK_AT = '120' } @()
+Confirm-Case 'back crosses to the first world, where the person left it' ($back -match 'back to where the person left' -and $back -match 'travels to worlds/portala\.ddd' -and $back -match 'inhabits zone 2')
+"logs in $out"
+exit $bad

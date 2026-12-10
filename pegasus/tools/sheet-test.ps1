@@ -1,0 +1,100 @@
+# Sign-in sheet test (W320): headless browsers sign in by the sheet's own buttons against a local account service and server.
+# S: joins as a guest, signs in by the sheet (the code read from the service's log, typed on the keypad), names the new account;
+#    the badge then reads private with the alias and the server logs the rejoin as signed in.
+# P: with the sheet up, a scripted press on the world does nothing (a run without the sheet shows the same press reaching Sim).
+# Usage: sheet-test.ps1 [-Mutant badge-ignores-statement|sheet-lets-world-in]   (with a mutant the test must FAIL)
+# Build first: pegasus, pegasusserver (release), accountservice (debug).
+param([string]$Mutant = "")
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$pg = Split-Path -Parent $here
+$root = Split-Path -Parent $pg
+$exe = Join-Path $pg "build\release\pegasus.exe"
+$srvExe = Join-Path $root "pegasusserver\build\release\pegasusserver.exe"
+$accExe = Join-Path $root "accountservice\build\debug\accountservice.exe"
+$env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
+$env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "sheet-test-cache-$PID"
+$env:PEGASUS_CHROME_STORE = Join-Path $env:TEMP "sheet-test-person-$PID.txt"
+$out = Join-Path $pg "build\run-sheet$Mutant"
+New-Item -ItemType Directory -Force $out | Out-Null
+Remove-Item "$out\*" -Recurse -Force -ErrorAction SilentlyContinue
+$procs = @()
+function Start-P($name, $file, $argv) {
+  $p = Start-Process -FilePath $file -ArgumentList $argv -WorkingDirectory $pg -RedirectStandardOutput "$out\$name.log" -RedirectStandardError "$out\$name.err" -PassThru -WindowStyle Hidden
+  $script:procs += $p; $p
+}
+function Has($file, $pattern) { (Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet) }
+function Wait-Line($file, $pattern, $secs) {
+  $end = (Get-Date).AddSeconds($secs)
+  while ((Get-Date) -lt $end) {
+    if (Has $file $pattern) { return $true }
+    Start-Sleep -Milliseconds 100
+  }
+  $false
+}
+function Wait-Exit($p, $secs) { if (-not $p.WaitForExit($secs * 1000)) { Write-Host "TIMEOUT: pid $($p.Id)"; Stop-Process -Id $p.Id -Force } }
+$fail = 0
+function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
+
+try {
+  $aport = Get-Random -Minimum 8500 -Maximum 8900
+  $port = Get-Random -Minimum 47200 -Maximum 48900
+  Set-Content "$out\first-party.txt" @("test-world")
+  $acc = Start-P "account" $accExe @("$aport", "$out\accounts.db", "--first-party", "$out\first-party.txt")
+  $url = "http://127.0.0.1:$aport"
+  $end = (Get-Date).AddSeconds(60)
+  do { Start-Sleep -Milliseconds 500; try { Invoke-WebRequest "$url/jwks.json" -OutFile "$out\jwks.json" -UseBasicParsing } catch {} }
+  until ((Test-Path "$out\jwks.json") -or (Get-Date) -gt $end)
+  $world = "worlds\first.ddd"
+  $srv = Start-P "server" $srvExe @("--port", "$port", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--allow-guests", "--steps", "9000")
+  if (-not (Wait-Line "$out\server.log" "Serving on UDP port" 60)) { throw "the server did not start" }
+
+  if ($Mutant -ne "") { $env:PEGASUS_MUTANT = $Mutant }
+  $env:PEGASUS_SHEET = "120,ada@example.org"
+  $env:PEGASUS_SHEET_CODE_FILE = "$out\code.txt"
+  $env:PEGASUS_SHEET_NAME = "Ada L,adult"
+  $s = Start-P "clientS" $exe @("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "1500", "--stand", "--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirS")
+  if (Wait-Line "$out\account.log" "the code for ada@example.org is \d{6}" 40) {
+    $code = (Select-String -Path "$out\account.log" -Pattern "the code for ada@example.org is (\d{6})").Matches[0].Groups[1].Value
+    Set-Content "$out\code.txt" $code
+  }
+  Wait-Exit $s 120
+  Remove-Item Env:PEGASUS_SHEET, Env:PEGASUS_SHEET_CODE_FILE, Env:PEGASUS_SHEET_NAME
+
+  Check "the sheet asked the service for a code" (Has "$out\account.log" "the code for ada@example.org is")
+  Check "the browser signed in by the sheet" (Has "$out\clientS.log" "signin: signed in as")
+  Check "the badge read guest or stayed so at first, then private with the alias" (Has "$out\clientS.log" "browser: badge: Ada L private")
+  Check "the server logs the join as signed in" (Has "$out\server.log" "joined.*signed in as \S+")
+  Check "with the alias the sheet gave" (Has "$out\server.log" "joined: Ada L, adult")
+
+  # L: the holder now has a profile code. The sheet asks for it: the right one rejoins as private, a wrong one shows the tries left
+  $set = Start-P "setlock" $exe @("--no-audio", "--set-lock", "4321", "--account-url", $url, "--signin-dir", "$out\dirS")
+  Wait-Exit $set 30
+  foreach ($case in @(@("clientL", "4321"), @("clientW", "1111"))) {
+    $env:PEGASUS_SHEET_LOCK = $case[1]
+    $p = Start-P $case[0] $exe @("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "900", "--stand", "--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirS")
+    Wait-Exit $p 120
+  }
+  Remove-Item Env:PEGASUS_SHEET_LOCK
+  Check "the sheet asked for the profile code" (Has "$out\clientL.log" "browser: sheet: .*profile code is needed")
+  Check "with the right code the badge reads private" (Has "$out\clientL.log" "browser: badge: Ada L private")
+  Check "a wrong code shows the tries left" (Has "$out\clientW.log" "browser: sheet: the profile code is wrong; \d (try|tries) left")
+
+  # P: the same press, without the sheet and with it up
+  $press = @("--no-audio", "--world", $world, "--steps", "400", "--press", "240,0,0", "--signin-dir", "$out\dirP", "--account-url", $url)
+  $env:PEGASUS_XR_LOG = "$out\press-free.txt"
+  $p0 = Start-P "clientP0" $exe $press
+  Wait-Exit $p0 120
+  $env:PEGASUS_XR_LOG = "$out\press-sheet.txt"
+  $env:PEGASUS_SHEET = "60,"
+  $p1 = Start-P "clientP1" $exe $press
+  Wait-Exit $p1 120
+  Remove-Item Env:PEGASUS_SHEET, Env:PEGASUS_XR_LOG
+  Check "the press reaches the world with no sheet" (Has "$out\press-free.txt" "press from")
+  Check "with the sheet up, the press does nothing" ((Test-Path "$out\clientP1.log") -and -not (Has "$out\press-sheet.txt" "press from"))
+} catch { Write-Host "ERROR: $_"; $fail++ } finally {
+  foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
+  Remove-Item Env:PEGASUS_MUTANT, Env:PEGASUS_CHROME_STORE -ErrorAction SilentlyContinue
+  Remove-Item $env:PEGASUS_MESH_CACHE -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ($fail -gt 0) { Write-Host "SHEET TEST FAILED ($fail)"; exit 1 }
+Write-Host "SHEET TEST PASSED"; exit 0
