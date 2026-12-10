@@ -14,7 +14,7 @@ function Run-Script($name, $world, $extra) {
     -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; Write-Host "TIMEOUT: $name" }
   Check "$name ran to its end" ((Test-Path $log) -and (Select-String -Path $log -Pattern 'drive: done' -Quiet) -and $p.ExitCode -eq 0)
-  Check "$name: the window's Vulkan run printed no validation error" (-not (Select-String -Path "$log.err" -Pattern 'Vulkan error' -Quiet))
+  Check "${name}: the window's Vulkan run printed no validation error" (-not (Select-String -Path "$log.err" -Pattern 'Vulkan error' -Quiet))
   $log
 }
 function Lines($log, $pat) { @(Select-String -Path $log -Pattern $pat | ForEach-Object { $_.Line }) }
