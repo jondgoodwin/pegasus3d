@@ -135,12 +135,12 @@ try {
   $long = @{ PEGASUS_PRESS_TOO_LATE_MS = '120000' }    # a restart takes seconds: only case C wants a press to go stale
 
   # --- A: die before the commit of the put-down
-  $r = Run-Case 'a' @{ PEGASUS_PRESS_DIE_BEFORE = '2' } $long 1
+  $r = Run-Case 'a' @{ PEGASUS_PRESS_DIE_BEFORE = '2' } $long 1 $long
   Say-Board 'A' $r.board $want
   Check 'A: after a crash before the commit, the rejoined client sends the press again and the move stands' (Same $r.board $want)
   Check 'A: the put-down was applied once (one "press applied seq=2" in the two servers'' logs)' ((Applied-Count $r.servers 2) -eq 1)
   $m = @{ PEGASUS_PRESS_TOO_LATE_MS = '120000'; PEGASUS_MUTANT = 'press-no-resend' }
-  $r = Run-Case 'am' @{ PEGASUS_PRESS_DIE_BEFORE = '2' } $m 1
+  $r = Run-Case 'am' @{ PEGASUS_PRESS_DIE_BEFORE = '2' } $m 1 $long
   Say-Board 'A mutant press-no-resend' $r.board $want
   Check 'A mutant (no resend): the move is lost, so this test sees the loss' (-not (Same $r.board $want))
 
@@ -149,14 +149,14 @@ try {
   Check 'A mutant (created rules at once after the restart): the held piece is put back, the re-sent put-down finds nothing held, the move is lost' (-not (Same $r.board $want))
 
   # --- B: die after the commit, before the acknowledgement
-  $r = Run-Case 'b' @{ PEGASUS_PRESS_DIE_AFTER = '2' } $long 1
+  $r = Run-Case 'b' @{ PEGASUS_PRESS_DIE_AFTER = '2' } $long 1 $long
   Say-Board 'B' $r.board $want
   Check 'B: after a crash after the commit, the move stands' (Same $r.board $want)
   Check 'B: the put-down was applied once' ((Applied-Count $r.servers 2) -eq 1)
   $m = @{ PEGASUS_PRESS_TOO_LATE_MS = '120000'; PEGASUS_MUTANT = 'press-resend-all' }
-  $r = Run-Case 'bs' @{ PEGASUS_PRESS_DIE_AFTER = '2' } $m 1
+  $r = Run-Case 'bs' @{ PEGASUS_PRESS_DIE_AFTER = '2' } $m 1 $long
   Check 'B: a client that sends every held press again, the server drops the repeat: applied once, the move stands' ((Applied-Count $r.servers 2) -eq 1 -and (Same $r.board $want))
-  $r = Run-Case 'bm' @{ PEGASUS_PRESS_DIE_AFTER = '2' } $m 1 @{ PEGASUS_MUTANT = 'press-no-dedupe' }
+  $r = Run-Case 'bm' @{ PEGASUS_PRESS_DIE_AFTER = '2' } $m 1 @{ PEGASUS_MUTANT = 'press-no-dedupe'; PEGASUS_PRESS_TOO_LATE_MS = '120000' }
   Write-Output "   B mutant: put-down applied $(Applied-Count $r.servers 2) times"
   Check 'B mutant (no duplicate check): the put-down is applied twice, so this test sees it' ((Applied-Count $r.servers 2) -eq 2)
 
