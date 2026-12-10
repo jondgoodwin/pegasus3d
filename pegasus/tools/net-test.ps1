@@ -40,6 +40,7 @@ if ($Scenario -eq "lamp") {
   $port = Get-Random -Minimum 47200 -Maximum 48900            # not the port another lane's server may hold
 }
 $srvArgs = @($(if ($oldServe) { "--serve" } else { "--port" }), "$port", "--loopback", "--world", $World)
+if (-not $oldServe) { $srvArgs += "--dev-names" }
 $target = "127.0.0.1:$port"
 switch ($Scenario) {
   "loop" { $srvArgs += @("--steps", "1800", "--until-empty") }

@@ -46,6 +46,7 @@ const KID = "k1";
 const ACCESS_AUD = "pegasus-account";
 const ACCESS_NONCE = "access";
 const SCOPED_NONCE = "scoped";          // an access token of one profile
+const FRESH_NONCE = "fresh";            // the holder's access token made by an email sign-in: good for the 10 minutes it lives
 const LOCK_LEAST = 4usize;
 const LOCK_MOST = 8usize;
 const LOCK_TRIES = 5i64;
@@ -80,9 +81,75 @@ pub struct Profile {
 struct Bearer {
   account: List[u8];
   scope: List[u8];
+  fresh: bool;                      // the token came from an email sign-in (not a refresh)
 }
 
 pub alias Profiles = List[Profile];
+
+/// What a person is shown of a device before confirming it: who asked, from where, and when
+pub struct DeviceInfo {
+  pub kind: String;                 // what the device called itself (letters, digits, space, - _ . only; at most 32 bytes)
+  pub from: String;                 // the address it asked from
+  pub asked: i64;                   // seconds since 1970
+  pub expires: i64;                 // seconds since 1970
+}
+
+/// What an invitation's link may show
+pub struct InviteInfo {
+  pub inviter: String;              // the inviting holder's own alias
+  pub ageBand: String;              // of the profile the invitation makes
+  pub expires: i64;                 // seconds since 1970
+}
+
+/// A device grant begun: what the device keeps, and what it shows
+pub struct DeviceStart {
+  pub deviceCode: String;           // secret: only the device has it
+  pub userCode: String;             // "XXXX-XXXX", for the person to type
+  pub expiresIn: i64;               // seconds
+  pub interval: i64;                // the least seconds between polls
+}
+
+const DEVICE_LIFE = 300i64;       // five minutes: a code typed from a headset is read at once, and a phisher's stale one is useless
+const DEVICE_KIND_MOST = 32usize;
+const DEVICE_INTERVAL = 5i64;
+const USER_CODE_LEN = 8usize;
+const USER_CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ"; // no vowels (so no words) and no look-alikes: 20 letters
+const MISSES_MOST = 5i64;
+const MISS_WINDOW = 600i64;
+
+// A device's own name for its kind, cut to what a page can show safely
+fn kindOf(kind: &str) String {
+  var out = String();
+  var i = 0usize;
+  while i < kind.len && out.len() < DEVICE_KIND_MOST {
+    let c = kind[i];
+    let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '-' || c == '_' || c == '.';
+    if plain { out.appendByte(c); }
+    i = i + 1usize;
+  }
+  if out.len() == 0usize { out.append("unnamed device"); }
+  out
+}
+
+// The user code as stored (capitals, no dash or space), or None when it cannot be one
+fn userCodeOf(text: &str) Option[String] {
+  var out = String();
+  var i = 0usize;
+  while i < text.len {
+    var c = text[i];
+    if c >= 'a' && c <= 'z' { c = c - 32u8; }
+    if c != '-' && c != ' ' {
+      var inside = false;
+      var k = 0usize;
+      while k < USER_CODE_ALPHABET.len { if USER_CODE_ALPHABET[k] == c { inside = true; } k = k + 1usize; }
+      if !inside { return None; }
+      out.appendByte(c);
+    }
+    i = i + 1usize;
+  }
+  if out.len() != USER_CODE_LEN { return None; }
+  Some[String](out)
+}
 
 fn refusal[T](why: &str) Result[T, AnyError] { Err[T, AnyError](AnyError.msg(why)) }
 
@@ -94,6 +161,55 @@ fn hashOf(text: &str) List[u8] {
   while i < 32usize { out.push(h[i]); i = i + 1usize; }
   out
 }
+
+// A profile code is kept as scrypt (RFC 7914) under a salt of its own, as: 1 (the format), log2 of the cost N, r, p, 16 bytes of salt,
+// 32 of hash. The parameters travel with the hash, so they can be raised later and older ones still verify. A code kept the old way
+// (32 bytes: SHA-256, no salt) still verifies, and is kept anew at its next right entry.
+const LOCK_FORMAT = 1u8;
+const LOCK_LOG_N = 14u8;                // N = 16384, r = 8: 16 MiB while it runs
+const LOCK_R = 8u8;
+const LOCK_P = 1u8;
+const LOCK_SALT_LEN = 16usize;
+const LOCK_HEAD = 4usize;
+const LOCK_KEPT_LEN = 52usize;
+const LOCK_LOG_N_MOST = 20u8;           // what a stored hash may ask for, so a damaged row cannot ask for gigabytes
+
+fn scryptOf(code: &str, salt: &Array[u8], logN: u8, r: u8, p: u8) Option[List[u8]] {
+  let b: &Array[u8] = code;
+  scrypt(b, salt, 1u64 << u64.from(logN), u64.from(r), u64.from(p), 32usize)
+}
+
+/// A profile code as it is kept: scrypt under a fresh random salt, with its parameters
+pub fn hashCode(code: &str, logN: u8) List[u8] {
+  let salt = randomBytes(LOCK_SALT_LEN); // CHECK:salt
+  var out = List[u8]();
+  out.push(LOCK_FORMAT); out.push(logN); out.push(LOCK_R); out.push(LOCK_P);
+  var i = 0usize;
+  while i < salt.len() { out.push(salt[i]); i = i + 1usize; }
+  match scryptOf(code, salt.view(), logN, LOCK_R, LOCK_P) {
+    case let Some(h) { i = 0usize; while i < h.len() { out.push(h[i]); i = i + 1usize; } }
+    case is None[List[u8]] { i = 0usize; while i < 32usize { out.push(0u8); i = i + 1usize; } }
+  }
+  out
+}
+
+/// Whether 'code' is the one kept as 'kept' (in either format)
+pub fn codeMatches(kept: &Array[u8], code: &str) bool {
+  if kept.len == 32usize { return constantTimeEq(kept, hashOf(code).view()); }
+  if kept.len != LOCK_KEPT_LEN || kept[0usize] != LOCK_FORMAT || kept[1usize] > LOCK_LOG_N_MOST { return false; }
+  var salt = List[u8]();
+  var i = 0usize;
+  while i < LOCK_SALT_LEN { salt.push(kept[LOCK_HEAD + i]); i = i + 1usize; }
+  var want = List[u8]();
+  while i < 32usize + LOCK_SALT_LEN { want.push(kept[LOCK_HEAD + i]); i = i + 1usize; }
+  match scryptOf(code, salt.view(), kept[1usize], kept[2usize], kept[3usize]) {
+    case let Some(h) { constantTimeEq(want.view(), h.view()) }
+    case is None[List[u8]] { false }
+  }
+}
+
+/// Whether 'kept' is the old SHA-256 form
+pub fn codeIsOld(kept: &Array[u8]) bool { kept.len == 32usize }
 
 fn cleanEmail(email: &str) Option[String] {
   var out = String();
@@ -228,6 +344,8 @@ fn with1(a: Value) Values { var v = List[Value](); v.push(a); v }
 fn with2(a: Value, b: Value) Values { var v = with1(a); v.push(b); v }
 fn with3(a: Value, b: Value, c: Value) Values { var v = with2(a, b); v.push(c); v }
 fn with4(a: Value, b: Value, c: Value, d: Value) Values { var v = with3(a, b, c); v.push(d); v }
+fn with5(a: Value, b: Value, c: Value, d: Value, e: Value) Values { var v = with4(a, b, c, d); v.push(e); v }
+fn with7(a: Value, b: Value, c: Value, d: Value, e: Value, f: Value, g: Value) Values { var v = with6(a, b, c, d, e, f); v.push(g); v }
 fn with6(a: Value, b: Value, c: Value, d: Value, e: Value, f: Value) Values { var v = with4(a, b, c, d); v.push(e); v.push(f); v }
 
 // A 32-byte value kept under 'name', made at random the first time
@@ -250,6 +368,7 @@ pub struct Accounts[E: Engine] {
   capPending: bool;
   capLogged: bool;
   firstParty: List[String];         // world-id prefixes of our own worlds
+  lockLogN: u8;                     // log2 of the scrypt cost for a new profile code (tests lower it)
 
   /// Over an open engine: reads (makes, on first use) its secret and its signing key
   pub fn open(var engine: E) Result[Accounts[E], AnyError] {
@@ -258,13 +377,16 @@ pub struct Accounts[E: Engine] {
     let key = match SigningKey.fromSeed(seed.view()) { case let Some(k) { k } case is None[SigningKey] { return refusal[Accounts[E]]("the signing seed is unreadable"); } };
     var keys = Keyset.empty();
     keys.add(KID, key.publicKey().view());
-    Ok[Accounts[E], AnyError](Accounts[E](engine, secret, key, keys, DEFAULT_MAIL_CAP, false, false, List[String]()))
+    Ok[Accounts[E], AnyError](Accounts[E](engine, secret, key, keys, DEFAULT_MAIL_CAP, false, false, List[String](), LOCK_LOG_N))
   }
 
   fn close(self: &uni) { engine.close(); key.free(); }
 
   /// Sets the most codes (mails) given in any 24 hours; the default is 500
   pub fn setMailCap(self: &uni, n: i64) { mailCap = n; }
+
+  /// Sets log2 of the scrypt cost for profile codes made from now on (default 14); older hashes keep the cost they carry
+  pub fn setLockCost(self: &uni, logN: u8) { lockLogN = logN; }
 
   /// Takes the first-party list's text: one world-id prefix a line (blank lines and lines starting '#' are skipped). A web address
   /// without a '/' after its host is refused, since "https://example.com" also begins "https://example.com.someone-else.net".
@@ -386,7 +508,7 @@ pub struct Accounts[E: Engine] {
     _ = engine.run(Query.CodeSpend, &with1(Value.int(rowid)))?; // CHECK:spend
     let found = self.accountFor(mail.view(), now)?;
     var none = List[u8]();
-    self.session(found.0.view(), none.view(), found.1, now)
+    self.session(found.0.view(), none.view(), found.1, true, now)
   }
 
   // The id of the account with this email, made if there is none; and whether it was made
@@ -453,15 +575,21 @@ pub struct Accounts[E: Engine] {
   // Who an access token speaks for, or why the token is not good
   fn bearer(self: &uni, access: &str, now: i64) Result[Bearer, AnyError] {
     var scoped = false;
+    var fresh = false;
     let who = match checkStatement(access, &keys, ACCESS_AUD, ACCESS_NONCE, now) {
       case let Ok(v) { v }
-      case let Err(e) { scoped = true; checkStatement(access, &keys, ACCESS_AUD, SCOPED_NONCE, now)? }
+      case let Err(e) {
+        match checkStatement(access, &keys, ACCESS_AUD, FRESH_NONCE, now) {
+          case let Ok(v) { fresh = true; v }
+          case let Err(e2) { scoped = true; checkStatement(access, &keys, ACCESS_AUD, SCOPED_NONCE, now)? }
+        }
+      }
     };
     let id = match unb64u(who.sub.view()) { case let Some(v) { v } case is None[List[u8]] { return refusal[Bearer]("the access token names no account"); } };
     if self.nameOf(id.view()).len() == 0usize { return refusal[Bearer]("no such account"); }
     var scope = List[u8]();
     if scoped { scope = match unb64u(who.name.view()) { case let Some(v) { v } case is None[List[u8]] { return refusal[Bearer]("the access token names no profile"); } }; }
-    Ok[Bearer, AnyError](Bearer(id, scope))
+    Ok[Bearer, AnyError](Bearer(id, scope, fresh))
   }
 
   // The account (its id's bytes) of a holder's access token; a token of one profile only is refused
@@ -481,12 +609,13 @@ pub struct Accounts[E: Engine] {
     var until = rows[0usize][2usize].asInt();
     if until > now { return refusal[bool](waitText("too many wrong profile codes; try again in ", until - now).view()); } // CHECK:wait
     if code.len == 0usize { return refusal[bool]("the holder's profile code is needed"); }
-    let right = constantTimeEq(want.view(), hashOf(code).view());
-    if right { tries = 0i64; } else {
+    let right = codeMatches(want.view(), code);
+    var kept = want.clone();
+    if right { tries = 0i64; if codeIsOld(want.view()) { kept = hashCode(code, lockLogN); } } else { // CHECK:rehash
       tries = tries + 1i64;
       if tries >= LOCK_TRIES { tries = 0i64; until = now + LOCK_WAIT; } // CHECK:locktries
     }
-    _ = engine.run(Query.LockPut, &with4(Value.blob(account), Value.blob(want.view()), Value.int(tries), Value.int(until)))?;
+    _ = engine.run(Query.LockPut, &with4(Value.blob(account), Value.blob(kept.view()), Value.int(tries), Value.int(until)))?;
     if !right {
       // (the fifth wrong one starts the wait; before it, the tries left are told: the sign-in sheet shows these words)
       if until > now { return refusal[bool](waitText("too many wrong profile codes; try again in ", until - now).view()); }
@@ -518,7 +647,36 @@ pub struct Accounts[E: Engine] {
     while i < code.len { if !isDigit(code[i]) { digits = false; } i = i + 1usize; }
     if !digits { return refusal[bool]("a profile code is 4 to 8 digits"); }
     _ = self.tryLock(account.view(), old, now)?; // CHECK:oldlock
-    _ = engine.run(Query.LockPut, &with4(Value.blob(account.view()), Value.blob(hashOf(code).view()), Value.int(0i64), Value.int(0i64)))?;
+    _ = engine.run(Query.LockPut, &with4(Value.blob(account.view()), Value.blob(hashCode(code, lockLogN).view()), Value.int(0i64), Value.int(0i64)))?;
+    Ok[bool, AnyError](true)
+  }
+
+  // Sets or clears the holder's profile code without the old one, for a sign-in by email made in the last 10 minutes (its access
+  // token is "fresh": one a refresh token does not give, and which lapses with the 10 minutes). 'code' empty clears it, which
+  // also ends every scoped sign-in of the holder's own profile (a device's, say). Answers true when a code is now set.
+  fn resetLock(self: &uni, access: &str, code: &str, now: i64) Result[bool, AnyError] {
+    let who = self.bearer(access, now)?;
+    if who.scope.len() > 0usize { return refusal[bool]("this sign-in is of one profile only"); } // CHECK:resetscope
+    if !who.fresh { return refusal[bool]("sign in again by email to reset the profile code"); } // CHECK:resetage
+    if code.len > 0usize {
+      var digits = code.len >= LOCK_LEAST && code.len <= LOCK_MOST;
+      var i = 0usize;
+      while i < code.len { if !isDigit(code[i]) { digits = false; } i = i + 1usize; }
+      if !digits { return refusal[bool]("a profile code is 4 to 8 digits"); }
+    }
+    engine.begin()?;
+    let out = self.replaceLock(who.account.view(), code, now);
+    self.finish[bool](out)
+  }
+
+  fn replaceLock(self: &uni, account: &Array[u8], code: &str, now: i64) Result[bool, AnyError] {
+    if code.len == 0usize {
+      _ = engine.run(Query.LockDrop, &with1(Value.blob(account)))?;
+      let own = self.ownProfile(account, now)?;
+      _ = engine.run(Query.RefreshRevokeScope, &with1(Value.blob(own.view())))?; // CHECK:resetends
+      return Ok[bool, AnyError](false);
+    }
+    _ = engine.run(Query.LockPut, &with4(Value.blob(account), Value.blob(hashCode(code, lockLogN).view()), Value.int(0i64), Value.int(0i64)))?;
     Ok[bool, AnyError](true)
   }
 
@@ -564,7 +722,124 @@ pub struct Accounts[E: Engine] {
     let id = self.insertProfile(account.view(), name.view(), band.view(), false, now)?;
     _ = engine.run(Query.InvitedInsert, &with3(Value.blob(id.view()), Value.blob(account.view()), Value.int(expires)))?;
     _ = engine.run(Query.InviteUse, &with2(Value.blob(id.view()), Value.blob(hash.view())))?;
-    self.session(account.view(), id.view(), false, now)
+    self.session(account.view(), id.view(), false, false, now)
+  }
+
+  // What an invitation's link may show: who invited, the profile's age band, when it lapses. A token that is not known, has lapsed or
+  // was used answers the same refusal, so a link says nothing about itself once it is no use.
+  fn aboutInvite(self: &uni, token: &str, now: i64) Result[InviteInfo, AnyError] {
+    let gone = "that invitation is not available";
+    let rows = engine.run(Query.InviteFind, &with1(Value.blob(hashOf(token).view())))?;
+    if rows.len() == 0usize { return refusal[InviteInfo](gone); }
+    let account = rows[0usize][0usize].asBlob();
+    let expires = rows[0usize][2usize].asInt();
+    if rows[0usize][3usize].asInt() != 0i64 { return refusal[InviteInfo](gone); } // CHECK:aboutclaimed
+    if expires <= now { return refusal[InviteInfo](gone); } // CHECK:aboutlapsed
+    let own = self.ownProfile(account.view(), now)?;
+    let row = self.profileRow(own.view())?;
+    Ok[InviteInfo, AnyError](InviteInfo(row.0.clone(), bandOf(rows[0usize][1usize].asText().view()), expires))
+  }
+
+  // ---- the device grant (RFC 8628): a headset shows a code, its holder approves it on a phone or laptop ----
+
+  // A new device's codes: the one the device keeps (long, secret, kept here only as its SHA-256) and the one shown (8 letters)
+  fn startDevice(self: &uni, kind: &str, client: &str, now: i64) Result[DeviceStart, AnyError] {
+    engine.begin()?;
+    let out = self.insertDevice(kind, client, now);
+    self.finish[DeviceStart](out)
+  }
+
+  fn insertDevice(self: &uni, kind: &str, client: &str, now: i64) Result[DeviceStart, AnyError] {
+    _ = engine.run(Query.DevicesPurge, &with1(Value.int(now)))?;
+    let device = b64u(randomBytes(32usize).view());
+    var user = String();
+    while user.len() < USER_CODE_LEN {
+      let pool = randomBytes(16usize);
+      var i = 0usize;
+      // 240 is a multiple of the alphabet's 20, so every letter is as likely (a byte over it is passed by)
+      while i < pool.len() && user.len() < USER_CODE_LEN {
+        if pool[i] < 240u8 { user.appendByte(USER_CODE_ALPHABET[usize.from(pool[i] % 20u8)]); }
+        i = i + 1usize;
+      }
+    }
+    let named = kindOf(kind);
+    let from = if client.len == 0usize { "unknown" } else { client };
+    _ = engine.run(Query.DeviceInsert, &with7(Value.blob(hashOf(device.view()).view()), Value.text(user.view()), Value.int(now), Value.int(now + DEVICE_LIFE), Value.int(DEVICE_INTERVAL), Value.text(named.view()), Value.text(from)))?;
+    var shown = String();
+    var j = 0usize;
+    while j < user.len() { if j == 4usize { shown.append("-"); } shown.appendByte(user.view()[j]); j = j + 1usize; }
+    Ok[DeviceStart, AnyError](DeviceStart(device, shown, DEVICE_LIFE, DEVICE_INTERVAL))
+  }
+
+  // What the holder is shown about a device's code before confirming it. Needs a signed-in holder, and a wrong code counts as a miss like
+  // any wrong answer, so the page cannot be used to hunt for codes.
+  fn lookDevice(self: &uni, access: &str, userCode: &str, client: &str, now: i64) Result[DeviceInfo, AnyError] {
+    _ = self.holderOf(access, now)?; // CHECK:showsignin
+    let who = if client.len == 0usize { "unknown" } else { client };
+    let missed = self.countSince(Query.MissesSince, who, now - MISS_WINDOW)?;
+    if missed.0 >= MISSES_MOST { return refusal[DeviceInfo](waitText("too many wrong device codes from your connection; try again in ", missed.1 + MISS_WINDOW - now).view()); }
+    let unknown = "that code is not known, or has lapsed";
+    let norm = match userCodeOf(userCode) { case let Some(n) { n } case is None[String] { _ = engine.run(Query.MissInsert, &with2(Value.text(who), Value.int(now)))?; return refusal[DeviceInfo](unknown); } };
+    let rows = engine.run(Query.DeviceShow, &with1(Value.text(norm.view())))?;
+    if rows.len() == 0usize || rows[0usize][3usize].asInt() <= now { _ = engine.run(Query.MissInsert, &with2(Value.text(who), Value.int(now)))?; return refusal[DeviceInfo](unknown); }
+    if rows[0usize][4usize].asInt() != 0i64 { return refusal[DeviceInfo]("that code was already answered"); }
+    Ok[DeviceInfo, AnyError](DeviceInfo(rows[0usize][0usize].asText(), rows[0usize][1usize].asText(),rows[0usize][2usize].asInt(), rows[0usize][3usize].asInt()))
+  }
+
+  // The holder answers a device's code: approves it for one profile, or refuses it. 5 wrong codes from one client address in 10
+  // minutes stop that address trying more. A profile the holder's own needs the profile code once there is one.
+  fn answerDevice(self: &uni, access: &str, userCode: &str, profile: &str, code: &str, approve: bool, client: &str, now: i64) Result[bool, AnyError] {
+    let account = self.holderOf(access, now)?;
+    let who = if client.len == 0usize { "unknown" } else { client };
+    let missed = self.countSince(Query.MissesSince, who, now - MISS_WINDOW)?;
+    if missed.0 >= MISSES_MOST { return refusal[bool](waitText("too many wrong device codes from your connection; try again in ", missed.1 + MISS_WINDOW - now).view()); } // CHECK:misslimit
+    let unknown = "that code is not known, or has lapsed";
+    let norm = match userCodeOf(userCode) { case let Some(n) { n } case is None[String] { _ = engine.run(Query.MissInsert, &with2(Value.text(who), Value.int(now)))?; return refusal[bool](unknown); } };
+    let rows = engine.run(Query.DeviceByUser, &with1(Value.text(norm.view())))?;
+    if rows.len() == 0usize || rows[0usize][1usize].asInt() <= now { _ = engine.run(Query.MissInsert, &with2(Value.text(who), Value.int(now)))?; return refusal[bool](unknown); }
+    let hash = rows[0usize][0usize].asBlob();
+    if rows[0usize][2usize].asInt() != 0i64 { return refusal[bool]("that code was already answered"); }
+    var none = List[u8]();
+    if !approve {
+      _ = engine.run(Query.DeviceAnswer, &with4(Value.blob(hash.view()), Value.int(2i64), Value.blob(account.view()), Value.blob(none.view())))?;
+      return Ok[bool, AnyError](false);
+    }
+    let id = self.heldProfile(account.view(), profile)?;
+    match self.invitedRow(id.view())? {
+      case let Some(inv) { return refusal[bool]("an invited profile signs in only where its invitation was opened"); }
+      case is None[(List[u8], i64)] {}
+    }
+    let own = self.ownProfile(account.view(), now)?;
+    if constantTimeEq(own.view(), id.view()) { _ = self.guarded(account.view(), code, now)?; } // CHECK:devicelock
+    _ = engine.run(Query.DeviceAnswer, &with4(Value.blob(hash.view()), Value.int(1i64), Value.blob(account.view()), Value.blob(id.view())))?;
+    Ok[bool, AnyError](true)
+  }
+
+  // The device asks whether it was approved. The answers that are not tokens are RFC 8628's own words, as the refusal's text.
+  fn pollDevice(self: &uni, deviceCode: &str, now: i64) Result[Session, AnyError] {
+    let hash = hashOf(deviceCode);
+    let rows = engine.run(Query.DeviceByHash, &with1(Value.blob(hash.view())))?;
+    if rows.len() == 0usize { return refusal[Session]("invalid_grant"); }
+    let expires = rows[0usize][0usize].asInt();
+    let state = rows[0usize][1usize].asInt();
+    let last = rows[0usize][2usize].asInt();
+    var interval = rows[0usize][3usize].asInt();
+    if expires <= now { return refusal[Session]("expired_token"); }
+    if state == 3i64 { return refusal[Session]("invalid_grant"); }
+    let tooFast = last > 0i64 && now - last < interval; // CHECK:slowdown
+    if tooFast { interval = interval + DEVICE_INTERVAL; }
+    _ = engine.run(Query.DevicePoll, &with3(Value.blob(hash.view()), Value.int(now), Value.int(interval)))?;
+    if tooFast { return refusal[Session]("slow_down"); }
+    if state == 0i64 { return refusal[Session]("authorization_pending"); }
+    if state == 2i64 { return refusal[Session]("access_denied"); }
+    engine.begin()?;
+    let out = self.spendDevice(hash.view(), rows[0usize][4usize].asBlob().view(), rows[0usize][5usize].asBlob().view(), now);
+    self.finish[Session](out)
+  }
+
+  fn spendDevice(self: &uni, hash: &Array[u8], account: &Array[u8], profile: &Array[u8], now: i64) Result[Session, AnyError] {
+    _ = engine.run(Query.DeviceSpend, &with1(Value.blob(hash)))?; // CHECK:once
+    self.session(account, profile, false, false, now) // CHECK:devicescope
   }
 
   // A one-use token by which another account may take this profile
@@ -703,7 +978,7 @@ pub struct Accounts[E: Engine] {
   }
 
   // A new refresh token and access token for the account; 'scope' not empty: for that profile alone
-  fn session(self: &uni, id: &Array[u8], scope: &Array[u8], isNew: bool, now: i64) Result[Session, AnyError] {
+  fn session(self: &uni, id: &Array[u8], scope: &Array[u8], isNew: bool, fresh: bool, now: i64) Result[Session, AnyError] {
     let raw = b64u(randomBytes(32usize).view());
     let hash = hashOf(raw.view());
     _ = engine.run(Query.RefreshInsert, &with3(Value.blob(hash.view()), Value.blob(id), Value.int(now + REFRESH_LIFE)))?;
@@ -714,7 +989,7 @@ pub struct Accounts[E: Engine] {
     let name = row.0.clone();
     // a scoped access token's name claim is its profile's id
     let claim = if scoped { b64u(scope) } else { String.from(name.view()) };
-    let access = makeStatement(&key, KID, false, &Statement(String.from(ACCESS_AUD), b64u(id), claim, String.from(if scoped { SCOPED_NONCE } else { ACCESS_NONCE }), now + ACCESS_LIFE, false, String(), false, false));
+    let access = makeStatement(&key, KID, false, &Statement(String.from(ACCESS_AUD), b64u(id), claim, String.from(if scoped { SCOPED_NONCE } else if fresh { FRESH_NONCE } else { ACCESS_NONCE }), now + ACCESS_LIFE, false, String(), false, false));
     Ok[Session, AnyError](Session(raw, access, name, isNew))
   }
 
@@ -739,7 +1014,7 @@ pub struct Accounts[E: Engine] {
     if revoked != 0i64 { return self.revokeFamily(id.view(), scope.view()); } // CHECK:reuse
     if expires <= now { return refusal[Session]("the refresh token has expired"); }
     _ = engine.run(Query.RefreshSpend, &with1(Value.blob(hashOf(token).view())))?;
-    self.session(id.view(), scope.view(), false, now)
+    self.session(id.view(), scope.view(), false, false, now)
   }
 
   // A world's statement of a profile ('profile' empty: the one the token is of, else the holder's own): for world 'world',
