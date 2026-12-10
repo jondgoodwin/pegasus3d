@@ -56,7 +56,11 @@ function Start-Client($tag, [string[]]$argv) {
   [pscustomobject]@{ proc = $p; out = $so }
 }
 function Finish($c, $secs) {
-  if (-not $c.proc.WaitForExit($secs * 1000)) { Write-Output "   TIMEOUT pid $($c.proc.Id)" | Out-Host; Stop-Process -Id $c.proc.Id -Force }
+  if (-not $c.proc.WaitForExit($secs * 1000)) {
+    Write-Output "   TIMEOUT pid $($c.proc.Id) after $secs s; its output so far ends:" | Out-Host
+    if (Test-Path $c.out) { Get-Content $c.out -Tail 6 | ForEach-Object { Write-Output "     $_" | Out-Host } }
+    Stop-Process -Id $c.proc.Id -Force
+  }
   Get-Content $c.out -Raw
 }
 

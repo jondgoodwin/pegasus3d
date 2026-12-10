@@ -1,0 +1,451 @@
+// The browser's strip and full-view line (W319), the browser's own top layer. Render composes it: the world is drawn into its own
+// picture below the strip's rows (so nothing of a world's can be in them), then that picture, the strip and the line are put on the
+// target by one small pass with no depth buffer. Only Player says what the strip shows (Render.strip). Pure parts (the layout, the hit
+// test, the painting) are driven by `checkStripLayout`.
+
+pub const STRIP_PX = 32u32;            // the strip's height in the window's pixels
+const LINE_W = 520u32;                 // the full-view line's box
+const LINE_H = 56u32;
+const LINE_HOLD_US = 3000000i64;       // the line is whole for 3 s ...
+const LINE_FADE_US = 500000i64;        // ... then fades
+
+pub const STRIP_NONE = 0u32;
+pub const STRIP_BACK = 1u32;
+pub const STRIP_FORWARD = 2u32;
+pub const STRIP_RELOAD = 3u32;         // shows as stop (an X) while a world is being prepared or entered
+pub const STRIP_MENU = 4u32;
+pub const STRIP_IDENTITY = 5u32;       // the badge: signs a guest in, or lists the profiles (W320)
+
+// What the shell does with an Esc in a window (W320). Mutant `esc-ignores-menu`: it is told the menu is shut
+pub const ESC_CANCEL_SHEET = 1u32;
+pub const ESC_CLOSE_MENU = 2u32;       // the key goes on to the input map, which closes the menu
+pub const ESC_RELEASE = 3u32;          // the pointer is let go
+pub const ESC_LEAVE_FULL = 4u32;
+pub const ESC_OPEN_MENU = 5u32;        // the key goes on, and the pointer is taken
+
+pub fn escDoes(sheetUp: bool, menuOpen: bool, pointerHeld: bool, fullView: bool) u32 {
+  if sheetUp { ESC_CANCEL_SHEET }
+  else if menuOpen { ESC_CLOSE_MENU }
+  else if pointerHeld { ESC_RELEASE }
+  else if fullView { ESC_LEAVE_FULL }
+  else { ESC_OPEN_MENU }
+}
+
+// What Player tells Render of the strip
+pub struct StripView {
+  pub shown: bool;                     // in a window and not in full view
+  pub address: String;                 // the world's origin
+  pub identity: String;
+  pub canBack: bool;
+  pub canForward: bool;
+  pub stop: bool;
+  pub lineNo: u64;                     // changes each time the full-view line is to be shown (0: no line)
+  pub lineName: String;                // the world's name in the line
+  pub linePinned: bool;                // a shot: the line does not fade
+}
+
+pub fn noStrip() StripView { StripView(false, String(), String(), false, false, false, 0u64, String(), false) }
+
+// The button at (x, y) of a window 'w' wide
+pub fn stripButtonAt(x: f32, y: f32, w: u32) u32 {
+  if y < 0. || y >= f32.from(STRIP_PX) || x < 0. || x >= f32.from(w) { return STRIP_NONE; }
+  if x < 40. { return STRIP_BACK; }
+  if x < 80. { return STRIP_FORWARD; }
+  if x < 120. { return STRIP_RELOAD; }
+  if x >= f32.from(w) - 44. { return STRIP_MENU; }
+  if w > 320u32 && x >= f32.from(w) - 208. { return STRIP_IDENTITY; }
+  STRIP_NONE
+}
+
+// Pixels, RGBA, rows from the top
+struct StripCanvas {
+  w: usize;
+  px: List[u8];
+
+  fn make(w: u32, h: u32, r: u8, g: u8, b: u8) StripCanvas {
+    let n = usize.from(w) * usize.from(h);
+    var px = List[u8].withCapacity(n * 4usize);
+    var i = 0usize;
+    while i < n { px.push(r); px.push(g); px.push(b); px.push(255u8); i = i + 1usize; }
+    StripCanvas(usize.from(w), px)
+  }
+
+  fn rect(self: &mut, x0: usize, y0: usize, x1: usize, y1: usize, r: u8, g: u8, b: u8) {
+    var y = y0;
+    while y < y1 {
+      var x = x0;
+      while x < x1 && x < w {
+        let o = (y * w + x) * 4usize;
+        px.set(o, r); px.set(o + 1usize, g); px.set(o + 2usize, b);
+        x = x + 1usize;
+      }
+      y = y + 1usize;
+    }
+  }
+
+  fn text(self: &mut, text: &str, x: usize, y: usize, scale: usize, most: usize, r: u8, g: u8, b: u8) {
+    var at = x;
+    var i = 0usize;
+    while i < text.len() && at + 5usize * scale <= x + most {
+      let gi = glyphIndex(text[i]);
+      var row = 0usize;
+      while row < 7usize {
+        let bits = FONT_ROWS[gi * 7usize + row];
+        var col = 0usize;
+        while col < 5usize {
+          if (bits & (16u8 >> u8.from(col))) != 0u8 {
+            let px0 = at + col * scale;
+            let py0 = y + row * scale;
+            self.rect(px0, py0, px0 + scale, py0 + scale, r, g, b);
+          }
+          col = col + 1usize;
+        }
+        row = row + 1usize;
+      }
+      at = at + 6usize * scale;
+      i = i + 1usize;
+    }
+  }
+
+  // A triangle pointing left or right, the middle of its flat side at (x, 16)
+  fn arrow(self: &mut, x: usize, left: bool, shade: u8) {
+    var i = 0usize;
+    while i < 8usize {
+      let at = if left { x + i } else { x + 7usize - i };
+      self.rect(at, 15usize - i, at + 1usize, 17usize + i, shade, shade, shade);
+      i = i + 1usize;
+    }
+  }
+}
+
+// The strip's pixels: the browser's frame colour, as the panel's title strip has it
+fn paintStrip(v: &StripView, w: u32) StripCanvas {
+  var c = StripCanvas.make(w, STRIP_PX, FRAME_R, FRAME_G, FRAME_B);
+  let dark = 20u8;
+  let dim = 150u8;
+  c.arrow(14usize, true, if v.canBack { dark } else { dim });
+  c.arrow(56usize, false, if v.canForward { dark } else { dim });
+  if v.stop {
+    var i = 0usize;
+    while i < 14usize {
+      c.rect(93usize + i, 9usize + i, 96usize + i, 11usize + i, dark, dark, dark);
+      c.rect(106usize - i, 9usize + i, 109usize - i, 11usize + i, dark, dark, dark);
+      i = i + 1usize;
+    }
+  } else {
+    // a ring open at the top right, with its arrow's head
+    c.rect(93usize, 9usize, 103usize, 11usize, dark, dark, dark);
+    c.rect(93usize, 9usize, 95usize, 23usize, dark, dark, dark);
+    c.rect(93usize, 21usize, 107usize, 23usize, dark, dark, dark);
+    c.rect(105usize, 15usize, 107usize, 23usize, dark, dark, dark);
+    c.rect(101usize, 6usize, 103usize, 14usize, dark, dark, dark);
+    c.rect(103usize, 8usize, 105usize, 12usize, dark, dark, dark);
+    c.rect(105usize, 9usize, 107usize, 11usize, dark, dark, dark);
+  }
+  let width = usize.from(w);
+  if width > 320usize {
+    // the world's origin on a plain dark line, then who you are here, then the menu
+    c.rect(124usize, 4usize, width - 212usize, 28usize, 24u8, 26u8, 34u8);
+    c.text(v.address.view(), 132usize, 9usize, 2usize, width - 212usize - 140usize, 245u8, 245u8, 245u8);
+    // the badge: one word for a guest; signed in, the alias over the standing
+    let id = v.identity.view();
+    var top = String();
+    var under = String();
+    var n = 0usize;
+    var second = false;
+    while n < id.len() {
+      if id[n] == 10u8 { second = true; } else if second { under.appendByte(id[n]); } else { top.appendByte(id[n]); }
+      n = n + 1usize;
+    }
+    if second {
+      c.text(top.view(), width - 202usize, 5usize, 1usize, 150usize, dark, dark, dark);
+      c.text(under.view(), width - 202usize, 18usize, 1usize, 150usize, dark, dark, dark);
+    } else { c.text(top.view(), width - 202usize, 9usize, 2usize, 150usize, dark, dark, dark); }
+  }
+  var k = 0usize;
+  while k < 3usize {
+    c.rect(width - 32usize, 9usize + k * 6usize, width - 12usize, 11usize + k * 6usize, dark, dark, dark);
+    k = k + 1usize;
+  }
+  c
+}
+
+fn paintLine(v: &StripView) StripCanvas {
+  var c = StripCanvas.make(LINE_W, LINE_H, FRAME_R, FRAME_G, FRAME_B);
+  c.rect(3usize, 3usize, usize.from(LINE_W) - 3usize, usize.from(LINE_H) - 3usize, 24u8, 26u8, 34u8);
+  c.text(v.lineName.view(), 16usize, 10usize, 2usize, usize.from(LINE_W) - 32usize, 245u8, 245u8, 245u8);
+  c.text("ESC TO LEAVE FULL VIEW", 16usize, 32usize, 2usize, usize.from(LINE_W) - 32usize, FRAME_R, FRAME_G, FRAME_B);
+  c
+}
+
+// How whole the line is, 'us' after it was last asked for
+fn lineAlpha(us: i64) f32 {
+  if us <= LINE_HOLD_US { return 1.; }
+  if us >= LINE_HOLD_US + LINE_FADE_US { return 0.; }
+  1. - f32.from(us - LINE_HOLD_US) / f32.from(LINE_FADE_US)
+}
+
+struct Fade { alpha: f32; a: f32; b: f32; c: f32; }
+
+// The compose pass and its textures, as Render holds them
+struct StripGpu {
+  shader: ShaderModule;
+  layout: BindGroupLayout;
+  pipelineLayout: PipelineLayout;
+  pipeline: RenderPipeline;
+  sampler: Sampler;
+  format: u32;
+  world: Texture;                      // the world's picture, as high as the target less the strip
+  worldGroup: BindGroup;
+  strip: Texture;
+  stripGroup: BindGroup;
+  line: Texture;
+  lineGroup: BindGroup;
+  sheet: Texture;                      // the sign-in sheet's (W320)
+  sheetGroup: BindGroup;
+}
+
+fn stripGroupOf(device: &mut Device, layout: &BindGroupLayout, sampler: &Sampler, t: &Texture) BindGroup {
+  let view = t.createView();
+  let entries = [BindGroupEntry.texture(0u32, &view), BindGroupEntry.sampler(1u32, sampler)];
+  device.createBindGroup(layout, &entries)
+}
+
+// A painted texture of the target's colour space, so the frame colour arrives as painted
+fn stripUpload(device: &mut Device, c: &StripCanvas, w: u32, h: u32, srgb: bool) Texture {
+  let f = if srgb { TEXTURE_FORMAT_RGBA8_UNORM_SRGB } else { TEXTURE_FORMAT_RGBA8_UNORM };
+  let d = TextureDescriptor(w, h, f, TEXTURE_USAGE_TEXTURE_BINDING | TEXTURE_USAGE_COPY_DST);
+  let t = device.createTexture(&d);
+  device.queue.writeTexture(&t, &c.px[0usize] as *u8, w * 4u32);
+  t
+}
+
+fn makeStripGpu(device: &mut Device, format: u32, v: &StripView, hung: &ChromeView, w: u32, h: u32) StripGpu {
+  var shader = device.createShaderModule(&STRIP_SPIRV);
+  let entries = [BindGroupLayoutEntry(binding: 0u32, visibility: SHADER_STAGE_FRAGMENT, kind: BINDING_KIND_TEXTURE),
+    BindGroupLayoutEntry(binding: 1u32, visibility: SHADER_STAGE_FRAGMENT, kind: BINDING_KIND_SAMPLER)];
+  var layout = device.createBindGroupLayout(&entries);
+  let layouts = [&layout];
+  var pipelineLayout = device.createPipelineLayout(&layouts, 32u32);   // W333: the shader's block is 28 bytes (alpha, then a float3 at 16); a 16-byte range drew a validation error in every window run
+  let attributes = [VertexAttribute(VERTEX_FORMAT_FLOAT32, 0u64, 0u32)];
+  let buffers = [VertexBufferLayout(arrayStride: 4u64, attributes: &attributes)];
+  let desc = RenderPipelineDescriptor(layout: &pipelineLayout, vertexModule: &shader, vertexEntryPoint: "vertexMain",
+    buffers: &buffers[..<0], fragmentModule: &shader, fragmentEntryPoint: "fragmentMain", colorFormat: format,
+    blendEnabled: true, colorSrcFactor: BLEND_FACTOR_SRC_ALPHA, colorDstFactor: BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+    alphaSrcFactor: BLEND_FACTOR_ONE, alphaDstFactor: BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+  var pipeline = device.createRenderPipeline(&desc);
+  let sd = SamplerDescriptor(addressModeU: ADDRESS_MODE_CLAMP_TO_EDGE, addressModeV: ADDRESS_MODE_CLAMP_TO_EDGE,
+    addressModeW: ADDRESS_MODE_CLAMP_TO_EDGE);
+  var sampler = device.createSampler(&sd);
+  let srgb = format == TEXTURE_FORMAT_RGBA8_UNORM_SRGB || format == TEXTURE_FORMAT_BGRA8_UNORM_SRGB;
+  let wd = TextureDescriptor(w, h, format, TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_TEXTURE_BINDING);
+  var world = device.createTexture(&wd);
+  var worldGroup = stripGroupOf(device, &layout, &sampler, &world);
+  var strip = stripUpload(device, &paintStrip(v, w), w, STRIP_PX, srgb);
+  var stripGroup = stripGroupOf(device, &layout, &sampler, &strip);
+  var line = stripUpload(device, &paintLine(v), LINE_W, LINE_H, srgb);
+  var lineGroup = stripGroupOf(device, &layout, &sampler, &line);
+  let painted = paintChrome(hung, true);
+  var sheet = device.createTexture(&TextureDescriptor(u32.from(PANEL_W), u32.from(PANEL_H),
+    if srgb { TEXTURE_FORMAT_RGBA8_UNORM_SRGB } else { TEXTURE_FORMAT_RGBA8_UNORM }, TEXTURE_USAGE_TEXTURE_BINDING | TEXTURE_USAGE_COPY_DST));
+  device.queue.writeTexture(&sheet, &painted.px[0usize] as *u8, u32.from(PANEL_W) * 4u32);
+  var sheetGroup = stripGroupOf(device, &layout, &sampler, &sheet);
+  StripGpu(shader, layout, pipelineLayout, pipeline, sampler, format, world, worldGroup, strip, stripGroup, line, lineGroup, sheet, sheetGroup)
+}
+
+pub struct StripArt {
+  view: StripView;
+  gpu: Option[StripGpu];
+  stale: bool;                         // the words or the sizes changed: the textures are made again
+  width: u32;
+  height: u32;                         // the world's picture's
+  lineSeen: u64;
+  lineSince: Instant;
+
+  sheet: ChromeView;                   // the sign-in sheet hung from the strip, when 'open' (W320)
+
+  pub fn empty() StripArt { StripArt(noStrip(), None[StripGpu], true, 0u32, 0u32, 0u64, Instant.now(), blankView()) }
+
+  // Player, through Render: the sheet is now this
+  pub fn hang(self: &mut, v: ChromeView) {
+    if !sheet.open && !v.open { return; }
+    sheet = v;
+    stale = true;
+  }
+
+  // Player: the strip is now this
+  pub fn tell(self: &mut, v: StripView) {
+    if v.lineNo != lineSeen { lineSeen = v.lineNo; lineSince = Instant.now(); }
+    view = v;
+    stale = true;
+  }
+
+  fn alpha(self: &) f32 {
+    if view.lineNo == 0u64 { return 0.; }
+    if view.linePinned { return 1.; }
+    lineAlpha((Instant.now() - lineSince).micros())
+  }
+
+  // Whether this frame has anything of the browser's to put over or above the world
+  fn wanted(self: &) bool { view.shown || sheet.open || self.alpha() > 0. }
+
+  // The rows the strip takes of a target 'h' high
+  fn rows(self: &) u32 { if view.shown { STRIP_PX } else { 0u32 } }
+
+  // Make what a 'w' by 'h' target of 'format' needs: the world is then drawn into 'world'
+  fn ready(self: &mut, device: &mut Device, format: u32, w: u32, h: u32) {
+    let inner = h - self.rows();
+    if !stale && w == width && inner == height { return; }
+    stale = false;
+    width = w;
+    height = inner;
+    gpu = Some[StripGpu](makeStripGpu(device, format, &view, &sheet, w, inner));
+  }
+
+  fn compose(self: &mut, encoder: &mut CommandEncoder, target: &Texture) {
+    let a = self.alpha();
+    let top = self.rows();
+    let shown = view.shown;
+    let under = sheet.open;
+    match &mut gpu {
+      case var &mut Some(g) {
+        let attachment = RenderPassColorAttachment(view: target.createView(), loadOp: LOAD_OP_CLEAR, clearValue: Color(0., 0., 0., 1.));
+        var pass = encoder.beginRenderPass(&attachment);
+        pass.setPipeline(&g.pipeline);
+        var whole = Fade(1., 0., 0., 0.);
+        var dimmed = Fade(0.35, 0., 0., 0.);          // over the black clear: the world behind the sheet
+        pass.setViewport(0., f32.from(top), f32.from(width), f32.from(height), 0., 1.);
+        pass.setBindGroup(0u32, &g.worldGroup);
+        if under { pass.setImmediates(0u32, &dimmed as *u8, 16u32); } else { pass.setImmediates(0u32, &whole as *u8, 16u32); }
+        pass.draw(3u32, 1u32, 0u32, 0u32);
+        pass.setImmediates(0u32, &whole as *u8, 16u32);
+        if under {
+          let r = sheetRect(width, top + height, top);
+          pass.setViewport(r.x, r.y, r.w, r.h, 0., 1.);
+          pass.setBindGroup(0u32, &g.sheetGroup);
+          pass.draw(3u32, 1u32, 0u32, 0u32);
+        }
+        if shown {
+          pass.setViewport(0., 0., f32.from(width), f32.from(STRIP_PX), 0., 1.);
+          pass.setBindGroup(0u32, &g.stripGroup);
+          pass.draw(3u32, 1u32, 0u32, 0u32);
+        }
+        if a > 0. && width >= LINE_W {
+          var faded = Fade(a, 0., 0., 0.);
+          pass.setViewport(f32.from((width - LINE_W) / 2u32), f32.from(top + 24u32), f32.from(LINE_W), f32.from(LINE_H), 0., 1.);
+          pass.setBindGroup(0u32, &g.lineGroup);
+          pass.setImmediates(0u32, &faded as *u8, 16u32);
+          pass.draw(3u32, 1u32, 0u32, 0u32);
+        }
+        pass.end();
+      }
+      else {}
+    }
+  }
+}
+
+// The layout, the painting and the line's fading, driven. Mutant `strip-not-frame`: the strip is not the frame colour
+pub fn checkStripLayout(mutant: bool, escMutant: bool) bool {
+  var ok = true;
+  var said = String();
+  // one Esc with the pointer free opens the menu, and the next closes it
+  var menuOpen = false;
+  var held = false;
+  let first = escDoes(false, menuOpen, held, false);
+  if first == ESC_OPEN_MENU { menuOpen = true; held = true; }
+  let next = escDoes(false, menuOpen && !escMutant, held, false);
+  if first != ESC_OPEN_MENU || next != ESC_CLOSE_MENU { ok = false; said <- " the second Esc does not close the menu;"; }
+  if stripButtonAt(600., 10., 800u32) != STRIP_IDENTITY { ok = false; said <- " the badge is not where drawn;"; }
+  if stripButtonAt(10., 10., 800u32) != STRIP_BACK || stripButtonAt(50., 10., 800u32) != STRIP_FORWARD
+      || stripButtonAt(90., 10., 800u32) != STRIP_RELOAD || stripButtonAt(790., 10., 800u32) != STRIP_MENU
+      || stripButtonAt(300., 10., 800u32) != STRIP_NONE || stripButtonAt(10., 40., 800u32) != STRIP_NONE {
+    ok = false; said <- " the buttons are not where drawn;";
+  }
+  var v = noStrip();
+  v.shown = true;
+  let c = paintStrip(&v, 800u32);
+  let r = if mutant { 0u8 } else { c.px[(1usize * 800usize + 200usize) * 4usize] };
+  if r != FRAME_R { ok = false; said <- " the strip is not the browser's frame colour;"; }
+  if lineAlpha(2900000i64) != 1. || lineAlpha(3600000i64) != 0. { ok = false; said <- " the line does not fade after 3 s;"; }
+  print <- "check strip: the buttons, the frame colour, the line's 3 s";
+  if ok { print <- ": ok\n"; } else { print <- ": FAILED:"; printStr(said.view()); print <- "\n"; }
+  ok
+}
+
+// data/strip.slang, compiled
+let STRIP_SPIRV: Array[u32, 441] = [
+ 0x07230203u32, 0x00010500u32, 0x00280000u32, 0x00000051u32, 0x00000000u32, 0x00020011u32,
+ 0x00000001u32, 0x0003000eu32, 0x00000000u32, 0x00000001u32, 0x0009000fu32, 0x00000000u32,
+ 0x00000002u32, 0x74726576u32, 0x614d7865u32, 0x00006e69u32, 0x0000002du32, 0x00000031u32,
+ 0x0000000eu32, 0x000c000fu32, 0x00000004u32, 0x00000034u32, 0x67617266u32, 0x746e656du32,
+ 0x6e69614du32, 0x00000000u32, 0x0000003cu32, 0x00000040u32, 0x0000004au32, 0x00000050u32,
+ 0x00000038u32, 0x00030010u32, 0x00000034u32, 0x00000007u32, 0x00030003u32, 0x0000000bu32,
+ 0x00000001u32, 0x00030005u32, 0x0000001au32, 0x00007675u32, 0x000a0005u32, 0x00000031u32,
+ 0x72746e65u32, 0x696f5079u32, 0x6150746eu32, 0x5f6d6172u32, 0x74726576u32, 0x614d7865u32,
+ 0x752e6e69u32, 0x00000076u32, 0x00050005u32, 0x00000002u32, 0x74726576u32, 0x614d7865u32,
+ 0x00006e69u32, 0x00040005u32, 0x00000038u32, 0x76752e69u32, 0x00000000u32, 0x00040005u32,
+ 0x0000003cu32, 0x74636970u32, 0x00657275u32, 0x00040005u32, 0x00000040u32, 0x7261656eu32,
+ 0x00747365u32, 0x00040005u32, 0x00000043u32, 0x706d6173u32, 0x0064656cu32, 0x00050005u32,
+ 0x00000048u32, 0x65646146u32, 0x6474735fu32, 0x00303334u32, 0x00050006u32, 0x00000048u32,
+ 0x00000000u32, 0x68706c61u32, 0x00000061u32, 0x00040006u32, 0x00000048u32, 0x00000001u32,
+ 0x00646170u32, 0x00040005u32, 0x0000004au32, 0x65646166u32, 0x00000000u32, 0x000a0005u32,
+ 0x00000050u32, 0x72746e65u32, 0x696f5079u32, 0x6150746eu32, 0x5f6d6172u32, 0x67617266u32,
+ 0x746e656du32, 0x6e69614du32, 0x00000000u32, 0x00060005u32, 0x00000034u32, 0x67617266u32,
+ 0x746e656du32, 0x6e69614du32, 0x00000000u32, 0x00040047u32, 0x0000000eu32, 0x0000000bu32,
+ 0x0000002au32, 0x00040047u32, 0x0000002du32, 0x0000000bu32, 0x00000000u32, 0x00040047u32,
+ 0x00000031u32, 0x0000001eu32, 0x00000000u32, 0x00040047u32, 0x00000038u32, 0x0000001eu32,
+ 0x00000000u32, 0x00040047u32, 0x0000003cu32, 0x00000021u32, 0x00000000u32, 0x00040047u32,
+ 0x0000003cu32, 0x00000022u32, 0x00000000u32, 0x00040047u32, 0x00000040u32, 0x00000021u32,
+ 0x00000001u32, 0x00040047u32, 0x00000040u32, 0x00000022u32, 0x00000000u32, 0x00030047u32,
+ 0x00000048u32, 0x00000002u32, 0x00050048u32, 0x00000048u32, 0x00000000u32, 0x00000023u32,
+ 0x00000000u32, 0x00050048u32, 0x00000048u32, 0x00000001u32, 0x00000023u32, 0x00000010u32,
+ 0x00040047u32, 0x00000050u32, 0x0000001eu32, 0x00000000u32, 0x00020013u32, 0x00000001u32,
+ 0x00030021u32, 0x00000003u32, 0x00000001u32, 0x00030016u32, 0x00000006u32, 0x00000020u32,
+ 0x00040017u32, 0x00000007u32, 0x00000006u32, 0x00000004u32, 0x00040017u32, 0x00000008u32,
+ 0x00000006u32, 0x00000002u32, 0x00040015u32, 0x0000000bu32, 0x00000020u32, 0x00000001u32,
+ 0x00040020u32, 0x0000000du32, 0x00000001u32, 0x0000000bu32, 0x00040015u32, 0x0000000fu32,
+ 0x00000020u32, 0x00000000u32, 0x0004002bu32, 0x0000000bu32, 0x00000012u32, 0x00000001u32,
+ 0x0004002bu32, 0x0000000fu32, 0x00000014u32, 0x00000002u32, 0x0004002bu32, 0x0000000bu32,
+ 0x0000001eu32, 0x00000000u32, 0x0004002bu32, 0x00000006u32, 0x00000022u32, 0x40000000u32,
+ 0x0004002bu32, 0x00000006u32, 0x00000024u32, 0x3f800000u32, 0x0004002bu32, 0x00000006u32,
+ 0x00000028u32, 0x00000000u32, 0x00040020u32, 0x0000002cu32, 0x00000003u32, 0x00000007u32,
+ 0x00040020u32, 0x00000030u32, 0x00000003u32, 0x00000008u32, 0x00040020u32, 0x00000037u32,
+ 0x00000001u32, 0x00000008u32, 0x00090019u32, 0x00000039u32, 0x00000006u32, 0x00000001u32,
+ 0x00000002u32, 0x00000000u32, 0x00000000u32, 0x00000001u32, 0x00000000u32, 0x00040020u32,
+ 0x0000003bu32, 0x00000000u32, 0x00000039u32, 0x0002001au32, 0x0000003du32, 0x00040020u32,
+ 0x0000003fu32, 0x00000000u32, 0x0000003du32, 0x0003001bu32, 0x00000041u32, 0x00000039u32,
+ 0x00040017u32, 0x00000045u32, 0x00000006u32, 0x00000003u32, 0x0004001eu32, 0x00000048u32,
+ 0x00000006u32, 0x00000045u32, 0x00040020u32, 0x00000049u32, 0x00000009u32, 0x00000048u32,
+ 0x00040020u32, 0x0000004bu32, 0x00000009u32, 0x00000006u32, 0x0004003bu32, 0x0000000du32,
+ 0x0000000eu32, 0x00000001u32, 0x0004003bu32, 0x0000002cu32, 0x0000002du32, 0x00000003u32,
+ 0x0004003bu32, 0x00000030u32, 0x00000031u32, 0x00000003u32, 0x0004003bu32, 0x00000037u32,
+ 0x00000038u32, 0x00000001u32, 0x0004003bu32, 0x0000003bu32, 0x0000003cu32, 0x00000000u32,
+ 0x0004003bu32, 0x0000003fu32, 0x00000040u32, 0x00000000u32, 0x0004003bu32, 0x00000049u32,
+ 0x0000004au32, 0x00000009u32, 0x0004003bu32, 0x0000002cu32, 0x00000050u32, 0x00000003u32,
+ 0x00050036u32, 0x00000001u32, 0x00000002u32, 0x00000000u32, 0x00000003u32, 0x000200f8u32,
+ 0x00000004u32, 0x0004003du32, 0x0000000bu32, 0x0000000cu32, 0x0000000eu32, 0x0004007cu32,
+ 0x0000000fu32, 0x00000010u32, 0x0000000cu32, 0x000500c4u32, 0x0000000fu32, 0x00000011u32,
+ 0x00000010u32, 0x00000012u32, 0x000500c7u32, 0x0000000fu32, 0x00000013u32, 0x00000011u32,
+ 0x00000014u32, 0x00040070u32, 0x00000006u32, 0x00000015u32, 0x00000013u32, 0x0004003du32,
+ 0x0000000bu32, 0x00000016u32, 0x0000000eu32, 0x0004007cu32, 0x0000000fu32, 0x00000017u32,
+ 0x00000016u32, 0x000500c7u32, 0x0000000fu32, 0x00000018u32, 0x00000017u32, 0x00000014u32,
+ 0x00040070u32, 0x00000006u32, 0x00000019u32, 0x00000018u32, 0x00050050u32, 0x00000008u32,
+ 0x0000001au32, 0x00000015u32, 0x00000019u32, 0x00050085u32, 0x00000006u32, 0x00000021u32,
+ 0x00000015u32, 0x00000022u32, 0x00050083u32, 0x00000006u32, 0x00000023u32, 0x00000021u32,
+ 0x00000024u32, 0x00050085u32, 0x00000006u32, 0x00000025u32, 0x00000019u32, 0x00000022u32,
+ 0x00050083u32, 0x00000006u32, 0x00000026u32, 0x00000024u32, 0x00000025u32, 0x00070050u32,
+ 0x00000007u32, 0x00000027u32, 0x00000023u32, 0x00000026u32, 0x00000028u32, 0x00000024u32,
+ 0x0003003eu32, 0x0000002du32, 0x00000027u32, 0x0003003eu32, 0x00000031u32, 0x0000001au32,
+ 0x000100fdu32, 0x00010038u32, 0x00050036u32, 0x00000001u32, 0x00000034u32, 0x00000000u32,
+ 0x00000003u32, 0x000200f8u32, 0x00000035u32, 0x0004003du32, 0x00000008u32, 0x00000036u32,
+ 0x00000038u32, 0x0004003du32, 0x00000039u32, 0x0000003au32, 0x0000003cu32, 0x0004003du32,
+ 0x0000003du32, 0x0000003eu32, 0x00000040u32, 0x00050056u32, 0x00000041u32, 0x00000042u32,
+ 0x0000003au32, 0x0000003eu32, 0x00060057u32, 0x00000007u32, 0x00000043u32, 0x00000042u32,
+ 0x00000036u32, 0x00000000u32, 0x0008004fu32, 0x00000045u32, 0x00000046u32, 0x00000043u32,
+ 0x00000043u32, 0x00000000u32, 0x00000001u32, 0x00000002u32, 0x00050051u32, 0x00000006u32,
+ 0x00000047u32, 0x00000043u32, 0x00000003u32, 0x00050041u32, 0x0000004bu32, 0x0000004cu32,
+ 0x0000004au32, 0x0000001eu32, 0x0004003du32, 0x00000006u32, 0x0000004du32, 0x0000004cu32,
+ 0x00050085u32, 0x00000006u32, 0x0000004eu32, 0x00000047u32, 0x0000004du32, 0x00050050u32,
+ 0x00000007u32, 0x0000004fu32, 0x00000046u32, 0x0000004eu32, 0x0003003eu32, 0x00000050u32,
+ 0x0000004fu32, 0x000100fdu32, 0x00010038u32
+];
