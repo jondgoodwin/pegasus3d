@@ -59,6 +59,9 @@ Check 'portal: the person stepped into it and went through' ((Lines $l 'through 
 
 # The sign-in sheet, by clicks and keys, against a local account service and a server that takes guests
 $root = Split-Path -Parent $pg
+foreach ($need in 'pegasusserver\build\release\pegasusserver.exe', 'accountservice\build\debug\accountservice.exe') {
+  if (-not (Test-Path -LiteralPath (Join-Path $root $need) -PathType Leaf)) { Write-Output "FAIL: no exe: looked for $(Join-Path $root $need) (build it)"; exit 1 }
+}
 $procs = @()
 try {
   $aport = Get-Random -Minimum 8500 -Maximum 8900

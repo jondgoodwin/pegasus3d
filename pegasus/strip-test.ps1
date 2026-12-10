@@ -19,7 +19,8 @@ function Invoke-Case($name, $vars, $more) {
 
 # The person stays in the first world, and none of the second world's keys stay resident (the first world alone has 80)
 function Test-Stayed($text) {
-  $text -match 'the person is in zone 0 again' -and $text -notmatch 'the person inhabits zone' -and $text -match '\b80 keys resident'
+  # (a stop that comes before the crossing has begun building says "stopped before it began", one after says "cancelled ... zone 0 again": both leave the person here)
+  ($text -match 'the person is in zone 0 again' -or $text -match 'the crossing is stopped before it began; the person stays') -and $text -notmatch 'the person inhabits zone' -and $text -match '\b80 keys resident'
 }
 
 function Confirm-Case($name, $ok) {

@@ -11,6 +11,7 @@ param([string]$Mutant = '')
 $here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'
+if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 
