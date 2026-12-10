@@ -31,7 +31,7 @@ $procs = @()
 try {
   # 1
   $port1 = 0                                          # the system chooses (a port picked at random can be another run's), read from the log
-  $s1 = Start-Process $srvExe -ArgumentList @('--port', "$port1", '--world-dir', $worlds, '--world-url', $Url, '--loopback, --dev-names', '--until-empty', '--steps', '1800') `
+  $s1 = Start-Process $srvExe -ArgumentList @('--port', "$port1", '--world-dir', $worlds, '--world-url', $Url, '--loopback', '--dev-names', '--until-empty', '--steps', '1800') `
     -RedirectStandardOutput "$tmp\s1.out" -RedirectStandardError "$tmp\s1.err" -PassThru -WindowStyle Hidden
   $procs += $s1
   Check 'folder server: serving' (Wait-Text "$tmp\s1.out" 'Serving on UDP port \d+' 30)   # (the whole line: the log is read while it is written)
@@ -52,7 +52,7 @@ try {
   $copy = Join-Path $tmp 'worlds'
   Copy-Item -Recurse $worlds $copy
   $port2 = 0
-  $s2 = Start-Process $srvExe -ArgumentList @('--port', "$port2", '--world-dir', $copy, '--world-url', $Url, '--loopback, --dev-names') `
+  $s2 = Start-Process $srvExe -ArgumentList @('--port', "$port2", '--world-dir', $copy, '--world-url', $Url, '--loopback', '--dev-names') `
     -RedirectStandardOutput "$tmp\s2.out" -RedirectStandardError "$tmp\s2.err" -PassThru -WindowStyle Hidden
   $procs += $s2
   $up2 = Wait-Text "$tmp\s2.out" 'Serving on UDP port \d+' 30

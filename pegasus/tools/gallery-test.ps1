@@ -56,7 +56,7 @@ function Make-Worlds($dir, $port, $waitS) {
 function Start-Server($dir, $port, $tag) {
   $so = Join-Path $tmp "s-$tag.out"
   if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
-  $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/galleryg.ddd", '--loopback, --dev-names') `
+  $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/galleryg.ddd", '--loopback', '--dev-names') `
     -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$tag.err") -PassThru -WindowStyle Hidden
   Remove-Item Env:\PEGASUS_MUTANT -ErrorAction SilentlyContinue
   $script:procs += $p
