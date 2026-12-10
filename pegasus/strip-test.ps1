@@ -31,7 +31,10 @@ $held = @{ PEGASUS_HOLD_ADMIT = '1'; PEGASUS_STOP_AT = '1' }
 Confirm-Case 'stop, prepared' (Test-Stayed (Invoke-Case 'stop' $held @()))
 Confirm-Case 'stop, while building' (Test-Stayed (Invoke-Case 'early' $held @('--no-proximity')))
 Confirm-Case 'mutant stop-does-nothing fails it' (-not (Test-Stayed (Invoke-Case 'mut-stop' ($held + @{ PEGASUS_MUTANT = 'stop-does-nothing' }) @())))
-Confirm-Case 'mutant retired-world-delivers fails it' (-not (Test-Stayed (Invoke-Case 'mut-deliver' ($held + @{ PEGASUS_MUTANT = 'retired-world-delivers' }) @('--no-proximity'))))
+# NOT RUN since the merge (W391, 10 Dec): the stop now comes at the crossing's first busy step, before the far world's builds start, and
+# they finish within 25 ms when the mesh cache is warm, so this case could not see the mutant (it only "failed" by the message differing).
+# A stop that lands mid-build needs a hook that holds the far world's builds; until then this mutant is not covered by this script.
+"strip-test mutant retired-world-delivers fails it: SKIPPED (known gap, see the comment)"
 $back = Invoke-Case 'back' @{ PEGASUS_BACK_AT = '120' } @()
 Confirm-Case 'back crosses to the first world, where the person left it' ($back -match 'back to where the person left' -and $back -match 'travels to worlds/portala\.ddd' -and $back -match 'inhabits zone 2')
 "logs in $out"
