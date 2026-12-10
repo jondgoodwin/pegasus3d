@@ -41,7 +41,7 @@ function With-Env($vars, [scriptblock]$what) {
 function Start-Server($dir, $port, $db, $vars = @{}) {
   $script:serial++
   $so = Join-Path $tmp "s-$script:serial.out"
-  $a = @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/chessg.ddd", '--loopback', '--store', $db)
+  $a = @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/chessg.ddd", '--loopback', '--dev-names', '--store', $db)
   $p = With-Env $vars { Start-Process $srvExe -ArgumentList $a -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$script:serial.err") -PassThru -WindowStyle Hidden }
   $script:procs += $p
   $null = Wait-Text $so "Serving on UDP port $port" 30
