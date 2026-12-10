@@ -40,8 +40,10 @@ const HOUR = 3600i64;
 const DAY = 86400i64;
 const DEFAULT_MAIL_CAP = 500i64;        // codes (so mails) given in the last 24 hours, all addresses together
 const ACCESS_LIFE = 600i64;
-const REFRESH_LIFE = 7776000i64;        // 90 days
+const REFRESH_LIFE = 31536000i64;       // 365 days (W396), renewed at each use
 const STATEMENT_LIFE = 300i64;
+const NOT_READY = "not_ready";           // the refusal of a statement to an account the owner has not approved (W396)
+const OWNER_MAILS_PER_HOUR = 10i64;     // registration mails to the owner in any hour; the rest go in one digest
 const KID = "k1";
 const ACCESS_AUD = "pegasus-account";
 const ACCESS_NONCE = "access";
@@ -85,6 +87,32 @@ struct Bearer {
 }
 
 pub alias Profiles = List[Profile];
+
+/// An account's answer from the owner (W396)
+pub struct Pending {
+  pub email: String;
+  pub at: i64;                      // seconds since 1970: when the account was registered or last answered
+  pub state: String;                // pending, approved or refused
+}
+
+pub alias Pendings = List[Pending];
+
+/// What the owner's page shows: the token its buttons carry, and the accounts waiting
+pub struct AdminView {
+  pub csrf: String;
+  pub pending: Pendings;
+}
+
+/// One mail the service should send (W396): "registered" (to the owner), "digest" (to the owner), or "approved" (to the person)
+pub struct Notice {
+  pub kind: String;
+  pub address: String;              // registered, approved: the person's address
+  pub at: i64;
+  pub count: i64;                   // digest: how many registrations
+  pub addresses: String;            // digest: their addresses, one a line
+}
+
+pub alias Notices = List[Notice];
 
 /// What a person is shown of a device before confirming it: who asked, from where, and when
 pub struct DeviceInfo {
@@ -369,6 +397,8 @@ pub struct Accounts[E: Engine] {
   capLogged: bool;
   firstParty: List[String];         // world-id prefixes of our own worlds
   lockLogN: u8;                     // log2 of the scrypt cost for a new profile code (tests lower it)
+  approvedOnly: bool;               // W396: only the owner's account and approved ones are given statements
+  owner: String;                    // the owner's address (from the service's config)
 
   /// Over an open engine: reads (makes, on first use) its secret and its signing key
   pub fn open(var engine: E) Result[Accounts[E], AnyError] {
@@ -377,7 +407,7 @@ pub struct Accounts[E: Engine] {
     let key = match SigningKey.fromSeed(seed.view()) { case let Some(k) { k } case is None[SigningKey] { return refusal[Accounts[E]]("the signing seed is unreadable"); } };
     var keys = Keyset.empty();
     keys.add(KID, key.publicKey().view());
-    Ok[Accounts[E], AnyError](Accounts[E](engine, secret, key, keys, DEFAULT_MAIL_CAP, false, false, List[String](), LOCK_LOG_N))
+    Ok[Accounts[E], AnyError](Accounts[E](engine, secret, key, keys, DEFAULT_MAIL_CAP, false, false, List[String](), LOCK_LOG_N, false, String()))
   }
 
   fn close(self: &uni) { engine.close(); key.free(); }
@@ -478,7 +508,8 @@ pub struct Accounts[E: Engine] {
     let hourClient = self.countSince(Query.AsksForClientSince, client, now - HOUR)?;
     if hourClient.0 >= CODES_PER_HOUR_CLIENT { return refusal[String](waitText("too many codes asked for from your connection; try again in ", hourClient.1 + HOUR - now).view()); }
     let today = engine.run(Query.AsksSince, &with1(Value.int(now - DAY)))?;
-    if today[0usize][0usize].asInt() >= mailCap { capPending = true; return refusal[String]("the service cannot send more codes today; please try later"); } // CHECK:cap
+    let others = self.mailsToday(now)?;
+    if today[0usize][0usize].asInt() + others >= mailCap { capPending = true; return refusal[String]("the service cannot send more codes today; please try later"); } // CHECK:cap
     _ = engine.run(Query.CodesEnd, &with1(Value.text(mail)))?;
     let r = randomBytes(4usize);
     let n = ((u32.from(r[0usize]) << 24u32) | (u32.from(r[1usize]) << 16u32) | (u32.from(r[2usize]) << 8u32) | u32.from(r[3usize])) % 1000000u32;
@@ -529,6 +560,13 @@ pub struct Accounts[E: Engine] {
     _ = engine.run(Query.AccountInsert, &with4(Value.blob(id.view()), Value.text(mail), Value.text(name.view()), Value.int(now)))?;
     _ = engine.run(Query.WayInInsert, &with2(Value.blob(id.view()), Value.text(mail)))?;
     _ = self.insertProfile(id.view(), firstAlias(name.view()).view(), "", true, now)?;
+    if approvedOnly {
+      let isOwner = mail == owner.view();
+      let state = if isOwner { "approved" } else { "pending" };
+      let answerer = if isOwner { "owner" } else { "" };
+      _ = engine.run(Query.ApprovalPut, &with4(Value.blob(id.view()), Value.text(state), Value.int(now), Value.text(answerer)))?;
+      if !isOwner { _ = engine.run(Query.NoteInsert, &with4(Value.text("registered"), Value.text(mail), Value.int(now), Value.int(0i64)))?; }
+    }
     Ok[List[u8], AnyError](id)
   }
 
@@ -977,6 +1015,196 @@ pub struct Accounts[E: Engine] {
     }
   }
 
+  // ---- The closed door (W396) ----
+
+  /// Closes the door: from now only the owner's account and approved accounts are given statements. An account that has no answer
+  /// yet starts pending (the owner's, approved). Answers how many were found without one.
+  pub fn setApprovedOnly(self: &uni, ownerEmail: &str, now: i64) Result[usize, AnyError] {
+    let mail = match cleanEmail(ownerEmail) { case let Some(m) { m } case is None[String] { return refusal[usize]("--owner needs an email address"); } };
+    approvedOnly = true;
+    owner = mail;
+    engine.begin()?;
+    let out = self.seedApprovals(now);
+    self.finish[usize](out)
+  }
+
+  fn seedApprovals(self: &uni, now: i64) Result[usize, AnyError] {
+    var none = List[Value]();
+    let all = engine.run(Query.AccountsAll, &none)?;
+    var n = 0usize;
+    var i = 0usize;
+    while i < all.len() {
+      let id = all[i][0usize].asBlob();
+      let had = engine.run(Query.ApprovalGet, &with1(Value.blob(id.view())))?;
+      if had.len() == 0usize {
+        let isOwner = all[i][1usize].asText().view() == owner.view();
+        let state = if isOwner { "approved" } else { "pending" };
+        let answerer = if isOwner { "owner" } else { "" };
+        _ = engine.run(Query.ApprovalPut, &with4(Value.blob(id.view()), Value.text(state), Value.int(now), Value.text(answerer)))?;
+        n = n + 1usize;
+      }
+      i = i + 1usize;
+    }
+    Ok[usize, AnyError](n)
+  }
+
+  // True when the door is open, or the account is the owner's or approved
+  fn isApproved(self: &uni, account: &Array[u8]) Result[bool, AnyError] {
+    if !approvedOnly { return Ok[bool, AnyError](true); }
+    let mail = engine.run(Query.AccountEmail, &with1(Value.blob(account)))?;
+    if mail.len() > 0usize && mail[0usize][0usize].asText().view() == owner.view() { return Ok[bool, AnyError](true); }
+    let rows = engine.run(Query.ApprovalGet, &with1(Value.blob(account)))?;
+    Ok[bool, AnyError](rows.len() > 0usize && rows[0usize][0usize].asText().view() == "approved")
+  }
+
+  // Mails of the door counted against the daily cap, with the codes
+  fn mailsToday(self: &uni, now: i64) Result[i64, AnyError] {
+    let a = engine.run(Query.MailsSince, &with2(Value.text("owner"), Value.int(now - DAY)))?;
+    let b = engine.run(Query.MailsSince, &with2(Value.text("approved"), Value.int(now - DAY)))?;
+    Ok[i64, AnyError](a[0usize][0usize].asInt() + b[0usize][0usize].asInt())
+  }
+
+  /// The accounts with an answer ('onlyPending': those waiting), as registered or last answered
+  pub fn approvalsList(self: &uni, onlyPending: bool) Result[Pendings, AnyError] {
+    var none = List[Value]();
+    let rows = engine.run(Query.ApprovalsAll, &none)?;
+    var out = Pendings();
+    var i = 0usize;
+    while i < rows.len() {
+      let state = rows[i][1usize].asText();
+      if !onlyPending || state.view() == "pending" {
+        let mail = engine.run(Query.AccountEmail, &with1(Value.blob(rows[i][0usize].asBlob().view())))?;
+        if mail.len() > 0usize { out.push(Pending(mail[0usize][0usize].asText(), rows[i][2usize].asInt(), state)); }
+      }
+      i = i + 1usize;
+    }
+    Ok[Pendings, AnyError](out)
+  }
+
+  /// The owner (the command, or the page's buttons) answers an account: 'state' is "approved" or "refused". True when the answer
+  /// changed it; a change to approved queues the "You can come in now" mail.
+  pub fn setApproval(self: &uni, email: &str, state: &str, answerer: &str, now: i64) Result[bool, AnyError] {
+    engine.begin()?;
+    let out = self.putApproval(email, state, answerer, now);
+    self.finish[bool](out)
+  }
+
+  fn putApproval(self: &uni, email: &str, state: &str, answerer: &str, now: i64) Result[bool, AnyError] {
+    if state != "approved" && state != "refused" { return refusal[bool]("an answer is approved or refused"); }
+    let mail = match cleanEmail(email) { case let Some(m) { m } case is None[String] { return refusal[bool]("that is not an email address"); } };
+    let found = engine.run(Query.AccountByEmail, &with1(Value.text(mail.view())))?;
+    if found.len() == 0usize { return refusal[bool]("no account has that address"); }
+    let id = found[0usize][0usize].asBlob();
+    let had = engine.run(Query.ApprovalGet, &with1(Value.blob(id.view())))?;
+    if had.len() > 0usize && had[0usize][0usize].asText().view() == state { return Ok[bool, AnyError](false); }
+    _ = engine.run(Query.ApprovalPut, &with4(Value.blob(id.view()), Value.text(state), Value.int(now), Value.text(answerer)))?;
+    if state == "approved" { _ = engine.run(Query.NoteInsert, &with4(Value.text("approved"), Value.text(mail.view()), Value.int(now), Value.int(0i64)))?; }
+    Ok[bool, AnyError](true)
+  }
+
+  // The owner's account, from an access token of the holder; anyone else is refused (the page then answers 404)
+  fn ownerOf(self: &uni, access: &str, now: i64) Result[List[u8], AnyError] {
+    let account = self.holderOf(access, now)?;
+    if !approvedOnly { return refusal[List[u8]]("not found"); }
+    let mail = engine.run(Query.AccountEmail, &with1(Value.blob(account.view())))?;
+    if mail.len() == 0usize || mail[0usize][0usize].asText().view() != owner.view() { return refusal[List[u8]]("not found"); }
+    Ok[List[u8], AnyError](account)
+  }
+
+  // The token a page's buttons carry: it belongs to the session, and only the service can make it
+  fn csrfOf(self: &, access: &str) String {
+    var t = b64u(secret.view());
+    t.append(":csrf:");
+    t.append(access);
+    b64u(hashOf(t.view()).view())
+  }
+
+  /// The owner's page: who waits. Anyone but the owner is refused.
+  pub fn adminView(self: &uni, access: &str, now: i64) Result[AdminView, AnyError] {
+    _ = self.ownerOf(access, now)?; // CHECK:owner
+    let list = self.approvalsList(true)?;
+    Ok[AdminView, AnyError](AdminView(self.csrfOf(access), list))
+  }
+
+  /// The owner's button: approves or refuses 'email'. Needs the owner's session and the page's token.
+  pub fn adminAnswer(self: &uni, access: &str, csrf: &str, email: &str, approve: bool, now: i64) Result[bool, AnyError] {
+    _ = self.ownerOf(access, now)?; // CHECK:ownerpost
+    if !constantTimeEq(hashOf(csrf).view(), hashOf(self.csrfOf(access).view()).view()) { return refusal[bool]("the page's token is wrong; reload the page"); } // CHECK:csrf
+    let state = if approve { "approved" } else { "refused" };
+    self.setApproval(email, state, "owner", now)
+  }
+
+  /// The mails to send now: each registration to the owner (at most 10 in an hour; the rest in one digest, sent when the hour has
+  /// room), and "you can come in" to each person approved. What is returned is marked sent. The daily mail cap holds them back.
+  pub fn takeNotices(self: &uni, now: i64) Result[Notices, AnyError] {
+    if !approvedOnly { return Ok[Notices, AnyError](Notices()); }
+    engine.begin()?;
+    let out = self.makeNotices(now);
+    self.finish[Notices](out)
+  }
+
+  fn makeNotices(self: &uni, now: i64) Result[Notices, AnyError] {
+    var out = Notices();
+    let asks = engine.run(Query.AsksSince, &with1(Value.int(now - DAY)))?;
+    let others = self.mailsToday(now)?;
+    var used = asks[0usize][0usize].asInt() + others;
+    let hour = engine.run(Query.MailsSince, &with2(Value.text("owner"), Value.int(now - HOUR)))?;
+    var room = OWNER_MAILS_PER_HOUR - hour[0usize][0usize].asInt();
+    let queued = engine.run(Query.NotesIn, &with1(Value.int(0i64)))?;
+    let heldRows = engine.run(Query.NotesIn, &with1(Value.int(3i64)))?;
+    var held = heldRows.len() > 0usize;
+    var i = 0usize;
+    while i < queued.len() {
+      let rowid = queued[i][0usize].asInt();
+      let kind = queued[i][1usize].asText();
+      let who = queued[i][2usize].asText();
+      let at = queued[i][3usize].asInt();
+      if used >= mailCap { capPending = true; }
+      else if kind.view() == "approved" {
+        out.push(Notice(kind, who, at, 0i64, String()));
+        _ = engine.run(Query.NoteSet, &with2(Value.int(rowid), Value.int(1i64)))?;
+        _ = engine.run(Query.MailInsert, &with2(Value.int(now), Value.text("approved")))?;
+        used = used + 1i64;
+      } else if room > 0i64 && !held {
+        out.push(Notice(kind, who, at, 0i64, String()));
+        _ = engine.run(Query.NoteSet, &with2(Value.int(rowid), Value.int(1i64)))?;
+        _ = engine.run(Query.MailInsert, &with2(Value.int(now), Value.text("owner")))?;
+        room = room - 1i64;
+        used = used + 1i64;
+      } else {
+        _ = engine.run(Query.NoteSet, &with2(Value.int(rowid), Value.int(3i64)))?;
+        held = true;
+      }
+      i = i + 1usize;
+    }
+    if held && room > 0i64 && used < mailCap {
+      let rest = engine.run(Query.NotesIn, &with1(Value.int(3i64)))?;
+      var lines = String();
+      var k = 0usize;
+      while k < rest.len() {
+        lines.append(rest[k][2usize].asText().view());
+        lines.append("\n");
+        _ = engine.run(Query.NoteSet, &with2(Value.int(rest[k][0usize].asInt()), Value.int(2i64)))?;
+        k = k + 1usize;
+      }
+      out.push(Notice(String.from("digest"), String(), now, i64.from(rest.len()), lines));
+      _ = engine.run(Query.MailInsert, &with2(Value.int(now), Value.text("owner")))?;
+    }
+    Ok[Notices, AnyError](out)
+  }
+
+  /// "Sign out my other devices": every refresh token of the holder's account but the caller's own ('mine') is revoked, the ones
+  /// of a device grant or an invitation too. The statements already given run out within their 5 minutes.
+  pub fn signOutOthers(self: &uni, access: &str, mine: &str, now: i64) Result[bool, AnyError] {
+    let account = self.holderOf(access, now)?;
+    let hash = hashOf(mine);
+    let found = engine.run(Query.RefreshFind, &with1(Value.blob(hash.view())))?;
+    if found.len() == 0usize { return refusal[bool]("the refresh token is not known"); }
+    if !constantTimeEq(found[0usize][0usize].asBlob().view(), account.view()) || found[0usize][2usize].asInt() != 0i64 { return refusal[bool]("that is not this account's live sign-in"); }
+    _ = engine.run(Query.RefreshRevokeOthers, &with2(Value.blob(account.view()), Value.blob(hash.view())))?; // CHECK:keepmine
+    Ok[bool, AnyError](true)
+  }
+
   // A new refresh token and access token for the account; 'scope' not empty: for that profile alone
   fn session(self: &uni, id: &Array[u8], scope: &Array[u8], isNew: bool, fresh: bool, now: i64) Result[Session, AnyError] {
     let raw = b64u(randomBytes(32usize).view());
@@ -1022,6 +1250,7 @@ pub struct Accounts[E: Engine] {
   // holder's profile code, needed to speak as the holder once one is set.
   fn statementFor(self: &uni, access: &str, profile: &str, world: &str, nonce: &str, code: &str, now: i64) Result[String, AnyError] {
     let who = self.bearer(access, now)?;
+    if !self.isApproved(who.account.view())? { return refusal[String](NOT_READY); } // CHECK:approved
     // a world that is not ours and calls itself by the shared sector's name would otherwise be given our worlds' ids
     if world == FIRST_PARTY_SECTOR { return refusal[String]("that is not a world's id"); }
     let scoped = who.scope.len() > 0usize;
