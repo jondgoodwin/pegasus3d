@@ -61,7 +61,7 @@ foreach ($f in Get-ChildItem "$PSScriptRoot\units\*.service") {
   $t = Get-Content -Raw $f.FullName
   Check "unit $($f.Name): EnvironmentFile and current/bin" ($t -match 'EnvironmentFile=/etc/pegasus/' -and $t -match '/pegasus/current/bin/')
 }
-Check 'env: accounts has the approved-only line commented, with a placeholder' ((Get-Content -Raw "$PSScriptRoot\env\accounts.env") -match '(?m)^# ACCOUNT_FLAGS=--approved-only --owner OWNER_EMAIL_HERE$')
+Check 'env: accounts has the approved-only line commented, with a placeholder' ((Get-Content -Raw "$PSScriptRoot\env\accounts.env") -match '(?m)^# ACCOUNT_FLAGS=--approved-only --owner OWNER_EMAIL_HERE( --first-party \S+)?\r?$')
 Check 'env: no @ address in any env file' (@(Get-ChildItem "$PSScriptRoot\env\*.env" | Where-Object { (Get-Content -Raw $_.FullName) -match '[\w.]+@[\w.]+' }).Count -eq 0)
 
 if ($script:fails.Count -gt 0) { Write-Host "`n$($script:fails.Count) FAILED"; exit 1 }
