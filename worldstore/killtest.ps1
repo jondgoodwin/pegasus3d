@@ -1,8 +1,9 @@
-# The kill test (W311, as worldjournal's): storekill commits steps in a loop; this script kills it at random moments, 20
-# times, and after each kill checks that every acknowledged step is in the store, whole. -Late runs the check's mutant
-# (each step acknowledged, then committed with the next), which must fail. A process kill does not test the disk's own cache.
-# usage: killtest.ps1 [-Rounds 20] [-Seed 1] [-Late]
-param([int]$Rounds = 20, [int]$Seed = 1, [switch]$Late, [string]$Exe = "$PSScriptRoot\build\release\examples\storekill\storekill.exe")
+# The kill test (W311, as worldjournal's; W386: through the StoreWriter): storekill hands steps to the writer in a loop and
+# acknowledges those it says are committed; this script kills it at random moments, 20 times, and after each kill checks that
+# every acknowledged step is in the store, whole. -Every N is the writer's floor (--commit-every). -Late runs the check's mutant
+# (each step acknowledged as it is handed over, before its commit), which must fail. A process kill does not test the disk's own cache.
+# usage: killtest.ps1 [-Rounds 20] [-Seed 1] [-Every 1] [-Late]
+param([int]$Rounds = 20, [int]$Seed = 1, [int]$Every = 1, [switch]$Late,[string]$Exe = "$PSScriptRoot\build\release\examples\storekill\storekill.exe")
 $ErrorActionPreference = 'Stop'
 $folder = Join-Path $env:TEMP "w311-kill-$PID"
 New-Item -ItemType Directory $folder | Out-Null
@@ -10,7 +11,7 @@ $rng = [System.Random]::new($Seed)
 $bad = 0
 $unacked = 0
 for ($i = 1; $i -le $Rounds; $i++) {
-  $a = @('append', $folder); if ($Late) { $a += 'late' }
+  $a = @('append', $folder, "$Every"); if ($Late) { $a += 'late' }
   $p = Start-Process -FilePath $Exe -ArgumentList $a -PassThru -WindowStyle Hidden
   try { $p.PriorityClass = 'BelowNormal' } catch {}
   $ms = $rng.Next(100, 900)

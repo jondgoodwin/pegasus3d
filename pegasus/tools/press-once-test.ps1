@@ -195,6 +195,17 @@ try {
   $win2 = @{ PEGASUS_PRESS_TOO_LATE_MS = '3000'; PEGASUS_MUTANT = 'created-no-wait' }
   $r = Run-Holder 'dm' $win2
   Check 'D mutant (created at once): no wait is logged, so this test sees it' (@(Select-String -Path $r.servers[1].out -Pattern 'created rules wait').Count -eq 0)
+
+  # --- E (W386): the commit is slow (PEGASUS_STORE_SLOW_MS=3000), and the server dies 3 steps after the put-down was applied, before its
+  # commit landed (PEGASUS_PRESS_DIE_LATE=2). Nobody was told it was kept, so the client sends it again: the move stands, once.
+  # Mutant (server writer-ack-early): the client is told at once, does not send again, and the move is lost.
+  $r = Run-Case 'e' @{ PEGASUS_PRESS_DIE_LATE = '2'; PEGASUS_STORE_SLOW_MS = '3000' } $long 1 $long
+  Say-Board 'E' $r.board $want
+  Check 'E: a crash after the press was applied but before its commit: the press is sent again and the move stands' (Same $r.board $want)
+  Check 'E: the put-down was acknowledged once only (after its commit)' ((Applied-Count $r.servers 2) -eq 1)
+  $r = Run-Case 'em' @{ PEGASUS_PRESS_DIE_LATE = '2'; PEGASUS_STORE_SLOW_MS = '3000'; PEGASUS_MUTANT = 'writer-ack-early' } $long 1 $long
+  Say-Board 'E mutant writer-ack-early' $r.board $want
+  Check 'E mutant (told before the commit): the move is lost, so this test sees it' (-not (Same $r.board $want))
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
