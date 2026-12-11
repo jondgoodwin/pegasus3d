@@ -1,0 +1,46 @@
+#!/bin/bash
+# Runs ON THE BOX, sent by deploy.ps1 (bash -s): builds release into ~/pegasus/deploy/<tree>/ under nice -n 10, then runs --checks
+# and the package tests. Arguments: <tree> <cone dir name under ~/pegasus> <what: comma list of server,accounts,worlds>.
+# Nothing here touches ~/pegasus/current, ~/pegasus/live, a unit, a key, the SMTP env file or a database.
+set -euo pipefail
+TREE=$1; CONEDIR=$2; WHAT=$3
+P=$HOME/pegasus; T=$P/deploy/$TREE; C=$P/$CONEDIR
+export CONGO_HOME=$T/src/tools/congo-home CONEC=$C/build/x64-release/conec CONESTD=$C/build/x64-release/libconestd.a
+export LIBRARY_PATH=$T/src/sqlite/c/out
+[ -x "$CONEC" ] || { echo "no compiler at $CONEC"; exit 3; }
+CG="nice -n 10 python3 $C/tools/congo/congo.py"
+want() { case ",$WHAT," in *",$1,"*) return 0;; esac; return 1; }
+cd "$T/src"
+
+if want server || want accounts; then
+  echo "== sqlite library"
+  mkdir -p sqlite/c/out
+  prev=$(ls -1dt "$P"/deploy/*/src/sqlite/c/out/libsqlite3.a 2>/dev/null | grep -v "/$TREE/" | head -1 || true)
+  if [ -n "$prev" ] && cmp -s "$(dirname "$prev")/../sqlite3.c" sqlite/c/sqlite3.c; then
+    cp "$prev" sqlite/c/out/libsqlite3.a; echo "reused $prev"
+  else
+    nice -n 10 gcc -O2 -fPIC -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DQS=0 -c sqlite/c/sqlite3.c -o sqlite/c/out/sqlite3.o
+    ar rcs sqlite/c/out/libsqlite3.a sqlite/c/out/sqlite3.o
+  fi
+fi
+mkdir -p "$T/bin"
+if want server; then
+  echo "== pegasusserver"
+  (cd pegasusserver && $CG build --release)
+  cp pegasusserver/build/release/pegasusserver "$T/bin/pegasusserver"
+  "$T/bin/pegasusserver" --checks
+fi
+if want accounts; then
+  echo "== accountservice"
+  (cd accountservice && $CG build --release)
+  cp accountservice/build/release/accountservice "$T/bin/accountservice"
+fi
+if want server || want accounts; then
+  for pkg in sqlite jose noiseprotocol worldstore accounts; do
+    echo "== test $pkg"
+    (cd $pkg && $CG test) > "$T/test-$pkg.log" 2>&1 || { tail -30 "$T/test-$pkg.log"; echo "TEST FAILED: $pkg"; exit 4; }
+    tail -1 "$T/test-$pkg.log"
+  done
+fi
+echo "$TREE" > "$T/bin/BUILD_TREE"
+echo "== built $TREE"
