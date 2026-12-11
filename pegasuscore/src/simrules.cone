@@ -41,6 +41,19 @@ const WRITE_ANIM = 1u64;            // a: the animator's number
 const WRITE_GLIDE = 2u64;           // a: the field holding the part, b: where it goes (a slot), c: seconds as bits
 // W283: a: the field holding the part, b: the change's x and y as f32 bits (x low, y high), c: its z, then the seconds, as f32 bits
 const WRITE_GLIDE_BY = 3u64;
+// W313 (prototype): a: the player field, b: the value (SET) or the change (ADD) as bits; the row is the connection that clicked
+const WRITE_PLAYER_SET = 4u64;
+const WRITE_PLAYER_ADD = 5u64;
+pub const NO_BY = 0xFFFFFFFFu32;    // no connection clicked (a local press, or a created rule)
+
+// W313: one signed-in (or guest) player's own fields, kept while they are in the world and, for a person, after they leave
+pub struct PlayerRow {
+  pub who: String;                  // the statement's person id (empty for a guest)
+  pub guest: bool;
+  pub conn: u32;                    // the connection (client id) now using it, NO_BY once the player has left
+  pub vals: List[f64];              // by player field number
+  pub dirty: bool;                  // changed since the store last took it
+}
 
 // One thing a handler asked for, in the order it asked
 pub struct StagedWrite {
@@ -74,6 +87,16 @@ fn hostSetField(hs: &mut RuleHandles, slots: &mut Array[u64]) bool {
   let i = usize.from(slots[0usize]);
   if i >= hs.payload(RULE_FIELDS).len() { hs.fail = String.from("host.set_field: no such field"); return false; }
   stage(hs, WRITE_SET, u64.from(i), slots[1usize], 0u64);
+  true
+}
+
+fn hostSetPlayer(hs: &mut RuleHandles, slots: &mut Array[u64]) bool {
+  stage(hs, WRITE_PLAYER_SET, slots[0usize], slots[1usize], 0u64);
+  true
+}
+
+fn hostAddPlayer(hs: &mut RuleHandles, slots: &mut Array[u64]) bool {
+  stage(hs, WRITE_PLAYER_ADD, slots[0usize], slots[1usize], 0u64);
   true
 }
 
@@ -202,6 +225,8 @@ fn ruleImports() ImportTables[u8] {
   if mutantIs("me-on-server-table") { t.add(NS_HOST, HOST_OCCUPIED_ME, o, false, 1u32, &hostOccupied); }
   let s = setFieldSignature(&mut t.types);
   t.add(NS_HOST, HOST_SET_FIELD, s, true, 1u32, &hostSetField);
+  t.add(NS_HOST, HOST_SET_PLAYER, s, true, 1u32, &hostSetPlayer);
+  t.add(NS_HOST, HOST_ADD_PLAYER, s, true, 1u32, &hostAddPlayer);
   let a = startAnimSignature(&mut t.types);
   t.add(NS_HOST, HOST_START_ANIM, a, true, 1u32, &hostStartAnim);
   let g = glideSignature(&mut t.types);
@@ -567,11 +592,15 @@ pub struct SimRules {
   pending: List[StagedWrite];       // W192: what the handlers of this phase asked for, applied together by `settle`
   pendingClicked: List[u32];        // by pending write: the part clicked (0 for a created rule)
   asked: GlideAsks;                 // the glides `settle` found, for Sim to start (`takeAsks`)
+  pub playerFields: FieldDecls;     // W313: the fields each player has (the `player` block), by number
+  pub players: List[PlayerRow];     // every player the world holds a row for
+  pendingBy: List[u32];             // by pending write: the connection that clicked (NO_BY: none)
+  curBy: u32 = NO_BY;               // the connection whose click `click` is running
 
   pub fn none() SimRules {
     SimRules(None[RuleHost], Slots.none(), List[String](), MoveDecls(), List[u32](), DeriveDecls(), List[u32](),
       KeysDecls(), List[u32](), AreaDecls(), SimAnim.make(), false, 0u64, NO_UNIT, 0u64, 0u64, StepStats.none(), TintNows(), TintNows(), false, false,
-      List[StagedWrite](), List[u32](), GlideAsks())
+      List[StagedWrite](), List[u32](), GlideAsks(), FieldDecls(), List[PlayerRow](), List[u32]())
   }
 
   // The rules of a behaviour: its code verified now. 'applyOnTrap' is the check's mutant
@@ -592,6 +621,7 @@ pub struct SimRules {
     r.derives <-> behaviour.derives;
     r.keys <-> behaviour.keys;
     r.areas <-> behaviour.areas;
+    r.playerFields <-> behaviour.playerFields;
     var anySteps = false;
     each e in &behaviour.state.entries { if e.kind == ENTRY_STEP { anySteps = true; } }
     if r.moves.len() == 0usize && r.derives.len() == 0usize && r.keys.len() == 0usize && !anySteps { return r; }
@@ -685,7 +715,11 @@ pub struct SimRules {
 
   // A click on the part at 'slot' at step 'step': each pick-and-place rule that holds it runs, in the order written,
   // and what a handler staged is queued (W192: `settle` applies the phase's queue together). True if some rule held the slot
-  pub fn click(self: &mut, slot: u32, step: u64) bool {
+  pub fn click(self: &mut, slot: u32, step: u64) bool { self.clickBy(slot, step, NO_BY) }
+
+  // The same, by the player on connection 'by' (W313: a rule written clicked(part, by: p) changes that player's own fields)
+  pub fn clickBy(self: &mut, slot: u32, step: u64, presser: u32) bool {
+    curBy = presser;
     var any = false;
     var m = 0usize;
     while m < moves.len() {
@@ -704,7 +738,71 @@ pub struct SimRules {
       }
       k = k + 1usize;
     }
+    curBy = NO_BY;
     any
+  }
+
+  // ---- W313 (prototype): the players' own fields ----
+
+  // The row of the player on connection 'conn', if any
+  fn playerAt(self: &, conn: u32) Option[usize] {
+    var i = 0usize;
+    while i < players.len() {
+      if players[i].conn == conn { return Some[usize](i); }
+      i = i + 1usize;
+    }
+    None
+  }
+
+  fn playerDefaults(self: &) List[f64] {
+    var v = List[f64]();
+    var i = 0usize;
+    while i < playerFields.len() { v.push(playerFields[i].value); i = i + 1usize; }
+    v
+  }
+
+  // A player comes in on 'conn'. A person ('who' not empty) who has a row already (they left and came back, with no restart between)
+  // takes it up again; 'loaded' is their stored values, if the store had a row; otherwise the defaults. A guest gets a fresh row
+  pub fn playerJoin(self: &mut, conn: u32, who: &String, guest: bool, loaded: Option[List[f64]]) {
+    if playerFields.len() == 0usize { return; }
+    if !guest {
+      var i = 0usize;
+      while i < players.len() {
+        if players[i].who.view() == who.view() && !players[i].guest {
+          (&mut players[i]).conn = conn;
+          return;
+        }
+        i = i + 1usize;
+      }
+    }
+    var vals = self.playerDefaults();
+    match loaded {
+      case let Some(l) {
+        var j = 0usize;
+        while j < l.len() && j < vals.len() { vals[j] = *l[j]; j = j + 1usize; }
+      }
+      case is None {}
+    }
+    players.push(PlayerRow(who.clone(), guest, conn, vals, false));
+  }
+
+  // The player on 'conn' leaves: a guest's row goes; a person's stays in memory, to come back to
+  pub fn playerLeave(self: &mut, conn: u32) {
+    match self.playerAt(conn) {
+      case let Some(i) {
+        if players[i].guest || mutantIs("player-drop-on-leave") { players.remove(i); }
+        else { (&mut players[i]).conn = NO_BY; }
+      }
+      case is None {}
+    }
+  }
+
+  // The player on 'conn' has a row (it is not a guest's of no field): its values
+  pub fn playerValues(self: &, conn: u32) Option[List[f64]] {
+    match self.playerAt(conn) {
+      case let Some(i) { Some[List[f64]](players[i].vals.clone()) }
+      case is None { None }
+    }
   }
 
   // MOVE, the animators' part (sim.md: animators belong to move). The world's first step starts its `created` rules,
@@ -861,6 +959,7 @@ pub struct SimRules {
         pending.push(StagedWrite(w.kind, bits, w.b, w.c));
       } else { pending.push(StagedWrite(w.kind, w.a, w.b, w.c)); }
       pendingClicked.push(clicked);
+      pendingBy.push(curBy);
       q = q + 1usize;
     }
     if mutantIs("handlers-at-once") { self.settle(step); }
@@ -872,11 +971,35 @@ pub struct SimRules {
     writes <-> pending;
     var clickedAt = List[u32]();
     clickedAt <-> pendingClicked;
+    var byAt = List[u32]();
+    byAt <-> pendingBy;
     var k = 0usize;
     while k < writes.len() {
       let w = &writes[k];
       let clicked = *clickedAt[k];
-      if w.kind == WRITE_SET {
+      if w.kind == WRITE_PLAYER_SET || w.kind == WRITE_PLAYER_ADD {
+        // W313: the clicking player's own field; a click by no player (or one with no row) changes nothing
+        let f = usize.from(w.a);
+        match self.playerAt(*byAt[k]) {
+          case let Some(row) {
+            if f < playerFields.len() {
+              let v = f64.fromBits(w.b);
+              let p = &mut players[row];
+              if w.kind == WRITE_PLAYER_SET { p.vals[f] = v; } else { p.vals[f] = p.vals[f] + v; }
+              p.dirty = true;
+              print <- "sim: step "; print <- step; print <- ", player "; printStr(p.who.view()); print <- " "; printStr(playerFields[f].name.view());
+              print <- " is now "; print <- p.vals[f]; print <- "\n";
+              if mutantIs("player-shared-array") {      // the check's mutant: every player has the one array
+                let shared = players[row].vals.clone();
+                var o = 0usize;
+                while o < players.len() { (&mut players[o]).vals = shared.clone(); (&mut players[o]).dirty = true; o = o + 1usize; }
+              }
+            }
+          }
+          case is None {}
+        }
+      }
+      else if w.kind == WRITE_SET {
         let f = usize.from(w.a);
         let v = f64.fromBits(w.b);
         match &mut host { case var &mut Some(h) { h.setValue(f, v); } else {} }
