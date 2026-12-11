@@ -12,6 +12,7 @@
 # Prints each run's figures, then the median and range of each. Run from anywhere:  pwsh tools\portal-test.ps1 [-Runs 5] [-Url https://host/dir]
 param([int]$Runs = 5, [string]$Url = '', [string[]]$Modes = @('cold', 'ask', 'proximity', 'warm'), [string]$Marks = '')
 $here = Split-Path -Parent $PSCommandPath
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $worlds = Join-Path $here '..\worlds'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'

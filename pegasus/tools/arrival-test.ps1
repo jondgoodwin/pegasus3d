@@ -14,6 +14,7 @@ param(
   [switch]$Tls              # the local server serves https:// with a self-signed certificate that pegasus trusts by its test switch (tools\selfsigned.ps1)
 )
 $here = Split-Path -Parent $PSCommandPath
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $worldPath = (Resolve-Path $World).Path
 $root = Split-Path -Parent $worldPath

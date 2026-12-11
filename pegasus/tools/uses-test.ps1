@@ -9,6 +9,7 @@
 #   pwsh tools\uses-test.ps1 [-Shot] [-Keep DIR]
 param([switch]$Shot, [string]$Keep = '')
 $here = Split-Path -Parent $PSCommandPath
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = (Resolve-Path (Join-Path $here '..\build\release\pegasus.exe')).Path
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $others = Get-Process browser, guidebrowser, pegasus, pegasus-server, pegasusserver -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited -and $_.Path -notlike 'C:\src\pegasus3d-wt-*' }

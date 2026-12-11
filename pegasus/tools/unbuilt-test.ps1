@@ -1,6 +1,7 @@
 # W240, driven: a part with a material field of no value is left out on its own, its copies are built, the count is 1 and the
 # run ends FAILED; so does a copy written above its design (W244). Headless: no window.   pwsh tools\unbuilt-test.ps1
 $here = Split-Path -Parent $PSCommandPath
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = (Resolve-Path (Join-Path $here '..\build\release\pegasus.exe')).Path
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $env:PEGASUS_MESH_HASHES = '1'

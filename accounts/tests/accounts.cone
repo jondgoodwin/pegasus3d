@@ -70,7 +70,10 @@ const M_BANS = 11usize;    // profile, created
 const M_STRIKES = 12usize; // account, count
 const M_DEVICES = 13usize; // device hash, user code, created, expires, interval, last poll, state, account, profile
 const M_MISSES = 14usize;  // client, created
-const M_TABLES = 15usize;
+const M_APPROVALS = 15usize; // account, state, at, by
+const M_NOTES = 16usize;   // kind, address, at, state (rowid = index + 1)
+const M_MAILS = 17usize;   // at, kind
+const M_TABLES = 18usize;
 
 alias MemTables = List[Rows];
 
@@ -422,6 +425,55 @@ pub struct MemEngine is Engine {
       case is DeviceSpend { let v = Value.int(3i64); self.set(M_DEVICES, 0usize, &args[0usize], 6usize, &v); }
       case is MissInsert { tables[M_MISSES].push(rowOf(args)); }
       case is MissesSince { out = self.counted(M_MISSES, 0usize, 1usize, args); }
+      case is ApprovalGet { out = self.found(M_APPROVALS, 0usize, &args[0usize], 1usize, 2usize); }
+      case is ApprovalPut {
+        var at = 0usize;
+        var hit = false;
+        while at < tables[M_APPROVALS].len() { if same(&tables[M_APPROVALS][at][0usize], &args[0usize]) { hit = true; break; } at = at + 1usize; }
+        if hit { tables[M_APPROVALS][at] = rowOf(args); } else { tables[M_APPROVALS].push(rowOf(args)); }
+      }
+      case is ApprovalsAll {
+        var i = 0usize;
+        while i < tables[M_APPROVALS].len() { out.push(rowOf(&tables[M_APPROVALS][i])); i = i + 1usize; }
+      }
+      case is AccountEmail { out = self.found(M_ACCOUNTS, 0usize, &args[0usize], 1usize, 2usize); }
+      case is AccountsAll {
+        var i = 0usize;
+        while i < tables[M_ACCOUNTS].len() { out.push(pick2(&tables[M_ACCOUNTS][i], 0usize, 1usize)); i = i + 1usize; }
+      }
+      case is NoteInsert { tables[M_NOTES].push(rowOf(args)); }
+      case is NotesIn {
+        var i = 0usize;
+        while i < tables[M_NOTES].len() {
+          if same(&tables[M_NOTES][i][3usize], &args[0usize]) {
+            var r = List[Value]();
+            r.push(Value.int(i64.from(i) + 1i64)); r.push(copyOf(&tables[M_NOTES][i][0usize])); r.push(copyOf(&tables[M_NOTES][i][1usize])); r.push(copyOf(&tables[M_NOTES][i][2usize]));
+            out.push(r);
+          }
+          i = i + 1usize;
+        }
+      }
+      case is NoteSet { tables[M_NOTES][usize.from(args[0usize].asInt() - 1i64)][3usize] = copyOf(&args[1usize]); }
+      case is MailInsert { tables[M_MAILS].push(rowOf(args)); }
+      case is MailDrop {
+        var keep = List[List[Value]]();
+        var gone = false;
+        var i = 0usize;
+        while i < tables[M_MAILS].len() {
+          if !gone && same(&tables[M_MAILS][i][0usize], &args[0usize]) && same(&tables[M_MAILS][i][1usize], &args[1usize]) { gone = true; }
+          else { keep.push(rowOf(&tables[M_MAILS][i])); }
+          i = i + 1usize;
+        }
+        tables[M_MAILS] = keep;
+      }
+      case is MailsSince { out = self.counted(M_MAILS, 1usize, 0usize, args); }
+      case is RefreshRevokeOthers {
+        var i = 0usize;
+        while i < tables[M_REFRESH].len() {
+          if same(&tables[M_REFRESH][i][1usize], &args[0usize]) && !same(&tables[M_REFRESH][i][0usize], &args[1usize]) && tables[M_REFRESH][i][3usize].asInt() == 0i64 { tables[M_REFRESH][i][3usize] = Value.int(2i64); }
+          i = i + 1usize;
+        }
+      }
     }
     Ok[Rows, AnyError](out)
   }
@@ -544,10 +596,10 @@ actor Checker[E: Engine] {
   expect(failed((await svc.refresh(own("not-a-token"), t0 + 12i64))), "an unknown token is refused");
   let c4 = (await svc.requestCode(own("ada@example.org"), own("10.0.0.1"), t0 + 100i64)).unwrap();
   let s4 = (await svc.verify(own("ada@example.org"), own(c4.view()), t0 + 101i64)).unwrap();
-  expect(!failed((await svc.refresh(own(s4.refresh.view()), t0 + 7776000i64 - 5i64))), "a refresh within its 90 days works");
+  expect(!failed((await svc.refresh(own(s4.refresh.view()), t0 + 25920000i64))), "a refresh at 300 days works");
   let c5 = (await svc.requestCode(own("ada@example.org"), own("10.0.0.1"), t0 + 200i64)).unwrap();
   let s5 = (await svc.verify(own("ada@example.org"), own(c5.view()), t0 + 201i64)).unwrap();
-  expect(failed((await svc.refresh(own(s5.refresh.view()), t0 + 201i64 + 7776001i64))), "a refresh after its 90 days is refused");
+  expect(failed((await svc.refresh(own(s5.refresh.view()), t0 + 201i64 + 31536001i64))), "a refresh unused for 366 days is refused");
   endCase();
 
   beginCase("statements");
@@ -1112,6 +1164,137 @@ actor Grants[E: Engine] {
   }
 }
 
+// The closed door (W396): only the owner's account and approved accounts are given statements
+actor Door[E: Engine] {
+  pub async fn signIn(self, svc: AccountStore[E], email: String, client: String, now: i64) Session {
+    let code = (await svc.requestCode(email.clone(), client, now)).unwrap();
+    (await svc.verify(email, code, now)).unwrap()
+  }
+
+  pub async fn run(self, svc: AccountStore[E]) bool {
+  let w = "test-world";
+  let ownerMail = "owner@example.org";
+  let d0 = 9000000i64;
+
+  beginCase("door: turning it on");
+  let old = await self.signIn(svc, own("old@example.org"), own("10.6.0.1"), d0 - 50i64);
+  expect(!failed(await svc.statementFor(old.access.clone(), own(""), own(w), own("n"), own(""), d0 - 40i64)), "before the flag an account gets a statement");
+  expectInt(i64.from((await svc.setApprovedOnly(own(ownerMail), d0 - 30i64)).unwrap()), 1i64, "turning it on finds the existing account without an answer");
+  expect(reason(await svc.statementFor(old.access.clone(), own(""), own(w), own("n"), own(""), d0 - 20i64)) == "not_ready", "and it starts pending: its statement is refused as not_ready"); // CHECK:approved
+  endCase();
+
+  beginCase("door: a new registration");
+  let own1 = await self.signIn(svc, own(ownerMail), own("10.6.0.2"), d0);
+  expect(!failed(await svc.statementFor(own1.access.clone(), own(""), own(w), own("n"), own(""), d0 + 1i64)), "the owner's own account counts as approved");
+  let nb = await self.signIn(svc, own("newbie@example.org"), own("10.6.0.3"), d0 + 2i64);
+  expect(nb.isNew, "a new address registers as it does today");
+  expect(reason(await svc.statementFor(nb.access.clone(), own(""), own(w), own("n"), own(""), d0 + 3i64)) == "not_ready", "its statement is refused with not_ready"); // CHECK:approved
+  expect(!failed(await svc.profiles(nb.access.clone(), d0 + 3i64)), "yet it has its session and profiles");
+  let n1 = (await svc.takeNotices(d0 + 4i64)).unwrap();
+  expectInt(i64.from(n1.len()), 1i64, "the owner is to get exactly one mail for it");
+  expect(n1[0usize].kind.view() == "registered" && n1[0usize].address.view() == "newbie@example.org", "naming the address");
+  expectInt(i64.from((await svc.takeNotices(d0 + 5i64)).unwrap().len()), 0i64, "and not another while it is being sent");
+  _ = await svc.noticeDone(n1[0usize].kind.clone(), n1[0usize].rows.clone(), n1[0usize].took, false);
+  let again = (await svc.takeNotices(d0 + 6i64)).unwrap();
+  expectInt(i64.from(again.len()), 1i64, "a mail that failed to send is still waiting and is taken again"); // CHECK:retry
+  expect(again[0usize].address.view() == "newbie@example.org", "the same one");
+  _ = await svc.noticeDone(again[0usize].kind.clone(), again[0usize].rows.clone(), again[0usize].took, true);
+  expectInt(i64.from((await svc.takeNotices(d0 + 7i64)).unwrap().len()), 0i64, "once sent it is not taken again");
+  endCase();
+
+  beginCase("door: the owner's page");
+  expect(has(reason(await svc.adminView(nb.access.clone(), d0 + 10i64)).view(), "not found"), "another account's session sees nothing"); // CHECK:owner
+  expect(failed(await svc.adminView(own("not.a.token"), d0 + 10i64)), "no session sees nothing");
+  let view = (await svc.adminView(own1.access.clone(), d0 + 10i64)).unwrap();
+  var listed = false;
+  var vi = 0usize;
+  while vi < view.pending.len() { if view.pending[vi].email.view() == "newbie@example.org" { listed = true; } vi = vi + 1usize; }
+  expect(listed, "the owner's page lists the address");
+  expect(failed(await svc.adminAnswer(nb.access.clone(), view.csrf.clone(), own("newbie@example.org"), true, d0 + 11i64)), "another account cannot approve"); // CHECK:ownerpost
+  let nbToken = await svc.csrfFor(nb.access.clone());
+  expect(failed(await svc.adminAnswer(nb.access.clone(), nbToken.clone(), own("newbie@example.org"), true, d0 + 11i64)), "another account cannot approve even with a token valid for its own session"); // CHECK:ownerpost2
+  expect(failed(await svc.adminAnswer(nb.access.clone(), nbToken.clone(), own("newbie@example.org"), false, d0 + 11i64)), "nor refuse");
+  expect(failed(await svc.adminAnswer(own1.access.clone(), own(""), own("newbie@example.org"), true, d0 + 11i64)), "approving without the page's token is refused"); // CHECK:csrf
+  expect(failed(await svc.adminAnswer(own1.access.clone(), own("wrong-token"), own("newbie@example.org"), true, d0 + 11i64)), "and with a wrong one");
+  expect(reason(await svc.statementFor(nb.access.clone(), own(""), own(w), own("n"), own(""), d0 + 12i64)) == "not_ready", "so it stays refused");
+  expect((await svc.adminAnswer(own1.access.clone(), view.csrf.clone(), own("newbie@example.org"), true, d0 + 13i64)).unwrap(), "approving with the token works");
+  expect(!failed(await svc.statementFor(nb.access.clone(), own(""), own(w), own("n"), own(""), d0 + 14i64)), "after it, the statement is issued");
+  let n2 = (await svc.takeNotices(d0 + 15i64)).unwrap();
+  expectInt(i64.from(n2.len()), 1i64, "the person gets one mail");
+  expect(n2[0usize].kind.view() == "approved" && n2[0usize].address.view() == "newbie@example.org", "saying they may come in");
+  expectInt(i64.from((await svc.takeNotices(d0 + 16i64)).unwrap().len()), 0i64, "and only one");
+  endCase();
+
+  beginCase("door: profiles, the device grant, invitations");
+  let pn = await self.signIn(svc, own("pending@example.org"), own("10.6.0.4"), d0 + 100i64);
+  let pnProfile = (await svc.profiles(pn.access.clone(), d0 + 101i64)).unwrap()[0usize].id.clone();
+  let nbProfile = (await svc.profiles(nb.access.clone(), d0 + 101i64)).unwrap()[0usize].id.clone();
+  expect(!failed(await svc.statementFor(nb.access.clone(), nbProfile.clone(), own(w), own("n"), own(""), d0 + 102i64)), "a profile of an approved account gets a statement");
+  expect(reason(await svc.statementFor(pn.access.clone(), pnProfile.clone(), own(w), own("n"), own(""), d0 + 102i64)) == "not_ready", "a profile of a pending account does not");
+  let dv = (await svc.startDevice(own("headset"), own("10.6.0.5"), d0 + 110i64)).unwrap();
+  expect((await svc.answerDevice(pn.access.clone(), dv.userCode.clone(), pnProfile.clone(), own(""), true, own("10.6.0.4"), d0 + 111i64)).unwrap(), "a pending account approves its headset");
+  let dtok = (await svc.pollDevice(dv.deviceCode.clone(), d0 + 130i64)).unwrap();
+  expect(reason(await svc.statementFor(dtok.access.clone(), own(""), own(w), own("n"), own(""), d0 + 131i64)) == "not_ready", "the device grant issues tokens, and then its statement is refused");
+  expect(!failed(await svc.setLock(pn.access.clone(), own("4321"), own(""), d0 + 139i64)), "it sets a profile code");
+  let inv = (await svc.makeInvite(pn.access.clone(), 1i64, own("adult"), own("4321"), d0 + 140i64)).unwrap();
+  let guest = (await svc.openInvite(inv.clone(), own("Guest"), d0 + 141i64)).unwrap();
+  expect(reason(await svc.statementFor(guest.access.clone(), own(""), own(w), own("n"), own(""), d0 + 142i64)) == "not_ready", "an invitation of a pending account gets no statement");
+  endCase();
+
+  beginCase("door: refusing and revoking");
+  expect((await svc.adminAnswer(own1.access.clone(), (await svc.adminView(own1.access.clone(), d0 + 200i64)).unwrap().csrf.clone(), own("newbie@example.org"), false, d0 + 200i64)).unwrap(), "the owner refuses an approved account");
+  let nbNow = (await svc.refresh(nb.refresh.clone(), d0 + 201i64)).unwrap();
+  expect(reason(await svc.statementFor(nbNow.access.clone(), own(""), own(w), own("n"), own(""), d0 + 202i64)) == "not_ready", "its next statement fails");
+  let afterRefusal = (await svc.takeNotices(d0 + 203i64)).unwrap();
+  var approvedMails = 0i64;
+  var ri = 0usize;
+  while ri < afterRefusal.len() { if afterRefusal[ri].kind.view() == "approved" { approvedMails = approvedMails + 1i64; } ri = ri + 1usize; }
+  expectInt(approvedMails, 0i64, "a refusal sends the person nothing");
+  var stays = false;
+  let all = (await svc.approvalsList(false)).unwrap();
+  var ai = 0usize;
+  while ai < all.len() { if all[ai].email.view() == "newbie@example.org" && all[ai].state.view() == "refused" { stays = true; } ai = ai + 1usize; }
+  expect(stays, "it stays registered as refused");
+  endCase();
+
+  beginCase("door: twelve registrations in an hour");
+  let h0 = d0 + 10000i64;
+  var r = 0i64;
+  while r < 12i64 {
+    var cl = String.from("10.7.0.");
+    cl.appendUInt(u64.from(r));
+    _ = await self.signIn(svc, numbered("burst", usize.from(r)), cl, h0 + r);
+    r = r + 1i64;
+  }
+  let burst = (await svc.takeNotices(h0 + 100i64)).unwrap();
+  var perOwner = 0i64;
+  var bi = 0usize;
+  while bi < burst.len() { if burst[bi].kind.view() == "registered" { perOwner = perOwner + 1i64; } bi = bi + 1usize; }
+  expectInt(perOwner, 10i64, "ten of them are mailed one by one");
+  expectInt(i64.from(burst.len()), 10i64, "and no digest yet");
+  let later = (await svc.takeNotices(h0 + 100i64 + 3601i64)).unwrap();
+  expectInt(i64.from(later.len()), 1i64, "an hour on, the rest go as one mail");
+  expect(later[0usize].kind.view() == "digest" && later[0usize].count == 2i64, "a digest of the two");
+  endCase();
+
+  beginCase("door: sign out my other devices");
+  let s0 = d0 + 20000i64;
+  let a = await self.signIn(svc, own(ownerMail), own("10.8.0.1"), s0);
+  let b = await self.signIn(svc, own(ownerMail), own("10.8.0.2"), s0 + 1i64);
+  let dv2 = (await svc.startDevice(own("headset"), own("10.8.0.3"), s0 + 2i64)).unwrap();
+  let ownProfile = (await svc.profiles(a.access.clone(), s0 + 3i64)).unwrap()[0usize].id.clone();
+  expect((await svc.answerDevice(a.access.clone(), dv2.userCode.clone(), ownProfile.clone(), own(""), true, own("10.8.0.1"), s0 + 3i64)).unwrap(), "a third device is approved");
+  let c = (await svc.pollDevice(dv2.deviceCode.clone(), s0 + 20i64)).unwrap();
+  expect(failed(await svc.signOutOthers(own("not.a.token"), a.refresh.clone(), s0 + 30i64)), "signing out the others needs a session");
+  expect((await svc.signOutOthers(a.access.clone(), a.refresh.clone(), s0 + 31i64)).unwrap(), "A signs out the other devices");
+  expect(failed(await svc.refresh(b.refresh.clone(), s0 + 32i64)), "B's next refresh is refused");
+  expect(failed(await svc.refresh(c.refresh.clone(), s0 + 33i64)), "the device-grant login is revoked too");
+  expect(!failed(await svc.refresh(a.refresh.clone(), s0 + 34i64)), "and A's still works"); // CHECK:keepmine
+  endCase();
+  true
+  }
+}
+
 fn store[E: Engine](engine: E, mailCap: i64) AccountStore[E] {
   var accounts = Accounts[E].open(engine).unwrap();
   accounts.setLockCost(4u8);
@@ -1132,6 +1315,13 @@ fn main() i32 {
 
   let inMemory = Checker[MemEngine]();
   inMemory.run(store[MemEngine](MemEngine.open(), 0i64), store[MemEngine](MemEngine.open(), 3i64), String());
+  actors.waitQuiet();
+
+  let doorSqlite = Door[SqliteEngine]();
+  doorSqlite.run(store[SqliteEngine](SqliteEngine.open(String.from(root.join("c.db").view()).view()).unwrap(), 0i64));
+  actors.waitQuiet();
+  let doorMem = Door[MemEngine]();
+  doorMem.run(store[MemEngine](MemEngine.open(), 0i64));
   actors.waitQuiet();
 
   scryptChecks();
