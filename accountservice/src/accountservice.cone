@@ -45,7 +45,7 @@ import json use Json;
 import actors;
 import actorhttp use Server, ServerConfig, HttpRoutes, HttpHandler, HttpRequest, HttpResponse;
 import http use ResponseHead;
-import accounts use AccountStore, SqliteStore, SqliteEngine, openSqlite, Session, Profile, InviteInfo, DeviceStart, DeviceInfo;
+import accounts use AccountStore, SqliteStore, SqliteEngine, openSqlite, Session, Profile, InviteInfo, DeviceStart, DeviceInfo, AdminView;
 import sync use Mutex, Arc;
 import jose use nowSeconds;
 import mailsend use Mailer, MailConfig;
@@ -62,12 +62,24 @@ fn positionals() List[String] {
   var i = 0usize;
   while i < args.len() {
     let a = args[i].view();
-    if a == "--smtp" || a == "--mail-cap" || a == "--first-party" || a == "--public-url" { i = i + 2usize; } else { out.push(String.from(a)); i = i + 1usize; }
+    if a == "--smtp" || a == "--smtp-plain-for-test" || a == "--mail-cap" || a == "--first-party" || a == "--public-url" || a == "--owner" { i = i + 2usize; }
+    else if a == "--approved-only" { i = i + 1usize; }
+    else { out.push(String.from(a)); i = i + 1usize; }
   }
   out
 }
 
 // The value after a flag ("" when there is none)
+// TEST ONLY: --smtp-plain-for-test 127.0.0.1 makes the mail settings skip STARTTLS, but only when SMTP_HOST is that loopback address, so a
+// test's fake relay (which has no certificate) can be talked to. A real relay is never reached without TLS.
+fn forTest(c: MailConfig) MailConfig {
+  let only = flagValue("--smtp-plain-for-test");
+  if only.len() > 0usize && only.view() == "127.0.0.1" && c.host.view() == "127.0.0.1" {
+    return MailConfig(c.host.clone(), c.port, c.user.clone(), c.pass.clone(), c.sender.clone(), true);
+  }
+  c
+}
+
 fn flagValue(name: &str) String {
   let args = process.args();
   var i = 0usize;
@@ -113,9 +125,12 @@ fn jsonReply(status: u16, j: &Json) HttpResponse {
   HttpResponse.bytes(status, text)
 }
 
-fn errorReply(status: u16, e: AnyError) HttpResponse {
+fn errorReply(code: u16, e: AnyError) HttpResponse {
   var why = String();
   why <- e;
+  // W396: an account the owner has not approved is told so (403, not_ready), whatever the route
+  var status = code;
+  if why.view() == "not_ready" { status = 403u16; }
   var j = Json.newObject();
   j.set("error", Json.fromText(why.view()));
   jsonReply(status, &j)
@@ -243,6 +258,7 @@ fn activatePage() String {
   s.append("function signIn(){post('/verify',{email:$('email').value,code:$('code').value}).then(function(r){\n");
   s.append("  if(!r.ok){say(r.j.error||'failed');return;}\n");
   s.append("  tok=r.j.access;\n");
+  s.append("  fetch('/admin/session',{method:'POST',headers:{'Authorization':'Bearer '+tok}}).then(function(a){if(a.ok){var l=document.createElement('a');l.href='/admin/pending';l.textContent='Open the pending list';$('step1').appendChild(l);}});\n");
   s.append("  fetch('/profiles',{headers:{'Authorization':'Bearer '+tok}}).then(function(p){return p.json();}).then(function(j){\n");
   s.append("    var sel=$('profile');sel.textContent='';\n");
   s.append("    (j.profiles||[]).forEach(function(p){if(p.invited){return;}var o=document.createElement('option');o.value=p.profile;o.textContent=p.alias;sel.appendChild(o);});\n");
@@ -297,6 +313,154 @@ fn dbFile() String {
   if args.len() >= 3usize { String.from(args[2usize].view()) } else { String.from("accounts.db") }
 }
 
+// ---- The closed door (W396) ----
+
+// The value of cookie 'name' in a Cookie header, or ""
+fn cookieOf(header: &str, name: &str) String {
+  var out = String();
+  var i = 0usize;
+  while i < header.len {
+    // a pair starts here: skip spaces, then compare the name
+    while i < header.len && header[i] == 32u8 { i = i + 1usize; }
+    var k = 0usize;
+    while k < name.len && i + k < header.len && header[i + k] == name[k] { k = k + 1usize; }
+    if k == name.len && i + k < header.len && header[i + k] == 61u8 {
+      var v = i + k + 1usize;
+      while v < header.len && header[v] != 59u8 { out.appendByte(header[v]); v = v + 1usize; }
+      return out;
+    }
+    while i < header.len && header[i] != 59u8 { i = i + 1usize; }
+    i = i + 1usize;
+  }
+  out
+}
+
+// The owner's session for the admin routes: the Bearer header, else the cookie the sign-in page set
+fn adminToken(auth: &str, cookies: &str) String {
+  if auth.len > 7usize { return bearerOf(auth); }
+  cookieOf(cookies, "pgadmin")
+}
+
+fn notFound() HttpResponse { HttpResponse.bytes(404u16, String.from("not found\n")) }
+
+fn adminPage(v: &AdminView) String {
+  var s = pageHead("Waiting to come in");
+  s.append("<h1>Waiting to come in</h1>\n<div id='list' data-csrf='");
+  s.append(escapeHtml(v.csrf.view()).view());
+  s.append("'>\n");
+  if v.pending.len() == 0usize { s.append("<p>No one is waiting.</p>\n"); }
+  var i = 0usize;
+  while i < v.pending.len() {
+    s.append("<p><b>");
+    s.append(escapeHtml(v.pending[i].email.view()).view());
+    s.append("</b> registered ");
+    s.append(dateText(v.pending[i].at).view());
+    s.append(" (UTC) <button data-email='");
+    s.append(escapeHtml(v.pending[i].email.view()).view());
+    s.append("' data-do='approve'>Approve</button> <button data-email='");
+    s.append(escapeHtml(v.pending[i].email.view()).view());
+    s.append("' data-do='refuse'>Refuse</button></p>\n");
+    i = i + 1usize;
+  }
+  s.append("</div>\n<p id='msg' role='status'></p>\n<script>\n");
+  s.append("var csrf=document.getElementById('list').getAttribute('data-csrf');\n");
+  s.append("Array.prototype.forEach.call(document.querySelectorAll('button'),function(b){b.onclick=function(){\n");
+  s.append("  fetch('/admin/'+b.getAttribute('data-do'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:b.getAttribute('data-email'),csrf:csrf})})\n");
+  s.append("  .then(function(r){return r.json().then(function(j){if(r.ok){location.reload();}else{document.getElementById('msg').textContent=j.error||'failed';}});});};});\n");
+  s.append("</script>\n</body></html>\n");
+  s
+}
+
+// "HH:MM" (UTC) of seconds since 1970
+fn clockText(secs: i64) String {
+  let inDay = secs - (secs / 86400i64) * 86400i64;
+  let h = inDay / 3600i64;
+  let m = (inDay - h * 3600i64) / 60i64;
+  var t = String();
+  if h < 10i64 { t.append("0"); }
+  t.appendUInt(u64.from(h));
+  t.append(":");
+  if m < 10i64 { t.append("0"); }
+  t.appendUInt(u64.from(m));
+  t
+}
+
+// Sends the door's mails: each registration to the owner, a digest, "you can come in" to the person approved. With no --smtp they are
+// printed (development). Called after each sign-in and every 20 seconds by main.
+actor Notifier {
+  store: SqliteStore;
+  mailer: Mailer;
+  cfg: Option[MailConfig];
+  publicUrl: String;
+  owner: String;
+
+  pub async fn pump(self) bool {
+    if owner.len() == 0usize { return false; }
+    match await store.takeNotices(nowSeconds()) {
+      case let Err(e) { return false; }
+      case let Ok(list) {
+        var i = 0usize;
+        while i < list.len() {
+          let n = &list[i];
+          let doneKind = n.kind.clone();
+          let doneRows = n.rows.clone();
+          let doneTook = n.took;
+          var to = String.from(owner.view());
+          var subject = String();
+          var text = String();
+          var link = String.from(publicUrl.view());
+          link.append("/admin/pending");
+          if n.kind.view() == "approved" {
+            to = String.from(n.address.view());
+            subject = String.from("You can come in now");
+            text.append("You can come in now. ");
+            text.append(PRODUCT_NAME);
+            text.append(" is ready for you.\n");
+          } else if n.kind.view() == "digest" {
+            subject = String.from("New registrations: ");
+            subject.appendUInt(u64.from(n.count));
+            text.append("These addresses registered in the last hour:\n");
+            text.append(n.addresses.view());
+            text.append("\nThe list: ");
+            text.append(link.view());
+            text.append("\n");
+          } else {
+            subject = String.from("New registration: ");
+            subject.append(n.address.view());
+            text.append(n.address.view());
+            text.append(" registered at ");
+            text.append(dateText(n.at).view());
+            text.append(" ");
+            text.append(clockText(n.at).view());
+            text.append(" UTC.\nThe list (sign in there, then press Approve): ");
+            text.append(link.view());
+            text.append("\n");
+          }
+          var mailCfg = None[MailConfig];
+          match &cfg { case let &Some(c) { mailCfg = Some[MailConfig](c.copy()); } else {} }
+          // the notice counts as sent only when SMTP says so; a failure leaves it waiting for the next pump
+          var delivered = true;
+          match mailCfg {
+            case let Some(c) {
+              let sent = await mailer.send(c, to, subject, text);
+              match sent {
+                case let Ok(ok) { printStr("account-service: a door mail was sent\n"); printFlush(); }
+                case let Err(e) { delivered = false; printStr("account-service: a door mail failed, it will be tried again\n"); printFlush(); }
+              }
+            }
+            case is None[MailConfig] {
+              printStr("account-service: door mail to "); printStr(to.view()); printStr(": "); printStr(subject.view()); printStr("\n"); printFlush();
+            }
+          }
+          _ = await store.noticeDone(doneKind, doneRows, doneTook, delivered);
+          i = i + 1usize;
+        }
+        true
+      }
+    }
+  }
+}
+
 // The one store of the service: main opens it before the server listens, and every connection's Answerer holds a handle to it
 let gStore: Arc[Mutex, Option[SqliteStore]];
 
@@ -307,6 +471,7 @@ actor Answerer is HttpHandler {
   mailer: Mailer;
   cfg: Option[MailConfig];
   publicUrl: String;
+  notifier: Notifier;
 
   pub async fn handle(self, var req: HttpRequest) HttpResponse {
     let path = String.from(req.path());
@@ -372,8 +537,36 @@ actor Answerer is HttpHandler {
         case let Err(e) { return errorReply(401u16, e); }
       }
     }
+    if method.view() == "GET" && path.view() == "/admin/pending" {
+      // the owner's page: anyone but the owner (no session, another account) is told there is nothing here
+      let tok = adminToken(req.header("Authorization") as &str, req.header("Cookie") as &str);
+      match await store.adminView(tok, nowSeconds()) {
+        case let Ok(v) { return htmlReply(200u16, adminPage(&v), true); }
+        case let Err(e) { return notFound(); }
+      }
+    }
     if method.view() != "POST" { return HttpResponse.bytes(404u16, String.from("not found\n")); }
+    if path.view() == "/admin/session" {
+      // the sign-in page calls this with the new access token: for the owner it sets the page's session cookie (10 minutes, this site only)
+      let tok = bearerOf(req.header("Authorization") as &str);
+      match await store.adminView(String.from(tok.view()), nowSeconds()) {
+        case let Err(e) { return notFound(); }
+        case let Ok(v) {
+          var h = ResponseHead.make(200u16);
+          h.headers.add("Content-Type", "application/json");
+          h.headers.add("Cache-Control", "no-store");
+          var cookie = String.from("pgadmin=");
+          cookie.append(tok.view());
+          cookie.append("; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=600");
+          // it carries the raw access token: on https it must never travel in the clear
+          if publicUrl.view().startsWith("https://") { cookie.append("; Secure"); }
+          h.headers.add("Set-Cookie", cookie.view());
+          return HttpResponse.of(h, String.from("{\"ok\":true}"));
+        }
+      }
+    }
     let auth = String.from(req.header("Authorization") as &str);
+    let cookies = String.from(req.header("Cookie") as &str);
     let got = await req.body.all(4096usize);
     let text = match got { case let Ok(t) { t } case let Err(e) { return HttpResponse.bytes(400u16, String.from("{\"error\":\"the body could not be read\"}")); } };
     let tb: &Array[u8] = text.view();
@@ -425,9 +618,29 @@ actor Answerer is HttpHandler {
       j.set("sent", Json.fromBool(true));
       return jsonReply(200u16, &j);
     }
+    if path.view() == "/admin/approve" || path.view() == "/admin/refuse" {
+      let tok = adminToken(auth.view(), cookies.view());
+      match await store.adminView(String.from(tok.view()), now) { case let Err(e) { return notFound(); } case let Ok(v) {} }
+      let yes = path.view() == "/admin/approve";
+      match await store.adminAnswer(tok, field(&body, "csrf"), field(&body, "email"), yes, now) {
+        case let Ok(changed) {
+          notifier.pump();
+          var j = Json.newObject();
+          j.set("changed", Json.fromBool(changed));
+          return jsonReply(200u16, &j);
+        }
+        case let Err(e) { return errorReply(403u16, e); }
+      }
+    }
+    if path.view() == "/signout-others" {
+      match await store.signOutOthers(bearerOf(auth.view()), field(&body, "refresh"), now) {
+        case let Ok(done) { var j = Json.newObject(); j.set("signedOut", Json.fromBool(done)); return jsonReply(200u16, &j); }
+        case let Err(e) { return errorReply(401u16, e); }
+      }
+    }
     if path.view() == "/verify" {
       match await store.verify(field(&body, "email"), field(&body, "code"), now) {
-        case let Ok(s) { return sessionReply(&s); }
+        case let Ok(s) { notifier.pump(); return sessionReply(&s); }
         case let Err(e) { return errorReply(400u16, e); }
       }
     }
@@ -534,6 +747,11 @@ actor Answerer is HttpHandler {
         case let Err(e) { return errorReply(400u16, e); }
       }
     }
+    if path.view() == "/ours" {
+      var j = Json.newObject();
+      j.set("ours", Json.fromBool(await store.isOurs(field(&body, "world"))));
+      return jsonReply(200u16, &j);
+    }
     if path.view() == "/statement" {
       let token = bearerOf(auth.view());
       match await store.statementFor(token, field(&body, "profile"), field(&body, "world"), field(&body, "nonce"), field(&body, "lock"), now) {
@@ -580,7 +798,72 @@ fn openStore() SqliteStore {
       case let Err(e) { printStr("account-service: the --first-party file could not be read\n"); libc.exit(2i32); }
     }
   }
+  if hasFlag("--approved-only") {
+    let ownerMail = flagValue("--owner");
+    if ownerMail.len() == 0usize { printStr("account-service: --approved-only needs --owner EMAIL\n"); libc.exit(2i32); }
+    match svc.setApprovedOnly(ownerMail.view(), nowSeconds()) {
+      case let Ok(n) { printStr("account-service: only approved accounts are given statements; accounts left pending: "); printUInt(u64.from(n)); printStr("\n"); }
+      case let Err(e) { printStr("account-service: --owner is not usable: "); print <- e; printStr("\n"); libc.exit(2i32); }
+    }
+  }
   AccountStore[SqliteEngine](svc)
+}
+
+fn hasFlag(name: &str) bool {
+  let args = process.args();
+  var i = 0usize;
+  while i < args.len() { if args[i].view() == name { return true; } i = i + 1usize; }
+  false
+}
+
+// accountservice approvals list|approve EMAIL|refuse EMAIL [database file]: the owner's command, run on the server
+fn approvalsCommand() i32 {
+  let args = positionals();
+  let sub = if args.len() >= 3usize { String.from(args[2usize].view()) } else { String() };
+  let needsEmail = sub.view() == "approve" || sub.view() == "refuse";
+  if sub.view() != "list" && !needsEmail { printStr("usage: accountservice approvals list|approve EMAIL|refuse EMAIL [database file]\n"); return 2i32; }
+  let fileAt = if needsEmail { 4usize } else { 3usize };
+  if needsEmail && args.len() < 4usize { printStr("usage: accountservice approvals approve|refuse EMAIL [database file]\n"); return 2i32; }
+  let file = if args.len() > fileAt { String.from(args[fileAt].view()) } else { String.from("accounts.db") };
+  var svc = match openSqlite(file.view()) {
+    case let Ok(s) { s }
+    case let Err(e) { printStr("account-service: cannot open the database: "); print <- e; printStr("\n"); return 1i32; }
+  };
+  if sub.view() == "list" {
+    match svc.approvalsList(false) {
+      case let Ok(list) {
+        var i = 0usize;
+        while i < list.len() {
+          printStr(list[i].state.view()); printStr("\t"); printStr(dateText(list[i].at).view()); printStr("\t"); printStr(list[i].email.view()); printStr("\n");
+          i = i + 1usize;
+        }
+        return 0i32;
+      }
+      case let Err(e) { printStr("account-service: "); print <- e; printStr("\n"); return 1i32; }
+    }
+  }
+  let state = if sub.view() == "approve" { "approved" } else { "refused" };
+  match svc.setApproval(args[3usize].view(), state, "command", nowSeconds()) {
+    case let Ok(changed) { printStr(if changed { "done\n" } else { "no change\n" }); 0i32 }
+    case let Err(e) { printStr("account-service: "); print <- e; printStr("\n"); 1i32 }
+  }
+}
+
+// The Notifier main ticks (the same store, mail settings and owner as the connections' own)
+fn makeNotifier() Notifier {
+  let store = {
+    let g = &mut *gStore;
+    match g { case var &mut Some(s) { *s } else { libc.exit(1i32) } }
+  };
+  var cfg = None[MailConfig];
+  let smtpFile = flagValue("--smtp");
+  if smtpFile.len() > 0usize {
+    match fs.readFile(&Path.from(smtpFile.view())) {
+      case let Ok(text) { match MailConfig.parse(text.view()) { case let Ok(c) { cfg = Some[MailConfig](forTest(c)); } case let Err(e) { libc.exit(2i32); } } }
+      case let Err(e) { libc.exit(2i32); }
+    }
+  }
+  Notifier(store, Mailer(), cfg, publicBase(), flagValue("--owner"))
 }
 
 fn makeAnswerer() HttpHandler {
@@ -595,7 +878,7 @@ fn makeAnswerer() HttpHandler {
     match fs.readFile(&Path.from(smtpFile.view())) {
       case let Ok(text) {
         match MailConfig.parse(text.view()) {
-          case let Ok(c) { cfg = Some[MailConfig](c); }
+          case let Ok(c) { cfg = Some[MailConfig](forTest(c)); }
           case let Err(e) { printStr("account-service: the --smtp file is not usable: "); print <- e; printStr("\n"); libc.exit(2i32); }
         }
       }
@@ -603,7 +886,9 @@ fn makeAnswerer() HttpHandler {
     }
     printStr("account-service: codes will be mailed\n");
   }
-  let a = Answerer(store, Mailer(), cfg, publicBase());
+  var cfg2 = None[MailConfig];
+  match &cfg { case let &Some(c) { cfg2 = Some[MailConfig](c.copy()); } else {} }
+  let a = Answerer(store, Mailer(), cfg, publicBase(), Notifier(store, Mailer(), cfg2, publicBase(), flagValue("--owner")));
   let r: HttpHandler = a;
   r
 }
@@ -633,6 +918,7 @@ actor Front {
 fn main() i32 {
   initAll();
   let args = positionals();
+  if args.len() >= 2usize && args[1usize].view() == "approvals" { return approvalsCommand(); }
   var port = 8480u16;
   if args.len() >= 2usize {
     match u64.parse(args[1usize].view()) {
@@ -650,7 +936,14 @@ fn main() i32 {
   }
   let front = Front(Server.none());
   front.run(port);
-  thread.sleep(Duration.fromSeconds(31536000i64));
+  // the door's mails: the command-line approvals queue a mail that only this service sends
+  let notifier = makeNotifier();
+  var ticks = 0i64;
+  while ticks < 1576800i64 {
+    thread.sleep(Duration.fromSeconds(20i64));
+    notifier.pump();
+    ticks = ticks + 1i64;
+  }
   finalAll();
   0i32
 }
