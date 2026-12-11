@@ -63,7 +63,7 @@ try {
   Remove-Item Env:PEGASUS_SHEET, Env:PEGASUS_SHEET_CODE_FILE, Env:PEGASUS_SHEET_NAME
   Check "A: the new address signed in by the sheet" (Has "$out\clientA.log" "signin: signed in as")
   Check "A: the service refused its statement (not_ready)" (Has "$out\clientA.log" "would not sign a statement: .*not_ready")
-  Check "A: the sheet says it is not ready" (Has "$out\clientA.log" "$notReady: the account is registered")
+  Check "A: the sheet says it is not ready" (Has "$out\clientA.log" "${notReady}: the account is registered")
   Check "A: the badge never reads private" (-not (Has "$out\clientA.log" "browser: badge: .* private"))
   Check "A: the owner was mailed once for it" ((Select-String -Path "$out\account.log" -Pattern "door mail to boss@door.test: New registration: newbie@door.test").Count -eq 1)
 
@@ -71,7 +71,7 @@ try {
   $b = Start-P "clientB" $exe @("--no-audio", "--join", "127.0.0.1:$($port + 1)", "--world", $world, "--steps", "600", "--stand", "--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirB")
   Wait-Exit $b 120
   Check "B: the server turned the guest away" (Has "$out\clientB.log" "REFUSED by the server: guests are not admitted")
-  Check "B: the sheet says it is not ready, with Sign in" (Has "$out\clientB.log" "$notReady: our world turned a guest away")
+  Check "B: the sheet says it is not ready, with Sign in" (Has "$out\clientB.log" "${notReady}: our world turned a guest away")
 
   # C: a guest at a far world
   $c = Start-P "clientC" $exe @("--no-audio", "--join", "127.0.0.1:$($port + 2)", "--world", $world, "--steps", "600", "--stand", "--world-id", "far-world", "--account-url", $url, "--signin-dir", "$out\dirC")

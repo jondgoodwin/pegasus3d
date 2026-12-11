@@ -31,7 +31,8 @@ function Drop-Check([string]$text, [string]$name) {
 $mutants = [ordered]@{
   approved  = @({ param($s) Drop-Check $s "approved" }, "refused with not_ready|starts pending|pending account does not|invitation of a pending")
   owner     = @({ param($s) Edit-Mutant $s "_ = self.ownerOf(access, now)?; // CHECK:owner`n    let list" "_ = self.holderOf(access, now)?; // CHECK:owner`n    let list" }, "sees nothing")
-  csrf      = @({ param($s) Drop-Check $s "csrf" }, "without the page's token")
+  ownerpost = @({ param($s) Drop-Check $s "ownerpost" }, "even with a token valid for its own session")
+  csrf      =@({ param($s) Drop-Check $s "csrf" }, "without the page's token")
   keepmine  = @({ param($s) Edit-Mutant $s "Value.blob(hash.view())))?; // CHECK:keepmine" "Value.blob(hashOf(`"none`").view())))?; // CHECK:keepmine" }, "A's still works")
 }
 $names = if ($args.Count -gt 0) { $args } else { $mutants.Keys }
