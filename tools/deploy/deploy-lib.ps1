@@ -33,7 +33,7 @@ function Find-SecretFiles([string[]]$Paths) {
     if ($q -match '^tools/deploy/env/[^/]+\.env$') { continue }
     $leaf = ($q -split '/')[-1]
     if ($q -match '(^|/)serverkey/' -or $q -match '(^|/)(keys|secrets)/' -or $leaf -match '\.(key|sec|pem)$' -or
-        $leaf -match '^id_(rsa|ed25519|ecdsa)' -or $leaf -match '\.env$' -or $leaf -match 'smtp' -or
+        $leaf -match '^id_(rsa|ed25519|ecdsa)' -or $leaf -match '\.env$' -or ($leaf -match 'smtp' -and $leaf -notmatch '\.(py|cone|ps1|md|sh)$') -or
         $leaf -match '^accounts\.db' -or $leaf -match '\.store(-wal|-shm)?$') { $hits += $q }
   }
   return $hits

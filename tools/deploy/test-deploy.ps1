@@ -32,6 +32,7 @@ Check 'prune: unsorted input' (($u -join ',') -eq 'aaaaaaa,bbbbbbb')
 $ok = @('pegasusserver/src/serverkey.cone', 'accountservice/src/main.cone', 'tools/deploy/env/accounts.env', 'tools/deploy/units/pegasus-accounts.service',
         'guidebrowser/worlds/board.ddd', 'accounts/src/accounts.cone', 'mailsend/src/mailsend.cone')
 Check 'secrets: ordinary sources pass' (@(Find-SecretFiles $ok).Count -eq 0)
+Check 'secrets: a source file named for smtp passes (W396 fake-smtp.py)' (@(Find-SecretFiles @('accountservice/tools/fake-smtp.py')).Count -eq 0)
 foreach ($s in @('pegasusserver/serverkey/serverkey.key', 'x/live/keys/a', 'secrets/pegasus-smtp.env', 'a/b.pem', 'accounts.db', 'x/accounts.db-wal', 'hub.store', 'hub.store-wal', 'a/server.sec', 'env/other.env', 'tools/deploy/env/sub/x.env', 'home/id_ed25519_azure', 'a/smtp-settings.txt')) {
   Check "secrets: refuses $s" (@(Find-SecretFiles @($s)).Count -eq 1)
 }
