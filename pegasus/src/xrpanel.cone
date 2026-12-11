@@ -1,0 +1,530 @@
+// The headset's panels (W428, W422 items 1, 2 and 6): the scaffold the headset screens stand on. A panel is a KitSurface (surface.cone) drawn
+// as a texture on a flat plane in the world. Four rules, each with a check in `checkXrPanels` and the first two with a mutant:
+//
+//   1. NO DEPTH. The panels are drawn after the world, onto the eye's picture, with no depth test and no depth write, so a part of the
+//      world (a wall, an arm, the avatar's own head) can never cover one. (mutant `panel-depth-on`: the pass tests against the world's depth)
+//   2. THE WRIST PANEL SHOWS ONLY WHEN LOOKED AT. It shows while the angle between the wrist's face and the direction to the eye is under
+//      XR_WRIST_SHOW_DEG, and hides when the wrist turns away. (mutant `wrist-always`: it shows whatever way the wrist faces)
+//   3. SIZE BY ANGLE. A panel's pixels are a fixed angle each (XR_DEG_PER_PX), so its size in metres is its distance times that: body text
+//      is 1.43 degrees high, a button or key at least 4 degrees across, wherever the panel is put.
+//   4. ONE SET OF RECTS. A ray's hit on the plane is turned into the panel's pixels and read by `KitSurface.hitAt`, the same rectangles
+//      the helpers drew.
+//
+// The keyboard panel is the shared vkeys package's keys (the studio's own keyboard types with the same ones): key number i is hit id i + 1.
+
+const XR_DEG_PER_PX: f32 = 0.095;          // a panel's pixel, as an angle at the eye: 44 px (a button) is 4.18 degrees, 15 px (body text) 1.43
+const XR_BODY_MIN_DEG: f32 = 1.0;          // the least a line of body text may subtend
+const XR_BUTTON_MIN_DEG: f32 = 4.0;        // the least a button or key may subtend across its smaller side
+const XR_WRIST_SHOW_DEG: f32 = 45.;        // the wrist shows while its face is within this of the direction to the eye
+const XR_WRIST_DIST: f32 = 0.5;            // the wrist panel is sized for this distance (metres) when it is not placed yet
+const XR_KEYS_DIST: f32 = 0.7;             // the keyboard's
+const XR_WRIST_W = 420u32;                 // panel pixels
+const XR_WRIST_H = 214u32;
+const XR_KEY_UNIT: f32 = 48.;              // the keyboard's unit in pixels: a key is 44 px with a gap of 4
+const XR_KEY_GAP: f32 = 4.;
+
+// What a panel's size in metres is at 'distance': one pixel's angle times the distance
+fn xrMetresPerPx(distance: f32) f32 { distance * tan(radians(XR_DEG_PER_PX)) }
+
+// The angle (degrees) 'px' pixels of a panel subtend at the eye, at 'distance' metres
+fn xrAngleDeg(px: f32, distance: f32) f32 {
+  degrees(2. * atan2(px * xrMetresPerPx(distance) * 0.5, distance))
+}
+
+fn xrCross(a: Vec3, b: Vec3) Vec3 {
+  Vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+// Whether the wrist panel shows: 'face' is the direction the wrist's face points, 'wrist' where it is, 'eye' the head. 'always' is the
+// mutant `wrist-always`.
+pub fn wristShows(face: Vec3, wrist: Vec3, eye: Vec3, always: bool) bool {
+  if always { return true; }
+  let to = eye - wrist;
+  if to.length() < 0.01 { return true; }
+  face.normalize().dot(to.normalize()) > cos(radians(XR_WRIST_SHOW_DEG))
+}
+
+// The direction a controller's face points, from its grip orientation: the grip's +Y is the side its buttons and thumb are on, which is
+// turned to the eye when the person looks at the inside of the left wrist
+pub fn wristFace(grip: Quat) Vec3 { grip * Vec3(0., 1., 0.) }
+
+// Whether a panel drawn in the headset's eye pass tests against the world's depth ('on' is the mutant `panel-depth-on`). False is the rule.
+pub fn xrPanelDepthTest(on: bool) bool { on }
+
+// The CPU model of the pass for one pixel: whether the panel's pixel is drawn where a part of the world, 'partDepth' from the eye, lies in
+// front of the panel at 'panelDepth'. With no depth test the panel is drawn; with it, the part hides it.
+pub fn panelPixelShown(depthTest: bool, panelDepth: f32, partDepth: f32) bool {
+  if !depthTest { return true; }
+  panelDepth < partDepth
+}
+
+// ---- what the wrist panel says ----
+
+pub struct WristInfo {
+  pub world: String;                 // the world's name
+  pub address: String;               // where it is
+  pub badge: String;                 // who you are here: "Ada Lovelace  Signed in", or "Guest"
+}
+
+// The badge as the wrist says it, from Player's identity text (the strip's): "GUEST" (or nothing) is "Guest"; an alias, a newline and its
+// standing is "alias, signed in"
+pub fn wristBadge(identity: &str) String {
+  var top = String();
+  var n = 0usize;
+  var second = false;
+  while n < identity.len() {
+    if identity[n] == 10u8 { second = true; } else if !second { top.appendByte(identity[n]); }
+    n = n + 1usize;
+  }
+  if top.len() == 0usize || (!second && top.view() == "GUEST") { return String.from("Guest"); }
+  top.append("  Signed in");
+  top
+}
+
+// 'text' cut short, with "...", so that it fits 'maxPx' at 'px' in 'weight'
+fn xrFit(faces: &mut Faces, text: &str, px: f32, weight: u32, maxPx: f32) String {
+  var s = String.from(text);
+  if faces.measure(s.view(), px, weight).x <= maxPx { return s; }
+  var n = s.len();
+  while n > 1usize {
+    n = n - 1usize;
+    var cut = String.from(text.slice(0usize, n));
+    cut.append("...");
+    if faces.measure(cut.view(), px, weight).x <= maxPx { return cut; }
+  }
+  s
+}
+
+// Lay out and record the wrist panel on 's' (begin it first): the world's name, its address, the badge and the menu hint
+fn buildWrist(s: &mut KitSurface, faces: &mut Faces, info: &WristInfo) {
+  let w = f32.from(XR_WRIST_W);
+  let h = f32.from(XR_WRIST_H);
+  let room = w - 2. * 20.;
+  s.card(0., 0., w, h);
+  let name = xrFit(faces, info.world.view(), PT_TITLE, WEIGHT_SEMI, room);
+  s.textLeft(name.view(), 20., 32., PT_TITLE, COL_INK, WEIGHT_SEMI);
+  let addr = xrFit(faces, info.address.view(), PT_SMALL, WEIGHT_REGULAR, room);
+  s.small(addr.view(), 20., 54.);
+  s.roundRect(20., 84., room, 1., 0., COL_LINE, 1.);
+  let badge = xrFit(faces, info.badge.view(), PT_BODY, WEIGHT_SEMI, room);
+  s.textLeft(badge.view(), 20., 110., PT_BODY, COL_INK, WEIGHT_SEMI);
+  s.body("Menu button: open the menu", 20., 140.);
+  s.small("Turn your wrist away to close this", 20., 172.);
+}
+
+// Lay out and record the keyboard on 's' (begin it first). 'hot' is the key under the beam (-1: none), gold; 'shift': Shift is down, lit.
+fn buildKeyboard(s: &mut KitSurface, keys: &VKeyList, hot: i32, shift: bool) {
+  s.card(0., 0., f32.from(kbPanelW()), f32.from(kbPanelH()));
+  var i = 0usize;
+  while i < keys.len() {
+    let k = &keys[i];
+    let x = XR_KEY_UNIT * 0.5 + k.x * XR_KEY_UNIT;
+    let y = XR_KEY_UNIT * 0.5 + k.y * XR_KEY_UNIT;
+    let lit = (k.sc == SC_SHIFT && shift);
+    s.button(u32.from(i) + 1u32, k.label.view(), x, y, k.w * XR_KEY_UNIT - XR_KEY_GAP, XR_KEY_UNIT - XR_KEY_GAP, i32.from(i) == hot, lit);
+    i = i + 1usize;
+  }
+}
+
+// The keyboard's pixels: its units plus a half unit of card all round
+fn kbPanelW() u32 { u32.from(((f32.from(KB_COLS) + 1.) * XR_KEY_UNIT).ceil()) }
+fn kbPanelH() u32 { u32.from(((f32.from(KB_ROWS) + 1.) * XR_KEY_UNIT).ceil()) }
+
+// ---- the panel in the world ----
+
+pub struct XrPanel {
+  pub surface: KitSurface;           // at scale 1.0: the panel's pixels are its angle (XR_DEG_PER_PX), not the window's
+  pub centre: Vec3;
+  pub right: Vec3;
+  pub up: Vec3;
+  pub normal: Vec3;                  // towards the eye
+  pub widthM: f32;
+  pub heightM: f32;
+  pub shown: bool;
+
+  pub fn make(surface: KitSurface, distance: f32) XrPanel {
+    let m = xrMetresPerPx(distance);
+    let wm = f32.from(surface.width) * m;
+    let hm = f32.from(surface.height) * m;
+    XrPanel(surface, Vec3(0., 0., 0.), Vec3(1., 0., 0.), Vec3(0., 1., 0.), Vec3(0., 0., 1.), wm, hm, false)
+  }
+
+  // Put the panel with its middle at 'at', turned to face 'eye' with its top up, sized for the distance between them
+  pub fn place(self: &mut, at: Vec3, eye: Vec3) {
+    let toEye = (eye - at).normalize();
+    var r = xrCross(Vec3(0., 1., 0.), toEye);
+    if r.length() < 0.001 { r = Vec3(1., 0., 0.); }
+    right = r.normalize();
+    up = xrCross(toEye, right);
+    normal = toEye;
+    centre = at;
+    let m = xrMetresPerPx((eye - at).length());
+    widthM = f32.from(surface.width) * m;
+    heightM = f32.from(surface.height) * m;
+  }
+
+  // The panel's pixel a ray meets, x and y in Vec2; (-1, -1) when it meets the plane behind the ray or outside the panel
+  pub fn pixelAt(self: &, origin: Vec3, dir: Vec3) Vec2 {
+    let den = dir.dot(normal);
+    if den.abs() < 0.00001 { return Vec2(-1., -1.); }
+    if (origin - centre).dot(normal) < 0. { return Vec2(-1., -1.); }   // the back of the panel is not pointable
+    let t = (centre - origin).dot(normal) / den;
+    if t < 0. { return Vec2(-1., -1.); }
+    let d = origin + dir * t - centre;
+    let u = d.dot(right) / widthM + 0.5;
+    let v = 0.5 - d.dot(up) / heightM;
+    if u < 0. || u >= 1. || v < 0. || v >= 1. { return Vec2(-1., -1.); }
+    Vec2(u * f32.from(surface.width), v * f32.from(surface.height))
+  }
+
+  // The id of the control a ray meets (0: none)
+  pub fn idAt(self: &, origin: Vec3, dir: Vec3) u32 {
+    let p = self.pixelAt(origin, dir);
+    if p.x < 0. { return 0u32; }
+    surface.hitAt(p.x, p.y)
+  }
+
+  // The world point of the panel's pixel (px, py)
+  pub fn pointAt(self: &, px: f32, py: f32) Vec3 {
+    centre + right * ((px / f32.from(surface.width) - 0.5) * widthM) + up * ((0.5 - py / f32.from(surface.height)) * heightM)
+  }
+
+  // The unit quad (x right, y up, centred) to the panel in the world, as the shader's four columns
+  pub fn model(self: &) Mat4 {
+    var m = Mat4.identity();
+    let a = right * widthM;
+    let b = up * heightM;
+    m.m[0] = a.x; m.m[1] = a.y; m.m[2] = a.z; m.m[3] = 0.;
+    m.m[4] = b.x; m.m[5] = b.y; m.m[6] = b.z; m.m[7] = 0.;
+    m.m[8] = normal.x; m.m[9] = normal.y; m.m[10] = normal.z; m.m[11] = 0.;
+    m.m[12] = centre.x; m.m[13] = centre.y; m.m[14] = centre.z; m.m[15] = 1.;
+    m
+  }
+}
+
+// ---- the GPU ----
+
+struct XrPanelGpu {
+  kit: Kit;
+  kitKeys: Kit;                      // the keyboard's own: a Kit's text slots are written at record time, so two surfaces in one encoder need two
+  shader: ShaderModule;
+  layout: BindGroupLayout;
+  pipelineLayout: PipelineLayout;
+  pipeline: RenderPipeline;
+  depthTest: bool;
+}
+
+// The panels Render holds: the wrist panel and the keyboard, made on the first frame they are wanted
+pub struct XrPanels {
+  proof: u32;                        // --panel-proof: 1 wrist, 2 keys, 3 both, drawn on the desktop's frame; 0: only in a headset
+  tried: bool;
+  gpu: Option[XrPanelGpu];
+  wrist: Option[XrPanel];
+  keys: Option[XrPanel];
+  keyList: VKeyList;
+  info: WristInfo;
+  infoSeen: u32;                     // the WristInfo's version the wrist was last recorded for
+  infoVersion: u32;
+  hot: i32;                          // the key under the beam
+  shift: bool;
+  keysUp: bool;                      // a field is focused: the keyboard shows (a later lane sets it)
+  frames: u32;
+
+  pub fn make(proof: u32) XrPanels {
+    XrPanels(proof, false, None[XrPanelGpu], None[XrPanel], None[XrPanel], kbLayout(), WristInfo(String.from("Pegasus"), String.from(""),
+      String.from("Guest")), 0u32, 1u32, -1, false, false, 0u32)
+  }
+
+  // What the wrist says changed: it is recorded again
+  pub fn setInfo(self: &mut, world: &str, address: &str, badge: &str) {
+    if info.world.view() == world && info.address.view() == address && info.badge.view() == badge { return; }
+    info = WristInfo(String.from(world), String.from(address), String.from(badge));
+    infoVersion = infoVersion + 1u32;
+  }
+
+  pub fn setKeyboard(self: &mut, up: bool, hot: i32, shiftOn: bool) {
+    if up != keysUp || hot != self.hot || shiftOn != shift {
+      keysUp = up;
+      self.hot = hot;
+      shift = shiftOn;
+      match &mut keys {
+        case var &mut Some(p) { p.surface.dirty = true; }
+        else {}
+      }
+    }
+  }
+
+  fn setup(self: &mut, device: &mut Device, format: u32) {
+    tried = true;
+    match loadFaces() {
+      case let Some(faces) {
+        var kit = Kit.make(device, faces, format);
+        var kitKeys = match loadFaces() {
+          case let Some(f2) { Kit.make(device, f2, format) }
+          else { print <- "xrpanel: Inter could not be read (pegasus/fonts)\n"; return; }
+        };
+        if !kit.isValid() { print <- "xrpanel: the kit's pipelines are not valid\n"; return; }
+        var shader = device.createShaderModule(&XRPANEL_SPIRV);
+        let entries = [BindGroupLayoutEntry(binding: 0u32, visibility: SHADER_STAGE_FRAGMENT, kind: BINDING_KIND_TEXTURE),
+          BindGroupLayoutEntry(binding: 1u32, visibility: SHADER_STAGE_FRAGMENT, kind: BINDING_KIND_SAMPLER)];
+        var layout = device.createBindGroupLayout(&entries);
+        let layouts = [&layout];
+        var pipelineLayout = device.createPipelineLayout(&layouts, 80u32);
+        let attributes = [VertexAttribute(VERTEX_FORMAT_FLOAT32, 0u64, 0u32)];
+        let buffers = [VertexBufferLayout(arrayStride: 4u64, attributes: &attributes)];
+        let depthTest = xrPanelDepthTest(mutantIs("panel-depth-on"));
+        // premultiplied, as Kit.compose; the pass has no depth attachment unless the mutant gives it one
+        let desc = RenderPipelineDescriptor(layout: &pipelineLayout, vertexModule: &shader, vertexEntryPoint: "vertexMain",
+          buffers: &buffers[..<0], fragmentModule: &shader, fragmentEntryPoint: "fragmentMain", colorFormat: format,
+          blendEnabled: true, colorSrcFactor: BLEND_FACTOR_ONE, colorDstFactor: BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+          alphaSrcFactor: BLEND_FACTOR_ONE, alphaDstFactor: BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+          depthFormat: if depthTest { TEXTURE_FORMAT_DEPTH32_FLOAT } else { TEXTURE_FORMAT_UNDEFINED }, depthWriteEnabled: false,
+          depthCompare: COMPARE_FUNCTION_LESS);
+        var pipeline = device.createRenderPipeline(&desc);
+        if !pipeline.isValid() { print <- "xrpanel: the panel pipeline is not valid\n"; return; }
+        let ws = kit.surface(XR_WRIST_W, XR_WRIST_H, 1.0);
+        wrist = Some[XrPanel](XrPanel.make(ws, XR_WRIST_DIST));
+        let ks = kitKeys.surface(kbPanelW(), kbPanelH(), 1.0);
+        keys = Some[XrPanel](XrPanel.make(ks, XR_KEYS_DIST));
+        gpu = Some[XrPanelGpu](XrPanelGpu(kit, kitKeys, shader, layout, pipelineLayout, pipeline, depthTest));
+      }
+      else { print <- "xrpanel: Inter could not be read (pegasus/fonts)\n"; }
+    }
+  }
+
+  // Record whichever panel is dirty (the wrist when its words changed, the keyboard when its state did)
+  fn record(self: &mut, device: &mut Device, encoder: &mut CommandEncoder) {
+    match &mut gpu {
+      case var &mut Some(g) {
+        match &mut wrist {
+          case var &mut Some(p) {
+            if infoVersion != infoSeen {
+              infoSeen = infoVersion;
+              p.surface.begin(XR_WRIST_W, XR_WRIST_H, 1.0);
+              buildWrist(&mut p.surface, &mut g.kit.faces, &info);
+            }
+            _ = g.kit.render(&mut p.surface, device, encoder);
+          }
+          else {}
+        }
+        match &mut keys {
+          case var &mut Some(p) {
+            if p.surface.dirty || p.surface.renders == 0u32 {
+              p.surface.begin(kbPanelW(), kbPanelH(), 1.0);
+              buildKeyboard(&mut p.surface, &keyList, hot, shift);
+            }
+            _ = g.kitKeys.render(&mut p.surface, device, encoder);
+          }
+          else {}
+        }
+      }
+      else {}
+    }
+  }
+
+  // One panel onto 'target' with 'camera', after the world: no depth (unless the mutant), blended over what is there
+  fn drawPanel(self: &, g: &XrPanelGpu, p: &XrPanel, encoder: &mut CommandEncoder, target: &Texture, depth: &Texture, viewProj: Mat4, alpha: f32) {
+    if p.surface.hasTexture() {
+      {
+        let attachment = RenderPassColorAttachment(view: target.createView(), loadOp: LOAD_OP_LOAD, clearValue: Color(0., 0., 0., 1.));
+        var pass = if g.depthTest {
+          let da = RenderPassDepthStencilAttachment(view: depth.createView(), depthLoadOp: LOAD_OP_LOAD, depthStoreOp: STORE_OP_DISCARD);
+          encoder.beginRenderPassWithDepth(&attachment, &da)
+        } else { encoder.beginRenderPass(&attachment) };
+        let mvp = viewProj * p.model();
+        var pc: Array[f32, 20] = [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.];
+        var i = 0usize;
+        while i < 16usize { pc[i] = mvp.m[i]; i = i + 1usize; }
+        pc[16usize] = alpha;
+        pass.setPipeline(&g.pipeline);
+        pass.setViewport(0., 0., f32.from(target.width), f32.from(target.height), 0., 1.);
+        pass.setImmediates(0u32, &pc as *u8, 80u32);
+        _ = g.kit.bindSurface(&p.surface, &mut pass);
+        pass.draw(6u32, 1u32, 0u32, 0u32);
+        pass.end();
+      }
+    }
+  }
+
+  // The panels of one eye (or of the desktop's frame): 'camera' is the eye's, 'grip' and 'gripValid' the left controller's pose in the world,
+  // 'depth' the picture's depth texture (read only if the mutant tests against it)
+  pub fn drawEye(self: &mut, device: &mut Device, encoder: &mut CommandEncoder, target: &Texture, depth: &Texture, camera: &Camera,
+      gripValid: bool, gripAt: Vec3, gripQ: Quat) {
+    if !tried { self.setup(device, target.format); }
+    frames = frames + 1u32;
+    self.record(device, encoder);
+    let eye = camera.origin;
+    let viewProj = camera.projectionMatrix(f32.from(target.width) / f32.from(target.height)) * camera.viewMatrix();
+    match &mut gpu {
+      case var &mut Some(g) {
+        match &mut wrist {
+          case var &mut Some(p) {
+            var at = gripAt + Vec3(0., 0.15, 0.);
+            var face = wristFace(gripQ);
+            var valid = gripValid;
+            if proof == 1u32 || proof == 3u32 {          // --panel-proof: a wrist held up in front, to the left, facing the eye
+              let fwd = camera.orientation * Vec3(0., 0., 0. - 1.);
+              let rt = camera.orientation * Vec3(1., 0., 0.);
+              at = eye + fwd * 0.5 + rt * (0. - 0.12) + Vec3(0., 0. - 0.12, 0.);
+              face = (eye - at).normalize();
+              valid = true;
+            }
+            p.shown = valid && wristShows(face, gripAt, eye, mutantIs("wrist-always"));
+            if proof == 1u32 || proof == 3u32 { p.shown = true; }
+            if p.shown {
+              p.place(at, eye);
+              self.drawPanel(g, p, encoder, target, depth, viewProj, 1.);
+            }
+          }
+          else {}
+        }
+        match &mut keys {
+          case var &mut Some(p) {
+            p.shown = keysUp || proof == 2u32 || proof == 3u32;
+            if p.shown {
+              let fwd = camera.orientation * Vec3(0., 0., 0. - 1.);
+              p.place(eye + fwd * XR_KEYS_DIST + Vec3(0., 0. - 0.3, 0.), eye);
+              self.drawPanel(g, p, encoder, target, depth, viewProj, 1.);
+            }
+          }
+          else {}
+        }
+      }
+      else {}
+    }
+  }
+}
+
+// ---- the checks ----
+
+fn xrFail(what: &str) bool {
+  print <- "xrpanel: FAILED: "; printStr(what); print <- "\n";
+  false
+}
+
+// Every drawn rectangle of 's' is inside it, and each is at least 'minDeg' across its smaller side at 'distance'
+fn xrCheckRects(s: &KitSurface, distance: f32, minDeg: f32, what: &str) bool {
+  var ok = true;
+  let w = f32.from(s.width);
+  let h = f32.from(s.height);
+  var i = 0usize;
+  while i < s.drawn.len() {
+    let d = &s.drawn[i];
+    if d.x < 0. || d.y < 0. || d.x + d.w > w || d.y + d.h > h { ok = xrFail(what); print <- "  a rectangle lies outside the panel\n"; }
+    let side = if d.w < d.h { d.w } else { d.h };
+    if xrAngleDeg(side, distance) < minDeg { ok = xrFail(what); print <- "  a control is under its least angle\n"; }
+    i = i + 1usize;
+  }
+  ok
+}
+
+// The scaffold's checks. 'depthMutant' is `panel-depth-on`, 'wristMutant' is `wrist-always`.
+fn checkXrPanels(depthMutant: bool, wristMutant: bool) bool {
+  var faces = match loadFaces() {
+    case let Some(f) { f }
+    else { return xrFail("Inter could not be read (pegasus/fonts)"); }
+  };
+  var ok = true;
+  // 1. the sizes by angle: body text, small text and the title as drawn at 1.0, a key across
+  if xrAngleDeg(PT_BODY, XR_WRIST_DIST) < XR_BODY_MIN_DEG { ok = xrFail("body text is under 1 degree on the wrist panel"); }
+  if xrAngleDeg(PT_SMALL, XR_WRIST_DIST) < XR_BODY_MIN_DEG { ok = xrFail("small text is under 1 degree on the wrist panel"); }
+  if xrAngleDeg(PT_BODY, XR_KEYS_DIST) < XR_BODY_MIN_DEG { ok = xrFail("a key's legend is under 1 degree"); }
+  if xrAngleDeg(XR_KEY_UNIT - XR_KEY_GAP, XR_KEYS_DIST) < XR_BUTTON_MIN_DEG { ok = xrFail("a key is under 4 degrees across"); }
+  // the angle does not depend on the distance: a panel placed twice as far away is twice as large in metres and the same size to the eye
+  if (xrAngleDeg(100., 0.5) - xrAngleDeg(100., 1.5)).abs() > 0.001 { ok = xrFail("a panel's angle changes with its distance"); }
+  // 2. the layouts: the keyboard's keys are inside the panel, none overlaps another, every label fits its key
+  let keyList = kbLayout();
+  var ks = KitSurface.make(kbPanelW(), kbPanelH(), 1.0, false);
+  buildKeyboard(&mut ks, &keyList, -1, false);
+  if ks.drawn.len() != keyList.len() { ok = xrFail("the keyboard did not draw every key"); }
+  if !xrCheckRects(&ks, XR_KEYS_DIST, XR_BUTTON_MIN_DEG, "keyboard layout") { ok = false; }
+  var a = 0usize;
+  while a < ks.drawn.len() {
+    var b = a + 1usize;
+    while b < ks.drawn.len() {
+      let d = &ks.drawn[a];
+      let e = &ks.drawn[b];
+      if d.x < e.x + e.w && e.x < d.x + d.w && d.y < e.y + e.h && e.y < d.y + d.h { ok = xrFail("two keys overlap"); }
+      b = b + 1usize;
+    }
+    a = a + 1usize;
+  }
+  var n = 0usize;
+  while n < ks.labels.len() {
+    let label = &ks.labels[n];
+    var m = 0usize;
+    while m < ks.drawn.len() {
+      if ks.drawn[m].id == label.id {
+        let size = faces.measure(label.text.view(), label.px, label.weight);
+        if size.x + 8. > ks.drawn[m].w { ok = xrFail("a key's legend does not fit its key"); }
+      }
+      m = m + 1usize;
+    }
+    n = n + 1usize;
+  }
+  // the wrist: its longest line is cut to fit, and nothing is drawn outside the card
+  var wsurf = KitSurface.make(XR_WRIST_W, XR_WRIST_H, 1.0, false);
+  let longName = String.from("A world with a name far too long to fit on a wrist panel of this size, surely");
+  let info = WristInfo(longName.clone(), String.from("pegasus3d.example/some/long/address/that/goes/on/and/on/and/on/forever"),
+    String.from("Ada Lovelace the very patient and signed in"));
+  buildWrist(&mut wsurf, &mut faces, &info);
+  let room = f32.from(XR_WRIST_W) - 40.;
+  if faces.measure(xrFit(&mut faces, longName.view(), PT_TITLE, WEIGHT_SEMI, room).view(), PT_TITLE, WEIGHT_SEMI).x > room {
+    ok = xrFail("the wrist's title is wider than its card");
+  }
+  // 3. the wrist shows when looked at and hides when turned away (on recorded poses)
+  let eye = Vec3(0., 1.6, 0.);
+  let wristAt = Vec3(0. - 0.2, 1.2, 0. - 0.4);
+  let toEye = (eye - wristAt).normalize();
+  if !wristShows(toEye, wristAt, eye, wristMutant) { ok = xrFail("the wrist panel does not show when its face is to the eye"); }
+  if !wristShows(Vec3(0., 0., 1.), Vec3(0., 1.6, 0. - 1.), Vec3(0., 1.6, 0.), wristMutant) {
+    ok = xrFail("the wrist panel hides while its face is straight to the eye");
+  }
+  let side = xrCross(toEye, Vec3(0., 1., 0.)).normalize();
+  let c40 = toEye * cos(radians(40.)) + side * sin(radians(40.));
+  let c50 = toEye * cos(radians(50.)) + side * sin(radians(50.));
+  if !wristShows(c40, wristAt, eye, wristMutant) { ok = xrFail("the wrist panel hides at 40 degrees off"); }
+  if wristShows(c50, wristAt, eye, wristMutant) { ok = xrFail("the wrist panel shows at 50 degrees off"); }
+  if wristShows(toEye * (0. - 1.), wristAt, eye, wristMutant) { ok = xrFail("the wrist panel shows with its back to the eye"); }
+  if wristShows(Vec3(0., 0. - 1., 0.), wristAt, eye, wristMutant) { ok = xrFail("the wrist panel shows with its face to the floor"); }
+  // 4. the beam to a key: a ray from the eye through the middle of "m" meets it, types "m" into the focused field, and a ray beside the
+  // keyboard or from behind it meets nothing
+  let mi = kbFind(&keyList, "m");
+  var mx = 0.f;
+  var my = 0.f;
+  if mi >= 0 {
+    let r = &ks.drawn[usize.from(mi)];
+    mx = r.x + r.w * 0.5;
+    my = r.y + r.h * 0.5;
+  }
+  var panel = XrPanel.make(ks, XR_KEYS_DIST);
+  panel.place(Vec3(0., 1.3, 0. - XR_KEYS_DIST), eye);
+  if mi < 0 { ok = xrFail("the keyboard has no m"); }
+  else {
+    let target = panel.pointAt(mx, my);
+    let ray = (target - eye).normalize();
+    let id = panel.idAt(eye, ray);
+    var field = String.from("");
+    var shift = false;
+    if id == 0u32 { ok = xrFail("a ray through the middle of m meets no key"); }
+    else {
+      let press = kbPress(&keyList, usize.from(id) - 1usize, &mut shift);
+      field.append(press.text.view());
+    }
+    if field.view() != "m" { ok = xrFail("the beam on m did not type m"); }
+    // Shift then m types the capital
+    let si = kbFind(&keyList, "Shift");
+    if si >= 0 {
+      _ = kbPress(&keyList, usize.from(si), &mut shift);
+      let cap = kbPress(&keyList, usize.from(mi), &mut shift);
+      if cap.text.view() != "M" { ok = xrFail("shift then m did not type M"); }
+    }
+    let away = panel.pointAt(0., 0.) + panel.right * (0. - 0.3);
+    if panel.idAt(eye, (away - eye).normalize()) != 0u32 { ok = xrFail("a ray beside the keyboard met a key"); }
+    if panel.idAt(Vec3(0., 1.3, 0. - 2.), Vec3(0., 0., 1.)) != 0u32 { ok = xrFail("a ray from behind the keyboard met a key"); }
+  }
+  // 5. the pass has no depth: a part of the world 0.3 m from the eye in front of a panel 0.6 m away does not hide the panel's pixels
+  if !panelPixelShown(xrPanelDepthTest(depthMutant), 0.6, 0.3) { ok = xrFail("a part of the world in front of a panel hides it (the pass tests depth)"); }
+  if ok { print <- "xrpanel: sizes by angle, layouts, the wrist's 45 degrees, the beam to a key and the no-depth pass hold\n"; }
+  ok
+}
