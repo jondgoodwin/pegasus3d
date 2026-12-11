@@ -45,26 +45,29 @@ try {
   $end = (Get-Date).AddSeconds(60)
   do { Start-Sleep -Milliseconds 500; try { Invoke-WebRequest "$url/jwks.json" -OutFile "$out\jwks.json" -UseBasicParsing } catch {} }
   until ((Test-Path "$out\jwks.json") -or (Get-Date) -gt $end)
-  $srvA = Start-P "serverA" $srvExe @("--port", "$port", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--allow-guests", "--steps", "9000")
-  $srvB = Start-P "serverB" $srvExe @("--port", "$($port + 1)", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "9000")
-  $srvC = Start-P "serverC" $srvExe @("--port", "$($port + 2)", "--loopback", "--world", $world, "--world-id", "far-world", "--account-keys", "$out\jwks.json", "--steps", "9000")
+  # no fixed step count: the servers run until this script stops them (the finally block), so they outlive clients A, B and C
+  $srvA = Start-P "serverA" $srvExe @("--port", "$port", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--allow-guests")
+  $srvB = Start-P "serverB" $srvExe @("--port", "$($port + 1)", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json")
+  $srvC = Start-P "serverC" $srvExe @("--port", "$($port + 2)", "--loopback", "--world", $world, "--world-id", "far-world", "--account-keys", "$out\jwks.json")
   foreach ($n in @("serverA", "serverB", "serverC")) { if (-not (Wait-Line "$out\$n.log" "Serving on UDP port" 60)) { throw "$n did not start" } }
 
   # A: a new address, by the sheet
   $env:PEGASUS_SHEET = "120,newbie@door.test"
   $env:PEGASUS_SHEET_CODE_FILE = "$out\code.txt"
   $env:PEGASUS_SHEET_NAME = "Newbie N,adult"
-  $a = Start-P "clientA" $exe @("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "1500", "--stand", "--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA")
-  if (Wait-Line "$out\account.log" "the code for newbie@door.test is \d{6}" 40) {
+  $a = Start-P "clientA" $exe @("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "9000", "--stand", "--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA")
+  if (Wait-Line "$out\account.log" "the code for newbie@door.test is \d{6}" 90) {
     $code = (Select-String -Path "$out\account.log" -Pattern "the code for newbie@door.test is (\d{6})").Matches[0].Groups[1].Value
     Set-Content "$out\code.txt" $code
   }
-  Wait-Exit $a 120
+  # the client runs until the sheet has said its word (at most 120 s), then it is stopped: no fixed step count to outrun the code
+  $said = Wait-Line "$out\clientA.log" "${notReady}: the account is registered" 120
+  if (-not $a.HasExited) { Stop-Process -Id $a.Id -Force }
   Remove-Item Env:PEGASUS_SHEET, Env:PEGASUS_SHEET_CODE_FILE, Env:PEGASUS_SHEET_NAME
   Check "A: the new address signed in by the sheet" (Has "$out\clientA.log" "signin: signed in as")
   Check "A: the service refused its statement (not_ready)" (Has "$out\clientA.log" "would not sign a statement: .*not_ready")
   Check "A: the sheet says it is not ready" (Has "$out\clientA.log" "${notReady}: the account is registered")
-  Check "A: the badge never reads private" (-not (Has "$out\clientA.log" "browser: badge: .* private"))
+  Check "A: the badge never reads private (and its client ran to the sheet's word)" ($said -and -not (Has "$out\clientA.log" "browser: badge: .* private"))
   Check "A: the owner was mailed once for it" ((Select-String -Path "$out\account.log" -Pattern "door mail to boss@door.test: New registration: newbie@door.test").Count -eq 1)
 
   # B: a guest at our world, which admits no guests
