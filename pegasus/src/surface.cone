@@ -1,0 +1,355 @@
+// The browser's drawing kit (W426): every browser surface (the strip, the sheets, the menu, the panels) is a `Surface` drawn with
+// Cone's vector2d and msdftext packages, in the look theme.cone names. A surface is: a texture, what was recorded onto it, a list of
+// rectangles and a dirty flag. Its rules, which every later lane keeps:
+//
+//   1. ONE SET OF RECTS. A helper (button, field, card...) records its drawing AND registers its hit rectangle from the same numbers,
+//      in the same call. `hitAt(x, y)` reads those rectangles, so a click and what is seen cannot disagree.
+//   2. POINTS IN, PIXELS OUT. Callers lay out in points; every helper multiplies by `scale` (theme.cone's uiScale) once, in `px`.
+//   3. DRAW ONLY WHEN DIRTY. `begin` starts a recording (and marks the surface dirty); the caller calls it only when what the surface
+//      shows, or its size or scale, changed. `Kit.render` records to the texture only when dirty, then clears the flag.
+//
+// THE PARTS. `Faces` (Inter Regular and SemiBold, with their atlases) is all the CPU needs: it measures text, so the layout checks run
+// with no GPU. `Kit` adds the GPU: a VectorRenderer for each weight, and the compose pass that puts a surface on the picture.
+// Text of the SemiBold weight is drawn in a second layer, above the shapes and the Regular text of the same surface (VectorRenderer
+// takes one font a canvas; a label that must be covered by a shape is drawn Regular).
+//
+// THE API IS FIXED when W426 merges: a later lane that needs a helper APPENDS it here and changes no signature.
+//
+// Pure parts (rects, hit test, the dirty rule) are driven by `checkKit` (kitproof.cone), with the mutant `hit-not-drawn`.
+
+// A rectangle in the surface's pixels, with the id the caller gave it (0 is "nothing")
+pub struct Hit {
+  pub id: u32;
+  pub x: f32;
+  pub y: f32;
+  pub w: f32;
+  pub h: f32;
+
+  pub fn has(self: &, px: f32, py: f32) bool { px >= x && px < x + w && py >= y && py < y + h }
+}
+
+// A control's label as drawn: what a layout check measures against the control's rectangle
+pub struct Label {
+  pub id: u32;
+  pub text: String;
+  pub px: f32;                        // the size drawn at, in pixels
+  pub weight: u32;
+}
+
+// The fonts and their atlases: all of the kit the CPU needs
+pub struct Faces {
+  regular: Font;
+  semi: Font;
+  atlasR: Atlas;
+  atlasS: Atlas;
+
+  // The size of 'text' drawn at 'px' pixels of em in 'weight'
+  pub fn measure(self: &mut, text: &str, px: f32, weight: u32) Vec2 {
+    let s = String.from(text);
+    if weight == WEIGHT_SEMI { measureText(&semi, &mut atlasS, s.view(), px, 0.) }
+    else { measureText(&regular, &mut atlasR, s.view(), px, 0.) }
+  }
+}
+
+// One face of Inter: found in the source tree the program was built from (pegasus/fonts, two folders above build/release/pegasus.exe),
+// or in a fonts folder beside the program, or in the working folder
+fn loadFace(file: &str) Option[Font] {
+  var names = List[String]();
+  match process.currentExe() {
+    case let Ok(exe) {
+      let dir = exe.parent();
+      names.push(String.from(dir.join("fonts").join(file).view()));
+      names.push(String.from(dir.parent().parent().join("fonts").join(file).view()));
+    }
+    else {}
+  }
+  names.push(String.from("fonts/").concat(file));
+  names.push(String.from("pegasus/fonts/").concat(file));
+  var found: Option[Font] = None;
+  var have = false;
+  var i = 0usize;
+  while i < names.len() {
+    if !have {
+      let p = Path.from(names[i].view());
+      match fs.readFile(&p) {
+        case let Ok(bytes) {
+          match Font.load(bytes.view()) {
+            case let Ok(f) {
+              found = Some[Font](f);
+              have = true;
+            }
+            else {}
+          }
+        }
+        else {}
+      }
+    }
+    i = i + 1usize;
+  }
+  found
+}
+
+// Both faces, or None where either cannot be read (a surface then has no text)
+pub fn loadFaces() Option[Faces] {
+  let r = loadFace("Inter-Regular.ttf");
+  let s = loadFace("Inter-SemiBold.ttf");
+  match r {
+    case let Some(fr) {
+      match s {
+        case let Some(fs2) {
+          return Some[Faces](Faces(fr, fs2, Atlas.create(AtlasConfig.standard()), Atlas.create(AtlasConfig.standard())));
+        }
+        else {}
+      }
+    }
+    else {}
+  }
+  None[Faces]
+}
+
+// ---- the surface ----
+
+struct SurfaceGpu {
+  tex: Texture;
+  group: BindGroup;
+  w: u32;
+  h: u32;
+}
+
+pub struct Surface {
+  pub width: u32;                      // pixels
+  pub height: u32;
+  pub scale: f32;                      // pixels a point
+  pub ui: Canvas;                      // shapes and Regular text
+  pub semi: Canvas;                    // SemiBold text, drawn above
+  pub hits: List[Hit];                 // what a click reads
+  pub drawn: List[Hit];                // what the helpers painted: the checks hold `hits` to it
+  pub labels: List[Label];
+  pub dirty: bool;
+  pub renders: u32;                    // times it was recorded to its texture
+  pub linear: bool;                    // colours go through themeLinear (the texture is sRGB)
+  shift: f32;                          // MUTANT hit-not-drawn: the hit rectangles are this many pixels right of the drawn ones
+  gpu: Option[SurfaceGpu];
+
+  // A surface 'w' by 'h' pixels at 'scale'. 'mutant': the hit rectangles are shifted from the drawn ones (a check must catch it)
+  pub fn make(w: u32, h: u32, scale: f32, mutant: bool) Surface {
+    Surface(w, h, scale, Canvas.make(f32.from(w), f32.from(h)), Canvas.make(f32.from(w), f32.from(h)), List[Hit](), List[Hit](),
+      List[Label](), true, 0u32, false, if mutant { 7. } else { 0. }, None[SurfaceGpu])
+  }
+
+  // Points to pixels
+  pub fn px(self: &, pt: f32) f32 { pt * scale }
+
+  // Start a recording: everything is dropped and the surface is dirty. A caller does it only when what is shown, or the size or the
+  // scale, changed. A new size or scale is taken here.
+  pub fn begin(self: &mut, w: u32, h: u32, newScale: f32) {
+    width = w;
+    height = h;
+    scale = newScale;
+    ui.clear();
+    semi.clear();
+    ui.resize(f32.from(w), f32.from(h));
+    semi.resize(f32.from(w), f32.from(h));
+    hits.clear();
+    drawn.clear();
+    labels.clear();
+    dirty = true;
+  }
+
+  // The id of the rectangle under (x, y) of the surface's pixels (the last registered is on top); 0: none
+  pub fn hitAt(self: &, x: f32, y: f32) u32 {
+    var i = hits.len();
+    while i > 0usize {
+      i = i - 1usize;
+      if hits[i].has(x, y) { return hits[i].id; }
+    }
+    0u32
+  }
+
+  // A control's rectangle, given in points: its drawn rectangle is noted, and its hit rectangle is registered. The two come from
+  // these numbers alone.
+  fn place(self: &mut, id: u32, x: f32, y: f32, w: f32, h: f32) Hit {
+    let r = Hit(id, x * scale, y * scale, w * scale, h * scale);
+    drawn.push(Hit(id, r.x, r.y, r.w, r.h));
+    hits.push(Hit(id, r.x + shift, r.y, r.w, r.h));
+    r
+  }
+
+  fn col(self: &, rgb: u32, alpha: f32) Color {
+    let c = themeColor(rgb, alpha);
+    if linear { themeLinear(c) } else { c }
+  }
+
+  // ---- helpers: the parts every screen uses (positions and sizes in points) ----
+
+  // A rounded rectangle, no hit
+  pub fn roundRect(self: &mut, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u32, alpha: f32) {
+    ui.fillRoundRect(x * scale, y * scale, w * scale, h * scale, radius * scale, &Paint.solid(self.col(rgb, alpha)));
+  }
+
+  // A rounded outline of 'line' points
+  pub fn outline(self: &mut, x: f32, y: f32, w: f32, h: f32, radius: f32, line: f32, rgb: u32) {
+    let half = line * scale * 0.5;
+    ui.strokeRoundRect(x * scale + half, y * scale + half, w * scale - half * 2., h * scale - half * 2., radius * scale - half,
+      &Paint.solid(self.col(rgb, 1.)), &StrokeStyle.make(line * scale));
+  }
+
+  // Text with its top left at (x, y), 'pt' points of em: Regular or SemiBold
+  pub fn text(self: &mut, s: &str, x: f32, y: f32, pt: f32, rgb: u32, weight: u32) {
+    if weight == WEIGHT_SEMI { semi.text(s, x * scale, y * scale, 0., 0., pt * scale, self.col(rgb, 1.)); }
+    else { ui.text(s, x * scale, y * scale, 0., 0., pt * scale, self.col(rgb, 1.)); }
+  }
+
+  // Text centred on (cx, cy)
+  pub fn textCentred(self: &mut, s: &str, cx: f32, cy: f32, pt: f32, rgb: u32, weight: u32) {
+    if weight == WEIGHT_SEMI { semi.text(s, cx * scale, cy * scale, 0.5, 0.5, pt * scale, self.col(rgb, 1.)); }
+    else { ui.text(s, cx * scale, cy * scale, 0.5, 0.5, pt * scale, self.col(rgb, 1.)); }
+  }
+
+  // Body text, small text, a title (SemiBold)
+  pub fn body(self: &mut, s: &str, x: f32, y: f32) { self.text(s, x, y, PT_BODY, COL_INK, WEIGHT_REGULAR); }
+  pub fn small(self: &mut, s: &str, x: f32, y: f32) { self.text(s, x, y, PT_SMALL, COL_DIM, WEIGHT_REGULAR); }
+  pub fn title(self: &mut, s: &str, x: f32, y: f32) { self.text(s, x, y, PT_TITLE, COL_INK, WEIGHT_SEMI); }
+
+  // The card: a navy rounded panel with the gold edge along its top, the mark no world can draw. The edge is the card's own top
+  // 'PT_GOLD_EDGE' points, clipped to the card's corners by drawing the gold shape first and the card's body over it, below the edge.
+  pub fn card(self: &mut, x: f32, y: f32, w: f32, h: f32) {
+    self.roundRect(x, y, w, h, PT_RADIUS_BIG, COL_GOLD, 1.);
+    self.roundRect(x, y + PT_GOLD_EDGE, w, h - PT_GOLD_EDGE, PT_RADIUS_BIG, COL_NAVY, 1.);
+    // the body's own top corners are rounded too: a navy rectangle fills the gap between them, so the gold shows as an even line
+    self.roundRect(x + PT_RADIUS_BIG, y + PT_GOLD_EDGE, w - PT_RADIUS_BIG * 2., PT_RADIUS_BIG, 0., COL_NAVY, 1.);
+  }
+
+  // A button: PT_BUTTON high where the caller gives that height, its label SemiBold and centred; 'hot' is the one pressed or aimed at,
+  // 'primary' the gold one. Registers the hit rectangle.
+  pub fn button(self: &mut, id: u32, label: &str, x: f32, y: f32, w: f32, h: f32, primary: bool, hot: bool) {
+    let r = self.place(id, x, y, w, h);
+    let fill = if primary { COL_GOLD } else if hot { COL_NAVY3 } else { COL_NAVY2 };
+    let ink = if primary { COL_NAVY } else { COL_INK };
+    self.roundRect(x, y, w, h, PT_RADIUS, fill, 1.);
+    if !primary { self.outline(x, y, w, h, PT_RADIUS, 1., COL_LINE); }
+    self.textCentred(label, x + w * 0.5, y + h * 0.5, PT_BODY, ink, WEIGHT_SEMI);
+    labels.push(Label(id, String.from(label), PT_BODY * scale, WEIGHT_SEMI));
+  }
+
+  // A field: a small label above it (in the same call: it is part of what a click on the field means), the value in the box. A
+  // 'focused' field has a gold outline. 'value' empty: 'hint' shows, faint.
+  pub fn field(self: &mut, id: u32, caption: &str, value: &str, hint: &str, x: f32, y: f32, w: f32, focused: bool) {
+    self.small(caption, x, y);
+    let top = y + PT_SMALL + 6.;
+    let r = self.place(id, x, top, w, PT_FIELD);
+    self.roundRect(x, top, w, PT_FIELD, PT_RADIUS, COL_NAVY2, 1.);
+    self.outline(x, top, w, PT_FIELD, PT_RADIUS, if focused { 2. } else { 1. }, if focused { COL_GOLD } else { COL_LINE });
+    let shown = if value.len() > 0usize { value } else { hint };
+    let ink = if value.len() > 0usize { COL_INK } else { COL_FAINT };
+    self.textCentred2(shown, x + PT_PAD, top + PT_FIELD * 0.5, PT_BODY, ink, WEIGHT_REGULAR);
+    labels.push(Label(id, String.from(shown), PT_BODY * scale, WEIGHT_REGULAR));
+  }
+
+  // Text with its left edge at x and its middle at cy
+  pub fn textCentred2(self: &mut, s: &str, x: f32, cy: f32, pt: f32, rgb: u32, weight: u32) {
+    if weight == WEIGHT_SEMI { semi.text(s, x * scale, cy * scale, 0., 0.5, pt * scale, self.col(rgb, 1.)); }
+    else { ui.text(s, x * scale, cy * scale, 0., 0.5, pt * scale, self.col(rgb, 1.)); }
+  }
+}
+
+// ---- the GPU: renderers, the compose pass ----
+
+pub struct Kit {
+  pub faces: Faces;
+  rr: VectorRenderer;                  // Regular
+  rs: VectorRenderer;                  // SemiBold
+  shader: ShaderModule;
+  layout: BindGroupLayout;
+  pipelineLayout: PipelineLayout;
+  pipeline: RenderPipeline;
+  sampler: Sampler;
+  pub targetFormat: u32;
+  pub srgb: bool;                      // the surfaces' textures are sRGB (the target is): colours are made linear
+
+  // A kit for targets of 'format'. Check `isValid`.
+  pub fn make(device: &mut Device, faces: Faces, format: u32) Kit {
+    let srgb = format == TEXTURE_FORMAT_RGBA8_UNORM_SRGB || format == TEXTURE_FORMAT_BGRA8_UNORM_SRGB;
+    let tf = if srgb { TEXTURE_FORMAT_RGBA8_UNORM_SRGB } else { TEXTURE_FORMAT_RGBA8_UNORM };
+    var f = faces;
+    let rr = VectorRenderer.create(device, &f.atlasR, tf);
+    let rs = VectorRenderer.create(device, &f.atlasS, tf);
+    var shader = device.createShaderModule(&STRIP_SPIRV);
+    let entries = [BindGroupLayoutEntry(binding: 0u32, visibility: SHADER_STAGE_FRAGMENT, kind: BINDING_KIND_TEXTURE),
+      BindGroupLayoutEntry(binding: 1u32, visibility: SHADER_STAGE_FRAGMENT, kind: BINDING_KIND_SAMPLER)];
+    var layout = device.createBindGroupLayout(&entries);
+    let layouts = [&layout];
+    var pipelineLayout = device.createPipelineLayout(&layouts, 32u32);
+    let attributes = [VertexAttribute(VERTEX_FORMAT_FLOAT32, 0u64, 0u32)];
+    let buffers = [VertexBufferLayout(arrayStride: 4u64, attributes: &attributes)];
+    // the surfaces hold premultiplied colour (VectorRenderer's), so they are put on the picture with 'one, one minus source alpha'
+    let desc = RenderPipelineDescriptor(layout: &pipelineLayout, vertexModule: &shader, vertexEntryPoint: "vertexMain",
+      buffers: &buffers[..<0], fragmentModule: &shader, fragmentEntryPoint: "fragmentMain", colorFormat: format,
+      blendEnabled: true, colorSrcFactor: BLEND_FACTOR_ONE, colorDstFactor: BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+      alphaSrcFactor: BLEND_FACTOR_ONE, alphaDstFactor: BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+    var pipeline = device.createRenderPipeline(&desc);
+    let sd = SamplerDescriptor(addressModeU: ADDRESS_MODE_CLAMP_TO_EDGE, addressModeV: ADDRESS_MODE_CLAMP_TO_EDGE,
+      addressModeW: ADDRESS_MODE_CLAMP_TO_EDGE);
+    var sampler = device.createSampler(&sd);
+    Kit(f, rr, rs, shader, layout, pipelineLayout, pipeline, sampler, format, srgb)
+  }
+
+  pub fn isValid(self: &) bool { rr.isValid() && rs.isValid() && pipeline.isValid() }
+
+  // A new surface of 'w' by 'h' pixels at 'scale' that this kit draws (its colours made for this kit's textures)
+  pub fn surface(self: &, w: u32, h: u32, scale: f32) Surface {
+    var s = Surface.make(w, h, scale, false);
+    s.linear = srgb;
+    s
+  }
+
+  // Record the surface onto its texture if it is dirty (the texture made again when its size changed). True when it recorded.
+  pub fn render(self: &mut, s: &mut Surface, device: &mut Device, encoder: &mut CommandEncoder) bool {
+    if !s.dirty { return false; }
+    let remake = match &s.gpu {
+      case let Some(g) { g.w != s.width || g.h != s.height }
+      else { true }
+    };
+    if remake {
+      let tf = if srgb { TEXTURE_FORMAT_RGBA8_UNORM_SRGB } else { TEXTURE_FORMAT_RGBA8_UNORM };
+      let d = TextureDescriptor(s.width, s.height, tf, TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_TEXTURE_BINDING);
+      var tex = device.createTexture(&d);
+      let group = kitGroupOf(device, &layout, &sampler, &tex);
+      s.gpu = Some[SurfaceGpu](SurfaceGpu(tex, group, s.width, s.height));
+    }
+    match &s.gpu {
+      case let Some(g) {
+        rr.render(device, encoder, &g.tex, &s.ui, &faces.regular, &mut faces.atlasR, true, Color(0., 0., 0., 0.));
+        rs.render(device, encoder, &g.tex, &s.semi, &faces.semi, &mut faces.atlasS, false, Color(0., 0., 0., 0.));
+      }
+      else {}
+    }
+    s.dirty = false;
+    s.renders = s.renders + 1u32;
+    true
+  }
+
+  // Put the surface on 'target' with its top left at (x, y) of the target's pixels, over what is there
+  pub fn compose(self: &mut, s: &Surface, encoder: &mut CommandEncoder, target: &Texture, x: f32, y: f32) {
+    match &s.gpu {
+      case let Some(g) {
+        let attachment = RenderPassColorAttachment(view: target.createView(), loadOp: LOAD_OP_LOAD, clearValue: Color(0., 0., 0., 1.));
+        var pass = encoder.beginRenderPass(&attachment);
+        pass.setPipeline(&pipeline);
+        var whole = Fade(1., 0., 0., 0.);
+        pass.setImmediates(0u32, &whole as *u8, 16u32);
+        pass.setViewport(x, y, f32.from(g.w), f32.from(g.h), 0., 1.);
+        pass.setBindGroup(0u32, &g.group);
+        pass.draw(3u32, 1u32, 0u32, 0u32);
+        pass.end();
+      }
+      else {}
+    }
+  }
+}
+
+fn kitGroupOf(device: &mut Device, layout: &BindGroupLayout, sampler: &Sampler, t: &Texture) BindGroup {
+  let view = t.createView();
+  let entries = [BindGroupEntry.texture(0u32, &view), BindGroupEntry.sampler(1u32, sampler)];
+  device.createBindGroup(layout, &entries)
+}
