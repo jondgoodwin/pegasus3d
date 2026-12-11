@@ -15,6 +15,7 @@ param([string]$Mutant = '')
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 $root = Split-Path -Parent $pg
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $pg 'build\release\pegasus.exe'
 $srvExe = Join-Path $root 'pegasusserver\build\release\pegasus-server.exe'
 $accExe = Join-Path $root 'accountservice\build\debug\accountservice.exe'

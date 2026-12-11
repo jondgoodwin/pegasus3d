@@ -7,6 +7,7 @@
 param([int]$Port = 18480)
 $pg = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $root = Split-Path -Parent $pg
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $pg "build\release\pegasus.exe"
 $srv = Join-Path $root "pegasusserver\build\release\pegasusserver.exe"
 $acc = Join-Path $root "accountservice\build\debug\accountservice.exe"
