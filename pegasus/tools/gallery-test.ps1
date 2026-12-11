@@ -16,6 +16,7 @@
 # Every run is --no-audio. Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
 param([string]$Mutant = '', [int]$Wait = 20)
 $here = Split-Path -Parent $PSCommandPath
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'
 if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }

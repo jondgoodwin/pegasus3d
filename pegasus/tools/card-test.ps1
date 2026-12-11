@@ -7,6 +7,7 @@
 # Run from anywhere:  pwsh tools\card-test.ps1 [-Exe path\to\pegasus.exe]
 param([string]$Exe = '')
 $here = Split-Path -Parent $PSCommandPath
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 if (-not $Exe) { $Exe = Join-Path $here '..\build\release\pegasus.exe' }
 $worlds = Join-Path $here '..\worlds'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'

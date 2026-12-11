@@ -2,6 +2,7 @@
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\drive-test.ps1     (opens a real 1280x720 window for each script)
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $pg 'build\release\pegasus.exe'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $out = Join-Path $pg 'build\drive'
