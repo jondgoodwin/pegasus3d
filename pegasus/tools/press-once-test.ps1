@@ -11,6 +11,7 @@
 #    Mutant (client press-resend-stale): it is sent again and the move happens.
 # Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
 $here = Split-Path -Parent $PSCommandPath
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path

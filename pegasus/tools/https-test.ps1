@@ -8,6 +8,7 @@
 #    address in the Welcome, fetches the world from there itself, and joins (the definition-sum check holds it to the server's).
 # The real-internet figures are tools\arrival-test.ps1 -Url. Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
 $here = Split-Path -Parent $PSCommandPath
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $serverExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'    # the server is its own program (W149)
 if (-not (Test-Path -LiteralPath $serverExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($serverExe)) (build pegasusserver)"; exit 1 }
