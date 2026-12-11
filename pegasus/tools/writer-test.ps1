@@ -5,7 +5,8 @@
 #    Mutant (server sim-waits-for-commit): the step waits for each commit, and drops more.
 # G. a clean stop commits what was queued: the server ends at its step 600 while a commit of a late move (3 s each) is still on;
 #    after a restart on the same store the move stands. Mutant (server writer-skip-close): it does not, and the move is lost.
-# Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.$here = Split-Path -Parent $PSCommandPath
+# Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
+$here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
@@ -149,7 +150,7 @@ try {
   Check 'F mutant (the step waits for the commit): steps are dropped, so this test sees it' ($r2.late -gt $r0.late + 2)
 
   function Run-Stop($name, $vars) {
-    $r = Run-Steady $name $vars 560
+    $r = Run-Steady $name $vars 470
     $s2 = Start-Server $script:dir $script:udp $r.db @{}
     $board = Board-Now $script:join "$name-after"
     Kill-Server $s2
