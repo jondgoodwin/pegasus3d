@@ -30,6 +30,8 @@ function SignIn($email) {
   (Call "POST" "/verify" @{ email = $email; code = $code } $null $null).json
 }
 function MailCount($pattern) { @(Select-String -Path "$out\account.log" -Pattern $pattern -ErrorAction SilentlyContinue).Count }
+# polls up to 10 s for the mail, then the count is what is there: the caller requires exactly one
+function WaitMail($pattern) { $end = (Get-Date).AddSeconds(10); while ((Get-Date) -lt $end -and (MailCount $pattern) -lt 1) { Start-Sleep -Milliseconds 200 }; MailCount $pattern }
 $owner = "boss@door.test"
 $aport = Get-Random -Minimum 8500 -Maximum 8900
 $url = "http://127.0.0.1:$aport"
@@ -45,8 +47,7 @@ try {
   Check "a new address registers (a session)" ([bool]$n.access)
   $ns = Call "POST" "/statement" @{ world = "w1"; nonce = "n" } $n.access $null
   Check "its statement is refused 403 not_ready" ($ns.code -eq 403 -and $ns.json.error -eq "not_ready")
-  Start-Sleep -Milliseconds 800
-  Check "the owner got exactly one mail for it" ((MailCount "door mail to $([regex]::Escape($owner)): New registration: newbie@door.test") -eq 1)
+  Check "the owner got exactly one mail for it" ((WaitMail "door mail to $([regex]::Escape($owner)): New registration: newbie@door.test") -eq 1)
   # the owner's page
   Check "no session: /admin/pending is 404" ((Call "GET" "/admin/pending" $null $null $null).code -eq 404)
   Check "another account's session: 404" ((Call "GET" "/admin/pending" $null $n.access $null).code -eq 404)
@@ -60,13 +61,13 @@ try {
   Check "still not ready" ((Call "POST" "/statement" @{ world = "w1"; nonce = "n" } $n.access $null).code -eq 403)
   $ck = Call "POST" "/admin/session" $null $o.access $null
   Check "the owner's sign-in page gets a session cookie" ($ck.code -eq 200 -and ($ck.headers["Set-Cookie"] -match "pgadmin=.*HttpOnly.*SameSite=Strict"))
+  Check "with a http public URL the cookie is not marked Secure (door-mail-test.ps1 checks https)" (-not ($ck.headers["Set-Cookie"] -match "Secure"))
   Check "another account gets no cookie" ((Call "POST" "/admin/session" $null $n.access $null).code -eq 404)
   $ap = Call "POST" "/admin/approve" @{ email = "newbie@door.test"; csrf = $csrf } $null "pgadmin=$($o.access)"
   Check "approving with the token (by the cookie session) works" ($ap.code -eq 200 -and $ap.json.changed -eq $true)
   $ns2 = Call "POST" "/statement" @{ world = "w1"; nonce = "n" } $n.access $null
   Check "after it the statement is issued" ($ns2.code -eq 200 -and $ns2.json.statement)
-  Start-Sleep -Milliseconds 800
-  Check "the person was mailed once" ((MailCount "door mail to newbie@door.test: You can come in now") -eq 1)
+  Check "the person was mailed once" ((WaitMail "door mail to newbie@door.test: You can come in now") -eq 1)
   # sign out my other devices: owner on two devices
   $a = SignIn $owner; $b = SignIn $owner
   Check "signing out the others needs a session" ((Call "POST" "/signout-others" @{ refresh = $a.refresh } "bad.token" $null).code -ge 400)
