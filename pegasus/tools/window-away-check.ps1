@@ -5,7 +5,7 @@
 param([string]$Root)
 if (-not $Root) { $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 # By name: tools that are not tests. The hand-run ones are meant for the person's own screen; the others only copy or build.
-$exceptions = @('run-chrome.bat', 'run-portal.bat', 'hub-refresh.ps1', 'build.ps1')
+$exceptions = @('run-chrome.bat', 'run-portal.bat', 'hub-refresh.ps1', 'build.ps1', 'desktop-watch.ps1')
 $bad = 0
 $env = Join-Path $Root 'pegasus\tools\testenv.ps1'
 if (-not ((Test-Path $env) -and (Select-String -Path $env -Pattern "^\s*\`$env:PEGASUS_TEST_WINDOW\s*=\s*'away'" -Quiet))) {
