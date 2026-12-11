@@ -55,7 +55,7 @@ function Start-Server($dir, $port, $db, $keys) {
   $script:serial++
   $so = Join-Path $tmp "s-$script:serial.out"
   if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
-  $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/galleryg.ddd", '--loopback', '--store', $db, '--world-id', 'test-world', '--account-keys', $keys) `
+  $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $dir, '--world-url', "$script:base/galleryg.ddd", '--loopback', '--store', $db, '--world-id', 'test-world', '--account-keys', $keys, '--allow-guests') `
     -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$script:serial.err") -PassThru -WindowStyle Hidden
   Remove-Item Env:\PEGASUS_MUTANT -ErrorAction SilentlyContinue
   $script:procs += $p
