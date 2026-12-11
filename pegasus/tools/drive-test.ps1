@@ -3,6 +3,7 @@
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
+$env:PEGASUS_UI_SCALE = '1.0'   # W427: the scripts click at absolute points of the menu and the portal (drive\menu.drive)
 $exe = Join-Path $pg 'build\release\pegasus.exe'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $out = Join-Path $pg 'build\drive'
@@ -85,6 +86,22 @@ $l = Run-Script 'portal' 'worlds\portala.ddd' @()
 Remove-Item Env:PEGASUS_BROWSER_FILE
 Check 'portal: a doorway opened to portalb' ((Lines $l 'a doorway opens to worlds/portalb.ddd').Count -ge 1)
 Check 'portal: the person stepped into it and went through' ((Lines $l 'through the doorway').Count -ge 1)
+
+# W427: the menu and the portal by the mouse and the keys; the mutant menu-shortcut-dead (Ctrl+L ignored) must fail the same script
+$env:PEGASUS_BROWSER_FILE = Join-Path $out 'menu-person.txt'
+Set-Content $env:PEGASUS_BROWSER_FILE @('bookmark worlds/filler1.ddd')
+$l = Run-Script 'menu' 'worlds\first.ddd' @()
+Check 'menu: the menu opened under Esc and the click on Go to a world opened the portal' ((Lines $l 'browser: portal opened').Count -ge 4)
+Check 'menu: Ctrl+D bookmarked the world' ((Lines $l 'browser: bookmarked').Count -eq 1)
+Check 'menu: a click off the card shut the menu' ((Lines $l 'shell: menu shut').Count -ge 4)
+$env:PEGASUS_MUTANT = 'menu-shortcut-dead'
+$mlog = Join-Path $out 'menu-mutant.log'
+$p = Start-Process $exe -ArgumentList @('--no-audio', '--world', 'worlds\first.ddd', '--drive', (Join-Path $here 'drive\menu.drive'), '--drive-log', $mlog, '--drive-dir', $out) `
+  -WorkingDirectory $pg -RedirectStandardOutput $mlog -RedirectStandardError "$mlog.err" -PassThru
+if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force }
+Remove-Item Env:PEGASUS_MUTANT
+Remove-Item Env:PEGASUS_BROWSER_FILE
+Check 'menu: with menu-shortcut-dead the script FAILS (Ctrl+L opens nothing)' ($p.ExitCode -ne 0 -or -not (Select-String -Path $mlog -Pattern 'drive: done' -Quiet))
 
 # The sign-in sheet, by clicks and keys, against a local account service and a server that takes guests
 $root = Split-Path -Parent $pg
