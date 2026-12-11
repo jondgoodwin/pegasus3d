@@ -100,6 +100,21 @@ try {
   Run-Account "scoped" "dirF" @("--invite", "1", "--age-band", "adult")
   Check "the friend's sign-in reaches no holder route" (Has "$out\scoped.log" "of one profile only")
   Sign-In "bob@example.org" "$out\dirH" "Bob" "signinbob"
+  # W421: one step: --name and --birth ride with the code request; the browser asks for nothing more (only the code is typed)
+  $psi1 = New-Object System.Diagnostics.ProcessStartInfo
+  $psi1.FileName = $exe; $psi1.WorkingDirectory = $pg; $psi1.UseShellExecute = $false
+  $psi1.RedirectStandardInput = $true; $psi1.RedirectStandardOutput = $true; $psi1.RedirectStandardError = $true
+  $psi1.Arguments = "--no-audio --signin zed@example.org --name Zed --birth 1990-05-05 --account-url $url --signin-dir `"$out\dirZ`""
+  $inEnc1 = [Console]::InputEncoding; [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false
+  $si1 = [System.Diagnostics.Process]::Start($psi1)
+  [Console]::InputEncoding = $inEnc1
+  $si1Out = $si1.StandardOutput.ReadToEndAsync()
+  if (-not (Wait-Line "$out\account.log" "the code for zed@example.org is \d{6}\s*$" 20)) { throw "no code printed for zed" }
+  $zcode = (Select-String -Path "$out\account.log" -Pattern "the code for zed@example.org is (\d{6})").Matches[0].Groups[1].Value
+  $zb = [System.Text.Encoding]::ASCII.GetBytes("$zcode`n"); $si1.StandardInput.BaseStream.Write($zb, 0, $zb.Length); $si1.StandardInput.BaseStream.Flush(); $si1.StandardInput.Close()
+  Wait-Exit $si1 30
+  Set-Content "$out\signinzed.log" $si1Out.Result
+  Check "W421: --signin --name --birth signs in as the name given, asking nothing more" ($si1.ExitCode -eq 0 -and (Has "$out\signinzed.log" "signed in as Zed") -and -not (Has "$out\signinzed.log" "age band"))
   Run-Account "boblock" "dirH" @("--set-lock", "9999")
   Run-Account "transfer" "dirA" @("--transfer", "Pip", "--lock", "4321")
   Run-Account "accepttransfer" "dirH" @("--accept-transfer", (Token-In "transfer" "transfer"), "--lock", "9999")
