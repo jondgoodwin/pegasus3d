@@ -24,7 +24,7 @@ $mutants = [ordered]@{
     "once the clock passes the birthday|born 18 years ago|neither the alias nor the band")
 }
 $inPlace = [ordered]@{
-  "birth-leaks" = @({ param($s) Edit-Mutant $s "bandAt(rows[i][2usize].asText().view(), rows[i][4usize].asText().view(), now), rows[i][3usize]" "bandAt(rows[i][2usize].asText().view(), rows[i][4usize].asText().view(), now).append(`" `").append(rows[i][4usize].asText().view()), rows[i][3usize]" },
+  "birth-leaks" = @({ param($s) Edit-Mutant $s "bandAt(rows[i][2usize].asText().view(), rows[i][4usize].asText().view(), now), rows[i][3usize]" "{ var lk = bandAt(rows[i][2usize].asText().view(), rows[i][4usize].asText().view(), now); lk.append(`" `"); lk.append(rows[i][4usize].asText().view()); lk }, rows[i][3usize]" },
     "FAIL /profiles never carries the date")
   "code-tells" = @({ param($s) Edit-Mutant $s "    let known = found.len() > 0usize;" "    let known = found.len() > 0usize;`n    if known && name.len > 0usize { return refusal[String](`"already registered`"); }" },
     "FAIL the /code answer is byte-identical")

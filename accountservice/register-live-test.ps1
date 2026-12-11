@@ -57,13 +57,13 @@ try {
   Check "the statement never carries the date" (-not ($st.text.Contains($b10)))
   # the same address again, with another name and birth: signs in, nothing changes
   $c2 = Call "POST" "/code" @{ email = "kid@reg.test"; name = "Other"; birth = (Born 40 0) } $null
+  # the answer is the same for an existing and a new address
+  $cn = Call "POST" "/code" @{ email = "fresh@reg.test"; name = "Fresh"; birth = (Born 30 0) } $null
+  Check "the /code answer is byte-identical for an existing and a new address" ($c2.code -eq $cn.code -and $c2.text -ceq $cn.text -and $c2.text.Length -gt 0)
   $v2 = Verify "kid@reg.test" 2
   Check "an existing address signs in (not new)" ($v2.code -eq 200 -and $v2.json.new -ne $true)
   $pr2 = Call "GET" "/profiles" $null $v2.json.access
   Check "neither alias nor band changed" ($pr2.json.profiles[0].alias -eq "Kiddo" -and $pr2.json.profiles[0].ageBand -eq "under13")
-  # the answer is the same for an existing and a new address
-  $cn = Call "POST" "/code" @{ email = "fresh@reg.test"; name = "Fresh"; birth = (Born 30 0) } $null
-  Check "the /code answer is byte-identical for an existing and a new address" ($c2.code -eq $cn.code -and $c2.text -ceq $cn.text -and $c2.text.Length -gt 0)
   # a teen and an adult
   $null = Call "POST" "/code" @{ email = "teen@reg.test"; name = "Teen"; birth = (Born 15 0) } $null
   $vt = Verify "teen@reg.test" 1
