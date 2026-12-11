@@ -19,6 +19,11 @@
 //                                worldState(server: "localhost:N") names; no such file or line: no server); world=NAME.ddd;
 //                                host=NAME (in the world's address); log=NAME (the log files' name, default "server");
 //                                other words go to the program. pegasus adds --port, --world-dir and --world-url
+//   service PROGRAM port=N log=NAME ARG..    a plain helper (the account service). If something answers a TCP connect on
+//                                127.0.0.1:N, it is not started ("service on port N already running; not started"). Else it
+//                                is started with the ARGs as written, as a child like the others; its output goes to
+//                                NAME.out and NAME.err (default "service"). Ready is a TCP connect to 127.0.0.1:N; the
+//                                browser waits up to 15 s for it, then starts anyway, the tail of NAME.err logged
 //   browser ARG..                pegasus's own arguments, @FILEPORT@ the file server's port; may be given on several lines
 //
 // KILLING. Each helper is put in a Windows job object of its own, set to end what is in it when its last handle closes;
@@ -26,12 +31,13 @@
 // a panic, or being killed. The Child values are also kept until the end of `main`, which ends them on the ordinary paths.
 // Pegasus itself is in no such job, so what the headset's runtime may start from inside pegasus is left alone.
 //
-// The driven check is `checkLaunch` (`pegasus --checks`; PEGASUS_MUTANT=launch-unquoted must fail it). Test switches for the
+// The driven check is `checkLaunch` (`pegasus --checks`; PEGASUS_MUTANT=launch-unquoted and launch-service-no-port-check must fail it). Test switches for the
 // kill paths: PEGASUS_MUTANT=launch-crash (panic once the helpers are up), launch-no-job (no job: a killed pegasus leaves them).
 
 const LAUNCH_CERT_DAYS = 300i64;          // a certificate older than this is made again (it is valid 365)
 const LAUNCH_FILE_SERVER_MS = 10000i64;
 const LAUNCH_SERVER_MS = 60000i64;
+const LAUNCH_SERVICE_MS = 15000i64;
 
 const JOB_EXTENDED_LIMITS = 9i32;         // JobObjectExtendedLimitInformation
 const JOB_KILL_ON_CLOSE = 0x2000u64;
@@ -58,6 +64,7 @@ const FILE_TYPE_PIPE = 3u32;
     fn @c("socket") launchSocket(family: i32, kind: i32, protocol: i32) usize;
     fn @c("bind") launchBind(s: usize, address: *u8, length: i32) i32;
     fn @c("closesocket") launchCloseSocket(s: usize) i32;
+    fn @c("connect") launchConnect(s: usize, address: *u8, length: i32) i32;
   }
 }
 
@@ -71,6 +78,13 @@ struct LaunchServer {
   log: String;
 }
 
+// One `service` line
+struct LaunchService {
+  command: List[String];            // the program and its arguments
+  port: u64;
+  log: String;
+}
+
 // A launch file as read
 struct LaunchFile {
   logDir: String;
@@ -80,11 +94,12 @@ struct LaunchFile {
   worlds: String;
   fileServer: List[String];
   servers: List[LaunchServer];
+  services: List[LaunchService];
   browser: List[String];
   problem: String;                  // empty: the file was understood
 
   fn empty() LaunchFile {
-    LaunchFile(String(), List[String](), String(), String(), String(), List[String](), List[LaunchServer](), List[String](), String())
+    LaunchFile(String(), List[String](), String(), String(), String(), List[String](), List[LaunchServer](), List[LaunchService](), List[String](), String())
   }
 }
 
@@ -235,6 +250,32 @@ fn launchServerLine(words: &List[String], folder: &str, problem: &mut String) La
   server
 }
 
+fn launchServiceLine(words: &List[String], folder: &str, problem: &mut String) LaunchService {
+  var service = LaunchService(List[String](), 0u64, String.from("service"));
+  var i = 1usize;
+  while i < words.len() {
+    var word = launchExpand(words[i].view());
+    i = i + 1usize;
+    if service.command.len() == 0usize {
+      service.command.push(launchProgram(word.view(), folder));
+      continue;
+    }
+    var taken = false;
+    match launchValue(word.view(), "port=") {
+      case let Some(v) { service.port = launchDigits(v.view()); taken = true; }
+      case is None[String] {}
+    }
+    match launchValue(word.view(), "log=") { case let Some(v) { service.log = v; taken = true; } case is None[String] {} }
+    if !taken { service.command.push(word); }
+  }
+  if service.command.len() == 0usize {
+    problem.append("service wants PROGRAM and port=N");
+  } else if (service.port == 0u64 || service.port > 65535u64) && !mutantIs("launch-service-no-port-check") {
+    problem.append("service wants port=N, a port number");
+  }
+  service
+}
+
 // The text of a launch file that stands in `folder`. Reads nothing but the environment
 fn parseLaunch(text: &str, folder: &str, unquoted: bool) LaunchFile {
   var file = LaunchFile.empty();
@@ -273,6 +314,8 @@ fn parseLaunch(text: &str, folder: &str, unquoted: bool) LaunchFile {
       }
     } else if head == "server" {
       file.servers.push(launchServerLine(&words, folder, &mut problem));
+    } else if head == "service" {
+      file.services.push(launchServiceLine(&words, folder, &mut problem));
     } else if head == "browser" {
       var k = 1usize;
       while k < words.len() { file.browser.push(launchExpand(words[k].view())); k = k + 1usize; }
@@ -376,6 +419,23 @@ fn launchUdpBinds(port: u64, loopback: bool) bool {
   address[3usize] = u8.from(port & 0xFFu64);
   if loopback { address[4usize] = 127u8; address[7usize] = 1u8; }
   let ok = launchBind(s, &mut address[0usize] as *u8, 16i32) == 0i32;
+  _ = launchCloseSocket(s);
+  ok
+}
+
+// Whether something answers a TCP connect on 127.0.0.1:port
+fn launchAnswers(port: u64) bool {
+  var data = Array[u64, 64]() <- fill 0u64;
+  _ = launchWinsock(0x0202u16, &mut data[0usize] as *u8);
+  let s = launchSocket(2i32, 1i32, 6i32);           // AF_INET, SOCK_STREAM, TCP
+  if s == 0xFFFFFFFFFFFFFFFFusize { return false; }
+  var address = Array[u8, 16]() <- fill 0u8;
+  address[0usize] = 2u8;
+  address[2usize] = u8.from((port >> 8u64) & 0xFFu64);
+  address[3usize] = u8.from(port & 0xFFu64);
+  address[4usize] = 127u8;
+  address[7usize] = 1u8;
+  let ok = launchConnect(s, &mut address[0usize] as *u8, 16i32) == 0i32;
   _ = launchCloseSocket(s);
   ok
 }
@@ -544,6 +604,18 @@ fn launchHelpers(file: &mut LaunchFile, helpers: &mut List[process.Child], brows
     }
     ports.push(port);
   }
+  // the services, started first so that they come up while the rest does; waited for before the browser
+  var started = List[bool]();
+  each sv in &file.services {
+    var line = String();
+    if launchAnswers(sv.port) {
+      line <- "service on port ", sv.port, " already running; not started";
+      launchSay("", line.view());
+      started.push(false);
+    } else {
+      started.push(launchStart(&sv.command, logs, sv.log.view(), helpers));
+    }
+  }
   var servedPort = String();
   if file.fileServer.len() > 0usize {
     var served = launchJoin(logs, "worlds");
@@ -597,6 +669,29 @@ fn launchHelpers(file: &mut LaunchFile, helpers: &mut List[process.Child], brows
     var line = String();
     line <- "the file server is https://127.0.0.1:", fport, "; opening the world";
     launchSay("", line.view());
+  }
+  var s = 0usize;
+  while s < file.services.len() {
+    let sv = &file.services[s];
+    var line = String();
+    var up = launchAnswers(sv.port);
+    var waited = 0i64;
+    while !up && *started[s] && waited < LAUNCH_SERVICE_MS {
+      thread.sleep(Duration.fromMillis(100i64));
+      waited = waited + 100i64;
+      up = launchAnswers(sv.port);
+    }
+    if up {
+      if *started[s] { line <- sv.log.view(), " is answering on port ", sv.port; launchSay("", line.view()); }
+    } else {
+      var errName = launchJoin(logs, sv.log.view());
+      errName.append(".err");
+      var tail = launchText(errName.view());
+      if tail.len() > 400usize { tail = tail.sub(tail.len() - 400usize, tail.len()); }
+      line <- sv.log.view(), " is not answering on port ", sv.port, " (sign-in will fail); ", sv.log.view(), ".err ends: ", tail.view();
+      launchSay("", line.view());
+    }
+    s = s + 1usize;
   }
   var b = 0usize;
   while b < file.browser.len() {
@@ -664,19 +759,22 @@ fn launchFromArgs(argc: i32, argv: **u8) Launched {
 // The reading of a launch file, on made-up text. `unquoted` is the mutant: quotes taken as ordinary bytes must fail it
 fn checkLaunch(unquoted: bool) bool {
   env.set("PEGASUS_CHECK_DIR", "C:\\made up");
-  let text = "# a comment\r\nlog %PEGASUS_CHECK_DIR%\\logs\r\npath \"C:\\a b\"\ncertificate certs \"C:\\Program Files\\o.exe\"\nworlds w\nfileserver python -u s.py\nserver srv.exe port=7788 world=a.ddd --loopback\nserver srv.exe port-from=b.ddd world=b.ddd host=127.0.0.1 log=second\nbrowser --world https://127.0.0.1:@FILEPORT@/a.ddd\nbrowser --stand\n";
+  let text = "# a comment\r\nlog %PEGASUS_CHECK_DIR%\\logs\r\npath \"C:\\a b\"\ncertificate certs \"C:\\Program Files\\o.exe\"\nworlds w\nfileserver python -u s.py\nserver srv.exe port=7788 world=a.ddd --loopback\nserver srv.exe port-from=b.ddd world=b.ddd host=127.0.0.1 log=second\nbrowser --world https://127.0.0.1:@FILEPORT@/a.ddd\nservice \"C:\\a b\\acc.exe\" port=18480 log=account 18480 db.sqlite\nbrowser --stand\n";
   var file = parseLaunch(text, "C:\\here", unquoted);
-  var read = file.problem.len() == 0usize && file.paths.len() == 1usize && file.servers.len() == 2usize && file.browser.len() == 3usize && file.fileServer.len() == 3usize;
+  var read = file.problem.len() == 0usize && file.paths.len() == 1usize && file.servers.len() == 2usize && file.browser.len() == 3usize && file.services.len() == 1usize && file.fileServer.len() == 3usize;
   if read {
     read = file.logDir.view() == "C:\\made up\\logs" && file.paths[0usize].view() == "C:\\a b" && file.openssl.view() == "C:\\Program Files\\o.exe" &&
       file.fileServer[0usize].view() == "python" && file.servers[0usize].port == 7788u64 && file.servers[0usize].command.len() == 2usize &&
       file.servers[0usize].log.view() == "server" && file.servers[1usize].port == 0u64 && file.servers[1usize].portFrom.view() == "b.ddd" &&
       file.servers[1usize].host.view() == "127.0.0.1" && file.servers[1usize].log.view() == "second" &&
+      file.services[0usize].port == 18480u64 && file.services[0usize].log.view() == "account" && file.services[0usize].command.len() == 3usize &&
+      file.services[0usize].command[0usize].view() == "C:\\a b\\acc.exe" && file.services[0usize].command[2usize].view() == "db.sqlite" &&
       Path.from(file.worlds.view()).isAbsolute() && file.worlds.view() != "w";
   }
   var bad = parseLaunch("worlds w\nserve x\n", "C:\\here", unquoted);
   var noPort = parseLaunch("server srv.exe world=a.ddd\n", "C:\\here", unquoted);
-  let refused = bad.problem.len() > 0usize && noPort.problem.len() > 0usize;
+  var noServicePort = parseLaunch("# x\nservice acc.exe log=account 18480\n", "C:\\here", unquoted);
+  let refused = bad.problem.len() > 0usize && noPort.problem.len() > 0usize && noServicePort.problem.view() == "line 2: service wants port=N, a port number";
   let numbers = launchNumberAfter("serving C:\\on one on 5123\n", " on ") == 5123u64 &&
     launchNumberAfter("x worldState(server: \"localhost:7798\")", "worldState(server: \"localhost:") == 7798u64 &&
     launchNumberAfter("nothing", " on ") == 0u64;
