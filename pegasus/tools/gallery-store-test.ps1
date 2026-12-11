@@ -2,10 +2,10 @@
 #   pwsh tools\gallery-store-test.ps1 [-Mutant NAME]
 # gallery-store-test.ps1 ported to --store, with one part first:
 # 0. a bird is shot and the server ends itself two steps after the shot is committed (PEGASUS_STORE_DIE); the store file, read
-#    directly (store-dump.py), holds the bird's score word (a place field, committed every step). Restarted: the bird gone, 001.
+#    directly (store-dump.py), holds the bird's score word (a place field, committed in the shot's own step, with the grave landing). Restarted: the bird gone, 001.
 # 1-3. as the journal test: two birds shot, kill, restart (twice): the same birds gone and 002.
-# -Mutant runs every server with PEGASUS_MUTANT=NAME; the run must then FAIL: store-place-checkpoint (place fields only at a
-# checkpoint: part 0 fails), store-skip-recover (the old store is left unread).
+# -Mutant runs every server with PEGASUS_MUTANT=NAME; the run must then FAIL: place-checkpoint-only (place fields only at a
+# checkpoint-only: part 0 fails), place-every-step (the W311 rule: part 4 fails), store-skip-recover (the old store is left unread).
 # Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
 param([string]$Mutant = '')
 $here = Split-Path -Parent $PSCommandPath
@@ -110,7 +110,7 @@ try {
   Kill-Server $s
   Stop-Process -Id $c0.proc.Id -Force -ErrorAction SilentlyContinue
   $rows = @(python (Join-Path $here 'store-dump.py') $db0)
-  $rows | Where-Object { $_ -match '^(field|pfield) ' } | Select-Object -First 8 | ForEach-Object { "   on disk: $_" }
+  $rows | Where-Object { $_ -match '^field |^pfield flock\.b\[12\] (life|last)|^offset flock\.b\[12\]' } | ForEach-Object { "   on disk: $_" }
   Check 'part 0: on disk at the kill, the shot bird has its score word (life.z = 1)' (@($rows | Where-Object { $_ -match '^pfield flock\.b\[12\] life 2 \d+ 1\.0$' }).Count -eq 1)
   $s = Start-Server $dir $udp $db0 0
   $v = Board-Now $udp 'died'
@@ -148,6 +148,20 @@ try {
   Say-View 'after a second restart, a joiner' $v2
   Check 'after a second restart: still the same two gone and 002' (($v2.down -eq 2) -and ($v2.score -eq 2) -and (($v2.downBirds -join ',') -eq ($shot -join ',')))
   Kill-Server $s3
+
+  # --- 4 (W425): no shot, no player: the birds only move, so the store commits only at its checkpoints (about one a second)
+  $env:PEGASUS_STORE_TIMING = '2'      # the server says a line for each 2 commits
+  $s4 = Start-Server $dir $udp (Join-Path $tmp 'quiet.db') 0
+  Remove-Item Env:\PEGASUS_STORE_TIMING -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 2
+  $n0 = @(Get-Content $s4.out | Where-Object { $_ -match 'pegasus-server: store: 2 commits' }).Count
+  Start-Sleep -Seconds 10                # 600 steps
+  $n1 = @(Get-Content $s4.out | Where-Object { $_ -match 'pegasus-server: store: 2 commits' }).Count
+  $commits = 2 * ($n1 - $n0)
+  Write-Output "   quiet: $commits commits (to within 2) in 10 s, 600 steps"
+  Get-Content $s4.out | Where-Object { $_ -match 'pegasus-server: store: 2 commits' } | Select-Object -Last 8 | ForEach-Object { "   $_" }
+  Check 'part 4: over 600 quiet steps the store commits at most 600/60 + 2 times' ($commits -le 12)
+  Kill-Server $s4
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
