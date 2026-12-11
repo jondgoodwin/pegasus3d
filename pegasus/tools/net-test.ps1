@@ -5,6 +5,7 @@ param([string]$Scenario = "loop", [string]$World = "worlds\first.ddd", [string]$
 # The server is pegasus-server (W149; ..\..\pegasusserver\build.ps1 builds it); -ServerExe names another (a pegasus.exe is run as `--serve`, the old way)
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $pg = Split-Path -Parent $here
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $pg "build\release\pegasus.exe"
 if ($ServerExe -eq "") { $ServerExe = Join-Path $pg "..\pegasusserver\build\release\pegasusserver.exe" }
 if (-not (Test-Path -LiteralPath $ServerExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($ServerExe)) (build pegasusserver)"; exit 1 }
