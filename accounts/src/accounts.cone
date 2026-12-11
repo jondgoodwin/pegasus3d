@@ -42,6 +42,8 @@ const DEFAULT_MAIL_CAP = 500i64;        // codes (so mails) given in the last 24
 const ACCESS_LIFE = 600i64;
 const REFRESH_LIFE = 31536000i64;       // 365 days (W396), renewed at each use
 const STATEMENT_LIFE = 300i64;
+const BAD_NAME = "name";                // the refusals of a /code whose name or date of birth cannot be kept
+const BAD_BIRTH = "birth";
 const NOT_READY = "not_ready";           // the refusal of a statement to an account the owner has not approved (W396)
 const NOTE_FLYING = 4i64;               // a note's state while its mail is being sent (sent makes it 1, a failure puts it back to 0)
 const NOTE_DIGEST_FLYING = 5i64;        // a held note's state while its digest is being sent (sent makes it 2, a failure back to 3)
@@ -351,6 +353,80 @@ fn isBand(band: &str) bool { band == "under13" || band == "13to17" || band == "a
 // A profile nobody has given a band is treated as under13
 fn bandOf(stored: &str) String { String.from(if isBand(stored) { stored } else { "under13" }) }
 
+// ---- dates of birth: "YYYY-MM-DD". The band is worked out from the date on today's UTC date, so it moves up as a child grows ----
+
+// Days since 1970-01-01 to (year, month, day), proleptic Gregorian (H. Hinnant's civil_from_days)
+fn civilOf(days: i64) (i64, i64, i64) {
+  let z = days + 719468i64;
+  let era = z / 146097i64;
+  let doe = z - era * 146097i64;
+  let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64;
+  let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64);
+  let mp = (5i64 * doy + 2i64) / 153i64;
+  let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64;
+  let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 };
+  let y = yoe + era * 400i64 + (if m <= 2i64 { 1i64 } else { 0i64 });
+  (y, m, d)
+}
+
+fn daysInMonth(y: i64, m: i64) i64 {
+  if m == 2i64 { return if (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64 { 29i64 } else { 28i64 }; }
+  if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 { 30i64 } else { 31i64 }
+}
+
+// The number made by the 'len' digits of 't' from 'at', or -1 when they are not all digits
+fn digitsAt(t: &str, at: usize, len: usize) i64 {
+  var n = 0i64;
+  var i = 0usize;
+  while i < len {
+    let c = t[at + i];
+    if !isDigit(c) { return -1i64; }
+    n = n * 10i64 + i64.from(c - '0');
+    i = i + 1usize;
+  }
+  n
+}
+
+// (year, month, day) of a real calendar date written YYYY-MM-DD, or None
+fn parseBirth(t: &str) Option[(i64, i64, i64)] {
+  if t.len != 10usize || t[4usize] != '-' || t[7usize] != '-' { return None; }
+  let y = digitsAt(t, 0usize, 4usize);
+  let m = digitsAt(t, 5usize, 2usize);
+  let d = digitsAt(t, 8usize, 2usize);
+  if y < 1i64 || m < 1i64 || m > 12i64 || d < 1i64 || d > daysInMonth(y, m) { return None; }
+  Some[(i64, i64, i64)]((y, m, d))
+}
+
+fn dateKey(y: i64, m: i64, d: i64) i64 { y * 10000i64 + m * 100i64 + d }
+
+// Whether 'birth' is a real date, not after today (UTC) and not more than 120 years back
+fn birthOk(birth: &str, now: i64) bool {
+  match parseBirth(birth) {
+    case let Some(b) {
+      let t = civilOf(now / DAY);
+      let k = dateKey(b.0, b.1, b.2);
+      k <= dateKey(t.0, t.1, t.2) && k >= dateKey(t.0 - 120i64, t.1, t.2)
+    }
+    case is None[(i64, i64, i64)] { false }
+  }
+}
+
+// The band of a person born on 'b' as of 'now': under13 if younger than 13, 13to17 below 18, adult otherwise
+fn bandFromBirth(b: (i64, i64, i64), now: i64) String {
+  let t = civilOf(now / DAY);
+  var age = t.0 - b.0;
+  if dateKey(0i64, t.1, t.2) < dateKey(0i64, b.1, b.2) { age = age - 1i64; }
+  String.from(if age < 13i64 { "under13" } else if age < 18i64 { "13to17" } else { "adult" })
+}
+
+// The band to use: worked out from the birth date when the profile has one, else the stored band
+fn bandAt(stored: &str, birth: &str, now: i64) String {
+  match parseBirth(birth) {
+    case let Some(b) { bandFromBirth(b, now) }
+    case is None[(i64, i64, i64)] { bandOf(stored) }
+  }
+}
+
 fn badBand[T]() Result[T, AnyError] { refusal[T]("the age band is under13, 13to17 or adult") }
 
 // "<prefix>N minutes", N rounded up, at least 1
@@ -500,15 +576,27 @@ pub struct Accounts[E: Engine] {
   // The text of a new 6-digit code for 'email', to be given to the person (mailed; by this stand-in, printed). Refused when the
   // address is not one, or 3 were already asked for in the last minute. An earlier unanswered code stops working.
   fn requestCode(self: &uni, email: &str, clientAddr: &str, now: i64) Result[String, AnyError] {
+    self.requestCodeFor(email, "", "", clientAddr, now)
+  }
+
+  // As requestCode, with the name and date of birth (YYYY-MM-DD, either may be empty) of a person registering. They are kept with the
+  // code, only when the address has no account yet, and only /verify makes anything of them. The refusals "name" and "birth" say
+  // which was not acceptable; they are the same for every address, whether or not it has an account.
+  fn requestCodeFor(self: &uni, email: &str, name: &str, birth: &str, clientAddr: &str, now: i64) Result[String, AnyError] {
     let client = if clientAddr.len == 0usize { "unknown" } else { clientAddr };
     let mail = match cleanEmail(email) { case let Some(m) { m } case is None[String] { return refusal[String]("that is not an email address"); } };
+    var alias = String();
+    if name.len > 0usize {
+      alias = match checkedAlias(name) { case let Ok(a) { a } case let Err(e) { return refusal[String](BAD_NAME); } };
+    }
+    if birth.len > 0usize && !birthOk(birth, now) { return refusal[String](BAD_BIRTH); }
     // the limits' counts and the new code are one transaction, so no other writer of the data comes between them
     engine.begin()?;
-    let out = self.issueCode(mail.view(), client, now);
+    let out = self.issueCode(mail.view(), alias.view(), birth, client, now);
     self.finish[String](out)
   }
 
-  fn issueCode(self: &uni, mail: &str, client: &str, now: i64) Result[String, AnyError] {
+  fn issueCode(self: &uni, mail: &str, name: &str, birth: &str, client: &str, now: i64) Result[String, AnyError] {
     let burst = self.countSince(Query.CodesSince, mail, now - 60i64)?;
     if burst.0 >= CODES_PER_MINUTE { return refusal[String]("too many codes asked for this address; wait a minute"); } // CHECK:rate
     let hourMail = self.countSince(Query.AsksForEmailSince, mail, now - HOUR)?;
@@ -523,7 +611,11 @@ pub struct Accounts[E: Engine] {
     let n = ((u32.from(r[0usize]) << 24u32) | (u32.from(r[1usize]) << 16u32) | (u32.from(r[2usize]) << 8u32) | u32.from(r[3usize])) % 1000000u32;
     var digits = String();
     appendPadded(&uni digits, n);
-    _ = engine.run(Query.CodeInsert, &with4(Value.text(mail), Value.blob(hashOf(digits.view()).view()), Value.int(now), Value.int(now + CODE_LIFE)))?;
+    // what a person registering gave is kept only for an address with no account: for one that has, it is dropped here
+    let known = engine.run(Query.AccountByEmail, &with1(Value.text(mail)))?.len() > 0usize;
+    let keepName = if known { "" } else { name };
+    let keepBirth = if known { "" } else { birth };
+    _ = engine.run(Query.CodeInsert, &with6(Value.text(mail), Value.blob(hashOf(digits.view()).view()), Value.int(now), Value.int(now + CODE_LIFE), Value.text(keepName), Value.text(keepBirth)))?;
     _ = engine.run(Query.AskInsert, &with3(Value.text(mail), Value.text(client), Value.int(now)))?;
     Ok[String, AnyError](digits)
   }
@@ -545,29 +637,32 @@ pub struct Accounts[E: Engine] {
       return refusal[Session]("the code is wrong");
     }
     _ = engine.run(Query.CodeSpend, &with1(Value.int(rowid)))?; // CHECK:spend
-    let found = self.accountFor(mail.view(), now)?;
+    let found = self.accountFor(mail.view(), live[0usize][4usize].asText().view(), live[0usize][5usize].asText().view(), now)?;
     var none = List[u8]();
     self.session(found.0.view(), none.view(), found.1, true, now)
   }
 
   // The id of the account with this email, made if there is none; and whether it was made
-  fn accountFor(self: &uni, mail: &str, now: i64) Result[(List[u8], bool), AnyError] {
+  fn accountFor(self: &uni, mail: &str, name: &str, birth: &str, now: i64) Result[(List[u8], bool), AnyError] {
     let had = engine.run(Query.AccountByEmail, &with1(Value.text(mail)))?;
     if had.len() > 0usize { return Ok[(List[u8], bool), AnyError]((had[0usize][0usize].asBlob(), false)); }
     engine.begin()?;
-    let out = self.makeAccount(mail, now);
+    let out = self.makeAccount(mail, name, birth, now);
     let id = self.finish[List[u8]](out)?;
     Ok[(List[u8], bool), AnyError]((id, true))
   }
 
-  fn makeAccount(self: &uni, mail: &str, now: i64) Result[List[u8], AnyError] {
+  // 'name' and 'birth' are what the person gave with the code (empty when nothing: the own profile is then named from the address,
+  // with no band, and its holder is asked later)
+  fn makeAccount(self: &uni, mail: &str, name: &str, birth: &str, now: i64) Result[List[u8], AnyError] {
     let id = randomBytes(16usize);
-    var name = String();
+    var local = String();
     var i = 0usize;
-    while i < mail.len && mail[i] != '@' { name.appendByte(mail[i]); i = i + 1usize; }
-    _ = engine.run(Query.AccountInsert, &with4(Value.blob(id.view()), Value.text(mail), Value.text(name.view()), Value.int(now)))?;
+    while i < mail.len && mail[i] != '@' { local.appendByte(mail[i]); i = i + 1usize; }
+    _ = engine.run(Query.AccountInsert, &with4(Value.blob(id.view()), Value.text(mail), Value.text(local.view()), Value.int(now)))?;
     _ = engine.run(Query.WayInInsert, &with2(Value.blob(id.view()), Value.text(mail)))?;
-    _ = self.insertProfile(id.view(), firstAlias(name.view()).view(), "", true, now)?;
+    let alias = if name.len > 0usize { String.from(name) } else { firstAlias(local.view()) };
+    _ = self.insertProfileBorn(id.view(), alias.view(), "", birth, true, now)?;
     if approvedOnly {
       let isOwner = mail == owner.view();
       let state = if isOwner { "approved" } else { "pending" };
@@ -579,8 +674,13 @@ pub struct Accounts[E: Engine] {
   }
 
   fn insertProfile(self: &uni, account: &Array[u8], aliasName: &str, band: &str, own: bool, now: i64) Result[List[u8], AnyError] {
+    self.insertProfileBorn(account, aliasName, band, "", own, now)
+  }
+
+  // 'birth' is a date YYYY-MM-DD already checked, or empty for none
+  fn insertProfileBorn(self: &uni, account: &Array[u8], aliasName: &str, band: &str, birth: &str, own: bool, now: i64) Result[List[u8], AnyError] {
     let id = randomBytes(16usize);
-    _ = engine.run(Query.ProfileInsert, &with6(Value.blob(id.view()), Value.blob(account), Value.text(aliasName), Value.text(band), Value.int(now), Value.int(if own { 1i64 } else { 0i64 })))?;
+    _ = engine.run(Query.ProfileInsert, &with7(Value.blob(id.view()), Value.blob(account), Value.text(aliasName), Value.text(band), Value.int(now), Value.int(if own { 1i64 } else { 0i64 }), Value.text(birth)))?;
     Ok[List[u8], AnyError](id)
   }
 
@@ -593,11 +693,12 @@ pub struct Accounts[E: Engine] {
     self.insertProfile(account, firstAlias(name.view()).view(), "", true, now)
   }
 
-  // A profile's (alias, stored age band)
-  fn profileRow(self: &uni, id: &Array[u8]) Result[(String, String), AnyError] {
+  // A profile's (alias, age band as of 'now': worked out from its birth date when it has one, else the stored band)
+  fn profileRow(self: &uni, id: &Array[u8], now: i64) Result[(String, String), AnyError] {
     let rows = engine.run(Query.ProfileRow, &with1(Value.blob(id)))?;
     if rows.len() == 0usize { return refusal[(String, String)]("no such profile"); }
-    Ok[(String, String), AnyError]((rows[0usize][0usize].asText(), rows[0usize][1usize].asText()))
+    let band = bandAt(rows[0usize][1usize].asText().view(), rows[0usize][2usize].asText().view(), now); // CHECK:bandnow
+    Ok[(String, String), AnyError]((rows[0usize][0usize].asText(), band))
   }
 
   fn owns(self: &uni, account: &Array[u8], profile: &Array[u8]) Result[bool, AnyError] {
@@ -782,7 +883,7 @@ pub struct Accounts[E: Engine] {
     if rows[0usize][3usize].asInt() != 0i64 { return refusal[InviteInfo](gone); } // CHECK:aboutclaimed
     if expires <= now { return refusal[InviteInfo](gone); } // CHECK:aboutlapsed
     let own = self.ownProfile(account.view(), now)?;
-    let row = self.profileRow(own.view())?;
+    let row = self.profileRow(own.view(), now)?;
     Ok[InviteInfo, AnyError](InviteInfo(row.0.clone(), bandOf(rows[0usize][1usize].asText().view()), expires))
   }
 
@@ -925,7 +1026,7 @@ pub struct Accounts[E: Engine] {
       }
       case is None[(List[u8], i64)] {}
     }
-    let row = self.profileRow(id.view())?;
+    let row = self.profileRow(id.view(), now)?;
     var none = List[u8]();
     if self.aliasTaken(account, row.0.view(), none.view())? { return refusal[Profile]("this account already has a profile with that alias"); }
     _ = engine.run(Query.TransfersEnd, &with1(Value.blob(id.view())))?;
@@ -934,14 +1035,14 @@ pub struct Accounts[E: Engine] {
     _ = engine.run(Query.InviteClose, &with1(Value.blob(id.view())))?;
     _ = engine.run(Query.RefreshMove, &with2(Value.blob(account), Value.blob(id.view())))?;
     let name = row.0.clone();
-    Ok[Profile, AnyError](Profile(b64u(id.view()), name, bandOf(row.1.view()), false, false, false))
+    Ok[Profile, AnyError](Profile(b64u(id.view()), name, row.1.clone(), false, false, false))
   }
 
   // Records a ban of a profile; of an invited one, also a strike on the account that invited it (answers true then). No route
   // reaches this yet: whoever runs a ban calls it.
   fn recordBan(self: &uni, profile: &str, now: i64) Result[bool, AnyError] {
     let id = match unb64u(profile) { case let Some(v) { v } case is None[List[u8]] { return refusal[bool]("no such profile"); } };
-    _ = self.profileRow(id.view())?;
+    _ = self.profileRow(id.view(), now)?;
     engine.begin()?;
     let out = self.strike(id.view(), now);
     self.finish[bool](out)
@@ -980,7 +1081,7 @@ pub struct Accounts[E: Engine] {
         case let Some(inv) { invited = true; frozen = inv.1 <= now; }
         case is None[(List[u8], i64)] {}
       }
-      out.push(Profile(b64u(id.view()), rows[i][1usize].asText(), bandOf(rows[i][2usize].asText().view()), rows[i][3usize].asInt() != 0i64, invited, frozen));
+      out.push(Profile(b64u(id.view()), rows[i][1usize].asText(), bandAt(rows[i][2usize].asText().view(), rows[i][4usize].asText().view(), now), rows[i][3usize].asInt() != 0i64, invited, frozen));
       i = i + 1usize;
     }
     Ok[Profiles, AnyError](out)
@@ -1004,7 +1105,7 @@ pub struct Accounts[E: Engine] {
     let account = self.holderOf(access, now)?;
     _ = self.guarded(account.view(), code, now)?; // CHECK:changelock
     let id = self.heldProfile(account.view(), profile)?;
-    let had = self.profileRow(id.view())?;
+    let had = self.profileRow(id.view(), now)?;
     var name = had.0.clone();
     if aliasName.len > 0usize {
       name = checkedAlias(aliasName)?;
@@ -1257,7 +1358,7 @@ pub struct Accounts[E: Engine] {
     let scoped = scope.len > 0usize;
     if scoped { _ = engine.run(Query.ScopeInsert, &with2(Value.blob(hash.view()), Value.blob(scope)))?; }
     let of = if scoped { Value.blob(scope).asBlob() } else { self.ownProfile(id, now)? };
-    let row = self.profileRow(of.view())?;
+    let row = self.profileRow(of.view(), now)?;
     let name = row.0.clone();
     // a scoped access token's name claim is its profile's id
     let claim = if scoped { b64u(scope) } else { String.from(name.view()) };
@@ -1317,8 +1418,8 @@ pub struct Accounts[E: Engine] {
       }
       case is None[(List[u8], i64)] {}
     }
-    let row = self.profileRow(id.view())?;
-    let band = bandOf(row.1.view());
+    let row = self.profileRow(id.view(), now)?;
+    let band = row.1.clone();
     var young = band.view() == "under13";
     if invited && band.view() != "adult" { young = true; } // CHECK:young
     // this profile's key for ids is the secret and the profile; a sector's id of it is from that
