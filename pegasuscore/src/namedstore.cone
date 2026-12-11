@@ -74,6 +74,10 @@ pub fn storeShapeOf(b: &Behaviour) WorldShape {
     i = i + 1usize;
   }
   each p in &b.placeNames { shape.places.push(p.clone()); }
+  // W313: the fields each player has; a number or a truth, kept when it can change
+  each pf in &b.playerFields {
+    shape.players.push(FieldSpec(pf.name.clone(), if pf.kind == FIELD_TRUTH { nsText("truth") } else { nsText("number") }, pf.kept));
+  }
   shape
 }
 
@@ -104,6 +108,8 @@ pub struct NamedStore {
   dieAfter: u64;                    // PEGASUS_STORE_DIE=N: end the process N steps after a part field is first committed
   dieAt: u64;                       // the step to end at (0: not yet known)
   pub applied: List[Applied];       // W321: the presses the store held when it was opened, for the server's table of what each sender has had applied
+  playerRows: List[PlayerChange];   // W395: every person's kept values, read at open and kept up as submitted
+  leaveOnly: bool = false;         // the check's mutant `player-at-leave-only`: a player's row is written when they leave, not each step
 
   fn applyChange(self: &mut, rules: &mut SimRules, c: &Change) {
     if c.kind == CHANGE_FIELD {
@@ -139,8 +145,15 @@ pub struct NamedStore {
     match WorldStore[SqliteEngine].open(engine, shape, &mut found) {
       case let Ok(kept) {
         var st = NamedStore(Some[WorldStore[SqliteEngine]](kept), None[StoreWriter], None[Committed], 0u64, List[u64](), List[Vec3](), List[u64](), List[bool](), shape.places.len(),
-          mutantIs("store-place-checkpoint"), nsEnv("PEGASUS_STORE_DIE"), 0u64, List[Applied]());
+          mutantIs("store-place-checkpoint"), nsEnv("PEGASUS_STORE_DIE"), 0u64, List[Applied](), List[PlayerChange]());
         each p in &found.applied { st.applied.push(Applied(String.from(p.who.view()), p.epoch, p.seq)); }
+        st.leaveOnly = mutantIs("player-at-leave-only");
+        var rows = List[PlayerChange]();
+        match &uni st.kept {
+          case var &uni Some(k) { match k.loadPlayers() { case let Ok(got) { rows = got; } case let Err(e) {} } }
+          else {}
+        }
+        st.playerRows = rows;
         var i = 0usize;
         while i < rules.fieldCount() {
           st.fields.push(rules.fieldValue(i).bits());
@@ -202,6 +215,76 @@ pub struct NamedStore {
     }
   }
 
+  // W395: the newest value of a person's field, as submitted (the writer owns the store, so a person coming in is told from here)
+  fn rowPut(self: &mut, who: &str, field: usize, bits: u64) {
+    var i = 0usize;
+    while i < self.playerRows.len() {
+      if self.playerRows[i].field == field && self.playerRows[i].who.view() == who { self.playerRows[i].bits = bits; return; }
+      i = i + 1usize;
+    }
+    self.playerRows.push(PlayerChange(String.from(who), field, bits));
+  }
+
+  // W313: the rows of the people whose fields changed (a guest's are not kept). 'only' a connection: just that player's
+  fn playerChanges(self: &mut, rules: &mut SimRules, only: u32, out: &mut List[PlayerChange]) {
+    var i = 0usize;
+    while i < rules.players.len() {
+      let p = &mut rules.players[i];
+      if !p.guest && p.who.len() > 0usize && p.dirty && (only == NO_BY || p.conn == only) {
+        var f = 0usize;
+        while f < p.vals.len() && f < rules.playerFields.len() {
+          if rules.playerFields[f].kept { out.push(PlayerChange(p.who.clone(), f, p.vals[f].bits())); self.rowPut(p.who.view(), f, p.vals[f].bits()); }
+          f = f + 1usize;
+        }
+        p.dirty = false;
+      }
+      i = i + 1usize;
+    }
+  }
+
+  // W313: the player on 'conn' leaves: what they have is written now, if it was not yet (the leave-only mutant writes only here)
+  pub fn playerLeft(self: &uni, rules: &mut SimRules, conn: u32) bool {
+    var mine = List[PlayerChange]();
+    self.playerChanges(rules, conn, &mut mine);
+    if mine.len() == 0usize { return true; }
+    // (W395: once the writer owns the store the leave goes to it, in the next group, with whatever else is waiting)
+    match &self.writer {
+      case let Some(w) { w.submit(self.submitted, List[Change](), List[Applied](), mine); true }
+      case is None[StoreWriter] {
+        match &uni self.kept {
+          case var &uni Some(k) {
+            match k.endStepWith(&List[Change](), &mine) {
+              case let Ok(u) { true }
+              case let Err(e) { false }
+            }
+          }
+          else { true }
+        }
+      }
+    }
+  }
+
+  // W313: a person's stored values, to take up when they come in with no row in memory (None: nothing stored)
+  pub fn playerLoad(self: &uni, rules: &SimRules, who: &str) Option[List[f64]] {
+    // (W395: from the rows read at open and kept up as they were submitted: the writer owns the store, and answers nothing)
+    var vals = List[f64]();
+    var i = 0usize;
+    while i < rules.playerFields.len() { vals.push(rules.playerFields[i].value); i = i + 1usize; }
+    var found = false;
+    each c in &self.playerRows {
+      if c.who.view() == who && c.field < vals.len() { vals[c.field] = f64.fromBits(c.bits); found = true; }
+    }
+    if found { Some[List[f64]](vals) } else { None[List[f64]] }
+  }
+
+  // W313: the mutant `player-drop-on-leave` forgets the person's stored row as well
+  pub fn playerForget(self: &uni, who: &str) {
+    var keep = List[PlayerChange]();
+    each c in &self.playerRows { if c.who.view() != who { keep.push(PlayerChange(c.who.clone(), c.field, c.bits)); } }
+    self.playerRows = keep;
+    match &uni self.kept { case var &uni Some(k) { _ = k.dropPlayer(who); } else {} }
+  }
+
   // The end of a step. The changes go to the writer (W386), which commits them in groups and does not make the step wait;
   // before `start` (only Sim's step 0, an old journal's carry-over) they are written here. Always true: the writer ends the process
   // when its store fails (it cannot keep its word)
@@ -238,13 +321,15 @@ pub struct NamedStore {
     }
     var applied = List[Applied]();
     each p in &*presses { applied.push(Applied(String.from(p.who.view()), p.epoch, p.seq)); }
+    var mine = List[PlayerChange]();      // W313: the people's changed values, in the same transaction as the rest
+    if !self.leaveOnly { self.playerChanges(rules, NO_BY, &mut mine); }
     self.submitted = step;
     match &self.writer {
-      case let Some(w) { w.submit(step, now, applied); }
+      case let Some(w) { w.submit(step, now, applied, mine); }
       case is None[StoreWriter] {
         match &uni self.kept {
           case var &uni Some(k) {
-            match k.endStepApplied(&now, &applied) {
+            match k.endStepAll(&now, &applied, &mine) {
               case let Ok(u) {}
               case let Err(e) { return false; }
             }
