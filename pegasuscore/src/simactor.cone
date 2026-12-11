@@ -255,6 +255,8 @@ pub actor Sim {
   later: List[LaterPress];          // presses waiting for their step, in the order they came
   marks: List[Applied];             // W321, server: the numbered presses in 'arrived', to be recorded as applied at the next admit
   appliedNow: List[Applied];        // W321, server: the numbered presses this step applied; committed with the step
+  awaiting: List[Applied];          // W386, server: presses applied, not yet told so: held until the step that wrote them is committed
+  awaitingStep: List[u64];          // the step of each of 'awaiting'
   pressTab: List[Applied];          // W321, server: the newest press seq applied, by sender and epoch (the store's, and the guests' in memory only)
   epoch: u64;                       // W321, client: this connection's epoch, random, chosen when it first dials (the Hello names it)
   pressNext: u32;                   // W321, client: the seq of its next press, from 1
@@ -271,7 +273,7 @@ pub actor Sim {
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
       Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), String(), 0u64, false, 0u64, 0., 0u64, mutant, None[Published],
       NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
-      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied](), 0u64, 1u32, List[HeldPress](), SocketAddr.localhost(0u16), 0u64, false, false, 0i64, 0i64);
+      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied](), List[u64](), List[Applied](), 0u64, 1u32, List[HeldPress](), SocketAddr.localhost(0u16), 0u64, false, false, 0i64, 0i64);
   }
 
   // Loader -> Sim (event): the world has the island's land: a client waits for its own bake before it compares definitions
@@ -449,6 +451,7 @@ pub actor Sim {
             case is Err { print <- "pegasus-server: the old journal is in the store but its folder could not be renamed; it would be read again only if the store is removed\n"; }
           }
         }
+        match &uni named { case var &uni Some(s) { s.start(io.net.commitEvery); } else {} }
       }
       if mutantIs("anim-never") { rules.anim.mutant = ANIM_MUTANT_NEVER; }
       if mutantIs("anim-twice") { rules.anim.mutant = ANIM_MUTANT_TWICE; }
@@ -697,6 +700,13 @@ pub actor Sim {
         next = next + i64.from(STEP_NS);
       }
     }
+    if role == SIM_SERVER {
+      var held = named.take();
+      var w = None[StoreWriter];
+      match &held { case let Some(s) { w = s.writerHandle(); } case is None[NamedStore] {} }
+      named = held;
+      match w { case let Some(wr) { let n = await wr.close(); print <- "sim: store closed, "; print <- n; print <- " commits\n"; } case is None[StoreWriter] {} }
+    }
     self.leaveNet();
     _ = await aio.sleep(Duration.fromMillis(150i64));   // the goodbye leaves before the socket does
     self.closeNet();
@@ -799,24 +809,53 @@ pub actor Sim {
           if u64.from(m.seq) >= dieBefore { print <- "pegasus-server: dying at step "; print <- step; print <- " before its commit (PEGASUS_PRESS_DIE_BEFORE)\n"; libc.exit(9i32); }
         }
       }
+      // W386: the step's changes go to the writer, which commits them off the step in groups; a press is told applied only once the step that wrote it is committed
+      var kept = step;
+      var behind = 0u64;
+      let early = mutantIs("writer-ack-early");   // (the check's mutant: told at once, as before the writer)
       var held = named.take();
       match &uni held {
-        case var &uni Some(s) { if !s.endStep(&mut rules, step, &appliedNow) { print <- "pegasus-server: the store failed; the server stops\n"; libc.exit(1i32); } }
-        else {}
+        case var &uni Some(s) {
+          var told = List[Applied]();
+          told <-> appliedNow;
+          if early { each m in &told { awaiting.push(Applied(String.from(m.who.view()), m.epoch, m.seq)); awaitingStep.push(step); } }
+          if !s.endStep(&mut rules, step, &told) { print <- "pegasus-server: the store failed; the server stops\n"; libc.exit(1i32); }
+          if mutantIs("sim-waits-for-commit") { while s.committedStep() < step { busyFor(1u64); } }
+          if !early {
+            each m in &told { awaiting.push(Applied(String.from(m.who.view()), m.epoch, m.seq)); awaitingStep.push(step); }
+            kept = s.committedStep();
+          }
+          behind = s.behind();
+        }
+        else {
+          var told = List[Applied]();
+          told <-> appliedNow;
+          each m in &told { awaiting.push(Applied(String.from(m.who.view()), m.epoch, m.seq)); awaitingStep.push(step); }
+        }
       }
       named = held;
+      if behind > 2u64 * STEP_HZ && step % STEP_HZ == 0u64 { print <- "sim: store writer is "; print <- behind; print <- " steps behind\n"; }
       // W321: what was written is applied. (Without --store there is no durability: the table lives as long as the process.)
       let dieAfter = nsEnv("PEGASUS_PRESS_DIE_AFTER");
       var dying = false;
-      var done = List[Applied]();
-      done <-> appliedNow;
-      each m in &done {
-        print <- "sim: press applied who="; printStr(m.who.view()); print <- " epoch="; print <- m.epoch; print <- " seq="; print <- m.seq; print <- " step="; print <- step; print <- "\n";
-        self.pressNote(m);
-        each r in &mut net.clients { if r.epoch == m.epoch && r.who.view() == m.who.view() && r.pressDone < m.seq { r.pressDone = m.seq; } }
-        if dieAfter != 0u64 && u64.from(m.seq) >= dieAfter { dying = true; }
+      var rest = List[Applied]();
+      var restStep = List[u64]();
+      var n = 0usize;
+      while n < awaiting.len() {
+        let m = Applied(String.from(awaiting[n].who.view()), awaiting[n].epoch, awaiting[n].seq);
+        if *awaitingStep[n] <= kept {
+          print <- "sim: press applied who="; printStr(m.who.view()); print <- " epoch="; print <- m.epoch; print <- " seq="; print <- m.seq; print <- " step="; print <- step; print <- "\n";
+          self.pressNote(&m);
+          each r in &mut net.clients { if r.epoch == m.epoch && r.who.view() == m.who.view() && r.pressDone < m.seq { r.pressDone = m.seq; } }
+          if dieAfter != 0u64 && u64.from(m.seq) >= dieAfter { dying = true; }
+        } else {
+          rest.push(Applied(String.from(m.who.view()), m.epoch, m.seq));
+          restStep.push(*awaitingStep[n]);
+        }
+        n = n + 1usize;
       }
-      if dying { print <- "pegasus-server: dying at step "; print <- step; print <- " after its commit, before its acknowledgement (PEGASUS_PRESS_DIE_AFTER)\n"; libc.exit(9i32); }
+      awaiting = rest;
+      awaitingStep = restStep;      if dying { print <- "pegasus-server: dying at step "; print <- step; print <- " after its commit, before its acknowledgement (PEGASUS_PRESS_DIE_AFTER)\n"; libc.exit(9i32); }
       self.sendSnapshots(); self.hangUps();
     }
     self.remember(atNs);

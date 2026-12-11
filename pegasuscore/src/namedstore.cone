@@ -202,7 +202,9 @@ pub struct NamedStore {
     }
   }
 
-  // The end of a step. False: the store failed, and the server must stop (it cannot keep its word)
+  // The end of a step. The changes go to the writer (W386), which commits them in groups and does not make the step wait;
+  // before `start` (only Sim's step 0, an old journal's carry-over) they are written here. Always true: the writer ends the process
+  // when its store fails (it cannot keep its word)
   // 'presses': those this step applied (W321), written in the same transaction, even when nothing else changed
   pub fn endStep(self: &uni, rules: &mut SimRules, step: u64, presses: &List[Applied]) bool {
     var now = List[Change]();
@@ -223,28 +225,32 @@ pub struct NamedStore {
       if s < self.offsets.len() && !sjSameVec(*self.offsets[s], l.offset) { self.noteOffset(s, l.offset, &mut now); }
     }
     if !self.placeAtCheckpoint { self.placeChanges(rules, &mut now); }
-    if now.len() > 0usize || presses.len() > 0usize {
-      let t0 = Instant.now().nanos();
-      match self.kept.endStepApplied(&now, presses) {
-        case let Ok(u) {}
-        case let Err(e) { return false; }
-      }
-      if self.timing != 0u64 { self.cost(u64.from((Instant.now().nanos() - t0) / 1000i64)); }
-    }
     if step % 60u64 == 0u64 {
-      var later = List[Change]();
       i = 0usize;
       while i < self.offsets.len() {
         let slot = u32.from(i);
         if !rules.slots.glidingSlot(slot) && !sjSameVec(*self.offsets[i], rules.slots.offsetOf(slot)) {
-          self.noteOffset(i, rules.slots.offsetOf(slot), &mut later);
+          self.noteOffset(i, rules.slots.offsetOf(slot), &mut now);
         }
         i = i + 1usize;
       }
-      if self.placeAtCheckpoint { self.placeChanges(rules, &mut later); }
-      match self.kept.checkpoint(&later) {
-        case let Ok(u) {}
-        case let Err(e) { return false; }
+      if self.placeAtCheckpoint { self.placeChanges(rules, &mut now); }
+    }
+    var applied = List[Applied]();
+    each p in &*presses { applied.push(Applied(String.from(p.who.view()), p.epoch, p.seq)); }
+    self.submitted = step;
+    match &self.writer {
+      case let Some(w) { w.submit(step, now, applied); }
+      case is None[StoreWriter] {
+        match &uni self.kept {
+          case var &uni Some(k) {
+            match k.endStepApplied(&now, &applied) {
+              case let Ok(u) {}
+              case let Err(e) { return false; }
+            }
+          }
+          else {}
+        }
       }
     }
     if self.dieAfter != 0u64 {
@@ -257,22 +263,40 @@ pub struct NamedStore {
     true
   }
 
-  // One commit's cost; every 600 of them (or the window asked for), their mean, 99th percentile and longest
-  fn cost(self: &mut, us: u64) {
-    self.costs.push(us);
-    let window = if self.timing > 1u64 { usize.from(self.timing) } else { 600usize };
-    if self.costs.len() < window { return; }
-    var sorted = List[u64]();
-    var total = 0u64;
-    each c in &self.costs {
-      total = total + *c;
-      sorted.push(*c);
-      var k = sorted.len() - 1usize;
-      while k > 0usize && *sorted[k - 1usize] > *c { sorted.set(k, *sorted[k - 1usize]); k = k - 1usize; }
-      sorted.set(k, *c);
+  /// Hand the store to its writer actor (W386): from now on each step's changes are committed off the step, in groups of at least 'floor' steps
+  pub fn start(self: &uni, floor: u64) {
+    let kept = self.kept.take();
+    match kept {
+      case let Some(k) {
+        var w: LatestWriter;
+        var r: Committed;
+        w, r = committedCell();
+        self.writer = Some[StoreWriter](StoreWriter(k, w, floor, nsEnv("PEGASUS_STORE_SLOW_MS"), nsEnv("PEGASUS_STORE_TIMING")));
+        self.committed = Some[Committed](r);
+      }
+      case is None[WorldStore[SqliteEngine]] {}
     }
-    print <- "pegasus-server: store: "; print <- u64.from(window); print <- " commits, mean "; print <- total / u64.from(window); print <- " us, p99 "; print <- *sorted[(window * 99usize - 1usize) / 100usize];
-    print <- " us, max "; print <- *sorted[window - 1usize]; print <- " us\n";
-    self.costs.clear();
+  }
+
+  /// The newest step the writer has committed (before `start`, what was written directly: the newest step handed over)
+  pub fn committedStep(self: &uni) u64 {
+    match &uni self.committed {
+      case var &uni Some(c) { c.newest() }
+      else { self.submitted }
+    }
+  }
+
+  /// How many steps the writer is behind
+  pub fn behind(self: &uni) u64 {
+    let c = self.committedStep();
+    if self.submitted > c { self.submitted - c } else { 0u64 }
+  }
+
+  /// The writer, to close at a clean stop
+  pub fn writerHandle(self: &) Option[StoreWriter] {
+    match &self.writer {
+      case let Some(w) { Some[StoreWriter](w.clone()) }
+      case is None[StoreWriter] { None[StoreWriter] }
+    }
   }
 }
