@@ -1,0 +1,181 @@
+// The writer actor (W386): owns the world's store and commits off the server's step.
+//
+// Sim ends each step by sending the step's changes (`submit`) and does not wait. The Writer commits GROUPS: as soon as one commit
+// ends it commits everything that arrived meanwhile, as one transaction (a commit costs about one disk flush whatever it holds;
+// W307). `floor` (--commit-every N) is the fewest steps a commit waits for; 1 commits whatever has arrived. The synchronous
+// setting stays FULL, so a commit that returned is on the disk.
+//
+// What was kept is told by `Committed`: the newest step whose commit returned. Anything a person is told is kept (the applied
+// press seq in the personal snapshot) is held back by Sim until its step is at or below that.
+//
+// Changes to the same field in the queue keep only the latest value, so the queue is bounded by the size of the world however far
+// behind the disk is.
+
+/// The newest step the Writer has committed, read without waiting (0: none yet)
+pub struct Committed is Move, Sendable {
+  cell: LatestReader;
+  bytes: List[u8];
+  seen: u64;
+  last: u64;
+
+  /// The newest committed step
+  pub fn newest(self: &mut) u64 {
+    match cell.readNewer(seen, bytes.viewMut()) {
+      case let Some(got) {
+        seen = got.version;
+        var v = 0u64;
+        var i = 0usize;
+        while i < 8usize && i < got.len { v = v | (u64.from(bytes[i]) << u64.from(8usize * i)); i = i + 1usize; }
+        last = v;
+      }
+      case is None[CellRead] {}
+    }
+    last
+  }
+}
+
+fn sameField(a: &Change, b: &Change) bool { a.kind == b.kind && a.at == b.at && a.place == b.place && a.word == b.word }
+
+fn busyMs(ms: u64) {
+  let end = Instant.now().nanos() + i64.from(ms * 1000000u64);
+  while Instant.now().nanos() < end {}
+}
+
+/// The committed-step cell: its two ends
+pub fn committedCell() LatestWriter, Committed {
+  var w: LatestWriter;
+  var r: LatestReader;
+  w, r = latestCell(8usize);
+  var b = List[u8]();
+  b.resize(8usize, 0u8);
+  w, Committed(r, b, 0u64, 0u64)
+}
+
+pub actor StoreWriter {
+  kept: WorldStore[SqliteEngine];
+  done: LatestWriter;
+  pending: List[Change];            // the changes not yet committed, one per field (the latest)
+  presses: List[Applied];           // the presses not yet committed, one per sender and epoch (the latest)
+  newest: u64;                      // the newest step in 'pending'
+  first: u64;                       // the step at which the queue became non-empty (0: empty)
+  committing: bool;                 // a `submit` is working through what arrived
+  closed: bool;
+  floor: u64;                       // --commit-every: a commit waits for this many steps (at least 1)
+  slowMs: u64;                      // test only (PEGASUS_STORE_SLOW_MS): each commit takes this much longer
+  timing: u64;                      // PEGASUS_STORE_TIMING=N: say what each N commits cost (1: each 600)
+  costs: List[u64];                 // microseconds, one per commit
+  commits: u64;
+
+  pub fn init(self: &new, kept: WorldStore[SqliteEngine], done: LatestWriter, floor: u64, slowMs: u64, timing: u64) {
+    *self = Self(kept, done, List[Change](), List[Applied](), 0u64, 0u64, false, false, if floor == 0u64 { 1u64 } else { floor }, slowMs, timing, List[u64](), 0u64);
+  }
+
+  /// Sim -> Writer (event): the changes of step 'step' and the presses it applied. Commits happen after, in groups
+  pub async fn submit(self, step: u64, changes: List[Change], applied: List[Applied]) {
+    if closed { return; }
+    self.merge(&changes, &applied);
+    if step > newest { newest = step; }
+    if first == 0u64 && (pending.len() > 0usize || presses.len() > 0usize) { first = step; }
+    if first == 0u64 {
+      // nothing queued: everything up to this step is already kept
+      var told = step;
+      _ = done.put(mem.sliceFromParts(&told as *u64 as *u8, 8usize));
+      return;
+    }
+    if committing { return; }
+    committing = true;
+    var go = true;
+    while go {
+      // let what arrived meanwhile join this commit
+      _ = await aio.sleepUntil(Instant.now());
+      if first == 0u64 || newest + 1u64 < first + floor { go = false; } else { self.commitNow(); }
+    }
+    committing = false;
+  }
+
+  /// Sim -> Writer: commit everything queued, close the store; the number of commits made. Asked once, at a clean stop
+  pub async fn close(self) u64 {
+    if !closed {
+      if first != 0u64 { self.commitNow(); }
+      kept.close();
+      closed = true;
+    }
+    commits
+  }
+
+  fn merge(self: &mut, changes: &List[Change], applied: &List[Applied]) {
+    var n = 0usize;
+    while n < changes.len() {
+      let c = *changes[n];
+      var at = pending.len();
+      var i = 0usize;
+      while i < pending.len() {
+        if sameField(&pending[i], &c) { at = i; }
+        i = i + 1usize;
+      }
+      if at < pending.len() { pending.set(at, c); } else { pending.push(c); }
+      n = n + 1usize;
+    }
+    n = 0usize;
+    while n < applied.len() {
+      let who = String.from(applied[n].who.view());
+      let epoch = applied[n].epoch;
+      let seq = applied[n].seq;
+      var at = presses.len();
+      var i = 0usize;
+      while i < presses.len() {
+        if presses[i].epoch == epoch && presses[i].who.view() == who.view() { at = i; }
+        i = i + 1usize;
+      }
+      if at < presses.len() {
+        if presses[at].seq < seq { presses[at].seq = seq; }
+      } else {
+        presses.push(Applied(who, epoch, seq));
+      }
+      n = n + 1usize;
+    }
+  }
+
+  // One transaction of everything queued, then 'done' says its newest step
+  fn commitNow(self: &uni) {
+    let t0 = Instant.now().nanos();
+    let step = newest;
+    var changes = List[Change]();
+    var applied = List[Applied]();
+    changes <-> pending;
+    applied <-> presses;
+    first = 0u64;
+    if slowMs != 0u64 { busyMs(slowMs); }
+    match kept.endStepApplied(&changes, &applied) {
+      case let Ok(u) {}
+      case let Err(e) {
+        var why = String(); why <- e;
+        print <- "pegasus-server: the store failed ("; printStr(why.view()); print <- "); the server stops\n";
+        libc.exit(1i32);
+      }
+    }
+    commits = commits + 1u64;
+    var told = step;
+    _ = done.put(mem.sliceFromParts(&told as *u64 as *u8, 8usize));
+    if timing != 0u64 { self.cost(u64.from((Instant.now().nanos() - t0) / 1000i64)); }
+  }
+
+  // One commit's cost; every 600 of them (or the window asked for), their mean, 99th percentile and longest
+  fn cost(self: &mut, us: u64) {
+    costs.push(us);
+    let window = if timing > 1u64 { usize.from(timing) } else { 600usize };
+    if costs.len() < window { return; }
+    var sorted = List[u64]();
+    var total = 0u64;
+    each c in &costs {
+      total = total + *c;
+      sorted.push(*c);
+      var k = sorted.len() - 1usize;
+      while k > 0usize && *sorted[k - 1usize] > *c { sorted.set(k, *sorted[k - 1usize]); k = k - 1usize; }
+      sorted.set(k, *c);
+    }
+    print <- "pegasus-server: store: "; print <- u64.from(window); print <- " commits, mean "; print <- total / u64.from(window); print <- " us, p99 "; print <- *sorted[(window * 99usize - 1usize) / 100usize];
+    print <- " us, max "; print <- *sorted[window - 1usize]; print <- " us\n";
+    costs.clear();
+  }
+}
