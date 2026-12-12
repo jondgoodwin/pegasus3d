@@ -212,9 +212,17 @@ try {
   # put-down waits for the next one. The server dies after the pick-up's commit (PEGASUS_PRESS_DIE_AFTER=1), while the put-down waits:
   # the put-down was not applied, so it must not be recorded as applied: the client sends it again and the move stands.
   # (A mutant that records a waiting press as applied on arrival survived this case: its record lands in the commit of the step the press runs in.)
-  $r = Run-Case 'h' @{ PEGASUS_PRESS_DIE_AFTER = '1' } $long 1 $long $true
+  # The death is timed by the step, not the clock: PEGASUS_PRESS_DIE_COMMIT=1 ends the server right after the commit of the step that applied the
+  # pick-up, before the next step, so the put-down is always still waiting. Mutant (server press-mark-early): the put-down's mark was
+  # committed with the pick-up's step, the client is not asked to send it again, and the move is lost.
+  # The server admits each press 3 steps late (PEGASUS_PRESS_LAG=3, as a stall would), so the put-down has arrived, and waits, when the pick-up is applied.
+  $r = Run-Case 'h' @{ PEGASUS_PRESS_DIE_COMMIT = '1'; PEGASUS_PRESS_LAG = '3' } $long 1 $long $true
   Say-Board 'H' $r.board $want
-  Check 'H: a crash while the put-down waits for its step: it is sent again and the move stands' (Same $r.board $want)
+  Check 'H: a crash right after the pick-up'' commit, while the put-down waits for its step: it is sent again and the move stands' (Same $r.board $want)
+  Check 'H: the server died by the hook (not by luck)' (@(Select-String -Path $r.servers[0].out -Pattern 'right after its commit \(PEGASUS_PRESS_DIE_COMMIT\)').Count -eq 1)
+  $r = Run-Case 'hm' @{ PEGASUS_PRESS_DIE_COMMIT = '1'; PEGASUS_PRESS_LAG = '3'; PEGASUS_MUTANT = 'press-mark-early' } $long 1 $long $true
+  Say-Board 'H mutant press-mark-early' $r.board $want
+  Check 'H mutant (a waiting press marked applied on arrival): the move is lost, so this test sees it' (-not (Same $r.board $want))
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }

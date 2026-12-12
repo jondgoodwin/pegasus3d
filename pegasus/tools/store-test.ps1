@@ -170,7 +170,8 @@ try {
   $s = Start-Server $dir $udp $j2
   $c = Start-Client 'mid' ($join + @('--steps', '900') + (Moves-Args 120 $game))
   $null = Wait-Text $c.out 'sim: joined as person' 40
-  Start-Sleep -Seconds 4      # inside the ten moves (about 7 s of presses)
+  # inside the ten moves: wait (up to 90 s) until the server has applied the fourth move's pick-up, not a fixed time (a busy machine missed 4 s)
+  $null = Wait-Text $s.out 'press applied who=.* seq=7 step' 90
   Kill-Server $s
   Stop-Process -Id $c.proc.Id -Force -ErrorAction SilentlyContinue
   $s = Start-Server $dir $udp $j2

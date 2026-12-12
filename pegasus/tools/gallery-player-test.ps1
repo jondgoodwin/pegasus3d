@@ -189,6 +189,48 @@ try {
   Write-Output "   after the upgrade, Ada: $($pa.line)"
   Check 'part 4: after the added field, the counts are back (2 and 3) and bestStreak is 0' (((Count-Of $pa.mine 'shotCount') -eq 2) -and ((Count-Of $pk.mine 'shotCount') -eq 3) -and ((Count-Of $pa.mine 'bestStreak') -eq 0) -and ((Count-Of $pk.mine 'bestStreak') -eq 0))
   Kill-P $s.proc
+
+  # --- 5 (W402, W395's slow-commit case): the store's commit takes 3 s (PEGASUS_STORE_SLOW_MS), and Ada shoots a bird (her third).
+  #     5a: the server is killed after the shot and before its commit: the shooter must never have been shown 3, and on rejoin has 2.
+  #     5b: the server is killed after the commit: the shooter was shown 3, and on rejoin the 3 stands.
+  #     (-Mutant players-before-commit: the count goes to the shooter at once: 5a fails.)
+  function Max-Own($c) {
+    $best = -1
+    foreach ($l in @(Get-Content $c.out | Where-Object { $_ -match '^sim: players:' })) { foreach ($m in [regex]::Matches($l, 'you\d+ shotCount=([-\d.e]+)')) { $v = [double]$m.Groups[1].Value; if ($v -gt $best) { $best = $v } } }
+    $best
+  }
+  function Shoot-Slow($tag, $waitAfterReceivedMs) {
+    $env:PEGASUS_STORE_SLOW_MS = '3000'; $env:PEGASUS_NETDIAG = '1'
+    $s = Start-Server $dir $udp $db "$tmp\jwks.json"
+    Remove-Item Env:\PEGASUS_STORE_SLOW_MS, Env:\PEGASUS_NETDIAG -ErrorAction SilentlyContinue
+    $c = Start-Shooter $tag $ada @('400,flock.b[3].body') 9000
+    $got = Wait-Text $s.out 'presslog received' 90
+    Start-Sleep -Milliseconds $waitAfterReceivedMs
+    $seen = Max-Own $c
+    Kill-P $s.proc; Kill-P $c.proc
+    [pscustomobject]@{ got = $got; seen = $seen }
+  }
+  function Rejoin-Count($tag) {
+    $s = Start-Server $dir $udp $db "$tmp\jwks.json"
+    $c = Start-Shooter $tag $ada @() 400
+    Finish $c 60
+    Kill-P $s.proc
+    Count-Of (Players $c).mine 'shotCount'
+  }
+  Make-Worlds $dir $udp $false
+  $r = Shoot-Slow 'ada5a' 800
+  Write-Output "   5a: the press arrived: $($r.got); the highest own count shown before the kill: $($r.seen)"
+  Check '5a: the shot reached the server' $r.got
+  Check '5a: killed after the shot and before its commit: the shooter was never shown 3' ($r.seen -eq 2)
+  $n = Rejoin-Count 'ada5a2'
+  Write-Output "   5a: after the rejoin Ada has $n"
+  Check '5a: on rejoin the count has not gone up (2)' ($n -eq 2)
+  $r = Shoot-Slow 'ada5b' 6000
+  Write-Output "   5b: the press arrived: $($r.got); the highest own count shown before the kill: $($r.seen)"
+  Check '5b: killed after the commit: the shooter was shown 3' ($r.got -and $r.seen -eq 3)
+  $n = Rejoin-Count 'ada5b2'
+  Write-Output "   5b: after the rejoin Ada has $n"
+  Check '5b: on rejoin the count stands (3)' ($n -eq 3)
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
