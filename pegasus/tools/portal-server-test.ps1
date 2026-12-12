@@ -34,9 +34,9 @@ $env:PEGASUS_TEST_TRUST_CA = Join-Path $certs 'cert.pem'
 $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
 $failed = 0
 function Check($what, $ok) { if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
-function Wait-Text($file, $pattern, $secs) {
+function Wait-Text($file, $pattern, $secs, $proc = $null) {   # ends on the text, or on $proc exiting (when given); $secs is the ceiling
   $end = (Get-Date).AddSeconds($secs)
-  while ((Get-Date) -lt $end) { if ((Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet)) { return $true }; Start-Sleep -Milliseconds 150 }
+  while ((Get-Date) -lt $end) { if ((Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet)) { return $true }; if ($proc -and $proc.HasExited) { return $false }; Start-Sleep -Milliseconds 150 }
   $false
 }
 function Free-Udp { $u = New-Object System.Net.Sockets.UdpClient 0; $p = $u.Client.LocalEndPoint.Port; $u.Close(); $p }
@@ -80,7 +80,7 @@ try {
     -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -WindowStyle Hidden
   $procs += $file
   $fport = 0
-  for ($i = 0; $i -lt 50 -and $fport -eq 0; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'on (\d+)')) { $fport = [int]$Matches[1] } }
+  for ($i = 0; $i -lt 600 -and $fport -eq 0 -and -not $file.HasExited; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'on (\d+)')) { $fport = [int]$Matches[1] } }
   if ($fport -eq 0) { Write-Output 'FAIL: the file server did not start'; exit 3 }
   $base = "https://127.0.0.1:$fport"
 
@@ -89,12 +89,12 @@ try {
     $p = Start-Process $srvExe -ArgumentList @('--port', "$port", '--world-dir', $folder, '--world-url', "$base/portalsb.ddd", '--loopback', '--dev-names', '--steps', '3600') `
       -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$tag.err") -PassThru -WindowStyle Hidden
     $script:procs += $p
-    if (-not (Wait-Text $so "Serving on UDP port $port" 30)) { Write-Host "FAIL: the server did not start: $srvExe (output: $so)"; exit 1 }
+    if (-not (Wait-Text $so "Serving on UDP port $port" 60 $p)) { Write-Host "FAIL: the server did not start: $srvExe (output: $so)"; exit 1 }
     [pscustomobject]@{ proc = $p; out = $so }
   }
   # --- 1 and 2: the crossing, with a second client already in B
   $s = Start-Server $dir $udp 'one'
-  Check 'the server is up on the pointer''s port' (Wait-Text $s.out "Serving on UDP port $udp" 30)
+  Check 'the server is up on the pointer''s port' (Wait-Text $s.out "Serving on UDP port $udp" 60)
   $second = Start-Process $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$udp", '--world-from-server', '--steps', '900') -RedirectStandardOutput (Join-Path $tmp 'c2.out') -RedirectStandardError (Join-Path $tmp 'c2.err') -PassThru -WindowStyle Hidden
   $procs += $second
   Check 'the second client is in B' (Wait-Text (Join-Path $tmp 'c2.out') 'sim: joined as person' 40)
@@ -119,7 +119,7 @@ try {
   Add-Content -Path (Join-Path $dir2 'portalsb.ddd') -Value "  part extraLamp: pointLight(reach: 4 m, color: color(1, 0.8, 0.5), intensity: 100 candela, source: 0.03 m), at: (0, 1, 0)"
   # the client fetches $dir's portalsb (with port $udp): the server listens there, reading the changed copy
   $s2 = Start-Server $dir2 $udp 'two'
-  Check 'the second server is up' (Wait-Text $s2.out "Serving on UDP port $udp" 30)
+  Check 'the second server is up' (Wait-Text $s2.out "Serving on UDP port $udp" 60)
   $o3 = & $exe --no-audio --world "$base/portalsa.ddd" --steps 900 --no-proximity --cross-at 60 2>&1 | Out-String
   Check 'a refused join cancels back into A' (($o3 -match 'player: the crossing is cancelled; the person is in zone 0 again') -and ($o3 -notmatch 'the person inhabits zone 1'))
   Check 'the reason is said once' ((@($o3 -split "`n" | Where-Object { $_ -match 'player: the world could not be joined' }).Count) -eq 1)
@@ -135,7 +135,7 @@ try {
 
   # --- 4b: the return trip: A to B (server), then through B's door back into A; the server then holds no person
   $s5 = Start-Server $dir $udp 'back'
-  $null = Wait-Text $s5.out "Serving on UDP port $udp" 30
+  $null = Wait-Text $s5.out "Serving on UDP port $udp" 60
   $o5 = & $exe --no-audio --world "$base/portalsa.ddd" --steps 1500 --no-proximity --cross-at 60 --cross-back-at 120 2>&1 | Out-String
   Check 'the person crossed into the server''s world and back: Player inhabits zone 2 (a new zone of portalsa) and zone 1 is retired' (($o5 -match 'the person inhabits zone 1') -and ($o5 -match 'the person inhabits zone 2') -and ($o5 -match 'zone 1 retired'))
   Start-Sleep -Milliseconds 800
@@ -148,7 +148,7 @@ try {
   $aText = Get-Content (Join-Path $dir 'portalsa.ddd') -Raw
   foreach ($case in @(@('rel', 'portalsb.ddd'), @('dots', 'sub/../portalsb.ddd'), @('root', '/portalsb.ddd'), @('full', "$base/portalsb.ddd"))) {
     $s6 = Start-Server $dir $udp "urls-$($case[0])"     # (a fresh server for each: one runs 3600 steps, a minute)
-    $null = Wait-Text $s6.out "Serving on UDP port $udp" 30
+    $null = Wait-Text $s6.out "Serving on UDP port $udp" 60
     $a6 = $aText -replace 'to: portalsb\b', ('to: "' + $case[1] + '"')
     Set-Content -Path (Join-Path $dir "portalsa-$($case[0]).ddd") -Value $a6 -NoNewline
     $o6 = & $exe --no-audio --world "$base/portalsa-$($case[0]).ddd" --steps 900 --no-proximity --cross-at 60 2>&1 | Out-String
@@ -201,7 +201,7 @@ try {
       for ($r = 1; $r -le $Runs; $r++) {
         Remove-Item -Recurse -Force $env:PEGASUS_MESH_CACHE -ErrorAction SilentlyContinue
         $s3 = Start-Server $dir $udp "lat-$mode-$r"
-        $null = Wait-Text $s3.out "Serving on UDP port $udp" 30
+        $null = Wait-Text $s3.out "Serving on UDP port $udp" 60
         $oo = & $exe --no-audio --world "$base/portalsa.ddd" --steps 1500 @flags 2>&1 | Out-String
         $first += (Figure $oo 'first frame drawn from zone 1: (\d+) us') / 1000
         $ctl += (Figure $oo 'first frame that is not the zone left: [a-z ]+, (\d+) us') / 1000

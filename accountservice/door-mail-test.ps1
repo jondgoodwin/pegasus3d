@@ -35,16 +35,27 @@ function SignIn($email) {
 function Registrations { @(Get-Content "$out\relay.txt" -ErrorAction SilentlyContinue | Where-Object { $_ -like "New registration: newbie@door.test*" }).Count }
 function Failures { @(Select-String -Path "$out\account.log" -Pattern "a door mail failed" -ErrorAction SilentlyContinue).Count }
 $owner = "boss@door.test"
-$sport = Get-Random -Minimum 9100 -Maximum 9400
-$aport = Get-Random -Minimum 8500 -Maximum 8900
-$url = "http://127.0.0.1:$aport"
+# The port a program bound (started with port 0), from its ready line (the regex's first group); 0 if it exits or says nothing in 60 s
+function Bound-Port($proc, $file, $pattern) {
+  $end = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $end) {
+    if (Test-Path $file) { $m = [regex]::Match((Get-Content $file -Raw), $pattern); if ($m.Success) { return [int]$m.Groups[1].Value } }
+    if ($proc.HasExited) { return 0 }
+    Start-Sleep -Milliseconds 100
+  }
+  0
+}
 Set-Content "$out\mode.txt" "fail"
-Set-Content "$out\smtp.env" "SMTP_HOST=127.0.0.1`nSMTP_PORT=$sport`nSMTP_USER=u`nSMTP_PASS=p`nSMTP_FROM=door@door.test"
-$relay = Start-Process -FilePath "python" -ArgumentList @("-I", "$here\tools\fake-smtp.py", "$sport", "$out\mode.txt", "$out\relay.txt") -PassThru -WindowStyle Hidden
+$relay = Start-Process -FilePath "python" -ArgumentList @("-u", "-I", "$here\tools\fake-smtp.py", "0", "$out\mode.txt", "$out\relay.txt") -RedirectStandardOutput "$out\relay.out" -RedirectStandardError "$out\relay.err" -PassThru -WindowStyle Hidden
 $p = $null
 try {
-  Start-Sleep -Milliseconds 800
-  $p = Start-Process -FilePath $exe -ArgumentList @("$aport", "$out\accounts.db", "--approved-only", "--owner", $owner, "--smtp", "$out\smtp.env", "--smtp-plain-for-test", "127.0.0.1", "--public-url", "https://door.test") -WorkingDirectory $here -RedirectStandardOutput "$out\account.log" -RedirectStandardError "$out\account.err" -PassThru -WindowStyle Hidden
+  $sport = Bound-Port $relay "$out\relay.out" 'fake-smtp: listening on 127\.0\.0\.1:(\d+)'
+  if ($sport -eq 0) { Write-Output "FAIL: the fake relay did not start"; exit 1 }
+  Set-Content "$out\smtp.env" "SMTP_HOST=127.0.0.1`nSMTP_PORT=$sport`nSMTP_USER=u`nSMTP_PASS=p`nSMTP_FROM=door@door.test"
+  $p = Start-Process -FilePath $exe -ArgumentList @("0", "$out\accounts.db", "--approved-only", "--owner", $owner, "--smtp", "$out\smtp.env", "--smtp-plain-for-test", "127.0.0.1", "--public-url", "https://door.test") -WorkingDirectory $here -RedirectStandardOutput "$out\account.log" -RedirectStandardError "$out\account.err" -PassThru -WindowStyle Hidden
+  $aport = Bound-Port $p "$out\account.log" 'listening on 127\.0\.0\.1:(\d+)'
+  if ($aport -eq 0) { Write-Output "FAIL: the account service did not start"; exit 1 }
+  $url = "http://127.0.0.1:$aport"
   $end = (Get-Date).AddSeconds(20)
   while ((Get-Date) -lt $end) { try { $null = Invoke-WebRequest -Uri "$url/activate" -UseBasicParsing; break } catch { Start-Sleep -Milliseconds 300 } }
   $o = SignIn $owner

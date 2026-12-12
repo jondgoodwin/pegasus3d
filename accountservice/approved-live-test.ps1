@@ -33,10 +33,21 @@ function MailCount($pattern) { @(Select-String -Path "$out\account.log" -Pattern
 # polls up to 10 s for the mail, then the count is what is there: the caller requires exactly one
 function WaitMail($pattern) { $end = (Get-Date).AddSeconds(10); while ((Get-Date) -lt $end -and (MailCount $pattern) -lt 1) { Start-Sleep -Milliseconds 200 }; MailCount $pattern }
 $owner = "boss@door.test"
-$aport = Get-Random -Minimum 8500 -Maximum 8900
-$url = "http://127.0.0.1:$aport"
+# The port a program bound (started with port 0), from its ready line (the regex's first group); 0 if it exits or says nothing in 60 s
+function Bound-Port($proc, $file, $pattern) {
+  $end = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $end) {
+    if (Test-Path $file) { $m = [regex]::Match((Get-Content $file -Raw), $pattern); if ($m.Success) { return [int]$m.Groups[1].Value } }
+    if ($proc.HasExited) { return 0 }
+    Start-Sleep -Milliseconds 100
+  }
+  0
+}
 $db = "$out\accounts.db"
-$p = Start-Process -FilePath $exe -ArgumentList @("$aport", $db, "--approved-only", "--owner", $owner) -WorkingDirectory $here -RedirectStandardOutput "$out\account.log" -RedirectStandardError "$out\account.err" -PassThru -WindowStyle Hidden
+$p = Start-Process -FilePath $exe -ArgumentList @("0", $db, "--approved-only", "--owner", $owner) -WorkingDirectory $here -RedirectStandardOutput "$out\account.log" -RedirectStandardError "$out\account.err" -PassThru -WindowStyle Hidden
+$aport = Bound-Port $p "$out\account.log" 'listening on 127\.0\.0\.1:(\d+)'
+if ($aport -eq 0) { Write-Output "FAIL: the account service did not start"; exit 1 }
+$url = "http://127.0.0.1:$aport"
 try {
   $end = (Get-Date).AddSeconds(20)
   while ((Get-Date) -lt $end) { try { $null = Invoke-WebRequest -Uri "$url/activate" -UseBasicParsing; break } catch { Start-Sleep -Milliseconds 300 } }

@@ -31,10 +31,17 @@ function CodeFor($email, $nth) {
 }
 function Verify($email, $nth) { (Call "POST" "/verify" @{ email = $email; code = (CodeFor $email $nth) } $null) }
 function Start-Service($extra) {
-  $script:aport = Get-Random -Minimum 8500 -Maximum 8900
-  $script:url = "http://127.0.0.1:$script:aport"
-  $args = @("$script:aport", "$out\accounts.db") + $extra
+  $args = @("0", "$out\accounts.db") + $extra
   $script:p = Start-Process -FilePath $exe -ArgumentList $args -WorkingDirectory $here -RedirectStandardOutput "$out\account.log" -RedirectStandardError "$out\account.err" -PassThru -WindowStyle Hidden
+  # the port the service bound, from its ready line; 0 if it exits or says nothing in 60 s
+  $script:aport = 0
+  $until = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $until -and $script:aport -eq 0 -and -not $script:p.HasExited) {
+    if (Test-Path "$out\account.log") { $m = [regex]::Match((Get-Content "$out\account.log" -Raw), 'listening on 127\.0\.0\.1:(\d+)'); if ($m.Success) { $script:aport = [int]$m.Groups[1].Value } }
+    if ($script:aport -eq 0) { Start-Sleep -Milliseconds 100 }
+  }
+  if ($script:aport -eq 0) { Write-Output "FAIL: the account service did not start"; exit 1 }
+  $script:url = "http://127.0.0.1:$script:aport"
   $end = (Get-Date).AddSeconds(20)
   while ((Get-Date) -lt $end) { try { $null = Invoke-WebRequest -Uri "$script:url/activate" -UseBasicParsing; break } catch { Start-Sleep -Milliseconds 300 } }
 }

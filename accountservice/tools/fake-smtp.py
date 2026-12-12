@@ -71,4 +71,6 @@ class S(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-S(("127.0.0.1", port), H).serve_forever()
+srv = S(("127.0.0.1", port), H)   # PORT 0: the system picks one, and the ready line says which
+print("fake-smtp: listening on 127.0.0.1:%d" % srv.server_address[1], flush=True)
+srv.serve_forever()

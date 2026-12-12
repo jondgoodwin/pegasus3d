@@ -25,13 +25,19 @@ function Start-P($name, $file, $argv) {
   $p = Start-Process -FilePath $file -ArgumentList $argv -WorkingDirectory $pg -RedirectStandardOutput "$out\$name.log" -RedirectStandardError "$out\$name.err" -PassThru -WindowStyle Hidden
   $script:procs += $p; $p
 }
-function Wait-Line($file, $pattern, $secs) {
+function Wait-Line($file, $pattern, $secs, $proc = $null) {   # ends on the line, or on $proc exiting (when given); $secs is the ceiling
   $end = (Get-Date).AddSeconds($secs)
   while ((Get-Date) -lt $end) {
     if ((Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet)) { return $true }
+    if ($proc -and $proc.HasExited) { return $false }
     Start-Sleep -Milliseconds 100
   }
   $false
+}
+# The port a program bound (it was started with port 0), from its ready line "<prefix>N"; 0 if it never printed one
+function Bound-Port($p, $file, $prefix) {
+  if (-not (Wait-Line $file ([regex]::Escape($prefix) + '\d+') 60 $p)) { return 0 }
+  [int](([regex]::Match((Get-Content $file -Raw), [regex]::Escape($prefix) + '(\d+)')).Groups[1].Value)
 }
 function Wait-Exit($p, $secs) { if (-not $p.WaitForExit($secs * 1000)) { Write-Host "TIMEOUT: pid $($p.Id)"; Stop-Process -Id $p.Id -Force } }
 $fail = 0
@@ -46,11 +52,10 @@ function Read-Token($dir) {
 function Holds($file, $text) { [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file)).Contains($text) }
 
 try {
-  $aport = Get-Random -Minimum 8500 -Maximum 8900
-  $port = Get-Random -Minimum 47200 -Maximum 48900
   Set-Content "$out\first-party.txt" @("# our own worlds", "https://jondgoodwin.com/", "test-world")
-  $acc = Start-P "account" $accExe @("$aport", "$out\accounts.db", "--first-party", "$out\first-party.txt")
-  if (-not (Wait-Line "$out\account.log" "isten|serving|port" 15)) { Start-Sleep -Seconds 1 }
+  $acc = Start-P "account" $accExe @("0", "$out\accounts.db", "--first-party", "$out\first-party.txt")
+  $aport = Bound-Port $acc "$out\account.log" "listening on 127.0.0.1:"
+  if ($aport -eq 0) { Write-Host "the account service did not start"; exit 1 }
   $url = "http://127.0.0.1:$aport"
   # sign in by an emailed code: the service prints the code on its console (the stand-in for mail); this script types it on the browser's stdin
   function Sign-In($email, $dir, $name, $log) {
@@ -64,7 +69,7 @@ try {
   $si = [System.Diagnostics.Process]::Start($psi)
   [Console]::InputEncoding = $inEnc
   $siOut = $si.StandardOutput.ReadToEndAsync()
-  if (-not (Wait-Line "$out\account.log" "the code for $email is \d{6}\s*$" 20)) { throw "no code printed" }
+  if (-not (Wait-Line "$out\account.log" "the code for $email is \d{6}\s*$" 60)) { throw "no code printed" }
   $code = (Select-String -Path "$out\account.log" -Pattern "the code for $email is (\d{6})").Matches[0].Groups[1].Value
   Write-Host "code typed: [$code]"
   # a new account: the code, then the holder's alias and age band
@@ -109,7 +114,7 @@ try {
   $si1 = [System.Diagnostics.Process]::Start($psi1)
   [Console]::InputEncoding = $inEnc1
   $si1Out = $si1.StandardOutput.ReadToEndAsync()
-  if (-not (Wait-Line "$out\account.log" "the code for zed@example.org is \d{6}\s*$" 20)) { throw "no code printed for zed" }
+  if (-not (Wait-Line "$out\account.log" "the code for zed@example.org is \d{6}\s*$" 60)) { throw "no code printed for zed" }
   $zcode = (Select-String -Path "$out\account.log" -Pattern "the code for zed@example.org is (\d{6})").Matches[0].Groups[1].Value
   $zb = [System.Text.Encoding]::ASCII.GetBytes("$zcode`n"); $si1.StandardInput.BaseStream.Write($zb, 0, $zb.Length); $si1.StandardInput.BaseStream.Flush(); $si1.StandardInput.Close()
   Wait-Exit $si1 30
@@ -128,9 +133,9 @@ try {
   # token, and the service then ends every sign-in of the account.)
   [IO.File]::WriteAllText("$out\dirA\refresh.txt", $token)
   Remove-Item "$out\dirA\refresh.sec"
-  $port0 = $port + 1
-  $srv0 = Start-P "server0" $srvExe @("--port", "$port0", "--loopback", "--world", "worlds\first.ddd", "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "900")
-  if (-not (Wait-Line "$out\server0.log" "Serving on UDP port" 60)) { Write-Host "first server did not start"; exit 1 }
+  $srv0 = Start-P "server0" $srvExe @("--port", "0", "--loopback", "--world", "worlds\first.ddd", "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "900")
+  $port0 = Bound-Port $srv0 "$out\server0.log" "Serving on UDP port "
+  if ($port0 -eq 0) { Write-Host "first server did not start"; exit 1 }
   $m = Start-P "clientM" $exe @("--no-audio", "--join", "127.0.0.1:$port0", "--world", "worlds\first.ddd", "--steps", "200", "--stand", "--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA", "--lock", "4321")
   Wait-Exit $m 120
   Wait-Exit $srv0 120
@@ -140,22 +145,23 @@ try {
   Check "the store holds the rotated token" ($next.Length -gt 20 -and $next -ne $token)
   if ($Mutant -ne "") { $env:PEGASUS_MUTANT = $Mutant }
   $world = "worlds\first.ddd"
-  $srv = Start-P "server" $srvExe @("--port", "$port", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "4200", $(if ($Mutant -eq "allow-guests") { "--allow-guests" }))
+  $srv = Start-P "server" $srvExe @("--port", "0", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "4200", $(if ($Mutant -eq "allow-guests") { "--allow-guests" }))
   Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
-  if (-not (Wait-Line "$out\server.log" "Serving on UDP port" 30)) { Write-Host "server did not start"; exit 1 }
+  $port = Bound-Port $srv "$out\server.log" "Serving on UDP port "
+  if ($port -eq 0) { Write-Host "server did not start"; exit 1 }
   $cl = @("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "200", "--stand")
   # A refresh token is spent once it is used, and using it again ends every sign-in of the account. So the signed-in browsers
   # (A, then E, then C) take it in turn: each starts only when the one before has kept its new token.
   $a = Start-P "clientA" $exe ($cl + @("--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA", "--lock", "4321"))
   $f = Start-P "clientF" $exe ($cl + @("--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirF"))
-  Start-Sleep -Milliseconds 1500
-  $b = Start-P "clientB" $exe ($cl + @("--world-id", "test-world", "--signin-dir", "$out\dirB", "--guest"))
+  [void](Wait-Line "$out\server.log" "joined: Mo, young, invited" 60)
+  $b =Start-P "clientB" $exe ($cl + @("--world-id", "test-world", "--signin-dir", "$out\dirB", "--guest"))
   $d = Start-P "clientD" $exe (@("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "1400", "--stand", "--world-id", "test-world", "--signin-dir", "$out\dirD", "--no-statement"))
-  [void](Wait-Line "$out\server.log" "joined: Ada L, adult" 20)
+  [void](Wait-Line "$out\server.log" "joined: Ada L, adult" 60)
   $e = Start-P "clientE" $exe ($cl + @("--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA", "--profile", "Konner"))
-  [void](Wait-Line "$out\server.log" "joined: Konner, young" 20)
+  [void](Wait-Line "$out\server.log" "joined: Konner, young" 60)
   $n = Start-P "clientN" $exe (@("--no-audio", "--join", "127.0.0.1:$port", "--world", $world, "--steps", "1400", "--stand", "--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA"))
-  [void](Wait-Line "$out\clientN.log" "signed no statement" 20)
+  [void](Wait-Line "$out\clientN.log" "signed no statement" 60)
   Copy-Item -Recurse "$out\dirA" "$out\dirC"
   $c = Start-P "clientC" $exe ($cl + @("--world-id", "other-world", "--account-url", $url, "--signin-dir", "$out\dirC", "--lock", "4321"))
   foreach ($p in @($a, $b, $c, $d, $e, $f, $n)) { Wait-Exit $p 120 }
@@ -173,9 +179,9 @@ try {
   Check "A joined with the alias and band the holder typed" (Has $sl "joined: Ada L, adult\s*$")
   Check "exactly three joined (A, E and F), got $joined" ($joined -eq 3)
   Check "A signed in from refresh.sec alone" (Has "$out\clientA.log" "answering the server as the signed-in person")
-  $port2 = $port + 2
-  $srv2 = Start-P "server2" $srvExe @("--port", "$port2", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--allow-guests", "--steps", "900")
-  if (-not (Wait-Line "$out\server2.log" "Serving on UDP port" 60)) { throw "the --allow-guests server did not start" }
+  $srv2 = Start-P "server2" $srvExe @("--port", "0", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--allow-guests", "--steps", "900")
+  $port2 = Bound-Port $srv2 "$out\server2.log" "Serving on UDP port "
+  if ($port2 -eq 0) { throw "the --allow-guests server did not start" }
   $g = Start-P "clientG" $exe @("--no-audio", "--join", "127.0.0.1:$port2", "--world", $world, "--steps", "200", "--stand", "--world-id", "test-world", "--signin-dir", "$out\dirB", "--guest")
   Wait-Exit $g 120
   Wait-Exit $srv2 120

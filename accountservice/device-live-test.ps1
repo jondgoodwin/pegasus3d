@@ -18,9 +18,20 @@ function Post($path, $obj, $token) {
   try { $r = Invoke-WebRequest -Uri "$url$path" -Method Post -Body ($obj | ConvertTo-Json -Compress) -ContentType "application/json" -Headers $h -UseBasicParsing; $c = $r.Content; if ($c -is [byte[]]) { $c = [Text.Encoding]::UTF8.GetString($c) }; @{ code = [int]$r.StatusCode; json = ($c | ConvertFrom-Json) } }
   catch { $resp = $_.Exception.Response; $t = ""; if ($resp) { $t = $_.ErrorDetails.Message }; $j = $null; try { $j = $t | ConvertFrom-Json } catch {}; @{ code = $(if ($resp) { [int]$resp.StatusCode } else { 0 }); json = $j } }
 }
-$aport = Get-Random -Minimum 8500 -Maximum 8900
+# The port a program bound (started with port 0), from its ready line (the regex's first group); 0 if it exits or says nothing in 60 s
+function Bound-Port($proc, $file, $pattern) {
+  $end = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $end) {
+    if (Test-Path $file) { $m = [regex]::Match((Get-Content $file -Raw), $pattern); if ($m.Success) { return [int]$m.Groups[1].Value } }
+    if ($proc.HasExited) { return 0 }
+    Start-Sleep -Milliseconds 100
+  }
+  0
+}
+$p = Start-Process -FilePath $exe -ArgumentList @("0", "$out\accounts.db") -WorkingDirectory $here -RedirectStandardOutput "$out\account.log" -RedirectStandardError "$out\account.err" -PassThru -WindowStyle Hidden
+$aport = Bound-Port $p "$out\account.log" 'listening on 127\.0\.0\.1:(\d+)'
+if ($aport -eq 0) { Write-Output "FAIL: the account service did not start"; exit 1 }
 $url = "http://127.0.0.1:$aport"
-$p = Start-Process -FilePath $exe -ArgumentList @("$aport", "$out\accounts.db") -WorkingDirectory $here -RedirectStandardOutput "$out\account.log" -RedirectStandardError "$out\account.err" -PassThru -WindowStyle Hidden
 try {
   $end = (Get-Date).AddSeconds(20)
   while ((Get-Date) -lt $end) { try { $null = Invoke-WebRequest -Uri "$url/activate" -UseBasicParsing; break } catch { Start-Sleep -Milliseconds 300 } }

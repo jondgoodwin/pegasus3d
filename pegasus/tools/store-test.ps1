@@ -30,9 +30,9 @@ $failed = 0
 $procs = @()
 $serial = 0
 function Check($what, $ok) { if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
-function Wait-Text($file, $pattern, $secs) {
+function Wait-Text($file, $pattern, $secs, $proc = $null) {   # ends on the text, or on $proc exiting (when given); $secs is the ceiling
   $end = (Get-Date).AddSeconds($secs)
-  while ((Get-Date) -lt $end) { if ((Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet)) { return $true }; Start-Sleep -Milliseconds 150 }
+  while ((Get-Date) -lt $end) { if ((Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet)) { return $true }; if ($proc -and $proc.HasExited) { return $false }; Start-Sleep -Milliseconds 150 }
   $false
 }
 function Free-Udp { $u = New-Object System.Net.Sockets.UdpClient 0; $p = $u.Client.LocalEndPoint.Port; $u.Close(); $p }
@@ -48,7 +48,7 @@ function Start-Server($dir, $port, $db) {
   $p = Start-Process $srvExe -ArgumentList $a -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$script:serial.err") -PassThru -WindowStyle Hidden
   Remove-Item Env:\PEGASUS_MUTANT, Env:\PEGASUS_PRESS_TOO_LATE_MS -ErrorAction SilentlyContinue
   $script:procs += $p
-  $null = Wait-Text $so "Serving on UDP port $port" 30
+  $null = Wait-Text $so "Serving on UDP port $port" 60 $p
   [pscustomobject]@{ proc = $p; out = $so }
 }
 function Start-Client($tag, [string[]]$argv) {
@@ -116,7 +116,7 @@ try {
     -RedirectStandardOutput $out -RedirectStandardError (Join-Path $tmp 'f.err') -PassThru -WindowStyle Hidden
   $procs += $file
   $fport = 0
-  for ($i = 0; $i -lt 50 -and $fport -eq 0; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'on (\d+)')) { $fport = [int]$Matches[1] } }
+  for ($i = 0; $i -lt 600 -and $fport -eq 0 -and -not $file.HasExited; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'on (\d+)')) { $fport = [int]$Matches[1] } }
   if ($fport -eq 0) { Write-Output 'FAIL: the file server did not start'; exit 3 }
   $script:base = "https://127.0.0.1:$fport"
   $join = @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand')
