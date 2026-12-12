@@ -3,12 +3,13 @@
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\sheet-desk-test.ps1 [-Scale 1.25]
 # Cases: register (+ wrong code, pasted code, toast), sign in again (typed code), --approved-only (the waiting sheet), and the mutants
 # tab-order-skips and paste-one-box, which must make the register run fail.
-param([string]$Scale = '1.0')
+param([string]$Scale = '1.0', [switch]$Big)     # -Big: a 1920x1080 window (the shots of the report: -Scale 1.25 with and without -Big)
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 $root = Split-Path -Parent $pg
 . (Join-Path $here 'testenv.ps1')
 $env:PEGASUS_UI_SCALE = $Scale
+if ($Big) { $env:PEGASUS_DRIVE_BIG = '1' }
 $exe = Join-Path $pg 'build\release\pegasus.exe'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl'
 $out = Join-Path $pg 'build\drive'
@@ -55,7 +56,12 @@ function Run-Flow($stk, $drive, $moreName, $how, $mutant) {
   Remove-Item (Join-Path $out "$moreName.txt") -ErrorAction SilentlyContinue
   if ($mutant) { $env:PEGASUS_MUTANT = $mutant }
   $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "sheet-desk-cache-$PID"
-  $p = Start-Process $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$($stk.port)", '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-url', $stk.url, '--signin-dir', "$st\dir", '--drive', (Join-Path $here "drive\$drive.drive"), '--drive-log', $log, '--drive-dir', $out) `
+  $script = Join-Path $here "drive\$drive.drive"
+  if ($Big) {      # 1920x1080: the strip's Sign in button is at another point
+    $script = Join-Path $out "$drive-big.drive"
+    (Get-Content (Join-Path $here "drive\$drive.drive")) -replace '^click 1200 22$', 'click 1814 27' | Set-Content $script
+  }
+  $p = Start-Process $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$($stk.port)", '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-url', $stk.url, '--signin-dir', "$st\dir", '--drive', $script, '--drive-log', $log, '--drive-dir', $out) `
     -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   $script:procs += $p
   if ($mutant) { Remove-Item Env:PEGASUS_MUTANT }
