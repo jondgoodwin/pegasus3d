@@ -61,10 +61,10 @@ function Finish($c, $secs) {
 }
 function Kill-Server($s) { Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue; $null = $s.proc.WaitForExit(5000) }
 
-function Moves-Args($from, $moves) {
+function Moves-Args($from, $moves, $together = $false) {
   $a = @(); $step = $from
   foreach ($m in $moves) {
-    $a += @('--press-part', "$step,pieces.$($m[0]).body"); $step += 15
+    $a += @('--press-part', "$step,pieces.$($m[0]).body"); if (-not $together) { $step += 15 }
     $a += @('--press-part', "$step,squares.sq[$($m[1])]"); $step += 15
   }
   $a
@@ -99,10 +99,10 @@ $move = @(, @('wp[4]', 28))
 # One case: a server with 'srvVars' runs a client playing one move (--reconnect, 'cliVars'); when the server ends by its own
 # hand it is started again after 'downSecs' on the same store, with 'srvVars2'. Returns the board the client's own final
 # read sees, the board a fresh client sees, and the servers.
-function Run-Case($name, $srvVars, $cliVars, $downSecs, $srvVars2 = @{}) {
+function Run-Case($name, $srvVars, $cliVars, $downSecs, $srvVars2 = @{}, $together = $false) {
   $db = Join-Path $tmp "$name.db"
   $s1 = Start-Server $script:dir $script:udp $db $srvVars
-  $c = Start-Client $name ($script:join + @('--reconnect', '--steps', '900') + (Moves-Args 120 $move)) $cliVars
+  $c = Start-Client $name ($script:join + @('--reconnect', '--steps', '900') + (Moves-Args 120 $move $together)) $cliVars
   $null = $s1.proc.WaitForExit(60000)
   if (-not $s1.proc.HasExited) { Write-Output "   the server did not end by its own hand ($name)"; Kill-Server $s1 }
   Start-Sleep -Seconds $downSecs
@@ -207,6 +207,22 @@ try {
   $r = Run-Case 'em' @{ PEGASUS_PRESS_DIE_LATE = '2'; PEGASUS_STORE_SLOW_MS = '3000'; PEGASUS_MUTANT = 'writer-ack-early' } $long 1 $long
   Say-Board 'E mutant writer-ack-early' $r.board $want
   Check 'E mutant (told before the commit): the move is lost, so this test sees it' (-not (Same $r.board $want))
+
+  # --- H (W402): the pick-up and the put-down leave the client in the same step; the server admits one press of a person a step, so the
+  # put-down waits for the next one. The server dies after the pick-up's commit (PEGASUS_PRESS_DIE_AFTER=1), while the put-down waits:
+  # the put-down was not applied, so it must not be recorded as applied: the client sends it again and the move stands.
+  # (A mutant that records a waiting press as applied on arrival survived this case: its record lands in the commit of the step the press runs in.)
+  # The death is timed by the step, not the clock: PEGASUS_PRESS_DIE_COMMIT=1 ends the server right after the commit of the step that applied the
+  # pick-up, before the next step, so the put-down is always still waiting. Mutant (server press-mark-early): the put-down's mark was
+  # committed with the pick-up's step, the client is not asked to send it again, and the move is lost.
+  # The server admits each press 3 steps late (PEGASUS_PRESS_LAG=3, as a stall would), so the put-down has arrived, and waits, when the pick-up is applied.
+  $r = Run-Case 'h' @{ PEGASUS_PRESS_DIE_COMMIT = '1'; PEGASUS_PRESS_LAG = '3' } $long 1 $long $true
+  Say-Board 'H' $r.board $want
+  Check 'H: a crash right after the pick-up'' commit, while the put-down waits for its step: it is sent again and the move stands' (Same $r.board $want)
+  Check 'H: the server died by the hook (not by luck)' (@(Select-String -Path $r.servers[0].out -Pattern 'right after its commit \(PEGASUS_PRESS_DIE_COMMIT\)').Count -eq 1)
+  $r = Run-Case 'hm' @{ PEGASUS_PRESS_DIE_COMMIT = '1'; PEGASUS_PRESS_LAG = '3'; PEGASUS_MUTANT = 'press-mark-early' } $long 1 $long $true
+  Say-Board 'H mutant press-mark-early' $r.board $want
+  Check 'H mutant (a waiting press marked applied on arrival): the move is lost, so this test sees it' (-not (Same $r.board $want))
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }

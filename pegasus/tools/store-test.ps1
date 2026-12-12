@@ -3,6 +3,7 @@
 # A. moves played, the server killed by its id, started again on the same store: the board equals the board before, move for move;
 #    more moves, killed again, all there.
 # B. a kill in the middle of a game's moves: after the restart the board is a whole number of the moves played, in order.
+# F2. (W318) a pick-up and its put-down sent in one step still make the move (mutant presses-bunched fails it).
 # E. without --store a restarted server starts the board afresh.
 # H. (W387) an old journal folder beside a store file not yet there is read into it once (fixtures\chess-journal, a log only;
 #    fixtures\chess-journal-snap, with snapshots): the board is its six moves, the folder is renamed journal.migrated-<time>.
@@ -169,7 +170,8 @@ try {
   $s = Start-Server $dir $udp $j2
   $c = Start-Client 'mid' ($join + @('--steps', '900') + (Moves-Args 120 $game))
   $null = Wait-Text $c.out 'sim: joined as person' 40
-  Start-Sleep -Seconds 4      # inside the ten moves (about 7 s of presses)
+  # inside the ten moves: wait (up to 90 s) until the server has applied the fourth move's pick-up, not a fixed time (a busy machine missed 4 s)
+  $null = Wait-Text $s.out 'press applied who=.* seq=7 step' 90
   Kill-Server $s
   Stop-Process -Id $c.proc.Id -Force -ErrorAction SilentlyContinue
   $s = Start-Server $dir $udp $j2
@@ -194,6 +196,18 @@ try {
   $fresh = Board-Now $join 'fresh'
   Write-Output "   a new world after a client's 240 steps: $($fresh.Count) pieces away from the file"
   Check 'a new chess world on a store: no part moves' ($fresh.Count -eq 0)
+  Kill-Server $s
+
+  # --- F2 (W318, the brief's case F): each pick-up leaves the client in the same step as its put-down, as a stall delivers them;
+  #     the server admits one press of a person a step, so the move is still made (-Mutant presses-bunched must fail this)
+  $j6 = Join-Path $tmp 'j6.db'
+  $s = Start-Server $dir $udp $j6
+  $together = @(); $kk = 0
+  foreach ($m in $game[0..2]) { $at = 120 + 30 * $kk++; $together += @('--press-part', "$at,pieces.$($m[0]).body", '--press-part', "$at,squares.sq[$($m[1])]") }
+  $null = Finish (Start-Client 'together' ($join + @('--steps', '300') + $together)) 90
+  $tg = Board-Now $join 'together2'
+  Say-Board 'after clicks sent in pairs' $tg (Expected $game[0..2])
+  Check 'a pick-up and its put-down that reach the server together still make the move' (Same $tg (Expected $game[0..2]))
   Kill-Server $s
 
   # --- G: killed between pick-up and put-down; the world's created rule, run on the start from the store, puts the piece back
