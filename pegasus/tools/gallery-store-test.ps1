@@ -163,6 +163,20 @@ try {
   Get-Content $s4.out | Where-Object { $_ -match 'pegasus-server: store: 2 commits' } | Select-Object -Last 8 | ForEach-Object { "   $_" }
   Check 'part 4: over 600 quiet steps the store commits at most 600/60 + 2 times' ($commits -le 12)
   Kill-Server $s4
+
+  # --- 5 (W434): a bird is shot, everyone leaves, the world rests (30 s), the server is killed while it rests: nothing is lost
+  $s5 = Start-Server $dir $udp (Join-Path $tmp 'rest.db') 0
+  $c5 = Start-Client 'shoot5' @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand', '--steps', '300', '--press-part', '100,flock.b[5].body')
+  $null = Finish $c5 60
+  $null = Wait-Text $s5.out 'sim: world rests' 60
+  Start-Sleep -Seconds 3
+  Check 'part 5: the world rested' ((Get-Content $s5.out -Raw) -match 'sim: world rests')
+  Kill-Server $s5
+  $s5b = Start-Server $dir $udp (Join-Path $tmp 'rest.db') 0
+  $v5 = Board-Now $udp 'after5'
+  Say-View 'after a kill while resting, a joiner' $v5
+  Check 'part 5: killed while resting and restarted: the shot bird gone, the billboard says 001' (($v5.down -eq 1) -and ($v5.score -eq 1) -and ($v5.moved -eq 50))
+  Kill-Server $s5b
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }

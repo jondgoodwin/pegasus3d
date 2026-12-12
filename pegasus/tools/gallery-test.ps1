@@ -8,13 +8,14 @@
 #    again the two birds are still gone and the billboard says 002;
 # 2. a second client, there from before the shots, sees the same: 48 birds up, 002, and every bird moves;
 # 3. with the wait shortened (the world's text) a bird shot just before everyone leaves is flying again when someone next comes,
-#    sooner than the wait could pass after their arrival, and the score stays;
+#    sooner than the wait could pass after their arrival, and the score stays; the world rested after 30 s of nobody (logged, under
+#    1.2 s of CPU in 60 s) and resumed, its clock `now` counting the rest (W434); 3b. a quick crossing (back within 10 s) does not rest it;
 # 4. a restarted server starts the world again: 50 birds, 000.
 # -Mutant runs the server (or both) with PEGASUS_MUTANT=NAME; the run must then FAIL:
-#    step-pause-empty (the server runs no step functions while nobody is there), snapshot-one-packet (a snapshot is one
+#    clock-stops-at-rest (`now` does not count the time the world rested; W434), snapshot-one-packet (a snapshot is one
 #    packet, as before W228).
 # Every run is --no-audio. Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
-param([string]$Mutant = '', [int]$Wait = 20)
+param([string]$Mutant = '', [int]$Wait = 50)
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
@@ -137,7 +138,9 @@ try {
   Check 'no client fetched the state file' (-not (Select-String -Path (Join-Path $tmp 'f.err') -Pattern 'galleryg.state' -Quiet))
   Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue
 
-  # --- 3: the wait shortened to $Wait s; the shooter leaves at once, nobody is there until after the wait
+  # --- 3: a world nobody is in rests after 30 s (no step functions, almost no CPU) and its clock goes on. The wait is $Wait s:
+  # the shot bird lands at about 4 s, the shooter leaves at about 7 s, the world rests at about 37 s (by then `now` is about 37, short of the wait),
+  # and a newcomer 100 s on finds the new bird flying, because `now` counted the rest. (PEGASUS_MUTANT=clock-stops-at-rest: it does not.)
   $dir3 = Join-Path $tmp 'w3'
   Make-Worlds $dir3 $udp $Wait
   Copy-Item (Join-Path $dir3 'galleryg.state.ddd') (Join-Path $dir 'galleryg.state.ddd') -Force
@@ -147,12 +150,33 @@ try {
   $left = Get-Date
   Say-View 'the shooter, leaving,' $v3
   Check 'the bird is gone and the billboard says 001 as the shooter leaves' (($v3.down -eq 1) -and ($v3.score -eq 1))
-  Start-Sleep -Seconds ($Wait + 3)
+  $null = Wait-Text $s3.out 'sim: world rests' 60
+  Start-Sleep -Seconds 5
+  $cpu0 = (Get-Process -Id $s3.proc.Id).TotalProcessorTime.TotalSeconds
+  Start-Sleep -Seconds 60
+  $cpu1 = (Get-Process -Id $s3.proc.Id).TotalProcessorTime.TotalSeconds
+  Write-Output ("   the resting server used {0:N2} s of CPU in 60 s ({1:N2}%)" -f ($cpu1 - $cpu0), (($cpu1 - $cpu0) / 60 * 100))
+  Check 'the resting server uses under 1.2 s of CPU in 60 s (2%)' (($cpu1 - $cpu0) -lt 1.2)
+  $rest = [int](100 - ((Get-Date) - $left).TotalSeconds)
+  if ($rest -gt 0) { Start-Sleep -Seconds $rest }
   $c4 = Start-Client 'later' @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand', '--steps', '240')
   $v4 = Read-View (Finish $c4 60)
   Say-View "someone $([int]((Get-Date) - $left).TotalSeconds) s later (4 s of its own)," $v4
-  Check "nobody was there for $($Wait + 3) s: the new bird is flying, and the billboard still says 001" (($v4.down -eq 0) -and ($v4.moved -eq 50) -and ($v4.score -eq 1))
+  Check "nobody was there for 100 s (the wait is $Wait s, the world rested): the new bird is flying, and the billboard still says 001" (($v4.down -eq 0) -and ($v4.moved -eq 50) -and ($v4.score -eq 1))
+  $l3 = Get-Content $s3.out -Raw
+  Check 'the server logged that the world rested and resumed' (($l3 -match 'sim: world rests') -and ($l3 -match 'sim: world resumes after'))
   Stop-Process -Id $s3.proc.Id -Force -ErrorAction SilentlyContinue
+
+  # --- 3b: a quick crossing: out and back within 10 s, the world does not rest and every bird goes on moving
+  $s3b = Start-Server $dir3 $udp 'cross'
+  $ca = Start-Client 'xa' @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand', '--steps', '300')
+  $null = Finish $ca 60
+  Start-Sleep -Seconds 8
+  $cb = Start-Client 'xb' @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand', '--steps', '240')
+  $vb = Read-View (Finish $cb 60)
+  Say-View 'someone back after 8 s,' $vb
+  Check 'a quick crossing: the world did not rest, and all 50 birds move' (($vb.moved -eq 50) -and ((Get-Content $s3b.out -Raw) -notmatch 'sim: world rests'))
+  Stop-Process -Id $s3b.proc.Id -Force -ErrorAction SilentlyContinue
 
   # --- 4: the same server program started again
   $s4 = Start-Server $dir3 $udp 'restart'
