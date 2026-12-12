@@ -34,7 +34,7 @@ function Start-P($st, $name, $file, $argv) {
 function Wait-Port($proc, $file, $pattern) {
   $end = (Get-Date).AddSeconds(60)
   while ((Get-Date) -lt $end) {
-    if (Test-Path $file) { $m = [regex]::Match([string](Get-Content $file -Raw), $pattern); if ($m.Success) { return [int]$m.Groups[1].Value } }
+    if (Test-Path $file) { $m = [regex]::Match("$(Get-Content $file -Raw)", $pattern); if ($m.Success) { return [int]$m.Groups[1].Value } }
     if ($proc.HasExited) { return 0 }
     Start-Sleep -Milliseconds 100
   }
@@ -49,7 +49,7 @@ function Start-Stack($tag, $approvedOnly) {
   $av = @("0", "$st\accounts.db", '--first-party', "$st\first-party.txt")
   if ($approvedOnly) { $av += @('--approved-only', '--owner', 'boss@door.test') }
   $acc = Start-P $st 'account' (Join-Path $root 'accountservice\build\debug\accountservice.exe') $av
-  $aport = Wait-Port $acc "$st\account.log" 'listening on 127\.0\.0\.1:'   # port 0: the service says which it bound
+  $aport = Wait-Port $acc "$st\account.log" 'listening on 127\.0\.0\.1:(\d+)'   # port 0: the service says which it bound
   if ($aport -eq 0) { throw 'the account service did not start' }
   $url = "http://127.0.0.1:$aport"
   $end = (Get-Date).AddSeconds(60)

@@ -1,25 +1,16 @@
-# W432 handover (lane 4124)
-
-Brief: C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\brief-w432-free-ports-2026-12-11.md
-Worktree C:\src\pegasus3d-wt-4124, branch w432-free-ports, head eea8120 (committed). Second copy for side-by-side runs: C:\src\pegasus3d-wt-4124b (branch w432-copy-b, at 60009af: needs `git merge w432-free-ports`-equivalent, i.e. `git -C ..4124b reset --hard w432-free-ports`, before the next round; the sheet tests are not in merge-checks so it makes no difference to the rounds).
-Shell in-place edits (sed -i, python writes) are blocked by a hook: use the Edit tool. `sleep N` alone is blocked: poll with a PowerShell loop (Start-Sleep 10 x 20).
-
-## Findings
-- accountservice (port 0, prints "account-service: listening on 127.0.0.1:N"), pegasusserver (--port 0, prints "Serving on UDP port N" with the bound port) and worldserve.py (--port 0, "on N") ALREADY took port 0: no source change in them.
-- gallery/chess/store/gallery-store/portal-server tests keep Free-Udp for the game server: the world files name the server's udp port ("server: localhost:PORT") and tests restart the server on the same port, so it can't be 0 without changing what the tests check. (Free-Udp asks the OS for a random free port: no fixed range.) Say so in the report.
-
-## Done (committed)
-- gallery, chess, store, gallery-store, portal-server tests: Wait-Text takes an optional process and ends when it exits; every server ready-line ceiling is 60 s (was 30); the file server's port wait is 60 s (was 5 s) and ends on its exit.
-- signin-test, closed-door-test, sheet-test, sheet-desk-test: account service and every server started on port 0; ports read from the ready lines ("listening on 127.0.0.1:" / "Serving on UDP port "), Bound-Port helper; ceilings 60 s; signin's fixed 1500 ms sleep became a wait for the "joined: Mo, young, invited" line.
-- accountservice approved-live, device-live, register-live, door-mail tests: port 0, read from the ready line; door-mail's fake relay too.
-- accountservice\tools\fake-smtp.py: PORT 0 allowed; prints "fake-smtp: listening on 127.0.0.1:N" (flushed).
-- Round 1 of merge-checks, both worktrees side by side: PASS both (2,196 s each, builds from nothing). Logs C:\src\zz-lane4124\logs\r1-4124\ , r1-4124b\ , r1-*.txt.
-
-## Not done
-- Rounds 2 and 3 side by side: `C:\src\zz-lane4124\rounds.ps1 4124` and `... 4124b` (start both in the background, e.g. from Bash `pwsh -NoProfile -File rounds.ps1 4124b &`); each runs r2, r3 merge-checks then half of the mutants (logs under C:\src\zz-lane4124\logs). They were held by a dispatcher timed window (until ~04:21 on 12 Dec) and I stopped them at handover. Check the machine's flag/holds first.
-- Mutants (script C:\src\zz-lane4124\mutants.ps1 <tree> <logdir> <part 0|1>): gallery step-pause-empty, snapshot-one-packet; chess pieces-forgotten, no-hover, no-drop, to-keeps-now; store store-skip-recover, journal-migrate-empty, presses-bunched; gallery-store place-checkpoint-only, place-every-step, store-skip-recover; signin admit-unverified, allow-guests; door resume-at-arrival, door-lets-in-early. Each must exit non-zero. List each result in the report. (closed-door and portal-server have no -Mutant.)
-- Each test alone: closed-door-test, portal-server-test, door-test, accountservice approved/device/register/door-mail-live tests (need accountservice debug build, built by merge-checks), sheet-test, sheet-desk-test (these two need PEGASUS_TEST_WINDOW=away: real window; I did NOT run them yet).
-- Still random-range ports, not converted: gallery-player-test (aport 8500-8900), mail-live-test (aport), net-test (port 47200-48900, a pegasus --serve server). Convert or list in the report as left.
-- Merge: `git push origin w432-free-ports:master`-style per brief (merge to pegasus3d master yourself, no force push; check `git -C C:\src\pegasus3d` state first; master was 6e7119d), then `tools\merge-checks.ps1` on the merged head. Remove worktree 4124b and branch w432-copy-b at the end.
-- Report C:\src\zz-lane4124\report.md and result.json (outcome report, branch, head, worktree, tests: `pwsh -NoProfile -File tools\merge-checks.ps1`).
-- Before the report stop every process you started.
+# W335 handover (lane 3449, context passed 120k)
+Brief: C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\brief-w330-noise-package-2026-12-09.md. Worktree C:\src\pegasus3d-wt-w335, branch w335-noise.
+Run packages: `pwsh -NoProfile -File C:/src/zz-cone-module-tools/loaded-run.ps1 -LrBuild -LrLane <N> pwsh -NoProfile -File C:/src/zz-w335/run.ps1 <pkgdir> [congo args]` (run.ps1 sets LIB/CONEC/CONE_DEPS; congo test default).
+## Done (commit 233b028, plus later commit)
+- noise package (noise/src/noise.cone, tests/noise.cone, .out "31 checks passed in 4 cases"): cacophony NK vector passes byte for byte (6 msgs + hash), tamper refusals, RFC 4231/7748/SHA-256 checks. Gotchas: `new`, `initiator`, `responder` unusable as method names (so keyed, asInitiator, asResponder).
+- mutant-w335.ps1: none passes; split, nonce(BE), prologue, tag(ignored) all FAIL as wanted (log C:\src\zz-w335\mut.log).
+## Written, NOT yet compiled or run
+- pegasusserver/src/serverkey.cone (serverKey(dir): secretstore on Windows, 0600 file on Linux, refuses mode with any group/other bit, never replaces an unreadable key; checkServerKey(); manifestKeyLine "@serverkey KEY"), wired in pegasusserver.cone (imports noise, secretstore, fs, path, posix; flag --key-dir default "serverkey"; checks call checkServerKey; prints key line at start when serving --world-dir). Known doubt: `e.message()` in the Err arm of pegasusserver.cone (~line 263) is a guess for AnyError's text accessor: fix to what compiles (core has `text(self: &) &str` ~line 4904 of core.cone; or `print <- ... <- e`). Also need `noise` and `secretstore` visible to pegasusserver (registry folders ../.. should do it; build via pegasusserver/build.ps1 or run.ps1 pegasusserver build; `--checks` run).
+## Left
+1. Compile pegasusserver, run `--checks` (via congo run, not a direct exe ... per protocol use congo run -- --checks), add a mutant for MUT:mode in serverkey.cone (Linux only meaningful).
+2. Browser side: manifest line `@serverkey KEY [NEXTKEY]` (decided format; judgement call). In pegasuscore/src/worldfetch.cone: manifestEntries and manifestFault must skip lines starting "@serverkey" (else 4-field fault); add pub fn serverKeysFrom(loc, text) -> keys + note: accept if loc starts https://; if http:// to loopback (localhost, 127.x, [::1]) accept and print a warning; otherwise (http non-loopback, or a disk path) ignore and print that it is ignored. Validate each key as 43 base64url chars. In Loader (loaderactor.cone openWorld, after manifestFault passes, ~line 486) store keys in a Loader field and add `pub async fn serverKeys(self) List[String]`. Check in worldfetchcheck.cone with a mutant (accept-anything) per brief; run `pegasus.exe --checks` equivalent (see how pegasus --checks is run: pegasus package) and `pegasusserver --checks`.
+3. Linux: try C:\Users\jondg\MyDrive\Incubator\Cloud\CLOUD.md and the linuxq route (needs a pushed head; brief says do not push -> if it needs a push, say not reachable/ask); report OpenSSL version and the 0644 refusal there; else say not reachable.
+4. Measure: seal+open of 200 bytes mean over 100k, and handshake time (add a timing case in a small test or example; laptop; give CPU load).
+5. Report to Sessions\lane-w335-noise-package-report-2026-12-09.md listing new public names: noise: protocolName, randomBytes, zeroize, sha256, hmacSha256, Derived{first,second,third}, hkdf, publicKeyOf, dh, KeyPair{generate,fromSecret,publicKey,secretBytes}, CipherState{keyed,hasKey,counter,setCounter,seal,open,sealAt,openAt}, Transport{send,recv}, HandshakeState{asInitiator,asResponder,withEphemeral,finished,writeMessage,readMessage,handshakeHash,split}; server flag --key-dir; manifest line @serverkey; (browser fn names when added).
+## Judgement calls so far
+Option results (not Result) for refusals; keys as List[u8] zeroed in `final`; HMAC/HKDF written here over EVP SHA-256; sealAt/openAt added for the packet layer's own counters; manifest entry spelled `@serverkey` line; key file raw 32 bytes; default --key-dir "serverkey" (relative).
