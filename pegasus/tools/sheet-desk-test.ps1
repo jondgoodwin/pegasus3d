@@ -16,6 +16,11 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $fail = 0
 function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
 function Lines($log, $pat) { @(Select-String -Path $log -Pattern $pat | ForEach-Object { $_.Line }) }
+$exeRoot = $root       # the server and the account service come from this checkout, else from the main one (a worktree builds only pegasus)
+foreach ($need in 'pegasusserver\build\release\pegasusserver.exe', 'accountservice\build\debug\accountservice.exe') {
+  if (-not (Test-Path -LiteralPath (Join-Path $root $need) -PathType Leaf)) { $exeRoot = 'C:\src\pegasus3d' }
+}
+$root = $exeRoot
 foreach ($need in 'pegasusserver\build\release\pegasusserver.exe', 'accountservice\build\debug\accountservice.exe') {
   if (-not (Test-Path -LiteralPath (Join-Path $root $need) -PathType Leaf)) { Write-Output "FAIL: no exe: looked for $(Join-Path $root $need) (build it)"; exit 1 }
 }
@@ -33,7 +38,7 @@ function Start-Stack($tag, $approvedOnly) {
   New-Item -ItemType Directory -Force $st | Out-Null
   Set-Content "$st\first-party.txt" @('test-world')
   $av = @("$aport", "$st\accounts.db", '--first-party', "$st\first-party.txt")
-  if ($approvedOnly) { $av += '--approved-only' }
+  if ($approvedOnly) { $av += @('--approved-only', '--owner', 'boss@door.test') }
   $null = Start-P $st 'account' (Join-Path $root 'accountservice\build\debug\accountservice.exe') $av
   $url = "http://127.0.0.1:$aport"
   $end = (Get-Date).AddSeconds(60)
@@ -76,7 +81,7 @@ try {
   Check 'register: a wrong code shows its error under the boxes' ((Lines $r.log "browser: sheet: error: That code didn't match").Count -ge 1)
   Check 'register: the pasted code signed in, the toast shows' ((Lines $r.log 'browser: toast: Signed in as Ada').Count -ge 1)
   Check 'register: no Vulkan validation error' (-not (Select-String -Path "$($r.log).err" -Pattern 'Vulkan error' -Quiet))
-  Remove-Item "$($s.st)\dir\refresh.txt" -ErrorAction SilentlyContinue      # signed out; this device has signed in before
+  Remove-Item "$($s.st)\dir\refresh.sec" -ErrorAction SilentlyContinue      # signed out; this device has signed in before
   $r = Run-Flow $s 'signin' 'signin-more' 'type' $null
   Check 'signin: ran to its end (typed email, typed code)' $r.ok
   Check 'signin: the toast shows' ((Lines $r.log 'browser: toast: Signed in as Ada').Count -ge 1)
