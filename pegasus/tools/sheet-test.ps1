@@ -25,30 +25,37 @@ function Start-P($name, $file, $argv) {
   $script:procs += $p; $p
 }
 function Has($file, $pattern) { (Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet) }
-function Wait-Line($file, $pattern, $secs) {
+function Wait-Line($file, $pattern, $secs, $proc = $null) {   # ends on the line, or on $proc exiting (when given); $secs is the ceiling
   $end = (Get-Date).AddSeconds($secs)
   while ((Get-Date) -lt $end) {
     if (Has $file $pattern) { return $true }
+    if ($proc -and $proc.HasExited) { return $false }
     Start-Sleep -Milliseconds 100
   }
   $false
+}
+# The port a program bound (it was started with port 0), from its ready line "<prefix>N"; 0 if it never printed one
+function Bound-Port($p, $file, $prefix) {
+  if (-not (Wait-Line $file ([regex]::Escape($prefix) + '\d+') 60 $p)) { return 0 }
+  [int](([regex]::Match((Get-Content $file -Raw), [regex]::Escape($prefix) + '(\d+)')).Groups[1].Value)
 }
 function Wait-Exit($p, $secs) { if (-not $p.WaitForExit($secs * 1000)) { Write-Host "TIMEOUT: pid $($p.Id)"; Stop-Process -Id $p.Id -Force } }
 $fail = 0
 function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
 
 try {
-  $aport = Get-Random -Minimum 8500 -Maximum 8900
-  $port = Get-Random -Minimum 47200 -Maximum 48900
   Set-Content "$out\first-party.txt" @("test-world")
-  $acc = Start-P "account" $accExe @("$aport", "$out\accounts.db", "--first-party", "$out\first-party.txt")
+  $acc = Start-P "account" $accExe @("0", "$out\accounts.db", "--first-party", "$out\first-party.txt")   # port 0: the service says which it bound
+  $aport = Bound-Port $acc "$out\account.log" "listening on 127.0.0.1:"
+  if ($aport -eq 0) { throw "the account service did not start" }
   $url = "http://127.0.0.1:$aport"
   $end = (Get-Date).AddSeconds(60)
   do { Start-Sleep -Milliseconds 500; try { Invoke-WebRequest "$url/jwks.json" -OutFile "$out\jwks.json" -UseBasicParsing } catch {} }
   until ((Test-Path "$out\jwks.json") -or (Get-Date) -gt $end)
   $world = "worlds\first.ddd"
-  $srv = Start-P "server" $srvExe @("--port", "$port", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--allow-guests", "--steps", "9000")
-  if (-not (Wait-Line "$out\server.log" "Serving on UDP port" 60)) { throw "the server did not start" }
+  $srv = Start-P "server" $srvExe @("--port", "0", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--allow-guests", "--steps", "9000")
+  $port = Bound-Port $srv "$out\server.log" "Serving on UDP port "
+  if ($port -eq 0) { throw "the server did not start" }
 
   if ($Mutant -ne "") { $env:PEGASUS_MUTANT = $Mutant }
   $env:PEGASUS_SHEET = "120,ada@example.org"

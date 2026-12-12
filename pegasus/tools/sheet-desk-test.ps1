@@ -30,23 +30,33 @@ function Start-P($st, $name, $file, $argv) {
   $p = Start-Process -FilePath $file -ArgumentList $argv -WorkingDirectory $pg -RedirectStandardOutput "$st\$name.log" -RedirectStandardError "$st\$name.err" -PassThru -WindowStyle Hidden
   $script:procs += $p; $p
 }
+# The port a program bound (started with port 0), from its ready line (the regex's first group); 0 if it exits or says nothing in 60 s
+function Wait-Port($proc, $file, $pattern) {
+  $end = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $end) {
+    if (Test-Path $file) { $m = [regex]::Match((Get-Content $file -Raw), $pattern); if ($m.Success) { return [int]$m.Groups[1].Value } }
+    if ($proc.HasExited) { return 0 }
+    Start-Sleep -Milliseconds 100
+  }
+  0
+}
 # A fresh stack: account service (fresh db), server. Returns @{st; url; port}.
 function Start-Stack($tag, $approvedOnly) {
-  $aport = Get-Random -Minimum 8500 -Maximum 8900
-  $port = Get-Random -Minimum 47200 -Maximum 48900
-  $st = Join-Path $out "desk-$tag"
+  $st =Join-Path $out "desk-$tag"
   Remove-Item $st -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force $st | Out-Null
   Set-Content "$st\first-party.txt" @('test-world')
-  $av = @("$aport", "$st\accounts.db", '--first-party', "$st\first-party.txt")
+  $av = @("0", "$st\accounts.db", '--first-party', "$st\first-party.txt")
   if ($approvedOnly) { $av += @('--approved-only', '--owner', 'boss@door.test') }
-  $null = Start-P $st 'account' (Join-Path $root 'accountservice\build\debug\accountservice.exe') $av
+  $acc = Start-P $st 'account' (Join-Path $root 'accountservice\build\debug\accountservice.exe') $av
+  $aport = Wait-Port $acc "$st\account.log" 'listening on 127\.0\.0\.1:'   # port 0: the service says which it bound
+  if ($aport -eq 0) { throw 'the account service did not start' }
   $url = "http://127.0.0.1:$aport"
   $end = (Get-Date).AddSeconds(60)
   do { Start-Sleep -Milliseconds 500; try { Invoke-WebRequest "$url/jwks.json" -OutFile "$st\jwks.json" -UseBasicParsing } catch {} } until ((Test-Path "$st\jwks.json") -or (Get-Date) -gt $end)
-  $null = Start-P $st 'server' (Join-Path $root 'pegasusserver\build\release\pegasusserver.exe') @('--port', "$port", '--loopback', '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-keys', "$st\jwks.json", '--allow-guests', '--steps', '9000')
-  $end = (Get-Date).AddSeconds(60)
-  while ((Get-Date) -lt $end -and -not ((Test-Path "$st\server.log") -and (Select-String -Path "$st\server.log" -Pattern 'Serving on UDP port' -Quiet))) { Start-Sleep -Milliseconds 200 }
+  $srv = Start-P $st 'server' (Join-Path $root 'pegasusserver\build\release\pegasusserver.exe') @('--port', '0', '--loopback', '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-keys', "$st\jwks.json", '--allow-guests', '--steps', '9000')
+  $port = Wait-Port $srv "$st\server.log" 'Serving on UDP port (\d+)'
+  if ($port -eq 0) { throw 'the server did not start' }
   @{ st = $st; url = $url; port = $port }
 }
 # One driven run. $more: 'paste' | 'type' (the lines written for the script's `more` file) .
