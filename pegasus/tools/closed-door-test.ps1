@@ -33,7 +33,7 @@ function Wait-Line($file, $pattern, $secs, $proc = $null) {   # ends on the line
 # The port a program bound (it was started with port 0), from its ready line "<prefix>N"; 0 if it never printed one
 function Bound-Port($p, $file, $prefix) {
   if (-not (Wait-Line $file ([regex]::Escape($prefix) + '\d+') 60 $p)) { return 0 }
-  [int](([regex]::Match((Get-Content $file -Raw), [regex]::Escape($prefix) + '(\d+)')).Groups[1].Value)
+  [int](([regex]::Match([string](Get-Content $file -Raw), [regex]::Escape($prefix) + '(\d+)')).Groups[1].Value)
 }
 function Wait-Exit($p, $secs) { if (-not $p.WaitForExit($secs * 1000)) { Write-Host "TIMEOUT: pid $($p.Id)"; Stop-Process -Id $p.Id -Force } }
 $fail = 0

@@ -37,7 +37,7 @@ $owner = "boss@door.test"
 function Bound-Port($proc, $file, $pattern) {
   $end = (Get-Date).AddSeconds(60)
   while ((Get-Date) -lt $end) {
-    if (Test-Path $file) { $m = [regex]::Match((Get-Content $file -Raw), $pattern); if ($m.Success) { return [int]$m.Groups[1].Value } }
+    if (Test-Path $file) { $m = [regex]::Match([string](Get-Content $file -Raw), $pattern); if ($m.Success) { return [int]$m.Groups[1].Value } }
     if ($proc.HasExited) { return 0 }
     Start-Sleep -Milliseconds 100
   }

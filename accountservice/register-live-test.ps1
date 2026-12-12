@@ -37,7 +37,7 @@ function Start-Service($extra) {
   $script:aport = 0
   $until = (Get-Date).AddSeconds(60)
   while ((Get-Date) -lt $until -and $script:aport -eq 0 -and -not $script:p.HasExited) {
-    if (Test-Path "$out\account.log") { $m = [regex]::Match((Get-Content "$out\account.log" -Raw), 'listening on 127\.0\.0\.1:(\d+)'); if ($m.Success) { $script:aport = [int]$m.Groups[1].Value } }
+    if (Test-Path "$out\account.log") { $m = [regex]::Match([string](Get-Content "$out\account.log" -Raw), 'listening on 127\.0\.0\.1:(\d+)'); if ($m.Success) { $script:aport = [int]$m.Groups[1].Value } }
     if ($script:aport -eq 0) { Start-Sleep -Milliseconds 100 }
   }
   if ($script:aport -eq 0) { Write-Output "FAIL: the account service did not start"; exit 1 }
