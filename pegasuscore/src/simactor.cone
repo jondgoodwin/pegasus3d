@@ -40,7 +40,8 @@ fn preparedLimit() u64 {
 }
 const STATEMENT_WAIT_STEPS = 600u64;   // W274: a challenged connection that says nothing good in this many steps (10 s, less than a client waits to be joined) is refused
 const JOIN_WAIT_STEPS = 900u64;    // a client not in this many steps (15 s) after it started gives up
-const EMPTY_STEPS = 30u64;          // a server with --until-empty ends this long after its last client left
+const REST_STEPS = 30u64 * STEP_HZ;   // W434: a server with nobody in the world this long rests
+const EMPTY_STEPS = 30u64;         // a server with --until-empty ends this long after its last client left
 
 pub const STEP_HZ = 60u64;
 pub const STEP_NS = 16666667u64;    // 1 / 60 s
@@ -268,13 +269,16 @@ pub actor Sim {
   createdHeld: bool;                // W394, server: the store has `applied` rows (people were playing): the world's `created` rules wait for them to come back
   createdSince: i64;                // W394, server: when the wait began (the first step), in Instant nanos; 0 before it
   createdBack: i64;                 // W394, server: since when everyone the table names is back (Instant nanos; 0: not all back)
+  emptyRun: u64;                    // W434, server: steps in a row with nobody in the world
+  resting: bool;                    // W434, server: the world has rested (committed, no step functions, no loop) since restSince
+  restSince: i64;                   // W434, server: when it began to rest (Instant nanos)
 
   pub fn init(self: &new, role: u32, render: RenderSink, audio: AudioSink, loader: Loader, start: SimStart, mutant: bool) {
     let prep = start.prepared;
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
       Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), String(), 0u64, false, 0u64, 0., 0u64, mutant, None[Published],
       NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
-      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied](), List[u64](), 0u64, List[Applied](), 0u64, 1u32, List[HeldPress](), SocketAddr.localhost(0u16), 0u64, false, false, 0i64, 0i64);
+      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied](), List[u64](), 0u64, List[Applied](), 0u64, 1u32, List[HeldPress](), SocketAddr.localhost(0u16), 0u64, false, false, 0i64, 0i64, 0u64, false, 0i64);
   }
 
   // Loader -> Sim (event): the world has the island's land: a client waits for its own bake before it compares definitions
@@ -689,6 +693,20 @@ pub actor Sim {
     }
     var next = Instant.now().nanos() + i64.from(STEP_NS);
     while running {
+      if resting {
+        // W434: a world nobody is in waits on its socket, with a timer of 1 s; it wakes when someone has joined
+        _ = await aio.sleep(Duration.fromMillis(1000i64));
+        if net.clients.len() > 0usize || !running {
+          let secs = f64.from(Instant.now().nanos() - restSince) / 1000000000.;
+          // (PEGASUS_MUTANT=clock-stops-at-rest: `now` does not count the rest, which gallery-test must catch)
+          if !mutantIs("clock-stops-at-rest") { rules.addRest(secs); }
+          resting = false;
+          emptyRun = 0u64;
+          next = Instant.now().nanos() + i64.from(STEP_NS);
+          print <- "sim: world resumes after "; print <- secs; print <- " s\n";
+        }
+        continue;
+      }
       _ = await aio.sleepUntil(Instant.fromNanos(next));
       var taken = 0u32;
       while running && Instant.now().nanos() >= next {
@@ -794,8 +812,8 @@ pub actor Sim {
     if role != SIM_CLIENT && !self.createdWaits() { rules.animate(step, STEP_NS); }   // move: the animators (a client's parts are the server's)
     // (PEGASUS_MUTANT=pieces-forgotten: a server starts the board again once nobody is there, which chess-test must catch)
     if role == SIM_SERVER && net.everJoined && net.clients.len() == 0usize && mutantIs("pieces-forgotten") { rules.slots.forget(); }
-    // (PEGASUS_MUTANT=step-pause-empty: a server runs no step function while nobody is there, which gallery-test must catch)
-    if role != SIM_CLIENT && !(role == SIM_SERVER && net.clients.len() == 0usize && mutantIs("step-pause-empty")) {
+    if role != SIM_CLIENT {
+      rules.tickClock(STEP_NS);       // W434: the world's clock `now`, by one step (a rest's time is added on the first step after it)
       rules.stepAll(step, STEP_NS);   // move: the step functions (W148, for review)
     }
     if role != SIM_CLIENT { self.testLightChange(); }
@@ -887,6 +905,16 @@ pub actor Sim {
     if io.steps != 0u64 && step == io.steps { self.endRun(); }
     if role == SIM_SERVER && io.net.untilEmpty && net.everJoined && net.clients.len() == 0usize && step >= net.emptySince + EMPTY_STEPS {
       self.endRun();
+    }
+    // W434: a server nobody has been in for 30 s commits what it holds and rests (not in a counted run, nor while its created rules wait)
+    if role == SIM_SERVER && running && io.steps == 0u64 && !createdHeld {
+      if net.clients.len() == 0usize { emptyRun = emptyRun + 1u64; } else { emptyRun = 0u64; }
+      if emptyRun >= REST_STEPS {
+        match &uni named { case var &uni Some(s) { s.flush(); } else {} }
+        print <- "sim: world rests: nobody here for "; print <- REST_STEPS / STEP_HZ; print <- " s\n";
+        resting = true;
+        restSince = Instant.now().nanos();
+      }
     }
     if role == SIM_CLIENT && net.phase == PHASE_GONE && !finishedSent && rejoinWait == 0u64 && !io.net.reconnect {
       print <- "sim: the server's connection ended\n";
