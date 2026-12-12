@@ -58,7 +58,8 @@ try {
   Seed (Join-Path $tmp 'base.db') 'shot:0=@grave', 'tally:1=7', 'bonus:2=9'
   $rows = Dump (Join-Path $tmp 'base.db')
   $rows | Where-Object { $_ -match '^field ' } | ForEach-Object { "   seeded: $_" }
-  Check 'the first server made the store, and the three fields are in it' (@($rows | Where-Object { $_ -match '^field ' }).Count -eq 3)
+  # (W434: and the world's hidden clock, `clock.now`, which every store holds after the world's own fields)
+  Check 'the first server made the store, and the three fields and the clock are in it' ((@($rows | Where-Object { $_ -match '^field ' }).Count -eq 4) -and (@($rows | Where-Object { $_ -match '^field clock\.now ' }).Count -eq 1))
   $same = Make-World 'same' $three
 
   $db = Fresh 'same'; $t = Run $same $db
