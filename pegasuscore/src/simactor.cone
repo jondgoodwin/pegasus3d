@@ -823,8 +823,16 @@ pub actor Sim {
           told <-> appliedNow;
           if early { each m in &told { awaiting.push(Applied(String.from(m.who.view()), m.epoch, m.seq)); awaitingStep.push(step); } }
           let dieLate = nsEnv("PEGASUS_PRESS_DIE_LATE");
+          // W402 (test): PEGASUS_PRESS_DIE_COMMIT=N ends the process right after the commit of the step that applied a press numbered N or more, before the next step
+          let dieCommit = nsEnv("PEGASUS_PRESS_DIE_COMMIT");
+          var dieNow = false;
+          if dieCommit != 0u64 { each m in &told { if u64.from(m.seq) >= dieCommit { dieNow = true; } } }
           if dieLate != 0u64 && dieLateAt == 0u64 { each m in &told { if u64.from(m.seq) >= dieLate { dieLateAt = step + 3u64; } } }
           if !s.endStep(&mut rules, step, &told) { print <- "pegasus-server: the store failed; the server stops\n"; libc.exit(1i32); }
+          if dieNow {
+            while s.committedStep() < step { busyFor(1u64); }
+            print <- "pegasus-server: dying at step "; print <- step; print <- " right after its commit (PEGASUS_PRESS_DIE_COMMIT)\n"; libc.exit(9i32);
+          }
           if mutantIs("sim-waits-for-commit") { while s.committedStep() < step { busyFor(1u64); } }
           if !early {
             each m in &told { awaiting.push(Applied(String.from(m.who.view()), m.epoch, m.seq)); awaitingStep.push(step); }
@@ -862,7 +870,7 @@ pub actor Sim {
       awaiting = rest;
       awaitingStep = restStep;      if dieLateAt != 0u64 && step >= dieLateAt { print <- "pegasus-server: dying at step "; print <- step; print <- " after a press was applied, before its commit landed (PEGASUS_PRESS_DIE_LATE)\n"; libc.exit(9i32); }
       if dying { print <- "pegasus-server: dying at step "; print <- step; print <- " after its commit, before its acknowledgement (PEGASUS_PRESS_DIE_AFTER)\n"; libc.exit(9i32); }
-      self.sendPlayers(); self.sendSnapshots(); self.hangUps();
+      self.sendPlayers(kept); self.sendSnapshots(); self.hangUps();
     }
     self.remember(atNs);
     self.publish(atNs);
@@ -1172,13 +1180,17 @@ pub actor Sim {
         net.clients[k].pressDone = sq;
         mark.seq = 0u32;
       }
-      var at = step + 1u64;
+      var at = step + 1u64 + nsEnv("PEGASUS_PRESS_LAG");   // (PEGASUS_PRESS_LAG=K, test: every press is admitted K steps late, as a stalled server would)
       if net.clients[k].pressFree > at && !mutantIs("presses-bunched") { at = net.clients[k].pressFree; }
       net.clients[k].pressFree = at + 1u64;
       if at == step + 1u64 {
         arrived.push(a);
         if mark.seq != 0u32 { marks.push(mark); }
-      } else { later.push(LaterPress(at, a, mark)); }
+      } else {
+        // (PEGASUS_MUTANT=press-mark-early: a waiting press is recorded as applied on arrival, before it runs: a crash in between loses it)
+        if mutantIs("press-mark-early") && mark.seq != 0u32 { marks.push(Applied(String.from(mark.who.view()), mark.epoch, mark.seq)); }
+        later.push(LaterPress(at, a, mark));
+      }
       if pressDiag() { self.pressLine("received", a.receiver); }
       net.clients[k].presses = net.clients[k].presses + 1u64;
     } else if says.tag == C_RESYNC {
@@ -1368,7 +1380,7 @@ pub actor Sim {
   }
 
   // W313: when a connected player's fields differ from what was last said, every admitted client is told them (reliably)
-  fn sendPlayers(self: &mut) {
+  fn sendPlayers(self: &mut, committed: u64) {
     if rules.playerFields.len() == 0usize { return; }
     var names = List[String]();
     each pf in &rules.playerFields { names.push(pf.name.clone()); }
@@ -1377,9 +1389,14 @@ pub actor Sim {
     each p in &rules.players {
       if p.conn != NO_BY { ids.push(p.conn); vals.push(p.vals.clone()); }
     }
-    let msg = encodePlayers(&names, &ids, &vals);
-    if msg == net.playersSent { return; }
-    net.playersSent = msg.clone();
+    let made = encodePlayers(&names, &ids, &vals);
+    // W402 (W395's rule): a person is not shown what is not yet kept. A message made in a step goes out once that step is committed
+    // (PEGASUS_MUTANT=players-before-commit: at once, so a crash right after loses what the person was shown)
+    if made != net.playersMade { net.playersMade = made; net.playersMadeStep = step; }
+    if net.playersMadeStep > committed && !mutantIs("players-before-commit") { return; }
+    if net.playersMade == net.playersSent { return; }
+    net.playersSent = net.playersMade.clone();
+    let msg = net.playersMade.clone();
     each r in &mut net.clients {
       if r.declared { sendReliable(&mut r.conn, &msg); }
     }
@@ -1605,7 +1622,19 @@ pub actor Sim {
       // the server wants a signed statement of who this person is, for this nonce and the world it believes it is joining
       match &io.net.statements {
         case let Some(st) { st.statementFor(says.nonce.clone(), io.net.worldId.clone(), selfactor); }
-        case is None[Statements] { print <- "sim: the server asks for a signed statement and this client has none to give\n"; }
+        case is None[Statements] {
+          print <- "sim: the server asks for a signed statement and this client has none to give\n";
+          // W430: a guest at a closed door takes the path of GUESTS_REFUSED: the join stops and the browser is told (the mutant says nothing)
+          if role == SIM_CLIENT && !mutantIs("challenge-silent") {
+            net.refusedWhy = String.from(GUESTS_REFUSED);
+            net.phase = PHASE_REFUSED;
+            print <- "REFUSED by the server: "; printStr(GUESTS_REFUSED); print <- "\n";
+            match &io.browser {
+              case let Some(b) { b.refused(io.zone, String.from(GUESTS_REFUSED)); }
+              case is None[BrowserSink] {}
+            }
+          }
+        }
       }
     } else if says.tag == S_SHAPES {
       each s in &says.shapes { net.shapesGot.push(*s); }
