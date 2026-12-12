@@ -103,58 +103,8 @@ Remove-Item Env:PEGASUS_MUTANT
 Remove-Item Env:PEGASUS_BROWSER_FILE
 Check 'menu: with menu-shortcut-dead the script FAILS (Ctrl+L opens nothing)' ($p.ExitCode -ne 0 -or -not (Select-String -Path $mlog -Pattern 'drive: done' -Quiet))
 
-# The sign-in sheet, by clicks and keys, against a local account service and a server that takes guests
-$root = Split-Path -Parent $pg
-foreach ($need in 'pegasusserver\build\release\pegasusserver.exe', 'accountservice\build\debug\accountservice.exe') {
-  if (-not (Test-Path -LiteralPath (Join-Path $root $need) -PathType Leaf)) { Write-Output "FAIL: no exe: looked for $(Join-Path $root $need) (build it)"; exit 1 }
-}
-$procs = @()
-try {
-  $aport = Get-Random -Minimum 8500 -Maximum 8900
-  $port = Get-Random -Minimum 47200 -Maximum 48900
-  $st = Join-Path $out 'signin'
-  Remove-Item $st -Recurse -Force -ErrorAction SilentlyContinue
-  New-Item -ItemType Directory -Force $st | Out-Null
-  Remove-Item (Join-Path $out 'signin-more.txt') -ErrorAction SilentlyContinue
-  Set-Content "$st\first-party.txt" @('test-world')
-  function Start-P($name, $file, $argv) {
-    $p = Start-Process -FilePath $file -ArgumentList $argv -WorkingDirectory $pg -RedirectStandardOutput "$st\$name.log" -RedirectStandardError "$st\$name.err" -PassThru -WindowStyle Hidden
-    $script:procs += $p; $p
-  }
-  $acc = Start-P 'account' (Join-Path $root 'accountservice\build\debug\accountservice.exe') @("$aport", "$st\accounts.db", '--first-party', "$st\first-party.txt")
-  $url = "http://127.0.0.1:$aport"
-  $end = (Get-Date).AddSeconds(60)
-  do { Start-Sleep -Milliseconds 500; try { Invoke-WebRequest "$url/jwks.json" -OutFile "$st\jwks.json" -UseBasicParsing } catch {} } until ((Test-Path "$st\jwks.json") -or (Get-Date) -gt $end)
-  $srv = Start-P 'server' (Join-Path $root 'pegasusserver\build\release\pegasusserver.exe') @('--port', "$port", '--loopback', '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-keys', "$st\jwks.json", '--allow-guests', '--steps', '9000')
-  $end = (Get-Date).AddSeconds(60)
-  while ((Get-Date) -lt $end -and -not ((Test-Path "$st\server.log") -and (Select-String -Path "$st\server.log" -Pattern 'Serving on UDP port' -Quiet))) { Start-Sleep -Milliseconds 200 }
-  $log = Join-Path $out 'signin.log'
-  $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "drive-test-cache-$PID"
-  $p = Start-Process $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$port", '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-url', $url, '--signin-dir', "$st\dir", '--drive', (Join-Path $here 'drive\signin.drive'), '--drive-log', $log, '--drive-dir', $out) `
-    -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
-  $procs += $p
-  $end = (Get-Date).AddSeconds(100)
-  $code = $null
-  while ((Get-Date) -lt $end -and -not $p.HasExited -and -not $code) {
-    $m = if (Test-Path "$st\account.log") { Select-String -Path "$st\account.log" -Pattern 'the code for ada@example.org is (\d{6})' } else { $null }
-    if ($m) { $code = $m.Matches[0].Groups[1].Value } else { Start-Sleep -Milliseconds 200 }
-  }
-  if ($code) {
-    # the keypad: digit d is the button at sheet (380 + 70 * (i % 3), 100 + 56 * (i / 3)), 64x50, with i = d - 1 (0 is 10); OK is i = 11; the sheet's corner is (340, 32)
-    $lines = @()
-    foreach ($ch in $code.ToCharArray()) {
-      $d = [int][string]$ch; $i = if ($d -eq 0) { 10 } else { $d - 1 }
-      $lines += "click $(340 + 380 + 70 * ($i % 3) + 32) $(32 + 100 + 56 * [math]::Floor($i / 3) + 25)"
-    }
-    $lines += "click $(340 + 380 + 70 * 2 + 32) $(32 + 100 + 56 * 3 + 25)"
-    Set-Content (Join-Path $out 'signin-more.txt') $lines
-  }
-  if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; Write-Host 'TIMEOUT: signin' }
-  Check 'signin ran to its end' ((Select-String -Path $log -Pattern 'drive: done' -Quiet) -and $p.ExitCode -eq 0)
-  Check 'signin: the sheet asked the service for a code' ($null -ne $code)
-  Check 'signin: the badge reads private, with the alias' ((Lines $log 'browser: badge: Ada private').Count -ge 1)
-} catch { Write-Host "ERROR: $_"; $fail++ } finally {
-  foreach ($q in $procs) { if (-not $q.HasExited) { Stop-Process -Id $q.Id -Force } }
-}
+# The sign-in sheet, typed on the desktop sheet: its own test
+& pwsh -NoProfile -File (Join-Path $here 'sheet-desk-test.ps1')
+Check 'the desktop sheet test (sheet-desk-test.ps1) passed' ($LASTEXITCODE -eq 0)
 if ($fail -gt 0) { Write-Host "$fail failed"; exit 1 }
 Write-Host 'all ok'
