@@ -76,6 +76,16 @@ try {
   Check "B: the server turned the guest away" (Has "$out\clientB.log" "REFUSED by the server: guests are not admitted")
   Check "B: the sheet says it is not ready, with Sign in" (Has "$out\clientB.log" "${notReady}: our world turned a guest away")
 
+  # D (W430): a client that gives no statement (not signed in, answers no challenge) meets the challenge of a server that admits no guests:
+  # the shut-door sheet comes within 5 s of the challenge, and the client has stopped joining (no stand in a still world).
+  $d = Start-P "clientD" $exe @("--no-audio", "--join", "127.0.0.1:$($port + 1)", "--world", $world, "--steps", "900", "--stand", "--no-statement", "--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirD")   # no shot here: a refused join ends the run before a frame is shot; the shut sheet's shot is S below
+  $dAsk = Wait-Line "$out\clientD.log" "asks for a signed statement" 60
+  $dSaid = Wait-Line "$out\clientD.log" "${notReady}: our world turned a guest away" 5   # within 5 s of the challenge
+  Wait-Exit $d 120
+  Check "D: the client met the challenge with no statement to give" $dAsk
+  Check "D: the sheet says the door is shut, with Sign in" $dSaid
+  Check "D: the client stopped joining" ((Has "$out\clientD.log" "REFUSED by the server: guests are not admitted") -and -not (Has "$out\clientD.log" "sim: joined as person"))
+
   # C: a guest at a far world
   $c = Start-P "clientC" $exe @("--no-audio", "--join", "127.0.0.1:$($port + 2)", "--world", $world, "--steps", "600", "--stand", "--world-id", "far-world", "--account-url", $url, "--signin-dir", "$out\dirC")
   Wait-Exit $c 120
