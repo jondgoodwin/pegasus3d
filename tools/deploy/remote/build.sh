@@ -42,5 +42,14 @@ if want server || want accounts; then
     tail -1 "$T/test-$pkg.log"
   done
 fi
+# Every tree holds both programs, since `current` switches for all units at once: one not rebuilt (not in -What) is carried
+# over from the tree `current` points at. A unit restarted later (a crash, a reboot) would otherwise find no program.
+for prog in pegasusserver accountservice; do
+  if [ ! -x "$T/bin/$prog" ]; then
+    cur=$(readlink -f "$P/current" || true)
+    if [ -n "$cur" ] && [ -x "$cur/bin/$prog" ]; then cp -p "$cur/bin/$prog" "$T/bin/$prog"; echo "carried $prog over from $cur (not rebuilt)"
+    else echo "MISSING: $prog was not built and $P/current has none to carry over"; exit 5; fi
+  fi
+done
 echo "$TREE" > "$T/bin/BUILD_TREE"
 echo "== built $TREE"
