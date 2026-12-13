@@ -104,6 +104,11 @@ try {
   Check 'sign in: kept the email beside the token' (Test-Path "$($s1.st)\dir\signedin.txt")
   if ($ShotsOnly) { throw 'shots only: done' }
   # 2. a start with the kept token: signed in before any statement; then the card's other devices and Sign out
+  # 1b. W438: the same token, by keyboard only: F6, Tab x4 to the circle, Enter opens the card, Down reaches Sign out, Esc closes it
+  $rk = Run-Flow $s1 'circle-keys' 'none' 'type' $null $true
+  Check 'keys: ran to its end' $rk.ok
+  Check 'keys: Tab reached the circle (strip focus 5)' ((Lines $rk.log 'shell: strip focus 5').Count -ge 1)
+  Check 'keys: Enter on the circle opened the card' ((Lines $rk.log 'shell: strip enter on 5').Count -ge 1 -and (Lines $rk.log 'browser: sheet: account card').Count -ge 1)
   $r2 = Run-Flow $s1 'circle-restore' 'none' 'type' $null $true
   Check 'restore: ran to its end' $r2.ok
   Check 'restore: signed in from the kept token alone' ((Lines $r2.log 'browser: who: Ada signed in').Count -ge 1)
