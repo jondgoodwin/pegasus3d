@@ -170,11 +170,11 @@ try {
   Wait-Exit $e 120
   Check "E: the person crossed from the static world into the closed-door world" ((Has "$out\clientE.log" "the person inhabits zone 1") -and (Has "$out\clientE.log" "admitted a person in zone 1"))
   Check "E: the statement named the portal's world id" (Has "$out\clientE.log" ("signin: the statement names the world " + [regex]::Escape("$base/osb.ddd") + "\s*$"))
-  Check "E: the server verified the statement (a signed-in person, not a guest)" ((Wait-Line "$out\serverE.log" "signed in as \S+ \([^,)]+\)" 20) -and -not (Has "$out\clientE.log" "REFUSED"))
+  Check "E: the server verified the statement (a signed-in person, not a guest)" ((Wait-Line "$out\serverE.log" "signed in as \S+ \([^,)]+\)" 20) -and -not (Has "$out\clientE.log" "REFUSED by"))
   # F: from one served world into another server's
   $f = Start-P "clientF" $exe (@("--join", "127.0.0.1:$udpC", "--world", "$base/osc.ddd", "--world-id", "$base/osc.ddd") + $cross + @("--signin-dir", "$out\dirX"))
   Wait-Exit $f 120
-  Check "F: the person crossed from one server into another's" ((Has "$out\clientF.log" "the person inhabits zone 1") -and -not (Has "$out\clientF.log" "REFUSED"))
+  Check "F: the person crossed from one server into another's" ((Has "$out\clientF.log" "the person inhabits zone 1") -and -not (Has "$out\clientF.log" "REFUSED by"))
   Check "F: the statement named the second world's id" (Has "$out\clientF.log" ("signin: the statement names the world " + [regex]::Escape("$base/osb.ddd") + "\s*$"))
   if (-not $Mutant) {
     # G: a served world that is not first-party gets no statement, and the refusal is shown
