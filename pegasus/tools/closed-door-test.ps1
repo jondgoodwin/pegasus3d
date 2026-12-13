@@ -4,7 +4,13 @@
 # B: a guest at our own (first-party) world that admits no guests: the sheet says the same, with "Sign in".
 # C: a guest at a far world (not first-party) that admits no guests: the refusal is the server's, and the sheet does NOT say "not ready".
 # S: a shot of each of the three sheets (note, shut door, account view) on a local world: build\run-closed-door\shot-*.bmp
-# Usage: closed-door-test.ps1
+# W435, a signed-in person who crosses into a served world is signed in there (worlds served over https on loopback; 'o' worlds are first-party, 'x' are not):
+# E: starts in a static world (a kept sign-in), crosses into a closed-door served world: admitted, the server verified a statement naming the portal's world id.
+# F: starts in one served world, crosses into another server's closed-door world: admitted the same way.
+# G: crosses into a served world that is not first-party: no statement is sent, the server turns the guest away, and the toast says why (the person stays).
+# H: starts signed out, crosses into a closed-door world: the sheet's line is said and the person stays in the static world.
+# Usage: closed-door-test.ps1 [-Mutant audience-from-server|crossing-no-signer]   (a mutant must make E and F fail)
+param([string]$Mutant = "")
 # Build first: pegasus, pegasusserver (release), accountservice (debug).
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $pg = Split-Path -Parent $here
@@ -99,6 +105,91 @@ try {
   Wait-Exit $c 120
   Check "C: the far server turned the guest away" (Has "$out\clientC.log" "REFUSED by the server: guests are not admitted")
   Check "C: the sheet does not say it is not ready" (-not (Has "$out\clientC.log" $notReady))
+
+  # ---- W435: crossings. Worlds are served over https on loopback; the account service names "$base/o" as first-party
+  $env:PATH = "$env:PATH;C:\Program Files\Git\usr\bin"      # openssl, for the self-signed certificate
+  $certs = Join-Path $out "certs"
+  $null = & (Join-Path $here "selfsigned.ps1") $certs
+  $env:PEGASUS_TEST_TRUST_CA = Join-Path $certs "cert.pem"
+  $wdir = Join-Path $out "w"
+  New-Item -ItemType Directory -Force $wdir | Out-Null
+  function Free-Udp { $u = New-Object System.Net.Sockets.UdpClient 0; $p = $u.Client.LocalEndPoint.Port; $u.Close(); $p }
+  $udpB = Free-Udp; $udpC = Free-Udp; $udpX = Free-Udp
+  $a0 = Get-Content (Join-Path $pg "worlds\portala.ddd") -Raw
+  $b0 = Get-Content (Join-Path $pg "worlds\portalb.ddd") -Raw
+  function Make-Far($name, $udp, $backTo) {   # a served world: its rendering file names its server
+    $b = $b0 -replace '(?m)^part portalb\b', "part $name" -replace 'to: portala\b', "to: $backTo"
+    $b = $b -replace "(?m)^(part $name[^\r\n]*)", "`$1`n  worldState(server: `"127.0.0.1:$udp`")"
+    Set-Content -Path (Join-Path $wdir "$name.ddd") -Value $b -NoNewline
+    Set-Content -Path (Join-Path $wdir "$name.state.ddd") -Value "// state`nfield held: part = None, mutable: true`neach p in pillars.parts {`n  on(clicked(p), set(held, p))`n}`n"
+  }
+  function Make-Door($name, $to) {            # a static world whose door leads to $to
+    $a = $a0 -replace 'to: portalb\b', "to: $to" -replace '(?m)^part portala\b', "part $name"
+    Set-Content -Path (Join-Path $wdir "$name.ddd") -Value $a -NoNewline
+  }
+  Make-Door "osa" "osb"; Make-Door "osx" "xsx"; Make-Far "osb" $udpB "osa"; Make-Far "xsx" $udpX "osa"
+  # osc: a served world with a door (the walk of --cross-at reaches it) leading to osb, another server's world
+  Make-Door "osc" "osb"
+  Add-Content -Path (Join-Path $wdir "osc.ddd") -Value "`n  worldState(server: `"127.0.0.1:$udpC`")"
+  Copy-Item (Join-Path $wdir "osb.state.ddd") (Join-Path $wdir "osc.state.ddd")
+  $fs = Start-P "files" "python" @("-u", (Join-Path $here "worldserve.py"), $wdir, "--port", "0", "--tls", (Join-Path $certs "cert.pem"), (Join-Path $certs "key.pem"))
+  $fport = 0
+  for ($i = 0; $i -lt 600 -and $fport -eq 0 -and -not $fs.HasExited; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path "$out\files.log") -and ((Get-Content "$out\files.log" -Raw) -match 'on (\d+)')) { $fport = [int]$Matches[1] } }
+  if ($fport -eq 0) { throw "the file server did not start" }
+  $base = "https://127.0.0.1:$fport"
+  Set-Content "$out\first-party2.txt" @("$base/o")
+  $acc2 = Start-P "account2" $accExe @("0", "$out\accounts2.db", "--first-party", "$out\first-party2.txt")
+  $aport2 = Bound-Port $acc2 "$out\account2.log" "listening on 127.0.0.1:"
+  if ($aport2 -eq 0) { throw "the second account service did not start" }
+  $url2 = "http://127.0.0.1:$aport2"
+  $end = (Get-Date).AddSeconds(60)
+  do { Start-Sleep -Milliseconds 500; try { Invoke-WebRequest "$url2/jwks.json" -OutFile "$out\jwks2.json" -UseBasicParsing } catch {} }
+  until ((Test-Path "$out\jwks2.json") -or (Get-Date) -gt $end)
+  # closed-door servers: they take statements only, and their world id is the address the portal leads to
+  $srvArgs = @("--port", "0", "--loopback", "--world-dir", $wdir, "--account-keys", "$out\jwks2.json", "--dev-names")
+  $sB = Start-P "serverE" $srvExe (@("--port", "$udpB", "--loopback", "--world-dir", $wdir, "--world-url", "$base/osb.ddd", "--world-id", "$base/osb.ddd", "--account-keys", "$out\jwks2.json", "--dev-names"))
+  $sC = Start-P "serverF" $srvExe (@("--port", "$udpC", "--loopback", "--world-dir", $wdir, "--world-url", "$base/osc.ddd", "--world-id", "$base/osc.ddd", "--account-keys", "$out\jwks2.json", "--dev-names"))
+  $sX = Start-P "serverG" $srvExe (@("--port", "$udpX", "--loopback", "--world-dir", $wdir, "--world-url", "$base/xsx.ddd", "--world-id", "$base/xsx.ddd", "--account-keys", "$out\jwks2.json", "--dev-names"))
+  foreach ($n in @(@("serverE", $udpB), @("serverF", $udpC), @("serverG", $udpX))) { if (-not (Wait-Line "$out\$($n[0]).log" "Serving on UDP port $($n[1])" 60)) { throw "$($n[0]) did not start" } }
+  # a kept sign-in, as Jon had: the sheet signs a new address in, and the refresh token stays in dirX
+  $env:PEGASUS_SHEET = "120,jon@door.test"
+  $env:PEGASUS_SHEET_CODE_FILE = "$out\code2.txt"
+  $env:PEGASUS_SHEET_NAME = "Jon J,adult"
+  $k = Start-P "signinX" $exe @("--no-audio", "--world", $world, "--steps", "9000", "--account-url", $url2, "--signin-dir", "$out\dirX")
+  if (Wait-Line "$out\account2.log" "the code for jon@door.test is \d{6}" 90) {
+    Set-Content "$out\code2.txt" (Select-String -Path "$out\account2.log" -Pattern "the code for jon@door.test is (\d{6})").Matches[0].Groups[1].Value
+  }
+  $kept = Wait-Line "$out\signinX.log" "signin: signed in as" 120
+  if (-not $k.HasExited) { Stop-Process -Id $k.Id -Force }
+  Remove-Item Env:PEGASUS_SHEET, Env:PEGASUS_SHEET_CODE_FILE, Env:PEGASUS_SHEET_NAME
+  Check "E0: a kept sign-in was made" $kept
+  if ($Mutant) { $env:PEGASUS_MUTANT = $Mutant }
+  $cross = @("--no-audio", "--steps", "1500", "--no-proximity", "--cross-at", "60", "--account-url", $url2)
+  # E: static start, signed in, through the door
+  $e = Start-P "clientE" $exe (@("--world", "$base/osa.ddd") + $cross + @("--signin-dir", "$out\dirX"))
+  Wait-Exit $e 120
+  Check "E: the person crossed from the static world into the closed-door world" ((Has "$out\clientE.log" "the person inhabits zone 1") -and (Has "$out\clientE.log" "admitted a person in zone 1"))
+  Check "E: the statement named the portal's world id" (Has "$out\clientE.log" ("signin: the statement names the world " + [regex]::Escape("$base/osb.ddd") + "\s*$"))
+  Check "E: the server verified the statement (a signed-in person, not a guest)" ((Wait-Line "$out\serverE.log" "signed in as \S+ \([^,)]+\)" 20) -and -not (Has "$out\clientE.log" "REFUSED"))
+  # F: from one served world into another server's
+  $f = Start-P "clientF" $exe (@("--join", "127.0.0.1:$udpC", "--world", "$base/osc.ddd", "--world-id", "$base/osc.ddd") + $cross + @("--signin-dir", "$out\dirX"))
+  Wait-Exit $f 120
+  Check "F: the person crossed from one server into another's" ((Has "$out\clientF.log" "the person inhabits zone 1") -and -not (Has "$out\clientF.log" "REFUSED"))
+  Check "F: the statement named the second world's id" (Has "$out\clientF.log" ("signin: the statement names the world " + [regex]::Escape("$base/osb.ddd") + "\s*$"))
+  if (-not $Mutant) {
+    # G: a served world that is not first-party gets no statement, and the refusal is shown
+    $g = Start-P "clientG" $exe (@("--world", "$base/osx.ddd") + $cross + @("--signin-dir", "$out\dirX"))
+    Wait-Exit $g 120
+    Check "G: no statement was sent to the world that is not first-party" ((Has "$out\clientG.log" "is not a first-party world: no statement is sent") -and -not (Has "$out\clientG.log" "answering the server as the signed-in person"))
+    Check "G: the server turned the guest away" (Has "$out\clientG.log" "REFUSED by the server: guests are not admitted")
+    Check "G: the person is told why (toast), and stays in the static world" ((Has "$out\clientG.log" "browser: toast: This world is only open to people with an account. Sign in to go in.") -and -not (Has "$out\clientG.log" "the person inhabits zone 1"))
+    # H: signed out, through the door of a first-party world that admits no guests
+    $h = Start-P "clientH" $exe (@("--world", "$base/osa.ddd") + $cross + @("--signin-dir", "$out\dirH"))
+    Wait-Exit $h 120
+    Check "H: the sheet says the door is shut, with Sign in" (Has "$out\clientH.log" "${notReady}: our world turned a guest away")
+    Check "H: the person is still in the static world" ((Has "$out\clientH.log" "the crossing is cancelled; the person is in zone 0 again") -and -not (Has "$out\clientH.log" "the person inhabits zone 1"))
+  }
+  if ($Mutant) { Remove-Item Env:PEGASUS_MUTANT }
 
   # S: a shot of each stage
   foreach ($which in @("note", "shut", "account")) {
