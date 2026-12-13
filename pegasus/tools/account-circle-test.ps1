@@ -4,7 +4,7 @@
 # (the Sign in sheet opens), and the mutant who-ignored (the identity is not told: the sign-in run must FAIL).
 # Run from the pegasus folder:  pwsh -NoProfile -File toolsccount-circle-test.ps1 [-Scale 1.25]
 # tab-order-skips and paste-one-box, which must make the register run fail.
-param([string]$Scale = '1.0', [switch]$Big)     # -Big: a 1920x1080 window (the shots of the report: -Scale 1.25 with and without -Big)
+param([string]$Scale = '1.0', [switch]$Big, [switch]$ShotsOnly)     # -Big: a 1920x1080 window; -ShotsOnly: only the sign-in run (the world, strip and card shots of the report, in build\drive)
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 $root = Split-Path -Parent $pg
@@ -67,10 +67,11 @@ function Run-Flow($stk, $drive, $moreName, $how, $mutant, [bool]$noCode = $false
   if ($mutant) { $env:PEGASUS_MUTANT = $mutant }
   $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "sheet-desk-cache-$PID"
   $script = Join-Path $here "drive\$drive.drive"
-  if ($Big) {      # 1920x1080: the strip's Sign in button is at another point
-    $script = Join-Path $out "$drive-big.drive"
-    (Get-Content (Join-Path $here "drive\$drive.drive")) -replace '^click 1200 22$', 'click 1814 27' | Set-Content $script
-  }
+  # The strip's Sign in button and circle sit at fixed distances from the right edge, scaled: rewrite the clicks for the window width and scale
+  $w = if ($Big) { 1920 } else { 1280 }; $sc = [double]::Parse($Scale, [Globalization.CultureInfo]::InvariantCulture)
+  $script = Join-Path $out "$drive-run.drive"
+  $signX = [int]($w - 85 * $sc); $circX = [int]($w - 60 * $sc); $yy = [int](22 * $sc)
+  (Get-Content (Join-Path $here "drive\$drive.drive")) -replace '^click 1200 22$', "click $signX $yy" -replace '^click 1220 22$', "click $circX $yy" | Set-Content $script
   $p = Start-Process $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$($stk.port)", '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-url', $stk.url, '--signin-dir', "$st\dir", '--drive', $script, '--drive-log', $log, '--drive-dir', $out) `
     -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   $script:procs += $p
@@ -101,6 +102,7 @@ try {
   Check 'sign in: the strip is told who, at once' ((Lines $r1.log 'browser: who: Ada signed in').Count -ge 1)
   Check 'sign in: the circle opened the card' ((Lines $r1.log 'browser: sheet: account card').Count -ge 1)
   Check 'sign in: kept the email beside the token' (Test-Path "$($s1.st)\dir\signedin.txt")
+  if ($ShotsOnly) { throw 'shots only: done' }
   # 2. a start with the kept token: signed in before any statement; then the card's other devices and Sign out
   $r2 = Run-Flow $s1 'circle-restore' 'none' 'type' $null $true
   Check 'restore: ran to its end' $r2.ok
@@ -118,7 +120,7 @@ try {
   # 4. the bug back (who-ignored): the identity is not told, so the sign-in run must FAIL
   $s4, $r4 = Sign-InRun 'circle-mutant' 'who-ignored'
   Check 'mutant who-ignored: the sign-in run FAILS' (-not $r4.ok)
-} catch { Write-Host "ERROR: $_"; $fail++ } finally {
+} catch { if ("$_" -ne 'shots only: done') { Write-Host "ERROR: $_"; $fail++ } } finally {
   foreach ($q in $script:procs) { if (-not $q.HasExited) { Stop-Process -Id $q.Id -Force } }
 }
 if ($fail -gt 0) { Write-Host "$fail failed"; exit 1 }
