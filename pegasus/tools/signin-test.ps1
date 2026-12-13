@@ -52,7 +52,7 @@ function Read-Token($dir) {
 function Holds($file, $text) { [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file)).Contains($text) }
 
 try {
-  Set-Content "$out\first-party.txt" @("# our own worlds", "https://jondgoodwin.com/", "test-world")
+  Set-Content "$out\first-party.txt" @("# our own worlds", "https://jondgoodwin.com/", "test-world", "other-world")
   $acc = Start-P "account" $accExe @("0", "$out\accounts.db", "--first-party", "$out\first-party.txt")
   $aport = Bound-Port $acc "$out\account.log" "listening on 127.0.0.1:"
   if ($aport -eq 0) { Write-Host "the account service did not start"; exit 1 }

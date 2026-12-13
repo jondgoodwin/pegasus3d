@@ -9,7 +9,8 @@
 # F: starts in one served world, crosses into another server's closed-door world: admitted the same way.
 # G: crosses into a served world that is not first-party: no statement is sent, the server turns the guest away, and the toast says why (the person stays).
 # H: starts signed out, crosses into a closed-door world: the sheet's line is said and the person stays in the static world.
-# Usage: closed-door-test.ps1 [-Mutant audience-from-server|crossing-no-signer]   (a mutant must make E and F fail)
+# Usage: closed-door-test.ps1 [-Mutant audience-from-server|crossing-no-signer|first-world-exempt]   (the first two must make E and F fail, the third I)
+# I (W437): starts directly in a served world that is not first-party, signed in: no statement, the log line, a guest.
 param([string]$Mutant = "")
 # Build first: pegasus, pegasusserver (release), accountservice (debug).
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -189,6 +190,11 @@ try {
     Check "H: the sheet says the door is shut, with Sign in" (Has "$out\clientH.log" "${notReady}: our world turned a guest away")
     Check "H: the person is still in the static world" ((Has "$out\clientH.log" "the crossing is cancelled; the person is in zone 0 again") -and -not (Has "$out\clientH.log" "the person inhabits zone 1"))
   }
+  # I (W437): the person starts directly in a served world that is not first-party, signed in: no statement is sent, the line shows, and the person is a guest
+  $i1 = Start-P "clientI" $exe (@("--join", "127.0.0.1:$udpX", "--world", "$base/xsx.ddd", "--world-id", "$base/xsx.ddd", "--no-audio", "--steps", "600", "--no-proximity", "--account-url", $url2, "--signin-dir", "$out\dirX"))
+  Wait-Exit $i1 120
+  Check "I: the first world is checked too: no statement was sent to a world that is not first-party" ((Has "$out\clientI.log" "is not a first-party world: no statement is sent") -and -not (Has "$out\clientI.log" "answering the server as the signed-in person"))
+  Check "I: the person is a guest (the closed-door server turned the guest away)" ((Has "$out\clientI.log" "REFUSED by the server: guests are not admitted") -and -not (Has "$out\clientI.log" "sim: joined as person"))
   if ($Mutant) { Remove-Item Env:PEGASUS_MUTANT }
 
   # S: a shot of each stage
