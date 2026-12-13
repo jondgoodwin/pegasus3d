@@ -29,7 +29,8 @@ fn frameLimitNs(k: usize) u64 {                // 8.3, 11.1, 13.9 and 16.7 ms
   16666667u64
 }
 const NEAR_METRES: f32 = 10.;                  // W182: "near the arrival" for the arrival mark of the near parts
-pub const HEADLESS_HZ = 72u64;                 // a headless Render's frame rate (a Quest's display)
+pub const LANDING_CEILING_SECONDS = 60i64;     // W439: how long a headless run waits past its last step for the world's loads to land
+pub const HEADLESS_HZ = 72u64;                // a headless Render's frame rate (a Quest's display)
 const CROSS_TAIL = 60u64;                      // a crossing's longest frame gap is read to this many frames after the first of the far zone
 const XR_TRIGGER_DOWN: f32 = 0.75;             // the right trigger counts as pulled past this, and as let go below the next
 const XR_TRIGGER_UP: f32 = 0.5;
@@ -601,6 +602,12 @@ pub struct RenderCore {
       case is None[Published] {}
     }
     n
+  }
+
+  // W439: whether something delivered is still waiting for its upload (the shaded materials waiting for the land's grids are not
+  // counted: if the land never comes they will not be uploaded, and that is a shortfall)
+  pub fn uploadsPending(self: &) bool {
+    arrivals.len() > 0usize || materialArrivals.len() > 0usize || shadedQueue.len() > 0usize
   }
 
   // How many entries are resident: meshes and materials
@@ -1816,6 +1823,8 @@ actor Render {
   headsetFailed: bool;              // --xr was asked and no headset opened: the run ends at once, not clean
   shotCame: usize;                  // a shot's wait: the most of the world there has been (`shotProgress`) ...
   shotMoved: Instant;               // ... and when it last grew, or the world was last whole
+  loadsLanded: bool;                  // W439: the Loader said every build the world asked for is delivered (`landed`)
+  ceilingHit: bool;                 // W439: the wait for it ended at LANDING_CEILING_SECONDS
 
   fn init(self: &new, window: usize, w: u32, h: u32, gpu: bool, looks: StateReader[LookIntent],
       drawnOut: StateWriter[DrawnFrame], shot: String, exactKeys: usize, stopped: Sender[bool], finished: Sender[i32],
@@ -1838,7 +1847,7 @@ actor Render {
     } else if gpu { core.gfx = makeGfx(window, w, h); }
     let after = if shotAfter > 10u64 { shotAfter } else { 10u64 };
     let headless = window == 0usize;
-    *self = Self(core, false, headless, shot, exactKeys, stopped, finished, stallMs, after, failed, 0usize, Instant.now());
+    *self = Self(core, false, headless, shot, exactKeys, stopped, finished, stallMs, after, failed, 0usize, Instant.now(), false, false);
   }
 
   // Render's checks at the end of a run: no snapshot changed after it was
@@ -1850,7 +1859,12 @@ actor Render {
     if exactKeys > 0usize {
       print <- "check resident keys: "; print <- u64.from(core.residentCount()); print <- " (want "; print <- u64.from(exactKeys);
       print <- "), "; print <- core.released; print <- " released";
-      if core.residentCount() == exactKeys { print <- ": ok\n"; } else { print <- ": FAILED\n"; ok = false; }
+      if core.residentCount() == exactKeys { print <- ": ok\n"; } else {
+        print <- ": FAILED";
+        if ceilingHit { print <- " (ceiling reached)"; }
+        print <- "\n";
+        ok = false;
+      }
     }
     if stallMs > 0u64 {
       let gapMs = msOf(core.longestGapNs);
@@ -1980,6 +1994,9 @@ actor Render {
     core.inhabited(avatar, camera);
   }
 
+  // Loader -> Render (event): every build the world asked for is delivered (W439: a headless run's key count waits for it)
+  pub async fn landed(self) { loadsLanded = true; }
+
   pub async fn stop(self) { running = false; }
 
   // The frame loop. With a window the present waits for the display; the
@@ -1998,6 +2015,7 @@ actor Render {
     shotMoved = Instant.now();
     let period = i64.from(1000000000u64 / HEADLESS_HZ);
     var next = Instant.now().nanos() + period;
+    var lastStep = 0u64;
     while running {
       if headless {
         _ = await aio.sleepUntil(Instant.fromNanos(next));
@@ -2038,7 +2056,30 @@ actor Render {
         if core.xrEnded { break; }
         _ = core.finish(&plan);
         self.sendWants();
+        lastStep = plan.step;
       }
+    }
+    // W439: a headless run's key count is of the world once its loads have landed, not of the step the run ended at, so under load
+    // the same as on an idle machine. Render goes on drawing (which uploads) until the Loader says all landed and every delivery is
+    // up, or the ceiling passes. A shortfall (landed, nothing left to upload, count still wrong) ends the wait at once and fails
+    if headless && exactKeys > 0usize && shot.len() == 0usize && !headsetFailed {
+      let began = Instant.now();
+      var ceiling = false;
+      let early = mutantIs("landed-early");
+      while !early && !(loadsLanded &&!core.uploadsPending()) {
+        if (Instant.now() - began).micros() > LANDING_CEILING_SECONDS * 1000000i64 { ceiling = true; break; }
+        _ = await aio.sleepUntil(Instant.fromNanos(next));
+        next = next + period;
+        if Instant.now().nanos() > next { next = Instant.now().nanos() + period; }
+        let plan = core.prepare();
+        _ = core.finish(&plan);
+        self.sendWants();
+        lastStep = plan.step;
+      }
+      let waitedMs = (Instant.now() - began).micros() / 1000i64;
+      print <- "render: waited "; printF(f32.from(waitedMs) / 1000.); print <- " s past step "; print <- lastStep;
+      print <- " for loads to land\n";
+      ceilingHit = ceiling;
     }
     core.endHeadset();
     core.printStats();
