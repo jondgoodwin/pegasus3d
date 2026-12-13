@@ -18,13 +18,12 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $fail = 0
 function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
 function Lines($log, $pat) { @(Select-String -Path $log -Pattern $pat | ForEach-Object { $_.Line }) }
-$exeRoot = $root       # the server and the account service come from this checkout, else from the main one (a worktree builds only pegasus)
-foreach ($need in 'pegasusserver\build\release\pegasusserver.exe', 'accountservice\build\debug\accountservice.exe') {
-  if (-not (Test-Path -LiteralPath (Join-Path $root $need) -PathType Leaf)) { $exeRoot = 'C:\src\pegasus3d' }
-}
-$root = $exeRoot
-foreach ($need in 'pegasusserver\build\release\pegasusserver.exe', 'accountservice\build\debug\accountservice.exe') {
-  if (-not (Test-Path -LiteralPath (Join-Path $root $need) -PathType Leaf)) { Write-Output "FAIL: no exe: looked for $(Join-Path $root $need) (build it)"; exit 1 }
+# The account service must be this checkout's (it has POST /signout); the server may come from the main checkout (a worktree builds only pegasus)
+$accExe = Join-Path $root 'accountservice\build\debug\accountservice.exe'
+$srvExe = Join-Path $root 'pegasusserver\build\release\pegasusserver.exe'
+if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { $srvExe = 'C:\src\pegasus3d\pegasusserver\build\release\pegasusserver.exe' }
+foreach ($need in $accExe, $srvExe) {
+  if (-not (Test-Path -LiteralPath $need -PathType Leaf)) { Write-Output "FAIL: no exe: looked for $need (build it)"; exit 1 }
 }
 $script:procs = @()
 function Start-P($st, $name, $file, $argv) {
@@ -49,13 +48,13 @@ function Start-Stack($tag, $approvedOnly) {
   Set-Content "$st\first-party.txt" @('test-world')
   $av = @("0", "$st\accounts.db", '--first-party', "$st\first-party.txt")
   if ($approvedOnly) { $av += @('--approved-only', '--owner', 'boss@door.test') }
-  $acc = Start-P $st 'account' (Join-Path $root 'accountservice\build\debug\accountservice.exe') $av
+  $acc = Start-P $st 'account' $accExe $av
   $aport = Wait-Port $acc "$st\account.log" 'listening on 127\.0\.0\.1:(\d+)'   # port 0: the service says which it bound
   if ($aport -eq 0) { throw 'the account service did not start' }
   $url = "http://127.0.0.1:$aport"
   $end = (Get-Date).AddSeconds(60)
   do { Start-Sleep -Milliseconds 500; try { Invoke-WebRequest "$url/jwks.json" -OutFile "$st\jwks.json" -UseBasicParsing } catch {} } until ((Test-Path "$st\jwks.json") -or (Get-Date) -gt $end)
-  $srv = Start-P $st 'server' (Join-Path $root 'pegasusserver\build\release\pegasusserver.exe') @('--port', '0', '--loopback', '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-keys', "$st\jwks.json", '--allow-guests', '--steps', '9000')
+  $srv = Start-P $st 'server' $srvExe @('--port', '0', '--loopback', '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-keys', "$st\jwks.json", '--allow-guests', '--steps', '9000')
   $port = Wait-Port $srv "$st\server.log" 'Serving on UDP port (\d+)'
   if ($port -eq 0) { throw 'the server did not start' }
   @{ st = $st; url = $url; port = $port }
@@ -103,7 +102,6 @@ try {
   Check 'sign in: the circle opened the card' ((Lines $r1.log 'browser: sheet: account card').Count -ge 1)
   Check 'sign in: kept the email beside the token' (Test-Path "$($s1.st)\dir\signedin.txt")
   # 2. a start with the kept token: signed in before any statement; then the card's other devices and Sign out
-  Copy-Item "$($s1.st)\dir" "$($s1.st)\dir-switch" -Recurse
   $r2 = Run-Flow $s1 'circle-restore' 'none' 'type' $null $true
   Check 'restore: ran to its end' $r2.ok
   Check 'restore: signed in from the kept token alone' ((Lines $r2.log 'browser: who: Ada signed in').Count -ge 1)
@@ -111,9 +109,10 @@ try {
   Check 'restore: the toast says Signed out' ((Lines $r2.log 'browser: toast: Signed out').Count -ge 1)
   Check 'sign out: the token files are gone' (-not (Test-Path "$($s1.st)\dir\refresh.sec") -and -not (Test-Path "$($s1.st)\dir\refresh.txt") -and -not (Test-Path "$($s1.st)\dir\signedin.txt"))
   Check 'sign out: the account service ended the token' ((Lines "$($s1.st)\account.log" 'a device signed out').Count -ge 1)
-  # 3. Switch account on a copy of the kept sign-in: the Sign in sheet opens
-  Move-Item "$($s1.st)\dir" "$($s1.st)\dir-gone"; Move-Item "$($s1.st)\dir-switch" "$($s1.st)\dir"
-  $r3 = Run-Flow $s1 'circle-switch' 'none' 'type' $null $true
+  # 3. Switch account on a second sign-in (the first ones token was ended by Sign out): the Sign in sheet opens
+  $s3, $r0 = Sign-InRun 'circle-switch' $null
+  Check 'switch: signed in first' $r0.ok
+  $r3 = Run-Flow $s3 'circle-switch' 'none' 'type' $null $true
   Check 'switch: ran to its end' $r3.ok
   Check 'switch: the Sign in sheet is open' ((Lines $r3.log 'browser: sheet: switch account: sign in').Count -ge 1)
   # 4. the bug back (who-ignored): the identity is not told, so the sign-in run must FAIL

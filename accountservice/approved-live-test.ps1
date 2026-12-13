@@ -89,7 +89,7 @@ try {
   $a2 = Call "POST" "/refresh" @{ refresh = $a.refresh } $null $null
   Check "A's still works" ($a2.code -eq 200)
   # W436: sign out this device: its refresh token is ended, the other device's is not
-  $c = SignIn $owner
+  $c = SignIn "device@door.test"      # another address: the owner's three codes a minute are used up above
   Check "signing out an unknown token is 401" ((Call "POST" "/signout" @{ refresh = "nonsense" } $null $null).code -eq 401)
   Check "a device signs out" ((Call "POST" "/signout" @{ refresh = $c.refresh } $null $null).code -eq 200)
   Check "its refresh is then refused" ((Call "POST" "/refresh" @{ refresh = $c.refresh } $null $null).code -eq 401)
