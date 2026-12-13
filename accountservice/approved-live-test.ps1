@@ -85,6 +85,12 @@ try {
   Check "A signs out the other devices" ((Call "POST" "/signout-others" @{ refresh = $a.refresh } $a.access $null).code -eq 200)
   Check "B's refresh is refused" ((Call "POST" "/refresh" @{ refresh = $b.refresh } $null $null).code -eq 401)
   Check "A's still works" ((Call "POST" "/refresh" @{ refresh = $a.refresh } $null $null).code -eq 200)
+  # W436: sign out this device: its refresh token is ended, the other device's is not
+  $c = SignIn $owner
+  Check "signing out an unknown token is 401" ((Call "POST" "/signout" @{ refresh = "nonsense" } $null $null).code -eq 401)
+  Check "a device signs out" ((Call "POST" "/signout" @{ refresh = $c.refresh } $null $null).code -eq 200)
+  Check "its refresh is then refused" ((Call "POST" "/refresh" @{ refresh = $c.refresh } $null $null).code -eq 401)
+  Check "A's still works after C signed out" ((Call "POST" "/refresh" @{ refresh = $a.refresh } $null $null).code -eq 200)
   # the command, run beside the service
   $list = & $exe approvals list $db
   Check "the command lists the accounts" (($list -join "`n") -match "approved\s+\S+\s+newbie@door.test")
