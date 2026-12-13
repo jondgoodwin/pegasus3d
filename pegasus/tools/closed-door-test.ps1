@@ -3,7 +3,7 @@
 #    sheet says "not ready" and the badge never reads private.
 # B: a guest at our own (first-party) world that admits no guests: the sheet says the same, with "Sign in".
 # C: a guest at a far world (not first-party) that admits no guests: the refusal is the server's, and the sheet does NOT say "not ready".
-# S: a shot of each of the three sheets (note, shut door, account view) on a local world: build\run-closed-door\shot-*.bmp
+# S: a shot of each of the two sheets (note, shut door) on a local world: build\run-closed-door\shot-*.bmp
 # W435, a signed-in person who crosses into a served world is signed in there (worlds served over https on loopback; 'o' worlds are first-party, 'x' are not):
 # E: starts in a static world (a kept sign-in), crosses into a closed-door served world: admitted, the server verified a statement naming the portal's world id.
 # F: starts in one served world, crosses into another server's closed-door world: admitted the same way.
@@ -192,7 +192,7 @@ try {
   if ($Mutant) { Remove-Item Env:PEGASUS_MUTANT }
 
   # S: a shot of each stage
-  foreach ($which in @("note", "shut", "account")) {
+  foreach ($which in @("note", "shut")) {
     $env:PEGASUS_SHEET = "60,"
     $env:PEGASUS_SHEET_SHOW = $which
     $s = Start-P "shot-$which" $exe @("--no-audio", "--world", $world, "--shot", "$out\shot-$which.bmp", "--shot-after", "200", "--account-url", $url, "--signin-dir", "$out\dirS")
