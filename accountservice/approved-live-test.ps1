@@ -21,11 +21,13 @@ function Call($method, $path, $obj, $token, $cookie) {
   catch { $resp = $_.Exception.Response; $t = ""; if ($resp) { $t = $_.ErrorDetails.Message }; $j = $null; try { $j = $t | ConvertFrom-Json } catch {}; @{ code = $(if ($resp) { [int]$resp.StatusCode } else { 0 }); json = $j; text = $t; headers = @{} } }
 }
 function SignIn($email) {
+  $pat = "the code for $([regex]::Escape($email)) is (\d{6})"
+  $before = @(Select-String -Path "$out\account.log" -Pattern $pat -ErrorAction SilentlyContinue).Count      # W436: the new code, not an earlier one
   $null = Call "POST" "/code" @{ email = $email } $null $null
   $deadline = (Get-Date).AddSeconds(20); $code = $null
   while ((Get-Date) -lt $deadline -and -not $code) {
-    $m = Select-String -Path "$out\account.log" -Pattern "the code for $([regex]::Escape($email)) is (\d{6})" -ErrorAction SilentlyContinue | Select-Object -Last 1
-    if ($m) { $code = $m.Matches[0].Groups[1].Value } else { Start-Sleep -Milliseconds 300 }
+    $all = @(Select-String -Path "$out\account.log" -Pattern $pat -ErrorAction SilentlyContinue)
+    if ($all.Count -gt $before) { $code = $all[-1].Matches[0].Groups[1].Value } else { Start-Sleep -Milliseconds 300 }
   }
   (Call "POST" "/verify" @{ email = $email; code = $code } $null $null).json
 }
@@ -84,13 +86,14 @@ try {
   Check "signing out the others needs a session" ((Call "POST" "/signout-others" @{ refresh = $a.refresh } "bad.token" $null).code -ge 400)
   Check "A signs out the other devices" ((Call "POST" "/signout-others" @{ refresh = $a.refresh } $a.access $null).code -eq 200)
   Check "B's refresh is refused" ((Call "POST" "/refresh" @{ refresh = $b.refresh } $null $null).code -eq 401)
-  Check "A's still works" ((Call "POST" "/refresh" @{ refresh = $a.refresh } $null $null).code -eq 200)
+  $a2 = Call "POST" "/refresh" @{ refresh = $a.refresh } $null $null
+  Check "A's still works" ($a2.code -eq 200)
   # W436: sign out this device: its refresh token is ended, the other device's is not
   $c = SignIn $owner
   Check "signing out an unknown token is 401" ((Call "POST" "/signout" @{ refresh = "nonsense" } $null $null).code -eq 401)
   Check "a device signs out" ((Call "POST" "/signout" @{ refresh = $c.refresh } $null $null).code -eq 200)
   Check "its refresh is then refused" ((Call "POST" "/refresh" @{ refresh = $c.refresh } $null $null).code -eq 401)
-  Check "A's still works after C signed out" ((Call "POST" "/refresh" @{ refresh = $a.refresh } $null $null).code -eq 200)
+  Check "A's rotated token still works after C signed out" ((Call "POST" "/refresh" @{ refresh = $a2.json.refresh } $null $null).code -eq 200)
   # the command, run beside the service
   $list = & $exe approvals list $db
   Check "the command lists the accounts" (($list -join "`n") -match "approved\s+\S+\s+newbie@door.test")
