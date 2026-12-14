@@ -1,0 +1,660 @@
+// Editing a world's file from the world (W272, a proof of concept): which written line made a part, and the new text of the file
+// when a part is moved, turned or a copy of a design is put in. Every function takes the world as it stands on disk NOW (`seeWorld`
+// reads the file again, joins the designs it uses as the Loader does, reads and outlines it) and finds a part by its PATH, never
+// by a slot kept from an earlier reading. An edit never writes a byte beyond the value it changes (conescript's `outline.cone`:
+// `replaceValue`, `addOption`, checked by `spliceRefusal`), except a new part, which is one whole new line after another's block.
+//
+// A part the edit cannot honestly change is REFUSED, with the reason in words: written in a loop, written in a used file or a
+// design a copy takes, with an `at:` or a rotation that is worked out, a rotation about an axis.
+
+// A world file read for editing
+pub struct WorldSeen {
+  pub file: String;
+  pub text: String;                 // the world's own file, then its used designs
+  pub worldLen: usize;              // the bytes of the world's own file in 'text'
+  pub reading: Reading;
+  pub outline: Outline;
+  placed: PlacedList;         // each slot's `at` and turn in its parent's frame, as the world's code gives them
+  pub readUs: u64;                  // the time to read the file, join, read, outline and place
+}
+
+// What a person has chosen to edit: the part to move, with its words
+pub struct EditChoice {
+  pub ok: bool;
+  pub why: String;                  // the reason it is refused (ok false)
+  pub slot: u32;
+  pub path: String;                 // "furnishings.chair5"
+  pub label: String;                // "furnishings.chair5: a copy of designs.chair at (-4, 0, -3.2), turned 90 deg"
+  pub yawDeg: f32;                  // how it is turned about the upright axis (0 when it says none)
+}
+
+// The new text of the world's own file, or why not
+pub struct EditResult {
+  pub ok: bool;
+  pub why: String;
+  pub changed: bool;                // the text is not the old text
+  pub text: String;                 // the world's own file with the edit made
+  pub path: String;                 // the part edited or put in
+  pub at: Vec3;                     // its new `at`, in its parent's frame
+  pub deg: f32;                     // its new turn about the upright axis, as written
+  pub frame: Mat4;                  // a part put in: its frame in the world
+  pub like: String;                 // a part put in: the path of a copy of the same design already in the world ("" if none)
+  pub spliceUs: u64;                // the time to make the edit's text
+  pub checkUs: u64;                 // the time `spliceRefusal` and the reading of the new text took
+}
+
+const EDIT_NONE = 4294967295usize;
+
+fn noEdit(why: &str) EditResult {
+  EditResult(false, String.from(why), false, String(), String(), Vec3(0., 0., 0.), 0., Mat4.identity(), String(), 0u64, 0u64)
+}
+
+fn noChoice(why: &str) EditChoice {
+  EditChoice(false, String.from(why), 0u32, String(), String(), 0.)
+}
+
+fn readText(text: &str) Reading {
+  var names = Names.standard();
+  var vocab = vocabulary(&mut names);
+  read(text, names, vocab)
+}
+
+// The world file at 'file' as it stands on disk, with the designs it uses joined as the Loader joins them; None if it cannot be read
+pub fn seeWorld(file: &str) Option[WorldSeen] {
+  let began = Instant.now();
+  var own = String();
+  match fs.readFile(&Path.from(file)) {
+    case let Ok(bytes) { own.appendBytes(bytes.view()); }
+    else { return None; }
+  }
+  var text = own.clone();
+  let used = designFilesOf(own.view());
+  var i = 0usize;
+  while i < used.len() {
+    var design = String();
+    match fs.readFile(&Path.from(siblingOf(file, used[i].view()).view())) {
+      case let Ok(bytes) { design.appendBytes(bytes.view()); }
+      else {}
+    }
+    var stem = String.from(used[i].view());
+    if stem.len() > 4usize { stem.truncate(stem.len() - 4usize); }
+    text = withDesign(text.view(), design.view(), stem.view());
+    i = i + 1usize;
+  }
+  var reading = readText(text.view());
+  let o = outline(text.view(), FILE_RENDERING);
+  var problems = List[Problem]();
+  let placed = placesOf(&reading.understood, &mut problems, FIXED_FUEL);
+  let us = u64.from((Instant.now() - began).micros());
+  Some[WorldSeen](WorldSeen(String.from(file), text, own.len(), reading, o, placed, us))
+}
+
+// ---- finding parts ----
+
+fn slotOfPath(s: &WorldSeen, path: &str) usize {
+  let w = &s.reading.understood;
+  var i = 1usize;
+  while i < w.nodes.len() {
+    if *w.alive[i] && pathOf(w, i).view() == path { return i; }
+    i = i + 1usize;
+  }
+  EDIT_NONE
+}
+
+// A slot's frame in the world: where its origin stands and how it is turned
+fn frameOf(s: &WorldSeen, slot: usize) Mat4 {
+  let w = &s.reading.understood;
+  var chain = List[usize]();
+  var k = slot;
+  chain.push(k);
+  while w.nodes[k].parent != k { k = w.nodes[k].parent; chain.push(k); }
+  var m = Mat4.identity();
+  var n = chain.len();
+  while n > 0usize {
+    n = n - 1usize;
+    let p = &s.placed[*chain[n]];
+    m = m * Mat4.fromTrs(p.at, p.turn, Vec3(1., 1., 1.));
+  }
+  m
+}
+
+// The world's text from its first byte to the world's own last, for the part's own `at:` marks
+fn headOf(s: &WorldSeen, part: usize) usize { s.outline.childOf(part, MarkKind.Head, "") }
+
+// The value of a part option (the mark after its label), or NO_MARK
+fn optionValue(s: &WorldSeen, part: usize, label: &str) usize {
+  let head = headOf(s, part);
+  if head == NO_MARK { return NO_MARK; }
+  let opt = s.outline.childOf(head, MarkKind.PartOption, label);
+  if opt == NO_MARK { return NO_MARK; }
+  opt + 1usize
+}
+
+fn radToDeg(r: f32) f32 { r * 57.29578 }
+
+fn yawOf(q: Quat) f32 { radToDeg(2. * atan2(q.y, q.w)) }
+
+fn vecShown(v: Vec3) String {
+  var t = String();
+  t <- "(", trimmed(v.x).view(), ", ", trimmed(v.y).view(), ", ", trimmed(v.z).view(), ")";
+  t
+}
+
+// A number to the centimetre, as short as it can be written ("-3.2", "0", "1.25")
+fn trimmed(x: f32) String {
+  var t = String();
+  t <- format.fixed(f64.from(x), 2);
+  var keep = t.len();
+  var dot = false;
+  var i = 0usize;
+  while i < t.len() { if t.view()[i] == '.' { dot = true; } i = i + 1usize; }
+  if dot {
+    while keep > 0usize && t.view()[keep - 1usize] == '0' { keep = keep - 1usize; }
+    if keep > 0usize && t.view()[keep - 1usize] == '.' { keep = keep - 1usize; }
+    t.truncate(keep);
+  }
+  if t.view() == "-0" { return String.from("0"); }
+  t
+}
+
+// Why the part at 'slot' cannot be edited where it stands; empty when it can. 'climb' is true when the part is only a piece
+// of a copy of a design: the part to edit is then the copy's line
+fn refusalOf(s: &WorldSeen, slot: usize) String {
+  let w = &s.reading.understood;
+  match origin(&s.reading, &s.outline, slot) {
+    case let Some(o) {
+      if o.how == Written.Loop { return String.from("its line is inside an 'each': only all its passes together can be changed"); }
+      if o.how == Written.UsedFile {
+        var t = String.from("its line is in a used file (");
+        t.append(o.file.view());
+        t.append("), not in this world's own file");
+        return t;
+      }
+      if o.how == Written.Design { return String.from("it came with a design a copy takes: not alone"); }
+      let at = optionValue(s, o.part, "at");
+      if at == NO_MARK { return String.from("its line writes no 'at:'"); }
+      if !writtenOut(&w.units[slot].options[OPT_AT]) { return String.from("its 'at:' is worked out by code, not written as numbers"); }
+      if s.outline.marks[at].kind != MarkKind.Tuple { return String.from("its 'at:' is not three written numbers"); }
+      String()
+    }
+    case is None { String.from("no line of the world's text made it") }
+  }
+}
+
+// The part a person has chosen by pointing at the shape part 'hit': the part itself or the nearest part around it that is written
+// once in the world's own file with an `at:`, so pointing at a leg of a table chooses the table
+pub fn choose(s: &WorldSeen, hit: &str) EditChoice {
+  let w = &s.reading.understood;
+  var slot = slotOfPath(s, hit);
+  if slot == EDIT_NONE { return noChoice("that part is not in the world's file as it stands now"); }
+  while true {
+    var why = refusalOf(s, slot);
+    var passUp = false;
+    match origin(&s.reading, &s.outline, slot) {
+      case let Some(o) {
+        if o.how == Written.Design { passUp = !mutantIs("select-no-climb"); }
+        else if o.how == Written.Own && why.len() > 0usize && w.nodes[slot].parent != slot && optionValue(s, o.part, "at") == NO_MARK { passUp = true; }
+      }
+      case is None {}
+    }
+    if !passUp {
+      if why.len() > 0usize { return noChoice(why.view()); }
+      break;
+    }
+    let up = w.nodes[slot].parent;
+    if up == slot || up == 0usize { return noChoice("nothing around it can be moved: its line writes no 'at:'"); }
+    slot = up;
+  }
+  let kind = w.nodes[slot].kind;
+  if kind != Kind.Group && kind != Kind.Shape { return noChoice("only a group or a shape is moved"); }
+  let path = pathOf(w, slot);
+  let p = &s.placed[slot];
+  var label = String();
+  label <- path.view(), ": ";
+  match origin(&s.reading, &s.outline, slot) {
+    case let Some(o) {
+      let pk = s.outline.childOf(headOf(s, o.part), MarkKind.PartKind, "");
+      let designMark = s.outline.childOf(pk, MarkKind.Name, "");
+      if pk != NO_MARK && designMark != NO_MARK { label <- "a copy of ", s.outline.nameOf(designMark), " "; }
+    }
+    case is None {}
+  }
+  label <- "at ", vecShown(p.at).view();
+  let yaw = yawOf(p.turn);
+  if yaw > 0.5 || yaw < -0.5 { label <- ", turned ", trimmed(yaw).view(), " deg"; }
+  EditChoice(true, String(), u32.from(slot), path, label, yaw)
+}
+
+// ---- splices ----
+
+struct EditApplied {
+  why: String;
+  text: String;
+  problems: List[Problem];
+  us: u64;
+}
+
+// The splice made on 'was' and checked: allowed only if it changed the one value and brought no new problem
+fn applyChecked(was: &str, wasProblems: &List[Problem], sp: &Splice) EditApplied {
+  let began = Instant.now();
+  let now = applySplice(was, sp);
+  var r = readText(now.view());
+  var why = String();
+  match spliceRefusal(was, wasProblems, now.view(), &r.problems, sp, FILE_RENDERING) {
+    case let Some(w) { why = w; }
+    case is None {}
+  }
+  var kept = List[Problem]();
+  kept <-> r.problems;
+  EditApplied(why, now, kept, u64.from((Instant.now() - began).micros()))
+}
+
+// The world's own file from the joined text: the joined text begins with it, and an edit changes only bytes inside it
+fn ownOf(s: &WorldSeen, joined: &str, edit: &Splice, delta: i64) String {
+  var out = String();
+  let b: &Array[u8] = joined;
+  let n = usize.from(i64.from(s.worldLen) + delta);
+  var i = 0usize;
+  while i < n && i < b.len { out.appendByte(b[i]); i = i + 1usize; }
+  out
+}
+
+// The first three number marks of a tuple, with a note of each one's unit text; empty if the tuple holds anything else
+struct Coords {
+  marks: List[usize];
+  fine: bool;
+}
+
+fn coordsOf(s: &WorldSeen, tuple: usize) Coords {
+  var c = Coords(List[usize](), true);
+  var k = tuple + 1usize;
+  while k < s.outline.marks.len() {
+    let m = &s.outline.marks[k];
+    if m.parent == tuple {
+      if m.kind == MarkKind.Number || m.kind == MarkKind.Negative { c.marks.push(k); }
+      else if m.kind == MarkKind.Unit {
+        if s.outline.nameOf(k) != "m" { c.fine = false; }
+      }
+      else { c.fine = false; }
+    }
+    k = k + 1usize;
+  }
+  if c.marks.len() != 3usize { c.fine = false; }
+  c
+}
+
+fn bytesText(s: &WorldSeen, from: usize, to: usize) String {
+  var t = String();
+  let b: &Array[u8] = s.text.view();
+  var i = from;
+  while i < to && i < b.len { t.appendByte(b[i]); i = i + 1usize; }
+  t
+}
+
+// Move the part at 'path' so that its origin stands over (wx, wz) in the world, at the height it has. Only the coordinates that
+// change are rewritten
+pub fn moveTo(s: &WorldSeen, path: &str, wx: f32, wz: f32) EditResult {
+  let w = &s.reading.understood;
+  let slot = slotOfPath(s, path);
+  if slot == EDIT_NONE { return noEdit("that part is not in the world's file as it stands now"); }
+  let why = refusalOf(s, slot);
+  if why.len() > 0usize { return noEdit(why.view()); }
+  var part = NO_MARK;
+  match origin(&s.reading, &s.outline, slot) { case let Some(o) { part = o.part; } case is None {} }
+  let tuple = optionValue(s, part, "at");
+  let cs = coordsOf(s, tuple);
+  if !cs.fine { return noEdit("its 'at:' is not three plain numbers in metres"); }
+  let here = frameOf(s, slot).translation();
+  let up = frameOf(s, w.nodes[slot].parent);
+  let local = up.inverse().transformPoint(Vec3(wx, here.y, wz));
+  let was = s.placed[slot].at;
+  let newX = trimmed(local.x);
+  let newZ = trimmed(local.z);
+  let oldX = bytesText(s, s.outline.firstByte(*cs.marks[0usize]), s.outline.pastByte(*cs.marks[0usize]));
+  let oldZ = bytesText(s, s.outline.firstByte(*cs.marks[2usize]), s.outline.pastByte(*cs.marks[2usize]));
+  var result = noEdit("");
+  result.ok = true;
+  result.path = String.from(path);
+  result.at = Vec3(f32.from(editNumber(newX.view())), was.y, f32.from(editNumber(newZ.view())));
+  result.text = bytesText(s, 0usize, s.worldLen);
+  var current = s.text.clone();
+  var last = EditApplied(String(), String(), List[Problem](), 0u64);
+  var haveLast = false;
+  var delta = 0i64;
+  // z first: the later bytes move nothing before them
+  var step = 0;
+  while step < 2 {
+    let isX = step == 1;
+    let mark = if isX { *cs.marks[0usize] } else { *cs.marks[2usize] };
+    let put = if isX { newX.view() } else { newZ.view() };
+    let old = if isX { oldX.view() } else { oldZ.view() };
+    step = step + 1;
+    if put == old { continue; }
+    let began = Instant.now();
+    let sp = replaceValue(s.text.view(), &s.outline, mark, mark, put);
+    result.spliceUs = result.spliceUs + u64.from((Instant.now() - began).micros());
+    if sp.at + sp.removed.len() > s.worldLen { return noEdit("the number is not in this world's own file"); }
+    let done = applyChecked(current.view(), if haveLast { &last.problems } else { &s.reading.problems }, &sp);
+    result.checkUs = result.checkUs + done.us;
+    if done.why.len() > 0usize { return noEdit(done.why.view()); }
+    delta = delta + i64.from(sp.put.len()) - i64.from(sp.removed.len());
+    current = done.text.clone();
+    last = done;
+    haveLast = true;
+    result.changed = true;
+  }
+  if result.changed { result.text = ownOf(s, current.view(), &Splice(0usize, String(), String()), delta); }
+  if mutantIs("move-reformats") { result.text.append("\n"); }   // mutant: an edit writes a byte beyond the value
+  result
+}
+
+// A number's value from its text ("-3.2")
+fn editNumber(t: &str) f64 {
+  var neg = false;
+  var whole = 0.0;
+  var frac = 0.0;
+  var scale = 0.1;
+  var after = false;
+  var i = 0usize;
+  while i < t.len() {
+    let c = t[i];
+    if c == '-' { neg = true; }
+    else if c == '.' { after = true; }
+    else if c >= '0' && c <= '9' {
+      let d = f64.from(c - '0');
+      if after { frac = frac + d * scale; scale = scale * 0.1; } else { whole = whole * 10.0 + d; }
+    }
+    i = i + 1usize;
+  }
+  if neg { 0.0 - (whole + frac) } else { whole + frac }
+}
+
+// Turn the part at 'path' to 'deg' degrees about the upright axis, written as `rotation: rotation(N deg)`. A rotation that says an
+// axis (`about:`), or is worked out, is refused
+pub fn turnTo(s: &WorldSeen, path: &str, deg: i32) EditResult {
+  let w = &s.reading.understood;
+  let slot = slotOfPath(s, path);
+  if slot == EDIT_NONE { return noEdit("that part is not in the world's file as it stands now"); }
+  let why = refusalOf(s, slot);
+  if why.len() > 0usize { return noEdit(why.view()); }
+  var part = NO_MARK;
+  match origin(&s.reading, &s.outline, slot) { case let Some(o) { part = o.part; } case is None {} }
+  var result = noEdit("");
+  result.ok = true;
+  result.path = String.from(path);
+  result.deg = f32.from(deg);
+  result.at = s.placed[slot].at;
+  result.text = bytesText(s, 0usize, s.worldLen);
+  let call = optionValue(s, part, "rotation");
+  let began = Instant.now();
+  var sp = Splice(0usize, String(), String());
+  if call == NO_MARK {
+    match addOption(s.text.view(), &s.outline, part, "rotation", format3(deg).view()) {
+      case let Some(e) { sp = e; }
+      case is None { return noEdit("its line could not take a rotation"); }
+    }
+  } else {
+    if s.outline.marks[call].kind != MarkKind.Call { return noEdit("its rotation is worked out, not written as rotation(N deg)"); }
+    var number = NO_MARK;
+    var k = call + 1usize;
+    while k < s.outline.marks.len() && markWithin(&s.outline, k, call) {
+      let m = &s.outline.marks[k];
+      if m.kind == MarkKind.Argument && m.parent == call {
+        if m.name != N_NONE && !mutantIs("rotate-about-allowed") { return noEdit("its rotation says an axis ('about:'): the proof of concept turns only about the upright axis"); }
+      }
+      k = k + 1usize;
+    }
+    // the angle: the first argument's number, with the unit 'deg' after it
+    k = call + 1usize;
+    var unitOk = false;
+    while k < s.outline.marks.len() && markWithin(&s.outline, k, call) {
+      let m = &s.outline.marks[k];
+      if number == NO_MARK && m.parent != EDIT_NONE && s.outline.marks[m.parent].parent == call && (m.kind == MarkKind.Number || m.kind == MarkKind.Negative) {
+        number = k;
+        if k + 1usize < s.outline.marks.len() && s.outline.marks[k + 1usize].kind == MarkKind.Unit && s.outline.nameOf(k + 1usize) == "deg" { unitOk = true; }
+      }
+      k = k + 1usize;
+    }
+    if number == NO_MARK || !unitOk { return noEdit("its rotation is not written as rotation(N deg)"); }
+    var put = String();
+    put <- deg;
+    sp = replaceValue(s.text.view(), &s.outline, number, number, put.view());
+  }
+  result.spliceUs = u64.from((Instant.now() - began).micros());
+  if sp.at + sp.removed.len() > s.worldLen { return noEdit("the rotation is not in this world's own file"); }
+  let done = applyChecked(s.text.view(), &s.reading.problems, &sp);
+  result.checkUs = done.us;
+  if done.why.len() > 0usize { return noEdit(done.why.view()); }
+  result.changed = true;
+  result.text = ownOf(s, done.text.view(), &sp, i64.from(sp.put.len()) - i64.from(sp.removed.len()));
+  result
+}
+
+// Is mark k inside mark 'top'?
+fn markWithin(o: &Outline, k: usize, top: usize) bool {
+  var up = o.marks[k].parent;
+  while up != NO_MARK {
+    if up == top { return true; }
+    up = o.marks[up].parent;
+  }
+  false
+}
+
+fn format3(deg: i32) String {
+  var t = String();
+  t <- "rotation(", deg, " deg)";
+  t
+}
+
+// ---- the palette and placing ----
+
+// The designs a copy can be made of: the parts the world keeps out of itself (`inWorld: false`), by path
+pub fn paletteOf(s: &WorldSeen) List[String] {
+  var out = List[String]();
+  let o = &s.outline;
+  var k = 0usize;
+  while k < o.marks.len() {
+    if o.marks[k].kind == MarkKind.Part {
+      let head = o.childOf(k, MarkKind.Head, "");
+      if head != NO_MARK && o.childOf(head, MarkKind.PartOption, "inWorld") != NO_MARK {
+        var names = List[String]();
+        var up = k;
+        while up != NO_MARK {
+          if o.marks[up].kind == MarkKind.Part { names.push(String.from(o.nameOf(up))); }
+          up = o.marks[up].parent;
+        }
+        var path = String();
+        var n = names.len() - 1usize;
+        // the world's own root part (the last name) is not in a path
+        while n > 0usize {
+          n = n - 1usize;
+          path.append(names[n].view());
+          if n > 0usize { path.appendByte('.'); }
+        }
+        if path.len() > 0usize { out.push(path); }
+      }
+    }
+    k = k + 1usize;
+  }
+  out
+}
+
+// Put a copy of the design 'design' (a path from the palette) in the world's own file, standing over (wx, wz) at the height of the
+// last part written once with an `at:`, as a new line after that part's block, in its parent's frame
+pub fn placeCopy(s: &WorldSeen, design: &str, wx: f32, wz: f32) EditResult {
+  let w = &s.reading.understood;
+  var found = false;
+  var pal = paletteOf(s);
+  var i = 0usize;
+  while i < pal.len() { if pal[i].view() == design { found = true; } i = i + 1usize; }
+  if !found { return noEdit("that is not a design the world keeps for copying"); }
+  // the anchor: the last part written once in this file with a written `at:`
+  var anchor = EDIT_NONE;
+  var anchorMark = NO_MARK;
+  var like = String();
+  var slot = 1usize;
+  while slot < w.nodes.len() {
+    let kind = w.nodes[slot].kind;
+    if *w.alive[slot] && (kind == Kind.Group || kind == Kind.Shape) {
+      match origin(&s.reading, &s.outline, slot) {
+        case let Some(o) {
+          if o.how == Written.Own && refusalOf(s, slot).len() == 0usize {
+            anchor = slot;
+            anchorMark = o.part;
+            let pk = s.outline.childOf(headOf(s, o.part), MarkKind.PartKind, "");
+            let designMark = s.outline.childOf(pk, MarkKind.Name, "");
+            if pk != NO_MARK && designMark != NO_MARK && s.outline.nameOf(designMark) == design { like = pathOf(w, slot); }
+          }
+        }
+        case is None {}
+      }
+    }
+    slot = slot + 1usize;
+  }
+  if anchor == EDIT_NONE { return noEdit("no part of the world is written once with an 'at:' to put the copy beside"); }
+  let parent = w.nodes[anchor].parent;
+  let up = frameOf(s, parent);
+  let height = frameOf(s, anchor).translation().y;
+  var inverse = up.inverse();
+  if mutantIs("place-wrong-frame") { inverse = Mat4.identity(); }   // mutant: the parent's frame is forgotten
+  let local = inverse.transformPoint(Vec3(wx, height, wz));
+  // the name: the design's own, and a number no sibling has
+  var last = String();
+  var cut = 0usize;
+  var d = 0usize;
+  while d < design.len() { if design[d] == '.' { cut = d + 1usize; } d = d + 1usize; }
+  while cut < design.len() { last.appendByte(design[cut]); cut = cut + 1usize; }
+  var n = 1u32;
+  var name = String();
+  while true {
+    name = String();
+    name <- last.view(), n;
+    var taken = false;
+    var k = 1usize;
+    while k < w.nodes.len() {
+      if w.nodes[k].parent == parent && w.names.text(w.nodes[k].name) == name.view() { taken = true; }
+      k = k + 1usize;
+    }
+    if !taken { break; }
+    n = n + 1u32;
+  }
+  // the new line goes after the line the anchor's block ends on, with that line's indent and line ending
+  let b: &Array[u8] = s.text.view();
+  var at = s.outline.pastByte(anchorMark);
+  while at < s.worldLen && b[at] != '\n' { at = at + 1usize; }
+  if at >= s.worldLen { return noEdit("the anchor's line is the last of the file with no line end"); }
+  at = at + 1usize;
+  let first = s.outline.firstByte(anchorMark);
+  var indent = String();
+  var ls = first;
+  while ls > 0usize && b[ls - 1usize] != '\n' { ls = ls - 1usize; }
+  while ls < first { indent.appendByte(b[ls]); ls = ls + 1usize; }
+  let crlf = at >= 2usize && b[at - 2usize] == '\r';
+  var line = String();
+  line <- indent.view(), "part ", name.view(), ": ", design, ", at: ", vecShown(Vec3(local.x, local.y, local.z)).view(), if crlf { "\r\n" } else { "\n" };
+  let began = Instant.now();
+  var made = bytesText(s, 0usize, at);
+  made.append(line.view());
+  var tail = at;
+  while tail < s.text.len() { made.appendByte(b[tail]); tail = tail + 1usize; }
+  var result = noEdit("");
+  result.spliceUs = u64.from((Instant.now() - began).micros());
+  // checked: the new text reads with no problem the old did not, and the new part is where its path says
+  let checking = Instant.now();
+  let r = readText(made.view());
+  result.checkUs = u64.from((Instant.now() - checking).micros());
+  if r.problems.len() > s.reading.problems.len() { return noEdit("the new line brought a problem the world did not have"); }
+  var newPath = String();
+  newPath <- pathOf(w, parent).view(), ".", name.view();
+  var seen = false;
+  var m = 1usize;
+  while m < r.understood.nodes.len() {
+    if pathOf(&r.understood, m).view() == newPath.view() { seen = true; }
+    m = m + 1usize;
+  }
+  if !seen { return noEdit("the new part is not in the world as read from the new text"); }
+  result.ok = true;
+  result.changed = true;
+  result.path = newPath;
+  result.at = local;
+  result.like = like;
+  result.frame = up * Mat4.fromTrs(local, Quat.identity(), Vec3(1., 1., 1.));
+  result.text = bytesText(s, 0usize, s.worldLen);
+  var own = String();
+  let nb: &Array[u8] = made.view();
+  var o2 = 0usize;
+  let ownLen = s.worldLen + line.len();
+  while o2 < ownLen { own.appendByte(nb[o2]); o2 = o2 + 1usize; }
+  result.text = own;
+  result
+}
+
+// Write the world's own file by a temporary name, then rename it over the old one. False if either failed
+pub fn saveWorld(file: &str, text: &str) bool {
+  var tmp = String.from(file);
+  tmp.append(".edit");
+  match fs.writeFile(&Path.from(tmp.view()), text) { case is Ok {} else { return false; } }
+  match fs.rename(&Path.from(tmp.view()), &Path.from(file)) { case is Ok { return true; } else {} }
+  // Windows will not rename over a file that is there: remove the old, then rename
+  match fs.removeFile(&Path.from(file)) { else {} }
+  match fs.rename(&Path.from(tmp.view()), &Path.from(file)) { case is Ok { return true; } else {} }
+  match fs.removeFile(&Path.from(tmp.view())) { else {} }
+  false
+}
+
+// W443: a part held and moved in the live world (Sim), and the one move that can be undone
+pub struct PieceEdit {
+  pub held: bool;                   // a part is in the hand
+  pub path: String;                 // the part's path in the world's file (a copy line, when a piece of a copy was taken)
+  pub slot: u32;                    // its slot in the world's frames
+  pub origin: Vec3;                 // where its origin stood in the world when it was taken
+  pub grab: Vec3;                   // the point the ray took it by, less its origin (world)
+  pub start: Vec3;                  // its offset when it was taken, in its parent's frame
+  pub target: Vec3;                 // where its origin is being carried to (world)
+  pub moved: bool;                  // the hand has carried it from where it stood
+  pub canUndo: bool;                // the last drop is in 'before' and 'after'
+  pub undoFile: String;
+  pub before: String;               // the world's own file before the last drop
+  pub after: String;                // and as the drop wrote it
+  pub undoSlot: u32;
+  pub undoShift: Vec3;              // how far the last drop moved the slot's offset, in its parent's frame
+
+  pub fn none() PieceEdit {
+    PieceEdit(false, String(), 0u32, Vec3(0., 0., 0.), Vec3(0., 0., 0.), Vec3(0., 0., 0.), Vec3(0., 0., 0.), false, false, String(), String(), String(), 0u32, Vec3(0., 0., 0.))
+  }
+}
+
+// The world's own file as it is on disk now (empty if it cannot be read)
+pub fn ownText(file: &str) String {
+  var t = String();
+  match fs.readFile(&Path.from(file)) { case let Ok(bytes) { t.appendBytes(bytes.view()); } else {} }
+  t
+}
+
+// Write the move of the part at 'path' to (wx, wz) into the file, and keep what undoes it in 'ed'. "" when done, else why not
+pub fn dropPart(file: &str, path: &str, wx: f32, wz: f32, ed: &mut PieceEdit) String {
+  let before = ownText(file);
+  match seeWorld(file) {
+    case let Some(s) {
+      let r = moveTo(&s, path, wx, wz);
+      if !r.ok { return r.why.clone(); }
+      if !saveWorld(file, r.text.view()) { return String.from("the world's file could not be written"); }
+      ed.undoFile = String.from(file);
+      ed.before = before;
+      ed.after = r.text.clone();
+      ed.canUndo = true;
+    }
+    case is None[WorldSeen] { return String.from("the world's file cannot be read"); }
+  }
+  String()
+}
+
+// Put the file back as it was before the last drop, if nothing else has changed it since. "" when done, else why not
+pub fn undoDrop(ed: &mut PieceEdit) String {
+  if !ed.canUndo { return String.from("nothing to undo"); }
+  let now = ownText(ed.undoFile.view());
+  if now.view() != ed.after.view() { ed.canUndo = false; return String.from("the file has changed since, so the move is not undone"); }
+  if !saveWorld(ed.undoFile.view(), ed.before.view()) { return String.from("the world's file could not be written"); }
+  ed.canUndo = false;
+  String()
+}
