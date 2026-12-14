@@ -39,3 +39,5 @@ Checkpoint file: C:\src\zz-lane-checkpoints\lane-W444.md (write one when you res
 7. Report file + result.json if the prompt names one (it did not name one: just SubagentHandback report): controls and why, files changed, test lines, merge-checks result, head hash, new public names:
    MK_ADD MK_LIFT MK_UNDO MK_CLEAR MARK_BALL MARK_STEP MARK_MAX MARK_TIP MARK_FAR MarkPoint MarkCmd Marker(add lift undo clear count draw none) Pen checkMarker Render.mark; xrsim steps marker/hold/wave/shot.
 Do not push or merge. Commit message ends with `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`.
+
+## Turn 2 (done): steps 1-6 complete, merge-checks PASS, head see git log. Only the report remains (given via SubagentHandback).
