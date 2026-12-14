@@ -16,7 +16,7 @@ New-Item -ItemType Directory -Force $tmp | Out-Null
 $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
 $fail = 0
 function Check($what, $ok) { if ($ok) { Write-Host "PASS $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
-function Lines($log, $pat) { if (Test-Path $log) { @(Get-Content $log -ErrorAction SilentlyContinue | Where-Object { $_ -match $pat }) } else { @() } }
+function Lines($log, $pat) { if (Test-Path $log) { , @(Get-Content $log -ErrorAction SilentlyContinue | Where-Object { $_ -match $pat }) } else { , @() } }   # the comma keeps one line an array
 function Save($path, $text) { $t = "$path.new"; [IO.File]::WriteAllText($t, $text); Move-Item -Force $t $path }   # as an editor does: a whole file renamed into place
 # wait up to $ms for at least $n lines matching $pat; returns the milliseconds taken, or -1
 function Wait-Lines($log, $pat, $n, $ms) {
@@ -55,6 +55,7 @@ try {
     $b = [regex]::Match((Lines $log 'sim: the person is placed where they left')[0], 'left \(([-\d.e]+), ([-\d.e]+)\), facing yaw ([-\d.e]+)')
     Check 'the person stands where they stood, facing the same way' ($a.Success -and $b.Success -and $a.Groups[1].Value -eq $b.Groups[1].Value -and $a.Groups[2].Value -eq $b.Groups[2].Value -and $a.Groups[3].Value -eq $b.Groups[3].Value)
     Write-Host "     before $($a.Value) ; after $($b.Value)"
+    if (-not ($a.Success -and $b.Success)) { Write-Host "     said: $($said[0])"; Write-Host "     placed: $((Lines $log 'sim: the person is placed where they left')[0])" }
     Check 'the person is not at the arrival (the walk moved them)' ($a.Groups[2].Value -ne '0')
   }
   Check 'the same process is still the browser' (-not $p.HasExited)
