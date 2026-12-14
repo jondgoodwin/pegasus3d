@@ -61,13 +61,13 @@ try {
   Check 'the same process is still the browser' (-not $p.HasExited)
   # a file that cannot be loaded: the world stays, and the person is told
   $before = (Lines $log 'sim: the person is placed where they left').Count
-  Save $copy "part broken`n  part x: box(x: ((( , `n"
-  Start-Sleep -Milliseconds 1800
-  Check 'a file that cannot be loaded does not take the world away (no second reload that ends in nothing)' (-not $p.HasExited)
-  Write-Host ("     log after the bad save: " + ((Get-Content $log | Select-Object -Last 4) -join ' | '))
-  # the Loader is lenient: bad parts are dropped and the world still opens; only a refused world (a bad state pointer) is told by a toast. Not checked here
-  Write-Host ("     toasts after the bad save: " + (Lines $log 'browser: toast: .+').Count)
-  Write-Host ("     " + ((Lines $log 'could not be joined|browser: toast') -join ' | '))
+  # (the Loader is lenient: a bad part is dropped and the world still opens, with the problem banner; a toast is for a world it refuses whole,
+  # such as one whose worldState pointer cannot be read)
+  Save $copy ($moved + "`n  worldState(((`n")
+  $ms = Wait-Lines $log 'browser: toast: worldState could not be read' 1 5000
+  Check 'a refused file: the toast names the Loader first error line' ($ms -ge 0)
+  Write-Host ("     the toast came $ms ms after the save; log: " + ((Lines $log 'could not be joined|browser: toast') -join ' | '))
+  Check 'a refused file: the world stays (same process, no second reload)' ((-not $p.HasExited) -and (Lines $log 'sim: the person is placed where they left').Count -eq $before)
   Save $copy $orig
   $ms = Wait-Lines $log 'sim: the person is placed where they left' ($before + 1) 5000
   Check 'the next good save reloads' ($ms -ge 0)
