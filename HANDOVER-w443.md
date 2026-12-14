@@ -50,3 +50,21 @@ Then build pegasus via loaded-run (-LrBuild -LrLane 443 pwsh -NoProfile -File pe
 2. Player (playeractor.cone ~l.333 positional ctor; `input(i)`, g.down/g.pressed, drawn.newest(), aimedAlong): desktop hold 300 ms -> grab/drag/release; Ctrl+Z (key.ctrl + key.z in inputmap.cone; check deviceLevelName) -> undo. Headset: grip bit 8 (right), bit 2 (left), rising=grab, held=drag, falling=release; B = bit 7 rising = undo; trigger belongs to W444. xrsim.cone script lines: `grip down|up`, `button b`, `aim part PATH`; simRay (~l.1830) builds HandRay.
 3. Tests: worldeditcheck (from w272) covers the file edit (byte-for-byte line, refusals, CRLF, ten moves, mutants). Add headless `--drag-part STEP,PATH,DXCM,DZCM` + `--undo-at STEP` on a scratch copy of room.ddd (diff = one line; reopen shows new place), and an xrsim script with grip/B. Timing: worldedit reports readUs/spliceUs/checkUs (w272 measured splice+check 2-10 ms on room.ddd, read 4-52 ms; the 100 ms gate holds) - re-measure on this tree and report with CPU load.
 4. merge-checks: grep -rn "merge-checks" in repo/tools for the script; commit; report to Sessions\lane-w443-pick-up-and-move-report-2026-12-14.md; result file; list new pub names (so far none of mine; w272's: WorldSeen, EditChoice, EditResult, seeWorld, choose, moveTo, turnTo, paletteOf, placeCopy, saveWorld, checkWorldEdit, runEditScript).
+
+# TURN 3 (lane W443, third agent) - desktop path done
+## Done (commits 244fcc3 + handover commit)
+- Tree builds (pegasus\build.ps1 via loaded-run). Fixes: import list + checkWorldEdit in checkShared; w272 `Applied` renamed `EditApplied` (clash with worldstore); placesOf takes FIXED_FUEL; worldeditcheck ecCrlf no longer doubles \r on a CRLF checkout; sqlite\c\out\sqlite3.lib copied from C:\src\pegasus3d (untracked, needed to link in a worktree).
+- worldedit.cone: PieceEdit, ownText, dropPart(file,path,wx,wz,&mut ed), undoDrop(&mut ed) (one level; refuses if file changed since).
+- simslots.cone: toParentDir. simactor.cone: field `editing`; takeAt/carryTo/putDown/undoLast (+ async takePart, carryPart, putPart, undoPart, dragAtPart); tellEdit -> log + BrowserSink.notice. Role WHOLE only; refuses https and .world.
+- playeractor.cone: notice toasts when !xr; HandHold + handStep (300 ms hold on the desktop = take, carry, release = write; Ctrl+Z = undo); ScriptPress.how (1 drag, 2 undo). pegasus.cone: --drag-part STEP,PATH,DXCM,DZCM and --undo-at STEP.
+## Tests (PEGASUS_TEST_WINDOW=away, scratch copy of room.ddd)
+- `pegasus.exe --checks` exit 0, "worldeditcheck: ok".
+- `--no-audio --world COPY --steps 200 --drag-part 100,stool2,50,0`: "sim: edit: room.furnishings.shelf19 moved to (-1.9, -1.6) and written" (the ray from the eye to stool2's middle meets shelf19 first); file diff = exactly that one line, at x +0.5.
+- `--drag-part 100,shelf19,-80,30 --undo-at 150`: moved to (-3.2,-1.3), then "the last move is undone"; file byte-identical to the original (hash).
+- Timing, room.ddd, this machine (loaded-run, other lanes may run): read 4.2-4.4 ms, splice ~0 ms, check 4.2-4.5 ms, whole 8.6 ms (gate 100 ms).
+## Not done / next
+- Headset: grip bit 8 (right)/bit 2 (left) rising=take, held=carry, falling=put; B (bit 7 rising) = undo; xrsim script `grip down|up`, `button b`, `aim part PATH`; an xrsim test.
+- Not tested: the real 300 ms mouse hold and Ctrl+Z in a window (no visible windows this turn); the refusal toast on screen (log line `sim: edit: refused:` + Player.notice only).
+- Release's live offset is kept after the write (no restart); a part moved inside a rotated parent uses toParentDir.
+- merge-checks not run; report file and result file not written.
+- New pub names this turn: PieceEdit, ownText, dropPart, undoDrop (worldedit.cone); Slots.toParentDir; Sim.takePart/carryPart/putPart/undoPart/dragAtPart; ScriptPress.how. (w272's: WorldSeen, EditChoice, EditResult, seeWorld, choose, moveTo, turnTo, paletteOf, placeCopy, saveWorld, checkWorldEdit, runEditScript.)
