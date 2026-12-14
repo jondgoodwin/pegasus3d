@@ -65,6 +65,8 @@ try {
   Start-Sleep -Milliseconds 1800
   Check 'a file that cannot be loaded does not take the world away (no second reload that ends in nothing)' (-not $p.HasExited)
   Write-Host ("     log after the bad save: " + ((Get-Content $log | Select-Object -Last 4) -join ' | '))
+  Check 'the bad save was told to the person (a toast with the first error line)' ((Lines $log 'browser: toast: .+').Count -ge 1)
+  Write-Host ("     " + ((Lines $log 'could not be joined|browser: toast') -join ' | '))
   Save $copy $orig
   $ms = Wait-Lines $log 'sim: the person is placed where they left' ($before + 1) 5000
   Check 'the next good save reloads' ($ms -ge 0)
