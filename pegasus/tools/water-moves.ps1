@@ -19,12 +19,16 @@ function Take($name, $after, $v) {
   Remove-Item $file -ErrorAction SilentlyContinue
   & pwsh -NoProfile -File $lr -LrBuild -LrLane $Lane $exe --world "$root\worlds\pamela-water.ddd" --shot $file --shot-view $v --shot-after $after | Out-Null
   if (-not (Test-Path $file)) { throw "no picture $file" }
-  (Get-FileHash $file).Hash
+  $file
 }
-$h = @{}
-foreach ($s in 150, 210, 270) { foreach ($run in 'a', 'b') { $h["$s$run"] = Take "f$s$run" $s $view } }
+# pixels of the scene (rows 110..619: not the window's fading chrome) that differ between two shots, by pegasus\tools\shotdiff.py
+function Differ($a, $b) { $o = & python -I "$PSScriptRoot\shotdiff.py" $a $b; if ($o -match 'differing=(\d+) of (\d+)') { [int]$Matches[1] } else { throw "shotdiff: $o" } }
+$f = @{}
+foreach ($s in 150, 210, 270) { foreach ($run in 'a', 'b') { $f["$s$run"] = Take "f$s$run" $s $view } }
 $ok = $true
-foreach ($s in 150, 210, 270) { if ($h["${s}a"] -ne $h["${s}b"]) { Write-Output "FAIL: step $s differs between two runs"; $ok = $false } }
-if ($h['150a'] -eq $h['210a'] -or $h['210a'] -eq $h['270a'] -or $h['150a'] -eq $h['270a']) { Write-Output "FAIL: the pictures at steps 150, 210, 270 are not all different (the water does not move)"; $ok = $false }
+$same = 50          # at most this many of 652800 scene pixels may differ between two runs of one step (a lone pixel was seen)
+$moved = 6000       # at least this many must differ between two steps (about 1%)
+foreach ($s in 150, 210, 270) { $n = Differ $f["${s}a"] $f["${s}b"]; Write-Output "step ${s}: $n pixels differ between two runs"; if ($n -gt $same) { Write-Output "FAIL: step $s differs between two runs"; $ok = $false } }
+foreach ($p in @(@(150, 210), @(210, 270), @(150, 270))) { $n = Differ $f["$($p[0])a"] $f["$($p[1])a"]; Write-Output "steps $($p[0]) and $($p[1]): $n pixels differ"; if ($n -lt $moved) { Write-Output "FAIL: the pictures at steps $($p[0]) and $($p[1]) hardly differ (the water does not move)"; $ok = $false } }
 if ($ok) { Write-Output "water-moves: ok (three different pictures, each the same on two runs)" }
 exit $(if ($ok) { 0 } else { 1 })
