@@ -1,0 +1,476 @@
+// Where each thing in a text was written, for an editor that changes a world by splicing its text (W255, spec
+// source-positions sections 3 to 5). The reading that runs a world records none of this.
+//
+//   outline(src)           the marks of one file, in text order
+//   origin(reading, o, n)  the written line that made part n of a reading, and whether it may be edited there
+//   replaceValue, addOption  an edit as bytes taken out and bytes put in; applySplice makes the new text
+//   spliceRefusal          why an edit may not be written: it changed more than it meant to, or brought a new problem
+//
+// Spans live beside the syntax tree, not in it, and are never kept between edits: read, find, outline, splice.
+
+pub enum MarkKind {
+  Part;           // 'part' through the last token of its block
+  Head;           // the part's own line, continued lines included, through its last option; no comment
+  PartKind;       // ': kind'
+  PartOption;     // 'label: value' of a part or a field
+  Field;
+  Argument;       // 'label: value', or a value by position, in a call
+  Function;
+  Statement;
+  Each;           // a loop of parts, or an 'each' statement
+  Behavior;
+  Number;         // the digits only
+  Unit;           // a number's unit, its next sibling
+  Name;           // a path of names
+  Text;
+  Truth;
+  Call;
+  Tuple;
+  Items;          // a list
+  Range;
+  Negative;       // '-' and what follows; a signed number's ends at its digits, its unit a following sibling
+  Operation;
+  If;
+  Closure;
+  Bad;            // the lines skipped for a mistake
+}
+
+pub const NO_MARK = 4294967295usize;
+
+pub struct Mark {
+  pub kind: MarkKind;
+  pub name: u32;          // in the outline's names: a part's, a label, a path, a text's content, an operator; N_NONE: none
+  pub parent: usize;      // NO_MARK at the top
+  pub start: Spot;
+  pub end: Spot;          // just past the last byte
+}
+
+pub struct Outline {
+  pub marks: List[Mark];  // in text order, a mark's descendants following it
+  pub names: Names;
+  lines: List[usize];     // each line's first byte
+
+  // The byte a spot of this text is at
+  pub fn byteAt(self: &, at: Spot) usize {
+    var line = usize.from(at.line) - 1usize;
+    if line >= self.lines.len() { line = self.lines.len() - 1usize; }
+    *self.lines[line] + usize.from(at.column) - 1usize
+  }
+
+  // Mark i's first byte, and the byte just past it
+  pub fn firstByte(self: &, i: usize) usize { self.byteAt(self.marks[i].start) }
+  pub fn pastByte(self: &, i: usize) usize { self.byteAt(self.marks[i].end) }
+
+  pub fn nameOf(self: &, i: usize) &str { self.names.text(self.marks[i].name) }
+
+  // The first child of mark i that is of this kind (and, unless 'name' is empty, has this name), or NO_MARK
+  pub fn childOf(self: &, i: usize, kind: MarkKind, name: &str) usize {
+    let wanted: &Array[u8] = name;
+    var k = i + 1usize;
+    while k < self.marks.len() {
+      let m = *self.marks[k];
+      if m.parent == i && m.kind == kind && (wanted.len == 0usize || sameText(self.nameOf(k), name)) { return k; }
+      k = k + 1usize;
+    }
+    NO_MARK
+  }
+
+  // The mark of this kind that starts here, or NO_MARK
+  fn startingAt(self: &, kind: MarkKind, at: Spot) usize {
+    var k = 0usize;
+    while k < self.marks.len() {
+      let m = *self.marks[k];
+      if m.kind == kind && m.start.line == at.line && m.start.column == at.column && m.start.file == at.file { return k; }
+      k = k + 1usize;
+    }
+    NO_MARK
+  }
+}
+
+fn sameText(a: &str, b: &str) bool {
+  let x: &Array[u8] = a;
+  let y: &Array[u8] = b;
+  if x.len != y.len { return false; }
+  var i = 0usize;
+  while i < x.len {
+    if x[i] != y[i] { return false; }
+    i = i + 1usize;
+  }
+  true
+}
+
+// A mark as the parser made it, with its place in that order: an outer mark is made after what is inside it
+struct Marked {
+  mark: Mark;
+  made: usize;
+}
+
+fn markOrder(a: &Marked, b: &Marked) i32 {
+  if before(&a.mark.start, &b.mark.start) { return -1i32; }
+  if before(&b.mark.start, &a.mark.start) { return 1i32; }
+  if before(&b.mark.end, &a.mark.end) { return -1i32; }
+  if before(&a.mark.end, &b.mark.end) { return 1i32; }
+  if a.made > b.made { return -1i32; }
+  if a.made < b.made { return 1i32; }
+  0i32
+}
+
+// The marks of one file: a rendering, or (FILE_STATE) a state file, which is parsed on its own. Mistakes are the
+// reading's to tell
+pub fn outline(src: &Array[u8], file: u32) Outline {
+  var lx = lexer(src, Names.standard());
+  lx.file = file;
+  var p = parserOn(lx);
+  p.recording = true;
+  if file == FILE_STATE {
+    var children = List[PartDecl]();
+    var fields = List[FieldDecl]();
+    var functions = List[FnDecl]();
+    var behaviors = List[Expr]();
+    var eaches = List[EachDecl]();
+    p.items(&mut children, &mut fields, &mut functions, &mut behaviors, &mut eaches);
+  }
+  else {
+    _ = p.top();
+  }
+
+  var all = List[Marked]();
+  var i = 0usize;
+  while i < p.marks.len() {
+    all.push(Marked(*p.marks[i], i));
+    i = i + 1usize;
+  }
+  all.sortBy(&markOrder);
+  var marks = List[Mark]();
+  var open = List[usize]();       // the marks holding the one being placed
+  i = 0usize;
+  while i < all.len() {
+    var m = all[i].mark;
+    while open.len() > 0usize {
+      let top = *marks[*open[open.len() - 1usize]];
+      if !before(&top.end, &m.end) && before(&m.start, &top.end) { break; }
+      open.pop();
+    }
+    m.parent = if open.len() > 0usize { *open[open.len() - 1usize] } else { NO_MARK };
+    marks.push(m);
+    open.push(i);
+    i = i + 1usize;
+  }
+
+  var lines = List[usize]();
+  lines.push(0usize);
+  i = 0usize;
+  while i < src.len {
+    if src[i] == '\n' { lines.push(i + 1usize); }
+    i = i + 1usize;
+  }
+  var names = Names.empty();
+  names <-> p.lex.names;
+  Outline(marks, names, lines)
+}
+
+// -------- which line made a part --------
+
+pub enum Written {
+  Own;        // written once, in this file: it may be edited there
+  Loop;       // its line is inside an 'each': only all passes together
+  Design;     // it came with a design a copy takes: not alone
+  UsedFile;   // its line is in a used file's text: not the owner's file
+}
+
+pub struct Origin {
+  pub part: usize;        // the part's mark
+  pub how: Written;
+  pub via: usize;         // Loop: the 'each'; Design: the copy line's part; UsedFile: the 'worldUses' line; Own: NO_MARK
+  pub file: String;       // UsedFile: the used file's name, else empty
+  pub line: u32;          // where the part's line is in its own file: the used file's, or this one
+  pub column: u32;
+}
+
+// The written line of the part at 'slot', in the outline of the text the reading was made from (`reading.src`, which
+// holds any used file's text after the world's); None where no line of it is marked
+pub fn origin(reading: &Reading, o: &Outline, slot: usize) Option[Origin] {
+  let w = &reading.understood;
+  if slot >= w.nodes.len() { return None; }
+  let at = w.nodes[slot].at;
+  let part = o.startingAt(MarkKind.Part, at);
+  if part == NO_MARK { return None; }
+
+  var u = 0usize;
+  while u < w.pointers.len() {
+    let pointer = &w.pointers[u];
+    u = u + 1usize;
+    if !pointer.uses || pointer.file.len() <= 4usize { continue; }
+    var stem = pointer.file.clone();
+    stem.truncate(stem.len() - 4usize);
+    // the file's text was added as the root's last part of its name, 'inWorld: false'
+    var holder = NO_MARK;
+    var k = 1usize;
+    while k < o.marks.len() {
+      let m = *o.marks[k];
+      if m.parent == 0usize && m.kind == MarkKind.Part && sameText(o.nameOf(k), stem.view()) {
+        let head = o.childOf(k, MarkKind.Head, "");
+        if head != NO_MARK && o.childOf(head, MarkKind.PartOption, "inWorld") != NO_MARK { holder = k; }
+      }
+      k = k + 1usize;
+    }
+    if holder == NO_MARK { continue; }
+    let held = *o.marks[holder];
+    if at.line > held.start.line && at.line <= held.end.line {
+      // joined four columns in, from the line after the one that holds it
+      return Some[Origin](Origin(part, Written.UsedFile, o.startingAt(MarkKind.Behavior, pointer.at),
+        pointer.file.clone(), at.line - held.start.line, at.column - 4u32));
+    }
+  }
+
+  if w.nodes[slot].taken {
+    var up = w.nodes[slot].parent;
+    while w.nodes[up].taken && w.nodes[up].parent != up { up = w.nodes[up].parent; }
+    return Some[Origin](Origin(part, Written.Design, o.startingAt(MarkKind.Part, w.nodes[up].at), String(), at.line, at.column));
+  }
+  var outer = o.marks[part].parent;
+  while outer != NO_MARK {
+    if o.marks[outer].kind == MarkKind.Each {
+      return Some[Origin](Origin(part, Written.Loop, outer, String(), at.line, at.column));
+    }
+    outer = o.marks[outer].parent;
+  }
+  Some[Origin](Origin(part, Written.Own, NO_MARK, String(), at.line, at.column))
+}
+
+// -------- splices --------
+
+// An edit of a text: at byte 'at', 'removed' taken out and 'put' in its place. Its inverse is the same kind of edit
+pub struct Splice {
+  pub at: usize;
+  pub removed: String;
+  pub put: String;
+}
+
+fn bytesOf(src: &Array[u8], from: usize, to: usize) String {
+  var s = String();
+  var i = from;
+  while i < to { s.appendByte(src[i]); i = i + 1usize; }
+  s
+}
+
+// The text with the splice made
+pub fn applySplice(src: &Array[u8], s: &Splice) String {
+  var out = bytesOf(src, 0usize, s.at);
+  out.append(s.put.view());
+  var i = s.at + s.removed.len();
+  while i < src.len { out.appendByte(src[i]); i = i + 1usize; }
+  out
+}
+
+// The value from mark 'first' through mark 'last' written as 'put': the same mark twice for one value, a number and its
+// unit for both. Nothing else changes
+pub fn replaceValue(src: &Array[u8], o: &Outline, first: usize, last: usize, put: &str) Splice {
+  let from = o.firstByte(first);
+  Splice(from, bytesOf(src, from, o.pastByte(last)), String.from(put))
+}
+
+// An option the part's line does not write, added after its last option (or kind, or name), before any comment; 'at',
+// 'rotation' and 'scale' keep that order among themselves. None: 'part' is no part's mark, or it writes the option already
+pub fn addOption(src: &Array[u8], o: &Outline, part: usize, label: &str, value: &str) Option[Splice] {
+  if part >= o.marks.len() || o.marks[part].kind != MarkKind.Part { return None; }
+  let head = o.childOf(part, MarkKind.Head, "");
+  if head == NO_MARK || o.childOf(head, MarkKind.PartOption, label) != NO_MARK { return None; }
+  let rank = placeRank(label);
+  var k = head + 1usize;
+  while rank > 0u32 && k < o.marks.len() {
+    let m = *o.marks[k];
+    if m.parent == head && m.kind == MarkKind.PartOption && placeRank(o.nameOf(k)) > rank {
+      var put = String.from(label);
+      put.append(": ");
+      put.append(value);
+      put.append(", ");
+      return Some[Splice](Splice(o.firstByte(k), String(), put));
+    }
+    k = k + 1usize;
+  }
+  var put = String.from(", ");
+  put.append(label);
+  put.append(": ");
+  put.append(value);
+  Some[Splice](Splice(o.pastByte(head), String(), put))
+}
+
+fn placeRank(label: &str) u32 {
+  if sameText(label, "at") { return 1u32; }
+  if sameText(label, "rotation") { return 2u32; }
+  if sameText(label, "scale") { return 3u32; }
+  0u32
+}
+
+// -------- the check --------
+
+fn isValueMark(k: MarkKind) bool {
+  k == MarkKind.Number || k == MarkKind.Unit || k == MarkKind.Name || k == MarkKind.Text || k == MarkKind.Truth
+    || k == MarkKind.Call || k == MarkKind.Tuple || k == MarkKind.Items || k == MarkKind.Range || k == MarkKind.Negative
+    || k == MarkKind.Operation || k == MarkKind.If || k == MarkKind.Closure
+}
+
+// One outline split by an edit's bytes: the roots of what lies inside them, and every mark outside, in order
+struct Split {
+  roots: List[usize];
+  kept: List[usize];
+  ordinal: List[usize];     // by mark: its place in 'kept', NO_MARK for one inside the edit
+}
+
+fn split(o: &Outline, from: usize, to: usize) Split {
+  var roots = List[usize]();
+  var kept = List[usize]();
+  var ordinal = List[usize]();
+  var i = 0usize;
+  while i < o.marks.len() {
+    if o.firstByte(i) >= from && o.pastByte(i) <= to {
+      let up = o.marks[i].parent;
+      if up == NO_MARK || *ordinal[up] != NO_MARK { roots.push(i); }
+      ordinal.push(NO_MARK);
+    }
+    else {
+      ordinal.push(kept.len());
+      kept.push(i);
+    }
+    i = i + 1usize;
+  }
+  Split(roots, kept, ordinal)
+}
+
+fn ordinalOfParent(o: &Outline, s: &Split, i: usize) usize {
+  let up = o.marks[i].parent;
+  if up == NO_MARK { return NO_MARK; }
+  *s.ordinal[up]
+}
+
+// Are the roots one value, or a number and its unit, filling the bytes from 'from' to 'to'?
+fn oneValue(o: &Outline, s: &Split, from: usize, to: usize) bool {
+  let n = s.roots.len();
+  if n < 1usize || n > 2usize { return false; }
+  let a = *s.roots[0usize];
+  let z = *s.roots[n - 1usize];
+  if !isValueMark(o.marks[a].kind) || o.firstByte(a) != from || o.pastByte(z) != to { return false; }
+  if n == 1usize { return true; }
+  (o.marks[a].kind == MarkKind.Number || o.marks[a].kind == MarkKind.Negative) && o.marks[z].kind == MarkKind.Unit
+    && o.marks[a].parent == o.marks[z].parent
+}
+
+fn spliceNo(why: &str) Option[String] { Some[String](String.from(why)) }
+
+// Why the edit that made 'now' of 'was' may not be written; None when it may. The two lists of problems are what reading
+// each text told; 'file' is which of a world's files the texts are (FILE_RENDERING or FILE_STATE). It may be written
+// when 'now' has no problem 'was' did not, and its outline is the old one everywhere but the one value replaced, or the
+// one option added
+pub fn spliceRefusal(was: &Array[u8], wasProblems: &List[Problem], now: &Array[u8], nowProblems: &List[Problem],
+    edit: &Splice, file: u32) Option[String] {
+  let a = edit.at;
+  let wasEnd = a + edit.removed.len();
+  let nowEnd = a + edit.put.len();
+  if wasEnd > was.len || !sameText(bytesOf(was, a, wasEnd).view(), edit.removed.view()) {
+    return spliceNo("the splice does not fit the old text");
+  }
+  let made = applySplice(was, edit);
+  let given: &Array[u8] = made.view();
+  if given.len != now.len { return spliceNo("the new text is not the old one with the splice made"); }
+  var i = 0usize;
+  while i < now.len {
+    if given[i] != now[i] { return spliceNo("the new text is not the old one with the splice made"); }
+    i = i + 1usize;
+  }
+
+  let old = outline(was, file);
+  let new_ = outline(now, file);
+  let adding = wasEnd == a;
+  let os = split(&old, a, wasEnd);
+  let ns = split(&new_, a, nowEnd);
+
+  var ancestors = List[bool]();       // by the new outline's kept ordinal: does it hold what was put in?
+  i = 0usize;
+  while i < ns.kept.len() { ancestors.push(false); i = i + 1usize; }
+  i = 0usize;
+  while i < ns.roots.len() {
+    var up = new_.marks[*ns.roots[i]].parent;
+    while up != NO_MARK {
+      let k = *ns.ordinal[up];
+      if k != NO_MARK { ancestors.set(k, true); }
+      up = new_.marks[up].parent;
+    }
+    i = i + 1usize;
+  }
+
+  if adding {
+    if ns.roots.len() != 1usize { return spliceNo("what was put in is not one option"); }
+    let r = *ns.roots[0usize];
+    let up = new_.marks[r].parent;
+    if new_.marks[r].kind != MarkKind.PartOption || up == NO_MARK || new_.marks[up].kind != MarkKind.Head {
+      return spliceNo("what was put in is not an option of a part's line");
+    }
+    i = a;
+    while i < nowEnd {
+      if (i < new_.firstByte(r) || i >= new_.pastByte(r)) && now[i] != ' ' && now[i] != ',' {
+        return spliceNo("more was put in than the option and its comma");
+      }
+      i = i + 1usize;
+    }
+  }
+  else {
+    if !oneValue(&old, &os, a, wasEnd) { return spliceNo("what was taken out is not one value"); }
+    if !oneValue(&new_, &ns, a, nowEnd) { return spliceNo("what was put in is not one value"); }
+    if ordinalOfParent(&old, &os, *os.roots[0usize]) != ordinalOfParent(&new_, &ns, *ns.roots[0usize]) {
+      return spliceNo("the new value is not where the old one was");
+    }
+  }
+
+  if os.kept.len() != ns.kept.len() { return spliceNo("something beyond the edit was added or lost"); }
+  i = 0usize;
+  while i < os.kept.len() {
+    let o = *os.kept[i];
+    let n = *ns.kept[i];
+    if old.marks[o].kind != new_.marks[n].kind || !sameText(old.nameOf(o), new_.nameOf(n))
+      || ordinalOfParent(&old, &os, o) != ordinalOfParent(&new_, &ns, n) {
+      return spliceNo("something beyond the edit changed");
+    }
+    let s = old.firstByte(o);
+    let e = old.pastByte(o);
+    var start = s;
+    if s >= wasEnd { start = s - wasEnd + nowEnd; }
+    else if s > a { return spliceNo("the edit cuts through something"); }
+    var end = e;
+    if e > wasEnd { end = e - wasEnd + nowEnd; }
+    else if e == wasEnd && (!adding || *ancestors[i]) { end = nowEnd; }
+    else if e > a { return spliceNo("the edit cuts through something"); }
+    if new_.firstByte(n) != start || new_.pastByte(n) != end { return spliceNo("something beyond the edit moved or changed its extent"); }
+    i = i + 1usize;
+  }
+
+  // each new problem must be one of the old ones, where the edit leaves it
+  var used = List[bool]();
+  i = 0usize;
+  while i < wasProblems.len() { used.push(false); i = i + 1usize; }
+  i = 0usize;
+  while i < nowProblems.len() {
+    let p = &nowProblems[i];
+    var found = false;
+    var k = 0usize;
+    while k < wasProblems.len() && !found {
+      let q = &wasProblems[k];
+      if !*used[k] && q.at.file == p.at.file && sameText(q.message.view(), p.message.view()) {
+        var same = q.at.line == p.at.line && q.at.column == p.at.column;
+        if p.at.file == file {
+          let at = old.byteAt(q.at);
+          same = if at < a { new_.byteAt(p.at) == at } else if at >= wasEnd { new_.byteAt(p.at) == at - wasEnd + nowEnd } else { false };
+        }
+        if same { used.set(k, true); found = true; }
+      }
+      k = k + 1usize;
+    }
+    if !found {
+      var why = String.from("a new problem: ");
+      why.append(p.message.view());
+      return Some[String](why);
+    }
+    i = i + 1usize;
+  }
+  None
+}
