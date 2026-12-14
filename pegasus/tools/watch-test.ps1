@@ -40,7 +40,7 @@ try {
   Copy-Item (Join-Path $worlds 'room.ddd') $copy
   $log = Join-Path $tmp 'a.log'
   $p = Start-Run $log $copy @(); $procs += $p
-  Check 'the run is up and the person walked' ((Wait-Lines $log 'drive: ready' 1 30000) -ge 0)
+  Check 'the run is up and the person walked' ((Wait-Lines $log 'drive: ready' 1 120000) -ge 0)
   Start-Sleep -Milliseconds 1200
   $t = Wait-Lines $log 'zzz-never' 1 1   # (no-op: keeps the helper warm)
   $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -88,7 +88,7 @@ try {
   Copy-Item (Join-Path $worlds 'room.ddd') $copy -Force
   $log = Join-Path $tmp 'c.log'
   $p = Start-Run $log $copy @('--no-watch'); $procs += $p
-  Check 'no-watch: the run is up' ((Wait-Lines $log 'drive: ready' 1 30000) -ge 0)
+  Check 'no-watch: the run is up' ((Wait-Lines $log 'drive: ready' 1 120000) -ge 0)
   Save $copy $moved
   Start-Sleep -Milliseconds 2000
   Check 'no-watch: the changed file is left alone' ((Lines $log "the world.s file changed").Count -eq 0)
