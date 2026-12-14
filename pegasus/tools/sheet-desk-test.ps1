@@ -71,7 +71,7 @@ function Run-Flow($stk, $drive, $moreName, $how, $mutant) {
     $script = Join-Path $out "$drive-big.drive"
     (Get-Content (Join-Path $here "drive\$drive.drive")) -replace '^click 1200 22$', 'click 1814 27' | Set-Content $script
   }
-  $p = Start-Process $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$($stk.port)", '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-url', $stk.url, '--signin-dir', "$st\dir", '--drive', $script, '--drive-log', $log, '--drive-dir', $out) `
+  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$($stk.port)", '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-url', $stk.url, '--signin-dir', "$st\dir", '--drive', $script, '--drive-log', $log, '--drive-dir', $out) `
     -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   $script:procs += $p
   if ($mutant) { Remove-Item Env:PEGASUS_MUTANT }

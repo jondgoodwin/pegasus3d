@@ -71,7 +71,7 @@ function Run-Flow($tag, $mutant) {
   if ($mutant) { $env:PEGASUS_MUTANT = $mutant }
   $env:PEGASUS_XR_SIM = $sc
   $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "xrsim-cache-$PID"
-  $p = Start-Process $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$($stk.port)", '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-url', $stk.url, '--signin-dir', "$st\dir") `
+  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$($stk.port)", '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-url', $stk.url, '--signin-dir', "$st\dir") `
     -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   $script:procs += $p
   Remove-Item Env:PEGASUS_XR_SIM
