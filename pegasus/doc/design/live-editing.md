@@ -48,6 +48,15 @@ Changing a world's code reloads the world: the running instance ends and a new i
 - **Who may edit.** On a shared world the server Sim accepts edits only from a person with the privilege to edit that world. Recommended: an edit carries the person's standing with it, and a world's own rules cannot give themselves it.
 - **Editing by an AI companion.** Whether a companion edits through the person's tools and grants, or as a character of the world. Recommended: through a few tools, changing data rather than writing code in the live loop.
 
+## A local world follows its file (W450)
+
+A world opened from a local `.ddd` file (never a server's or an https world) is looked at by Player about four times a second: a stat of
+the file, and, when its size or time changed (or it is under three seconds old, since the time counts whole seconds), a read of its text.
+A text that differs from the text the world has, and has held the same for 150 ms (so a half-saved file is never taken), makes Player run
+its ordinary `reload`, which keeps the person's feet and yaw: no new process or window. Sim tells Player the text of the file after its own
+write (a move put down, an undo: `BrowserSink.wrote`), so the browser never reloads for its own write. `--no-watch` turns it off. The
+world's included files are not watched yet (the Loader does not record which local files it read).
+
 ## What lives elsewhere
 
 - [Sim](../actors/sim.md): requests to create, destroy and edit parts.
