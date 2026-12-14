@@ -272,13 +272,14 @@ pub actor Sim {
   emptyRun: u64;                    // W434, server: since when nobody has been in the world (Instant nanos; 0: someone is)
   resting: bool;                    // W434, server: the world has rested (committed, no step functions, no loop) since restSince
   restSince: i64;                   // W434, server: when it began to rest (Instant nanos)
+  editing: PieceEdit;               // W443: the part in the hand and the move that can be undone (a whole run)
 
   pub fn init(self: &new, role: u32, render: RenderSink, audio: AudioSink, loader: Loader, start: SimStart, mutant: bool) {
     let prep = start.prepared;
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
       Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), String(), 0u64, false, 0u64, 0., 0u64, mutant, None[Published],
       NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
-      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied](), List[u64](), 0u64, List[Applied](), 0u64, 1u32, List[HeldPress](), SocketAddr.localhost(0u16), 0u64, false, false, 0i64, 0i64, 0u64, false, 0i64);
+      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Ground.none(), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied](), List[u64](), 0u64, List[Applied](), 0u64, 1u32, List[HeldPress](), SocketAddr.localhost(0u16), 0u64, false, false, 0i64, 0i64, 0u64, false, 0i64, PieceEdit.none());
   }
 
   // Loader -> Sim (event): the world has the island's land: a client waits for its own bake before it compares definitions
@@ -514,6 +515,110 @@ pub actor Sim {
   // ray is then an ordinary press, so picking decides what it reaches
   pub async fn actAtPart(self, part: String, eye: Vec3, atNs: u64) {
     aimed.push(AimedPress(part, eye, atNs));
+  }
+
+  // W443, Player -> Sim (events): pick up a part of the world, carry it and put it down (a whole run only). The ray from 'from' along
+  // 'along' takes the part it meets first (a piece of a copy takes the copy's line); it is carried on the level of its own origin,
+  // the live part moving through its slot's offset; putting it down writes the move into the world's file (`dropPart`) and refusals
+  // are told. The world's file is `worldName`: a world from an address or a .world manifest is not edited
+  fn takeAt(self: &mut, from: Vec3, along: Vec3, atNs: u64) {
+    if role != SIM_WHOLE || editing.held { return; }
+    let id = self.pick(from, along, atNs);
+    if id == NO_PART { return; }
+    if isUrl(worldName.view()) || worldName.view().endsWith(".world") { self.tellEdit("this world is not a file on this disk, so it cannot be edited"); return; }
+    match seeWorld(worldName.view()) {
+      case let Some(s) {
+        let c = choose(&s, parts[usize.from(id)].name.view());
+        if !c.ok { self.tellEdit(c.why.view()); return; }
+        let o = rules.slots.worldPoint(c.slot, Vec3(0., 0., 0.));
+        if along.y > -0.0001 && along.y < 0.0001 { return; }
+        let t = (o.y - from.y) / along.y;
+        if t <= 0. { return; }
+        let hit = from + along * t;
+        editing.held = true;
+        editing.path = c.path.clone();
+        editing.slot = c.slot;
+        editing.origin = o;
+        editing.grab = hit - o;
+        editing.start = rules.slots.offsetOf(c.slot);
+        editing.target = o;
+        editing.moved = false;
+      }
+      case is None[WorldSeen] { self.tellEdit("the world's file cannot be read"); }
+    }
+  }
+
+  fn carryTo(self: &mut, from: Vec3, along: Vec3) {
+    if !editing.held { return; }
+    if along.y > -0.0001 && along.y < 0.0001 { return; }
+    let t = (editing.origin.y - from.y) / along.y;
+    if t <= 0. { return; }
+    let hit = from + along * t;
+    let target = hit - editing.grab;
+    editing.target = Vec3(target.x, editing.origin.y, target.z);
+    editing.moved = true;
+    let d = editing.target - editing.origin;
+    rules.slots.setOffset(editing.slot, editing.start + rules.slots.toParentDir(editing.slot, d));
+  }
+
+  fn putDown(self: &mut) {
+    if !editing.held { return; }
+    editing.held = false;
+    if !editing.moved { return; }
+    let path = editing.path.clone();
+    let why = dropPart(worldName.view(), path.view(), editing.target.x, editing.target.z, &mut editing);
+    if why.len() > 0usize {
+      rules.slots.setOffset(editing.slot, editing.start);
+      self.tellEdit(why.view());
+      return;
+    }
+    editing.undoSlot = editing.slot;
+    editing.undoShift = rules.slots.offsetOf(editing.slot) - editing.start;
+    print <- "sim: edit: "; printStr(editing.path.view()); print <- " moved to ("; print <- editing.target.x; print <- ", "; print <- editing.target.z; print <- ") and written\n";
+  }
+
+  fn undoLast(self: &mut) {
+    if editing.held { return; }
+    let why = undoDrop(&mut editing);
+    if why.len() > 0usize { self.tellEdit(why.view()); return; }
+    rules.slots.setOffset(editing.undoSlot, rules.slots.offsetOf(editing.undoSlot) - editing.undoShift);
+    print <- "sim: edit: the last move is undone and the file is as it was\n";
+  }
+
+  pub async fn takePart(self, from: Vec3, along: Vec3, atNs: u64) { self.takeAt(from, along, atNs); }
+  pub async fn carryPart(self, from: Vec3, along: Vec3) { self.carryTo(from, along); }
+  pub async fn putPart(self) { self.putDown(); }
+  pub async fn undoPart(self) { self.undoLast(); }
+
+  // W443, a headless run (`--drag-part`): take the part named 'name' by the middle of its shape as seen from 'eye', carry it by
+  // (dx, dz) metres and put it down; the same takeAt, carryTo and putDown a person's hand makes
+  pub async fn dragAtPart(self, name: String, dx: f32, dz: f32, eye: Vec3, atNs: u64) {
+    var ready = false;
+    var middle = Vec3(0., 0., 0.);
+    each p in &parts {
+      if !ready && pathHas(p.name.view(), name.view()) {
+        let sk = simKeyOf(p.key, &p.levels);
+        each s in &heldShapes {
+          if s.key == sk { ready = true; middle = self.placeOf(p).transformPoint(s.pick.centre); }
+        }
+      }
+    }
+    if !ready { print <- "sim: drag-part: no part named "; printStr(name.view()); print <- "\n"; return; }
+    let along = (middle - eye).normalize();
+    self.takeAt(eye, along, atNs);
+    if !editing.held { return; }
+    let hit = editing.origin + editing.grab + Vec3(dx, 0., dz);
+    self.carryTo(eye, (hit - eye).normalize());
+    self.putDown();
+  }
+
+  // Say why an edit was refused: the log, and the person (Player draws it)
+  fn tellEdit(self: &mut, why: &str) {
+    print <- "sim: edit: refused: "; printStr(why); print <- "\n";
+    match &io.browser {
+      case let Some(b) { b.notice(io.zone, String.from(why)); }
+      case is None[BrowserSink] {}
+    }
   }
 
   pub async fn stop(self) {
