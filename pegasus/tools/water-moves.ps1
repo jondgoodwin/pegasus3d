@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..").Path
 $exe = "$root\build\release\pegasus.exe"
 New-Item -ItemType Directory -Force $Out | Out-Null
-$env:PEGASUS_TEST_WINDOW = 'away'
+. "$PSScriptRoot\testenv.ps1"   # W408/W490: the test window stays off the screen, and the test's own person file, never the person's
 $env:PEGASUS_SHOT_BIG = '1'
 if ($Mutant) { $env:PEGASUS_MUTANT = $Mutant } else { Remove-Item env:PEGASUS_MUTANT -ErrorAction SilentlyContinue }
 $view = '90,135,-20,0,95,-285,50'      # close on the fall and the pool at its foot, in centimetres
