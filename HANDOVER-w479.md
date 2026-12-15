@@ -55,3 +55,7 @@ Then: commit after each step; if the bird does not fall with the marker off, fin
 - Bookmark leaves the headset menu open and its row becomes "Bookmarked" (FOR REVIEW). New: `ChromeView.atHome`, `ChromeView.marked`, `Chrome.isMarked`. The check in `xrscreens.cone` (part 3) holds the two menus.
 - `xrhands-test.ps1` needs a case: X, `aim menu Bookmark`, pull, `expect menu`, then the menu holds "Bookmarked" and the log says `browser: bookmarked`.
 - The build hold lifts at about 04:30 (the dispatcher drops its own window past the configured end), not the 08:37 it names. Build 6 is already waiting in line: `C:\src\zz-w479\build6.log`.
+
+## Browser-arch, 15 Dec 03:3x
+- 9360a29 compiles (`build6.log`). `C:\src\zz-w479\a.sh` runs every check, test and mutant once the machine is free: `all.log`, then `t2-*.log`, `checks2-*.log`, and the client logs in `xrh-*`.
+- Tests ran on Jon's own `~\.pegasus\person-default.txt`: 100 of 100 history places are test and conformance worlds, and the oldest, which is Home, is a dead `https://127.0.0.1:55755/gallerya.ddd`. `testenv.ps1` and `conformance.py` now give every run its own file. `door-test.ps1` and `drive-test.ps1` still clear the setting part-way. Jon's file is untouched: it's Jon's.
