@@ -49,3 +49,9 @@ Then: commit after each step; if the bird does not fall with the marker off, fin
 - The marker also goes off when a *sheet* opens (penStep sees `panelOpen`), and B is ignored while a panel is up.
 - Fly took the Safe space cell rather than adding a tenth cell.
 - Crossing reset happens when the crossing begins (not on arrival).
+
+## Browser-arch, 15 Dec 02:4x: item 6 is written (not compiled)
+- The headset's menu shows only options that do something: Go to a world, Bookmark, History / Build, Fly, Home (not at home) / Profiles (not for a guest). World menu, Safe space and Mute are out: Mute only prints a line and silences nothing. The desktop's menu is unchanged.
+- Bookmark leaves the headset menu open and its row becomes "Bookmarked" (FOR REVIEW). New: `ChromeView.atHome`, `ChromeView.marked`, `Chrome.isMarked`. The check in `xrscreens.cone` (part 3) holds the two menus.
+- `xrhands-test.ps1` needs a case: X, `aim menu Bookmark`, pull, `expect menu`, then the menu holds "Bookmarked" and the log says `browser: bookmarked`.
+- The build hold lifts at about 04:30 (the dispatcher drops its own window past the configured end), not the 08:37 it names. Build 6 is already waiting in line: `C:\src\zz-w479\build6.log`.
