@@ -14,4 +14,10 @@ if (Test-Path $OpenXR) { $files += $OpenXR } else { Write-Output "hub: no $OpenX
 New-Item -ItemType Directory -Force $Hub | Out-Null
 try { Copy-Item $files $Hub -Force }
 catch { Write-Output "hub: NOT refreshed, is pegasus running from $Hub ? $($_.Exception.Message)"; exit 1 }
+# W465: the executable finds its input table at <its folder>\data (inputTablePath), so the hub carries a copy
+$table = Join-Path $Root 'pegasus\data\input-bindings.map'
+if (Test-Path $table) {
+  New-Item -ItemType Directory -Force (Join-Path $Hub 'data') | Out-Null
+  try { Copy-Item $table (Join-Path $Hub 'data') -Force } catch { Write-Output "hub: input table NOT copied: $($_.Exception.Message)"; exit 1 }
+}
 Write-Output "hub: $Hub refreshed ($($files.Count) files)"

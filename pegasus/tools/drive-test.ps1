@@ -12,7 +12,7 @@ $fail = 0
 function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
 function Run-Script($name, $world, $extra) {
   $log = Join-Path $out "$name.log"
-  $p = Start-Process $exe -ArgumentList (@('--no-audio', '--world', $world, '--drive', (Join-Path $here "drive\$name.drive"), '--drive-log', $log, '--drive-dir', $out) + $extra) `
+  $p = Start-Process -NoNewWindow $exe -ArgumentList (@('--no-audio', '--world', $world, '--drive', (Join-Path $here "drive\$name.drive"), '--drive-log', $log, '--drive-dir', $out) + $extra) `
     -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; Write-Host "TIMEOUT: $name" }
   Check "$name ran to its end" ((Test-Path $log) -and (Select-String -Path $log -Pattern 'drive: done' -Quiet) -and $p.ExitCode -eq 0)
@@ -96,7 +96,7 @@ Check 'menu: Ctrl+D bookmarked the world' ((Lines $l 'browser: bookmarked').Coun
 Check 'menu: a click off the card shut the menu' ((Lines $l 'shell: menu shut').Count -ge 4)
 $env:PEGASUS_MUTANT = 'menu-shortcut-dead'
 $mlog = Join-Path $out 'menu-mutant.log'
-$p = Start-Process $exe -ArgumentList @('--no-audio', '--world', 'worlds\first.ddd', '--drive', (Join-Path $here 'drive\menu.drive'), '--drive-log', $mlog, '--drive-dir', $out) `
+$p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', 'worlds\first.ddd', '--drive', (Join-Path $here 'drive\menu.drive'), '--drive-log', $mlog, '--drive-dir', $out) `
   -WorkingDirectory $pg -RedirectStandardOutput $mlog -RedirectStandardError "$mlog.err" -PassThru
 if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force }
 Remove-Item Env:PEGASUS_MUTANT
