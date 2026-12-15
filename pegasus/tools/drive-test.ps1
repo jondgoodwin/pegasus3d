@@ -4,6 +4,7 @@ $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $env:PEGASUS_UI_SCALE = '1.0'   # W427: the scripts click at absolute points of the menu and the portal (drive\menu.drive)
+$testPerson = $env:PEGASUS_BROWSER_FILE   # W490: what the tests go back to after a script's own person file (never unset: unset is the person's own)
 $exe = Join-Path $pg 'build\release\pegasus.exe'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $out = Join-Path $pg 'build\drive'
@@ -83,7 +84,7 @@ Check 'reserved: Esc and F11 still did the shell''s' ((Lines $l 'shell: (esc doe
 $env:PEGASUS_BROWSER_FILE = Join-Path $out 'portal-person.txt'
 Set-Content $env:PEGASUS_BROWSER_FILE (@('bookmark worlds/portalb.ddd', 'place 3000 0 2000 0 worlds/portalb.ddd') + (1..13 | ForEach-Object { "bookmark worlds/filler$_.ddd" }))
 $l = Run-Script 'portal' 'worlds\portala.ddd' @()
-Remove-Item Env:PEGASUS_BROWSER_FILE
+$env:PEGASUS_BROWSER_FILE = $testPerson
 Check 'portal: a doorway opened to portalb' ((Lines $l 'a doorway opens to worlds/portalb.ddd').Count -ge 1)
 Check 'portal: the person stepped into it and went through' ((Lines $l 'through the doorway').Count -ge 1)
 
@@ -100,7 +101,7 @@ $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', 'w
   -WorkingDirectory $pg -RedirectStandardOutput $mlog -RedirectStandardError "$mlog.err" -PassThru
 if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force }
 Remove-Item Env:PEGASUS_MUTANT
-Remove-Item Env:PEGASUS_BROWSER_FILE
+$env:PEGASUS_BROWSER_FILE = $testPerson
 Check 'menu: with menu-shortcut-dead the script FAILS (Ctrl+L opens nothing)' ($p.ExitCode -ne 0 -or -not (Select-String -Path $mlog -Pattern 'drive: done' -Quiet))
 
 # The sign-in sheet, typed on the desktop sheet: its own test

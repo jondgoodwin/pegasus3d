@@ -24,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
@@ -56,6 +57,8 @@ PROBLEM = re.compile(r"^[^\s:][^:]*\.ddd:\d+:\d+: ")
 
 def env(extra=None):
     e = dict(os.environ, PATH=os.pathsep.join([os.environ.get("PATH", ""), SDL3, CEF]))
+    # W479: never the person's own history and bookmarks (these worlds filled it, and its oldest place is their Home)
+    e.setdefault("PEGASUS_BROWSER_FILE", os.path.join(tempfile.gettempdir(), f"pegasus-test-person-{os.getpid()}.txt"))
     e.update(extra or {})
     return e
 

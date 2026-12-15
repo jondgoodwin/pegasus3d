@@ -6,6 +6,7 @@
 param([string]$Mutant = "")
 $pg = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
+$testPerson = $env:PEGASUS_BROWSER_FILE
 $exe = Join-Path $pg "build\release\pegasus.exe"
 $env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
 $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "door-test-cache-$PID"
@@ -23,7 +24,8 @@ function Invoke-Door($name, $slowMs) {
   if ($Mutant -ne "") { $env:PEGASUS_MUTANT = $Mutant }
   $p = Start-Process -FilePath $exe -ArgumentList @("--no-audio", "--world", "worlds/portala.ddd", "--steps", "900") -WorkingDirectory $pg -RedirectStandardOutput "$out\$name.log" -RedirectStandardError "$out\$name.err" -PassThru -WindowStyle Hidden
   if (-not $p.WaitForExit(120000)) { Write-Host "TIMEOUT: pid $($p.Id)"; Stop-Process -Id $p.Id -Force }
-  Remove-Item Env:PEGASUS_DOOR_AT, Env:PEGASUS_DOOR_SLOW, Env:PEGASUS_MUTANT, Env:PEGASUS_BROWSER_FILE -ErrorAction SilentlyContinue
+  Remove-Item Env:PEGASUS_DOOR_AT, Env:PEGASUS_DOOR_SLOW, Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
+  $env:PEGASUS_BROWSER_FILE = $testPerson      # W490: back to the test's own person file (testenv.ps1), never unset: unset is the person's own
   @(Get-Content "$out\$name.log")
 }
 
