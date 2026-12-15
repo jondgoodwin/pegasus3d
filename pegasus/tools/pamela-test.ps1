@@ -26,7 +26,7 @@ $first = Join-Path $pg 'worlds\first.ddd'
 $hub = Join-Path $pg 'worlds\cardshub.ddd'
 foreach ($dir in $Folders) {
   $tag = ($dir -replace '[^A-Za-z0-9]', '_')
-  $l = Run-Pegasus "pamela-find$tag" $dir @('--no-audio', '--launch', $Launch, '--world', $first, '--drive', (Join-Path $here 'drive\pamela-find.drive'), '--drive-log', "$out\pamela-find$tag.drive.log", '--drive-dir', $out)
+  $l = Run-Pegasus "pamela-find$tag" $dir @('--no-audio', '--launch', $Launch, '--world', $first, '--drive', (Join-Path $here 'drive\pamela-find.drive'), '--drive-log', "$out\pamela-find$tag.log", '--drive-dir', $out)
   Check "find from ${dir}: the directory was read" ((Select-String -Path $l -Pattern 'chrome: directory read from .*directory.txt: \d+ world' -Quiet))
   Check "find from ${dir}: Pamela's garden loaded whole" ((Select-String -Path $l -Pattern 'pamela.ddd: .* 0 parts dropped' -Quiet))
   $l = Run-Pegasus "pamela-card$tag" $dir @('--no-audio', '--launch', $Launch, '--world', $hub, '--steps', '1500', '--stand', '--card-press', '120,50,3')
