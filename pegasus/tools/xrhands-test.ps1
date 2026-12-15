@@ -1,0 +1,138 @@
+# W479: the headset's hands, driven with no headset (PEGASUS_XR_SIM, src\xrsim.cone; the simulator goes through handsRay as Render does).
+#   pwsh -NoProfile -File tools\xrhands-test.ps1 [-Mutant NAME]
+# Worlds are made in a temp folder: hub.ddd (cardshub, its "Elsewhere" card to galleryg) and galleryg.ddd (the gallery with ONE still
+# bird, 3.5 m up, run by pegasusserver). Local files over https on loopback; nothing from the live site.
+#   1 menu:    the left hand on the beam to a menu option (4 cm off it): the pull does the option, the menu stays; X opens the menu,
+#              Go to a world opens the list, a left-trigger pull does an option; marker on then X: menu open, marker off, a pull
+#              reaches the world (no stroke); Pamela's garden pulled and entered without scrolling
+#   2 Jon's path: marker on with B, the Elsewhere card pulled and held (left hand away): it crosses, no stroke is drawn, the marker is
+#              off on the far side, and a pull on the bird there brings it down (the server logs `shot is now`)
+#   3 building: the Build row on, then a crossing: the mode is Using
+# -Mutant NAME runs the client with PEGASUS_MUTANT=NAME (pen-takes-cards, marker-stays, build-follows, summon-not-a-pull,
+# pointer-one-frame): the run must then FAIL. Every run is --no-audio and the window is away. Exit 0 only if all passed.
+param([string]$Mutant = '')
+$here = Split-Path -Parent $PSCommandPath
+. (Join-Path $here 'testenv.ps1')
+$pg = Split-Path -Parent $here
+$exe = Join-Path $pg 'build\release\pegasus.exe'
+$srvExe = Join-Path $pg '..\pegasusserver\build\release\pegasusserver.exe'
+if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe))"; exit 1 }
+$worlds = Join-Path $pg 'worlds'
+$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl'
+$tmp = Join-Path $env:TEMP "xrhands-test-$PID"
+$certs = Join-Path $tmp 'certs'
+New-Item -ItemType Directory -Force $tmp | Out-Null
+$null = & (Join-Path $here 'selfsigned.ps1') $certs
+$env:PEGASUS_TEST_TRUST_CA = Join-Path $certs 'cert.pem'
+$env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
+$failed = 0
+$procs = @()
+$checked = 0
+$wantChecks = 10      # a run that breaks off part-way must not read as a pass
+function Check($what, $ok) { $script:checked++; if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
+function Wait-Text($file, $pattern, $secs, $proc = $null) {
+  $end = (Get-Date).AddSeconds($secs)
+  while ((Get-Date) -lt $end) { if ((Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet)) { return $true }; if ($proc -and $proc.HasExited) { return $false }; Start-Sleep -Milliseconds 150 }
+  $false
+}
+function Free-Udp { $u = New-Object System.Net.Sockets.UdpClient 0; $p = $u.Client.LocalEndPoint.Port; $u.Close(); $p }
+function Has($log, $pattern) { (Test-Path -LiteralPath $log) -and (Select-String -Path $log -Pattern $pattern -Quiet) }
+function Count($log, $pattern) { if (Test-Path -LiteralPath $log) { @(Select-String -Path $log -Pattern $pattern).Count } else { 0 } }
+
+function Make-Worlds($dir, $port, $base) {
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  foreach ($f in 'cardsb.ddd', 'cardsb.preview.png', 'pamela.ddd', 'pamela.preview.png') { Copy-Item (Join-Path $worlds $f) $dir -Force }
+  $h = (Get-Content (Join-Path $worlds 'cardshub.ddd') -Raw) -replace 'https://localhost:@PORT@/cardsb\.ddd', "$base/galleryg.ddd"
+  Set-Content -Path (Join-Path $dir 'hub.ddd') -Value $h -NoNewline
+  $g = (Get-Content (Join-Path $worlds 'gallery.ddd') -Raw) -replace '(?m)^part gallery\b', 'part galleryg' -replace 'worldState\(file: "gallery\.state\.ddd"\)', "worldState(server: `"localhost:$port`")"
+  $one = "    part b0: bird(velocity: (0, 0, 0)), at: (0, 3.5, 0)`n"
+  $g2 = [regex]::Replace($g, '(?s)    each i in 0 \.\.< 50 \{.*?\r?\n    \}\r?\n', $one)
+  if ($g2 -eq $g) { Write-Output 'FAIL: the gallery text did not have the bird loop'; exit 1 }
+  Set-Content -Path (Join-Path $dir 'galleryg.ddd') -Value $g2 -NoNewline
+  # the flock's rule flies even a lone bird off towards its home at 3 m/s: here it hovers, so the beam has something to hit. What a
+  # click does to it, and its fall, are the gallery's own rules, unchanged
+  $s = Get-Content (Join-Path $worlds 'gallery.state.ddd') -Raw
+  $s2 = ([regex]'set\(b\.place, b\.place \+ v \* dt\);').Replace($s, 'set(b.place, b.place);', 1)
+  if ($s2 -eq $s) { Write-Output 'FAIL: the gallery state did not have the line that moves a bird'; exit 1 }
+  Set-Content -Path (Join-Path $dir 'galleryg.state.ddd') -Value $s2 -NoNewline
+}
+
+try {
+  $dir = Join-Path $tmp 'w'
+  $udp = Free-Udp
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  $fo = Join-Path $tmp 'f.out'
+  $file = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), $dir, '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
+    -RedirectStandardOutput $fo -RedirectStandardError (Join-Path $tmp 'f.err') -PassThru -WindowStyle Hidden
+  $procs += $file
+  $fport = 0
+  for ($i = 0; $i -lt 600 -and $fport -eq 0 -and -not $file.HasExited; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path $fo) -and ((Get-Content $fo -Raw) -match 'on (\d+)')) { $fport = [int]$Matches[1] } }
+  if ($fport -eq 0) { Write-Output 'FAIL: the file server did not start'; exit 3 }
+  $base = "https://127.0.0.1:$fport"
+  Make-Worlds $dir $udp $base
+
+  function Start-Server($tag) {
+    $so = Join-Path $tmp "s-$tag.out"
+    $p = Start-Process $srvExe -ArgumentList @('--port', "$udp", '--world-dir', $dir, '--world-url', "$base/galleryg.ddd", '--loopback', '--dev-names') `
+      -RedirectStandardOutput $so -RedirectStandardError (Join-Path $tmp "s-$tag.err") -PassThru -WindowStyle Hidden
+    $script:procs += $p
+    if (-not (Wait-Text $so "Serving on UDP port $udp" 60 $p)) { Write-Output "FAIL: the server did not start (output: $so)"; exit 1 }
+    [pscustomobject]@{ proc = $p; out = $so }
+  }
+  # One client run: the script's steps, the hub as its world, the headset simulator on. Returns the log's path.
+  function Run-Case($tag, [string[]]$steps) {
+    $sc = Join-Path $tmp "c-$tag.txt"; $log = Join-Path $tmp "c-$tag.out"
+    Set-Content $sc (@('wait 3000') + $steps)      # the end of the script quits Pegasus; a `done` line stops the script and does not
+    $env:PEGASUS_XR_SIM = $sc
+    $env:PEGASUS_BROWSER_FILE = Join-Path $tmp "person-$tag.txt"      # never the person's own bookmarks and history
+    if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
+    $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', (Join-Path $dir 'hub.ddd')) -WorkingDirectory $pg `
+      -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
+    Remove-Item Env:PEGASUS_XR_SIM; Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
+    $script:procs += $p
+    if (-not $p.WaitForExit(150000)) { Stop-Process -Id $p.Id -Force; Write-Host "   TIMEOUT: $tag" }
+    $log
+  }
+  function Ran($log) { (Has $log 'xrsim: done') -and -not (Has $log 'xrsim: FAIL') }
+
+  $srv = Start-Server 'a'
+
+  # --- 1: the menu
+  # (a) the left hand 4 cm from the beam to Go to a world: the pull does the option (the list opens), the menu is not shut
+  $l = Run-Case 'menu' @('button x', 'wait 800', 'expect menu', 'lefthand near 4', 'aim menu Go to a world', 'pull', 'wait 1500', 'expect portal')
+  Check '1a the left hand 4 cm off the beam: the pull does the option (the Find list opens)' ((Ran $l) -and (Has $l 'browser: portal opened'))
+  # (b) a left-trigger pull on an option does that option
+  $l = Run-Case 'left' @('button x', 'wait 800', 'expect menu', 'aim menu Go to a world', 'pull left', 'wait 1500', 'expect portal')
+  Check '1b a left-trigger pull on an option does it' ((Ran $l) -and (Has $l 'browser: portal opened'))
+  # (c) marker on, then X: the menu opens and the marker is off; then a pull reaches the world, no stroke
+  $l = Run-Case 'markx' @('marker toggle', 'expect marker on', 'button x', 'wait 800', 'expect menu', 'expect marker off', 'button x', 'wait 800', 'expect closed',
+    'aim at 0 350 0', 'pull', 'wait 800', 'expect marker off')
+  Check '1c marker on, then X: the menu opens, the marker is off, a pull afterwards draws nothing' ((Ran $l) -and ((Count $l 'marker: stroke') -eq 0))
+  # (d) Pamela's garden pulled without scrolling
+  $l = Run-Case 'pamela' @('button x', 'wait 800', 'aim menu Go to a world', 'pull', 'wait 1500', 'expect portal', 'aim portal Pamela', 'pull', 'wait 6000',
+    'aim at 0 120 -150', 'pull', 'wait 6000')
+  Check '1d Pamela''s garden is pulled in the list without scrolling, its doorway opens, and a pull on that goes in' ((Ran $l) -and (Has $l 'a doorway opens to .*pamela\.ddd') -and (Has $l 'player: crossing to .*pamela\.ddd') -and (Has $l 'player: the person inhabits zone 1'))
+  # (e) Bookmark leaves the menu open and its button says "Bookmarked"
+  $l = Run-Case 'mark' @('button x', 'wait 800', 'expect menu', 'aim menu Bookmark', 'pull', 'wait 800', 'expect menu', 'aim menu Bookmarked')
+  Check '1e Bookmark keeps the world, leaves the menu open and says Bookmarked' ((Ran $l) -and (Has $l 'browser: bookmarked'))
+
+  # --- 2: Jon's path
+  $l = Run-Case 'jon' @('button b', 'wait 300', 'expect marker on', 'aim at 28 112 -100', 'hold on', 'wait 3000', 'hold off', 'aim away', 'wait 12000',
+    'expect marker off', 'aim at 0 350 0', 'pull', 'wait 2500')
+  $so = $srv.out
+  Check '2a the card pulled and held with the marker on: it crosses to the gallery' ((Has $l 'completes: crossing to .*galleryg') -or (Has $l 'completes: crossing to .*gallery'))
+  Check '2b no stroke is drawn' ((Count $l 'marker: stroke') -eq 0)
+  Check '2c the marker is off on the far side' ((Has $l 'marker: off \(crossing\)') -and (Ran $l))
+  Check '2d a pull on the bird there brings it down (the server logs the shot)' (Wait-Text $so 'shot is now' 10)
+
+  # --- 3: Building on, then a crossing
+  $l = Run-Case 'build' @('button x', 'wait 800', 'aim menu Build', 'pull', 'wait 800', 'button x', 'wait 800', 'aim at 28 112 -100', 'pull', 'wait 6000')
+  Check '3 Building on, then a crossing: the mode is Using' (Has $l 'browser: mode Using \(a crossing ends Building\)')
+}
+finally {
+  foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+  if ($env:XRHANDS_LOGS) { New-Item -ItemType Directory -Force $env:XRHANDS_LOGS | Out-Null; Copy-Item (Join-Path $tmp '*.out'), (Join-Path $tmp '*.err'), (Join-Path $tmp '*.txt') $env:XRHANDS_LOGS -Force }
+  Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+}
+if ($checked -ne $wantChecks) { Write-Output "FAIL: $checked of $wantChecks checks ran"; $failed++ }
+if ($failed -eq 0) { Write-Output 'xrhands-test: all passed'; exit 0 } else { Write-Output "xrhands-test: $failed FAILED"; exit 1 }

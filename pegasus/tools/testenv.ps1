@@ -2,3 +2,6 @@
 # PEGASUS_TEST_WINDOW=away: the test's window never reaches the person's screen, takes focus or holds the real pointer
 # (pegasus\src\awaywindow.cone). window-away-check.ps1 fails a script that starts Pegasus without dot-sourcing this.
 $env:PEGASUS_TEST_WINDOW = 'away'
+# W479: a test never reads or writes the person's own history and bookmarks (.pegasus\person-default.txt in their home folder). Until
+# 15 Dec the tests did, and the oldest place in a history is Home, so the person's Home button led to a test's world.
+if (-not $env:PEGASUS_BROWSER_FILE) { $env:PEGASUS_BROWSER_FILE = Join-Path $env:TEMP "pegasus-test-person-$PID.txt" }
