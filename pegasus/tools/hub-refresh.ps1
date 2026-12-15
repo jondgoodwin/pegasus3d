@@ -14,4 +14,22 @@ if (Test-Path $OpenXR) { $files += $OpenXR } else { Write-Output "hub: no $OpenX
 New-Item -ItemType Directory -Force $Hub | Out-Null
 try { Copy-Item $files $Hub -Force }
 catch { Write-Output "hub: NOT refreshed, is pegasus running from $Hub ? $($_.Exception.Message)"; exit 1 }
+# W465: the executable finds its input table at <its folder>\data (inputTablePath), so the hub carries a copy
+$table = Join-Path $Root 'pegasus\data\input-bindings.map'
+if (Test-Path $table) {
+  New-Item -ItemType Directory -Force (Join-Path $Hub 'data') | Out-Null
+  try { Copy-Item $table (Join-Path $Hub 'data') -Force } catch { Write-Output "hub: input table NOT copied: $($_.Exception.Message)"; exit 1 }
+}
+# The menus' and panels' letters (surface.cone loadFace: a fonts folder beside the executable). Without them the headset shows no menu and
+# no list of worlds (14 Dec: the real headset run said "xrpanel: Inter could not be read")
+$fonts = Join-Path $Root 'pegasus\fonts'
+if (-not (Test-Path $fonts)) { Write-Output "hub: no $fonts : the headset would have no menus"; exit 1 }
+New-Item -ItemType Directory -Force (Join-Path $Hub 'fonts') | Out-Null
+try { Copy-Item (Join-Path $fonts '*') (Join-Path $Hub 'fonts') -Force } catch { Write-Output "hub: fonts NOT copied: $($_.Exception.Message)"; exit 1 }
 Write-Output "hub: $Hub refreshed ($($files.Count) files)"
+# W468: Find a world's list (worlds\directory.txt) and the worlds it names are found beside the executable, so the hub carries them too
+$worlds = Join-Path $Root 'pegasus\worlds'
+if (Test-Path $worlds) {
+  New-Item -ItemType Directory -Force (Join-Path $Hub 'worlds') | Out-Null
+  try { Copy-Item (Join-Path $worlds '*') (Join-Path $Hub 'worlds') -Recurse -Force } catch { Write-Output "hub: worlds NOT copied: $($_.Exception.Message)"; exit 1 }
+}
