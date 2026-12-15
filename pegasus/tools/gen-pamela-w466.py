@@ -89,7 +89,7 @@ MATS = """    // ---- W466 materials ----
     part orbCyan: plain(srgb(150, 236, 255))
     part orbLilac: plain(srgb(214, 180, 255))
     part fairy: plain(srgb(255, 232, 170))
-    part glass: [physical(color: srgb(200, 232, 240), roughness: 0.05), translucent(covers: 0.18)]
+    part glass: [plain(srgb(200, 232, 240)), translucent(covers: 0.12)]
     part bfBlack: physical(color: srgb(24, 20, 22), roughness: 0.7)
     part bfRed: physical(color: srgb(200, 28, 36), roughness: 0.7)
     part bfPink: physical(color: srgb(240, 110, 150), roughness: 0.7)
@@ -513,6 +513,10 @@ def main():
     maze()
     mazeblock = '\n'.join(out); out.clear()
     butterflies(); orbs(); fairy(); paths(); dome(); pond()
+    if len(sys.argv) > 3 and sys.argv[3] == 'lineup':       # a scratch world for pictures: each kind laid flat in a row, nothing moving
+        for i, kd in enumerate(['atlas', 'postman', 'tiger', 'kite', 'clipper', 'swallow']):
+            butterfly(kd, 'ls%d' % i, (40 + i * 0.45, 0.5, 30), scale=0.85 if kd == 'atlas' else 1.0)
+        rules[:] = [r for r in rules if '.wing' in r and ('(ls' in r or 'moth' in r)]
     rest = '\n'.join(out)
     body = FNS + DESIGNS + '  // ---- W466 begin ----\n' + mazeblock + '\n' + rest + '\n  // ---- W466 end ----\n'
     base = base.replace("    part trunk: physical(color: srgb(84, 60, 44), roughness: 0.95)\n", "    part trunk: physical(color: srgb(84, 60, 44), roughness: 0.95)\n" + MATS, 1)
