@@ -12,13 +12,14 @@ START = 'part start, at: (-8, 0, 3.3), facing: (0, 0, -1)'
 # What gives off light at night: the material line, the colour it glows and how strongly (nits). By day they stay plain.
 GLOWS = [
     ('glow', 'srgb(255, 200, 112)', 120),
-    ('orbWarm', 'srgb(255, 214, 140)', 300),
-    ('orbCyan', 'srgb(150, 236, 255)', 300),
-    ('orbLilac', 'srgb(214, 180, 255)', 300),
+    ('orbWarm', 'srgb(255, 214, 140)', 40),
+    ('orbCyan', 'srgb(150, 236, 255)', 40),
+    ('orbLilac', 'srgb(214, 180, 255)', 40),
     ('fairy', 'srgb(255, 232, 170)', 150),
 ]
 LAMP_DIVISOR = 8
-ORB_DIVISOR = 1.5
+ORB_DIVISOR = 0.6
+ORB_BASE = 0.3
 ORB_LAT = 12
 ORB_LON = 20
 
@@ -29,7 +30,12 @@ def make():
     for name, c, nits in GLOWS:
         old = f'    part {name}: plain({c})'
         if old not in s: raise SystemExit(f'pamela.ddd: the {name} material is not as expected')
-        s = s.replace(old, f'    part {name}: [plain({c}), glowing(color: {c}, strength: {nits} nits)]', 1)
+        base = c
+        if name.startswith('orb'):
+            # an orb's own surface is dark: the sky's light on a bright surface would wash out the colour its glow gives it
+            rgb = [round(int(x) * ORB_BASE) for x in re.findall(r'\d+', c)]
+            base = 'srgb(%d, %d, %d)' % tuple(rgb)
+        s = s.replace(old, f'    part {name}: [plain({base}), glowing(color: {c}, strength: {nits} nits)]', 1)
     # The night's exposure is set about 480 times more open than the day's, so every lamp is that much dimmer in the world's
     # units: its candela is divided by LAMP_DIVISOR (a porch light's 400 become 50)
     # (the orbs' lights are the garden's own light, so they keep ORB_DIVISOR of theirs: pools on the path and hedges round each orb)
@@ -38,7 +44,7 @@ def make():
         return re.sub(r'intensity: (\d+) candela', lambda m: 'intensity: %d candela' % max(1, round(int(m.group(1)) / d)), line)
     s = '\n'.join(dim(l) for l in s.split('\n'))
     # Round orbs: the day's 5 by 8 facets show corners against a dark sky; the night's are finer (the day world stays as it is)
-    s = re.sub(r'(part orb\d+: uvSphere\([^)]*?)latitudes: 5, longitudes: 8\)', r'\1latitudes: ORB_LAT, longitudes: ORB_LON)', s)
+    s = re.sub(r'(part orb\d+: uvSphere\(.*?)latitudes: 5, longitudes: 8\)', r'\1latitudes: ORB_LAT, longitudes: ORB_LON)', s)
     s = s.replace('ORB_LAT', str(ORB_LAT)).replace('ORB_LON', str(ORB_LON))
     return '// pamela-night.ddd: made by pegasus/tools/make-pamela-night.py from pamela.ddd (do not edit by hand)\n' + s
 
