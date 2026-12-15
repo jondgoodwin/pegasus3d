@@ -77,6 +77,7 @@ try {
     $sc = Join-Path $tmp "c-$tag.txt"; $log = Join-Path $tmp "c-$tag.out"
     Set-Content $sc (@('wait 3000') + $steps + @('done'))
     $env:PEGASUS_XR_SIM = $sc
+    $env:PEGASUS_BROWSER_FILE = Join-Path $tmp "person-$tag.txt"      # never the person's own bookmarks and history
     if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
     $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', (Join-Path $dir 'hub.ddd')) -WorkingDirectory $pg `
       -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
@@ -103,9 +104,12 @@ try {
   # (d) Pamela's garden pulled without scrolling
   $l = Run-Case 'pamela' @('button x', 'wait 800', 'aim menu Go to a world', 'pull', 'wait 1500', 'expect portal', 'aim portal Pamela', 'pull', 'wait 9000')
   Check '1d Pamela''s garden is pulled in the list and entered without scrolling' ((Ran $l) -and (Has $l 'completes: crossing to .*pamela'))
+  # (e) Bookmark leaves the menu open and its button says "Bookmarked"
+  $l = Run-Case 'mark' @('button x', 'wait 800', 'expect menu', 'aim menu Bookmark', 'pull', 'wait 800', 'expect menu', 'aim menu Bookmarked')
+  Check '1e Bookmark keeps the world, leaves the menu open and says Bookmarked' ((Ran $l) -and (Has $l 'browser: bookmarked'))
 
   # --- 2: Jon's path
-  $l = Run-Case 'jon' @('marker toggle', 'expect marker on', 'aim at 28 112 -100', 'hold on', 'wait 3000', 'hold off', 'aim away', 'wait 12000',
+  $l = Run-Case 'jon' @('button b', 'wait 300', 'expect marker on', 'aim at 28 112 -100', 'hold on', 'wait 3000', 'hold off', 'aim away', 'wait 12000',
     'expect marker off', 'aim at 0 350 0', 'pull', 'wait 2500')
   $so = $srv.out
   Check '2a the card pulled and held with the marker on: it crosses to the gallery' ((Has $l 'completes: crossing to .*galleryg') -or (Has $l 'completes: crossing to .*gallery'))
