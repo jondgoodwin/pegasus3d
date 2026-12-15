@@ -228,10 +228,13 @@ struct XrHands {
   shift: Vec3;                     // and where its origin moved to, from the person's feet, so that each turn was about the head
   faceWanted: bool;                // W281: an arrival has asked for the head to face faceYaw; the next located frame turns the space to it
   faceYaw: f32;
+  counts: HandCounts;              // W479: the pulls and summons so far and the pointing hand (handsRay)
+  markerOn: bool;                  // W479: the marker is on (Player tells Render): the right hand is drawn in the stroke's colour
+  buildingOn: bool;                // W479: Building is on: both hands are drawn in one colour
 
   fn make() XrHands {
     XrHands([HeadsetHand.none(), HeadsetHand.none()], [XR_BEAM_MAX, XR_BEAM_MAX], [NO_PART, NO_PART], [false, false], [false, false],
-      0u32, 0u32, [false, false], XrArt.empty(), 0i32, String(), 0u64, [HandView.none(), HandView.none()], false, String(), String(), [false, false], [false, false], mutantIs("simple-controller-held"), mutantIs("pinch-inverted"), 0., 0., 0., true, 0., Vec3(0., 0., 0.), false, 0.)
+      0u32, 0u32, [false, false], XrArt.empty(), 0i32, String(), 0u64, [HandView.none(), HandView.none()], false, String(), String(), [false, false], [false, false], mutantIs("simple-controller-held"), mutantIs("pinch-inverted"), 0., 0., 0., true, 0., Vec3(0., 0., 0.), false, 0., HandCounts.make(), false, false)
   }
 
   // The headset's space turned into the world's directions
@@ -646,6 +649,118 @@ fn checkPinch(mutant: bool, simpleMutant: bool) bool {
   pressed = t.takeHands(&sc, &[off, pinchingHand(0.95, 0.01)]);
   if pressed != 1i32 || t.handsUsed || t.hands[1usize].aim.position.x == 0.2 { ok = false; said <- " Touch controllers did not stay the pointers;"; }
   print <- "check hands: a pinch presses along the aim ray with the controllers put down (hysteresis, both hands, untracked, held, simple_controller, select)";
+  if ok { print <- ": ok\n"; } else { print <- ": FAILED:"; print <- said.view(); print <- "\n"; }
+  ok
+}
+
+// ---- W479: the hands' ray and counts, one function for Render's headset and for the simulator ----
+
+// What the hands have counted so far, and which hand points
+pub struct HandCounts {
+  pub pulls: u64;                  // every trigger pull of either hand (a summon is one too: Player spends it)
+  pub summons: u64;                // the pulls of the right hand whose ray passed the left grip
+  pub pointing: u32;               // 0 the left hand, 1 the right: the last whose trigger went down (the right at first)
+  pub rightGrip: bool;             // the right grip was down at the last read
+  pub summonNotAPull: bool;        // PEGASUS_MUTANT=summon-not-a-pull: a summon is not counted in pulls (the check must catch it)
+  pub pointerOneFrame: bool;       // PEGASUS_MUTANT=pointer-one-frame: the pointing hand falls back to the right at once (the check must catch it)
+
+  pub fn make() HandCounts { HandCounts(0u64, 0u64, 1u32, false, mutantIs("summon-not-a-pull"), mutantIs("pointer-one-frame")) }
+}
+
+// The ray of this frame's hands and the counts after it. 'pressed': the hands (bit 0 left, bit 1 right) whose trigger went down
+// this frame; 'down': each trigger is held; 'turn' and 'base' take the headset's space into the person's: a point p is at base + turn * p.
+// The pointing hand is the last whose trigger went down, and stays so between pulls; the right grip going down makes the right hand it;
+// a hand that is not tracked gives way to the other. The ray's other fields (the sticks, the time, the buttons) are the caller's
+pub fn handsRay(hands: &Array[HeadsetHand, 2], pressed: u32, down: &Array[bool, 2], turn: Quat, base: Vec3, counts: &mut HandCounts) HandRay {
+  var ray = HandRay(false, Vec3(0., 0., 0.), Vec3(0., 0., -1.), counts.pulls, 0u64, 0., 0., 0., 0u64, false, NO_DRAWN_ZONE, counts.summons, false, Vec3(0., 0., 0.), 0u32);
+  let l = hands[0usize];
+  let r = hands[1usize];
+  let lOk = l.active && l.aim.valid;
+  let rOk = r.active && r.aim.valid;
+  if l.active && l.grip.valid { ray.leftValid = true; ray.left = base + turn * l.grip.position; }
+  if (pressed & 2u32) != 0u32 { counts.pointing = 1u32; }
+  else if (pressed & 1u32) != 0u32 { counts.pointing = 0u32; }
+  let gripNow = r.active && r.squeeze > 0.5;
+  if gripNow && !counts.rightGrip { counts.pointing = 1u32; }
+  counts.rightGrip = gripNow;
+  if counts.pointerOneFrame && pressed == 0u32 { counts.pointing = 1u32; }
+  if (pressed & 1u32) != 0u32 { counts.pulls = counts.pulls + 1u64; }
+  if (pressed & 2u32) != 0u32 {
+    var summoned = false;
+    if ray.leftValid && rOk {
+      summoned = rayHitsSphere(base + turn * r.aim.position, (turn * r.aim.forward()).normalize(), ray.left, SUMMON_RADIUS);
+    }
+    if summoned { counts.summons = counts.summons + 1u64; }
+    if !(summoned && counts.summonNotAPull) { counts.pulls = counts.pulls + 1u64; }
+  }
+  var which = usize.from(counts.pointing);
+  if which == 0usize && !lOk && rOk { which = 1usize; }
+  else if which == 1usize && !rOk && lOk { which = 0usize; }
+  let h = hands[which];
+  if h.active && h.aim.valid {
+    ray.valid = true;
+    ray.from = base + turn * h.aim.position;
+    ray.along = (turn * h.aim.forward()).normalize();
+    ray.held = down[which];
+  }
+  ray.pulls = counts.pulls;
+  ray.summons = counts.summons;
+  ray
+}
+
+// A controller at 'at' aimed along 'dir' (a vector, for the checks)
+fn checkHand(at: Vec3, dir: Vec3) HeadsetHand {
+  var h = HeadsetHand.none();
+  h.active = true;
+  let yaw = atan2(0. - dir.x, 0. - dir.z);
+  let q = Quat.angleAxis(yaw, Vec3(0., 1., 0.));
+  h.aim = HeadsetPose(true, at, q);
+  h.grip = HeadsetPose(true, at, q);
+  h
+}
+
+// W479: the hands' counts and pointer. Every pull counts in `pulls`, the right's with its ray on the left grip in `summons` as well;
+// the pointing hand is the last whose trigger went down and stays so between pulls; the right grip makes the right hand it; an untracked
+// pointing hand gives way. PEGASUS_MUTANT=summon-not-a-pull and pointer-one-frame must fail it
+fn checkHandsRay(summonNotAPull: bool, pointerOneFrame: bool) bool {
+  var ok = true;
+  var said = String();
+  var c = HandCounts(0u64, 0u64, 1u32, false, summonNotAPull, pointerOneFrame);
+  let turn = Quat(0., 0., 0., 1.);
+  let none = [false, false];
+  let ahead = Vec3(0., 0., -1.);
+  let leftAside = checkHand(Vec3(-0.6, 1., 0.), ahead);
+  let leftNear = checkHand(Vec3(0.02, 1.02, -0.3), ahead);
+  let right = checkHand(Vec3(0., 1., 0.), ahead);
+  // a right pull with the left grip aside: a pull, not a summon
+  var r = handsRay(&[leftAside, right], 2u32, &none, turn, Vec3(0., 0., 0.), &mut c);
+  if r.pulls != 1u64 || r.summons != 0u64 || !r.valid { ok = false; said <- " a plain right pull was counted wrong;"; }
+  // a right pull with its ray on the left grip: a pull and a summon
+  r = handsRay(&[leftNear, right], 2u32, &none, turn, Vec3(0., 0., 0.), &mut c);
+  if r.pulls != 2u64 || r.summons != 1u64 { ok = false; said <- " a summon was not counted in both pulls and summons (pulls "; said <- r.pulls; said <- ", summons "; said <- r.summons; said <- ");"; }
+  // a left pull: counted, and the left hand points from then on, between pulls too
+  let leftAim = checkHand(Vec3(-0.3, 1., 0.), Vec3(0.3, 0., -1.).normalize());
+  r = handsRay(&[leftAim, right], 1u32, &none, turn, Vec3(0., 0., 0.), &mut c);
+  if r.pulls != 3u64 || r.summons != 1u64 || (r.from.x + 0.3).abs() > 0.001 { ok = false; said <- " a left pull did not point from the left hand;"; }
+  r = handsRay(&[leftAim, right], 0u32, &none, turn, Vec3(0., 0., 0.), &mut c);
+  if r.pulls != 3u64 || (r.from.x + 0.3).abs() > 0.001 { ok = false; said <- " the left hand did not stay the pointing hand between pulls;"; }
+  // the right grip going down makes the right hand point again
+  var gripR = right;
+  gripR.squeeze = 0.9;
+  r = handsRay(&[leftAim, gripR], 0u32, &none, turn, Vec3(0., 0., 0.), &mut c);
+  if r.from.x.abs() > 0.001 { ok = false; said <- " the right grip did not make the right hand point;"; }
+  // a pointing hand that is not tracked gives way to the other
+  var lostLeft = leftAim;
+  lostLeft.active = false;
+  c.pointing = 0u32;
+  r = handsRay(&[lostLeft, right], 0u32, &none, turn, Vec3(0., 0., 0.), &mut c);
+  if !r.valid || r.from.x.abs() > 0.001 { ok = false; said <- " an untracked pointing hand did not give way;"; }
+  // the space's turn and shift take the ray into the person's
+  var c2 = HandCounts(0u64, 0u64, 1u32, false, false, false);
+  let quarter = Quat.angleAxis(1.5707964, Vec3(0., 1., 0.));
+  r = handsRay(&[leftAside, checkHand(Vec3(0., 1., -1.), ahead)], 2u32, &[false, true], quarter, Vec3(5., 0., 0.), &mut c2);
+  if (r.from.x - 4.).abs() > 0.01 || (r.along.x + 1.).abs() > 0.01 || !r.held { ok = false; said <- " the space's turn and shift were not applied;"; }
+  print <- "check hands ray: pulls, summons, the pointing hand that stays, the grip, an untracked hand, the space's turn";
   if ok { print <- ": ok\n"; } else { print <- ": FAILED:"; print <- said.view(); print <- "\n"; }
   ok
 }
