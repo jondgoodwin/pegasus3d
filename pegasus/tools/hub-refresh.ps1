@@ -21,3 +21,9 @@ if (Test-Path $table) {
   try { Copy-Item $table (Join-Path $Hub 'data') -Force } catch { Write-Output "hub: input table NOT copied: $($_.Exception.Message)"; exit 1 }
 }
 Write-Output "hub: $Hub refreshed ($($files.Count) files)"
+# W468: Find a world's list (worlds\directory.txt) and the worlds it names are found beside the executable, so the hub carries them too
+$worlds = Join-Path $Root 'pegasus\worlds'
+if (Test-Path $worlds) {
+  New-Item -ItemType Directory -Force (Join-Path $Hub 'worlds') | Out-Null
+  try { Copy-Item (Join-Path $worlds '*') (Join-Path $Hub 'worlds') -Recurse -Force } catch { Write-Output "hub: worlds NOT copied: $($_.Exception.Message)"; exit 1 }
+}
