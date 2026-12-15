@@ -16,6 +16,7 @@ param([string]$Mutant = "")
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $pg = Split-Path -Parent $here
 $root = Split-Path -Parent $pg
+. (Join-Path $here 'testenv.ps1')   # W408/W490: the test window stays off the screen, and the test's own person file, never the person's
 $exe = Join-Path $pg "build\release\pegasus.exe"
 $srvExe = Join-Path $root "pegasusserver\build\release\pegasusserver.exe"
 if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
