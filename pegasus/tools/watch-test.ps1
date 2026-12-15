@@ -117,6 +117,7 @@ try {
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
 } catch { Write-Host "ERROR: $_"; $fail++ } finally {
   foreach ($q in $procs) { if (-not $q.HasExited) { Stop-Process -Id $q.Id -Force } }
+  foreach ($q in $procs) { $null = $q.WaitForExit(10000) }   # (gone before this script ends: merge-checks removes the .err file of this step at once)
   Pop-Location
 }
 if ($fail -eq 0) { Write-Host 'watch-test: all passed'; exit 0 } else { Write-Host "watch-test: $fail FAILED"; exit 1 }
