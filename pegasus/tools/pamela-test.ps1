@@ -33,5 +33,11 @@ foreach ($dir in $Folders) {
   Check "card from ${dir}: crossed to Pamela's garden" ((Select-String -Path $l -Pattern 'completes: crossing to .*pamela.ddd' -Quiet))
   Check "card from ${dir}: Pamela's garden loaded whole" ((Select-String -Path $l -Pattern 'pamela.ddd: .* 0 parts dropped' -Quiet))
 }
+# the headset (a simulated one, PEGASUS_XR_SIM as xrsim-test.ps1): the beam on the hub's Pamela card, a trigger pull
+$env:PEGASUS_XR_SIM = Join-Path $here 'drive\pamela-xr.xrsim'
+$l = Run-Pegasus 'pamela-xr' 'C:\src\incubator' @('--no-audio', '--launch', $Launch, '--world', $hub)
+Remove-Item Env:PEGASUS_XR_SIM
+Check 'headset: the beam on the card crossed to Pamela''s garden' ((Select-String -Path $l -Pattern 'completes: crossing to .*pamela.ddd' -Quiet))
+Check 'headset: Pamela''s garden loaded whole' ((Select-String -Path $l -Pattern 'pamela.ddd: .* 0 parts dropped' -Quiet))
 if ($fail -gt 0) { Write-Host "$fail check(s) failed"; exit 1 }
 Write-Host 'all passed'
