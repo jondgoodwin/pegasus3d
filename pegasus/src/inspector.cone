@@ -1,0 +1,1882 @@
+// THE KNIGHT INSPECTOR (W261c): a Render-local, comparison-only way to look at the stages the knight is built in.
+// `pegasus --inspect FOLDER` reads the stage dumps FOLDER\s_<stage>.poly (written by PEGASUS_DUMP_POLY, meshhash.cone `dumpPoly`),
+// FOLDER\stages.txt (their names, in build order) and FOLDER\origins.txt (`STAGE START COUNT exact|approx NAME`: which vertex
+// range of a stage came from which named part), and draws one stage in the room: the surface, a wireframe, the cage as spheres,
+// the pieces in flat colours, the seams. It names what the eye (or the right controller) points at, lets a person draw marks on
+// the model (saved as JSON with the elements crossed), and steps between stages. Like referencestl.cone it is named on the
+// command line, local to Render, in no snapshot, never sent, picked or published.
+//
+//   keys: 1 surface, 2 wireframe, 3 cage spheres, 4 pieces, 5 seams, 6 label, ] or Right or N next stage, [ or Left or B previous,
+//         Z undo the last mark, P report the pick on the console; the left mouse button held draws a mark
+//   headset: right A next stage, right B previous, left Y toggles the layer at the cursor, left menu moves the cursor,
+//         right trigger held draws, right squeeze toggles the label, right stick click undoes the last mark
+
+const INSPECT_COUNTS = 15usize;
+const IN_SUBJECT = 14usize;     // W299: the next subject of the gallery (laptop key G; the SUBJECT row of the control panel)
+const IN_CLICK = 13usize;       // W296: press the panel item under the ray (key Enter); a trigger pull or mouse press does the same
+const IN_LAYER0 = 0usize;      // counts 0..4: layers 1..5
+const IN_LABEL = 5usize;
+const IN_NEXT = 6usize;
+const IN_PREV = 7usize;
+const IN_UNDO = 8usize;
+const IN_REPORT = 9usize;
+
+const LAYER_SURFACE = 1u32;
+const LAYER_WIRE = 2u32;
+const LAYER_CAGE = 4u32;
+const LAYER_PIECES = 8u32;
+const LAYER_SEAMS = 16u32;
+const LAYER_SECTIONS = 64u32;   // W273: the raw sweeps' rings, from sections.txt
+const IN_SECT = 10usize;
+const IN_REF = 12usize;         // W294: show or hide the reference knight (left grip; key 9)
+const REFERENCE_STL = "C:\\src\\muzzle-finish\\Knight-avalli.stl";      // W294: the source the procgen knight copies (lip-corner-pairing note, 'Source')
+const IN_SET = 11usize;         // W273: the next sectioning set in sets.txt
+const NO_ORIGIN = 4294967295u32;
+
+// What the command line said (set false: no inspector)
+pub struct InspectSpec {
+  pub set: bool;
+  pub dir: String;
+  pub stage: String;          // the stage first shown ("" : final, else the first)
+  pub layers: u32;            // the layers first on (0: the surface)
+  pub marks: String;          // where marks are written ("" : DIR\marks)
+  pub demo: bool;             // a scripted stroke, so a headless run can test marks
+  pub gallery: String;        // W299: the gallery file ("": the knight alone), lines `NAME DIR UP SCALE UNIT REFERENCE_STL ANCHOR_X ANCHOR_Z REF_DX YAW`
+  pub subject: usize;         // W299: the subject shown first (a line of the gallery file, from 0)
+  pub press: u64;             // W296: at this frame (0: never) the trigger is pulled once along the view ray, so a shot can test a panel press
+  pub fn none() InspectSpec { InspectSpec(false, String(), String(), 0u32, String(), false, String(), 0usize, 0u64) }
+}
+
+// The keys and the mouse, from the main thread to Render: a count per command, so no press is lost between frames
+pub struct InspectInput {
+  pub counts: Array[u32, 15];
+  pub drawing: bool;
+  pub fn none() InspectInput { InspectInput([0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], false) }
+}
+
+// A vertex range of a stage and the part it came from
+struct OriginRange {
+  start: u32;
+  end: u32;
+  exact: bool;
+  name: String;
+}
+
+// One stage's polygons, merged into one mesh (vertices of piece k after those of piece k-1), with its triangles for picking
+struct StageModel {
+  name: String;
+  pos: List[Vec3];
+  fstart: List[u32];       // faces + 1: face f's vertices are fidx[fstart[f]..fstart[f+1]]
+  fidx: List[u32];
+  ranges: List[OriginRange];
+  tris: List[u32];         // the faces fanned from their first vertex, three indices a triangle
+  triFace: List[u32];
+  normals: List[Vec3];
+  lo: Vec3;
+  hi: Vec3;
+}
+
+// What a ray meets
+struct InspectPick {
+  hit: bool;
+  t: f32;
+  face: u32;
+  vertex: u32;             // the face's vertex nearest the point
+  point: Vec3;             // in the model's own units
+}
+
+struct MarkPoint {
+  p: Vec3;                 // the model's units
+  tMs: u64;
+  face: u32;
+  vertex: u32;
+  element: String;
+}
+
+struct MarkStroke {
+  stage: String;
+  started: String;
+  startedAt: Instant;
+  points: List[MarkPoint];
+  file: String;
+  set: String;                // W296: the sectioning set shown (A, B, C) when the mark was drawn
+  subject: String;            // W299: the gallery subject
+}
+
+// W299: one subject of the gallery: its stage bundle, its original, and how it stands (a line of the gallery file)
+struct Subject {
+  name: String;
+  dir: String;                // the bundle folder (stages.txt, s_*.poly, ...)
+  upY: bool;                  // the dump's up axis is y (z when false); a y-up figure faces -z
+  fit: bool;                  // scaled so its longest side is 1.15 m (the knight, in mm); else 'scale' metres a model unit
+  scale: f32;
+  unit: f32;                  // metres a model unit really is (for the scale shown)
+  refPath: String;            // the original's binary STL, in the dump's frame
+  ax: f32;                    // where the model's centre stands: x and z in metres (y: its half height)
+  az: f32;
+  refDx: f32;                 // the original stands this far (metres) to the +x side; 0: twice the model's width
+  yaw: f32;                   // degrees turned about the vertical after standing it up (a horse seen three-quarter on)
+  stage: String;              // W454: the stage this subject opens on (the line's last field `stage=NAME`); "": final, else the newest
+}
+
+// W299: a point of a subject's dump, turned to the inspector's z-up frame (y-up: (x,y,z) -> (-x,z,y)) and then yawed about z
+fn framePoint(p: Vec3, upY: bool, cy: f32, sy: f32) Vec3 {
+  let q = if upY { Vec3(0. - p.x, p.z, p.y) } else { p };
+  Vec3(q.x * cy - q.y * sy, q.x * sy + q.y * cy, q.z)
+}
+
+// The original drawn with the shading the stages get (7 Dec, Jon: the original looked coarse beside the lab stages,
+// which are the same surface): its STL corners are unshared with flat normals, so corners at the same place are
+// grouped (sorted by a hash of their bit patterns, the place compared exactly) and each given the average of its
+// faces' normals. A hash collision with a different place keeps that corner flat.
+fn smoothReferenceNormals(mesh: &mut Mesh) {
+  let n = mesh.positions.len();
+  if n == 0usize || n >= 16777216usize { return; }
+  var keys = List[u64]();
+  var i = 0usize;
+  while i < n {
+    let p = *mesh.positions[i];
+    let h = (u64.from(p.x.bits()) * 73856093u64) ^ (u64.from(p.y.bits()) * 19349663u64) ^ (u64.from(p.z.bits()) * 83492791u64);
+    keys.push(((h & 1099511627775u64) << 24u64) | u64.from(u32.from(i)));
+    i = i + 1usize;
+  }
+  keys.sort();
+  var out = List[Vec3]();
+  i = 0usize;
+  while i < n { out.push(*mesh.normals[i]); i = i + 1usize; }
+  i = 0usize;
+  while i < keys.len() {
+    let hk = *keys[i] >> 24u64;
+    var j = i + 1usize;
+    while j < keys.len() && (*keys[j] >> 24u64) == hk { j = j + 1usize; }
+    let first = usize.from(*keys[i] & 16777215u64);
+    let p0 = *mesh.positions[first];
+    var sum = Vec3(0., 0., 0.);
+    var k = i;
+    while k < j {
+      let c = usize.from(*keys[k] & 16777215u64);
+      let p = *mesh.positions[c];
+      if p.x == p0.x && p.y == p0.y && p.z == p0.z { sum = sum + *mesh.normals[c]; }
+      k = k + 1usize;
+    }
+    let l = sum.length();
+    if l > 0.000000001 {
+      k = i;
+      while k < j {
+        let c = usize.from(*keys[k] & 16777215u64);
+        let p = *mesh.positions[c];
+        if p.x == p0.x && p.y == p0.y && p.z == p0.z { out.set(c, sum * (1. / l)); }
+        k = k + 1usize;
+      }
+    }
+    i = j;
+  }
+  i = 0usize;
+  while i < n { mesh.normals.set(i, *out[i]); i = i + 1usize; }
+}
+
+fn decimal(w: &str) f32 {
+  var r: f32 = 0.;
+  match parseDecimals(w, 1usize) {
+    case let Some(l) { r = *l[0usize]; }
+    else {}
+  }
+  r
+}
+
+// A reader of the text: words and whole numbers
+struct Tok {
+  at: usize;
+
+  fn skipSpace(self: &mut, b: &str) {
+    while at < b.len() && b[at] <= 32u8 { at = at + 1usize; }
+  }
+
+  // The next word's first two bytes (first * 256 + second, second 0 if it has none); 0 at the end
+  fn code(self: &mut, b: &str) u32 {
+    self.skipSpace(b);
+    if at >= b.len() { return 0u32; }
+    let first = u32.from(b[at]);
+    var second = 0u32;
+    if at + 1usize < b.len() && b[at + 1usize] > 32u8 { second = u32.from(b[at + 1usize]); }
+    while at < b.len() && b[at] > 32u8 { at = at + 1usize; }
+    first * 256u32 + second
+  }
+
+  fn text(self: &mut, b: &str) String {
+    self.skipSpace(b);
+    var s = String();
+    while at < b.len() && b[at] > 32u8 { s.appendByte(b[at]); at = at + 1usize; }
+    s
+  }
+
+  fn uint(self: &mut, b: &str) u64 {
+    self.skipSpace(b);
+    var n = 0u64;
+    while at < b.len() && b[at] >= '0' && b[at] <= '9' { n = n * 10u64 + u64.from(b[at] - '0'); at = at + 1usize; }
+    n
+  }
+}
+
+// W294: the stages come in with z up (the base at z -57, the head at z 9); Pegasus is y up. The turn (x, y, z) -> (x, z, -y) stands
+// the knight up with its nose (model +y) away from the viewer; the flip variant (-x, z, y) turns it about the vertical as well.
+const FACE_VIEWER_FLIP = false;
+fn upFix(p: Vec3) Vec3 { if FACE_VIEWER_FLIP { Vec3(0. - p.x, p.z, p.y) } else { Vec3(p.x, p.z, 0. - p.y) } }
+fn upUnfix(p: Vec3) Vec3 { if FACE_VIEWER_FLIP { Vec3(0. - p.x, p.z, p.y) } else { Vec3(p.x, 0. - p.z, p.y) } }
+
+fn insMin(a: f32, b: f32) f32 { if a < b { a } else { b } }
+fn insMax(a: f32, b: f32) f32 { if a > b { a } else { b } }
+fn insAbs(a: f32) f32 { if a < 0. { 0. - a } else { a } }
+
+fn endsWith(s: &str, tail: &str) bool {
+  if tail.len() > s.len() { return false; }
+  var i = 0usize;
+  while i < tail.len() { if s[s.len() - tail.len() + i] != tail[i] { return false; } i = i + 1usize; }
+  true
+}
+
+// The stage's names, in order, from stages.txt (a word that ends in a colon or is all digits is not a name)
+fn stageNames(text: &str) List[String] {
+  var names = List[String]();
+  var t = Tok(0usize);
+  while true {
+    let w = t.text(text);
+    if w.len() == 0usize { break; }
+    var skip = endsWith(w.view(), ":");
+    if w.view()[0usize] >= '0' && w.view()[0usize] <= '9' { skip = true; }
+    if !skip { names.push(w); }
+  }
+  names
+}
+
+// The polygons of a .poly text (vertices as IEEE bit integers), merged into one model; None if there is no vertex or face
+fn parsePoly(name: &str, text: &str) Option[StageModel] {
+  var m = StageModel(String.from(name), List[Vec3](), List[u32](), List[u32](), List[OriginRange](), List[u32](), List[u32](), List[Vec3](), Vec3(0., 0., 0.), Vec3(0., 0., 0.));
+  m.fstart.push(0u32);
+  var t = Tok(0usize);
+  var base = 0u32;               // the first vertex of the piece being read
+  var pieces = 0u32;
+  var pieceStart = 0u32;
+  while true {
+    let c = t.code(text);
+    if c == 0u32 { break; }
+    if c == 28783u32 { _ = t.uint(text); }                       // "po": poly 1
+    else if c == 28777u32 {                                       // "pi": piece N V F
+      if pieces > 0u32 { m.ranges.push(OriginRange(pieceStart, u32.from(m.pos.len()), true, pieceName(pieces - 1u32))); }
+      pieceStart = u32.from(m.pos.len());
+      pieces = pieces + 1u32;
+      _ = t.uint(text); _ = t.uint(text); _ = t.uint(text);
+      base = u32.from(m.pos.len());
+    } else if c == 30208u32 {                                     // "v": x y z as bits
+      let x = f32.fromBits(u32.from(t.uint(text)));
+      let y = f32.fromBits(u32.from(t.uint(text)));
+      let z = f32.fromBits(u32.from(t.uint(text)));
+      m.pos.push(Vec3(x, y, z));
+    } else if c == 26112u32 {                                     // "f": d i0 .. id-1
+      let d = usize.from(t.uint(text));
+      var k = 0usize;
+      while k < d { m.fidx.push(base + u32.from(t.uint(text))); k = k + 1usize; }
+      m.fstart.push(u32.from(m.fidx.len()));
+    } else { _ = t.text(text); }
+  }
+  if pieces > 0u32 { m.ranges.push(OriginRange(pieceStart, u32.from(m.pos.len()), true, pieceName(pieces - 1u32))); }
+  if m.pos.len() == 0usize || m.fstart.len() < 2usize { return None[StageModel]; }
+  Some[StageModel](m)
+}
+
+fn pieceName(n: u32) String {
+  var s = String();
+  s.append("piece "); s.appendUInt(u64.from(n));
+  s
+}
+
+// Triangles, vertex normals and the box, once the polygons are in
+fn finishModel(m: &mut StageModel) {
+  m.lo = *m.pos[0usize];
+  m.hi = *m.pos[0usize];
+  var i = 1usize;
+  while i < m.pos.len() {
+    let p = *m.pos[i];
+    m.lo = Vec3(insMin(m.lo.x, p.x), insMin(m.lo.y, p.y), insMin(m.lo.z, p.z));
+    m.hi = Vec3(insMax(m.hi.x, p.x), insMax(m.hi.y, p.y), insMax(m.hi.z, p.z));
+    i = i + 1usize;
+  }
+  var acc = List[Vec3]();
+  i = 0usize;
+  while i < m.pos.len() { acc.push(Vec3(0., 0., 0.)); i = i + 1usize; }
+  var f = 0usize;
+  while f + 1usize < m.fstart.len() {
+    let a = usize.from(*m.fstart[f]);
+    let b = usize.from(*m.fstart[f + 1usize]);
+    var k = a + 1usize;
+    while k + 1usize < b {
+      let i0 = *m.fidx[a];
+      let i1 = *m.fidx[k];
+      let i2 = *m.fidx[k + 1usize];
+      m.tris.push(i0); m.tris.push(i1); m.tris.push(i2);
+      m.triFace.push(u32.from(f));
+      let p0 = *m.pos[usize.from(i0)];
+      let n = (*m.pos[usize.from(i1)] - p0).cross(*m.pos[usize.from(i2)] - p0);
+      acc.set(usize.from(i0), *acc[usize.from(i0)] + n);
+      acc.set(usize.from(i1), *acc[usize.from(i1)] + n);
+      acc.set(usize.from(i2), *acc[usize.from(i2)] + n);
+      k = k + 1usize;
+    }
+    f = f + 1usize;
+  }
+  i = 0usize;
+  while i < acc.len() {
+    let n = *acc[i];
+    let l = n.length();
+    m.normals.push(if l > 0.000000001 { n * (1. / l) } else { Vec3(0., 1., 0.) });
+    i = i + 1usize;
+  }
+}
+
+// The ranges origins.txt gives this stage (if any replace the pieces')
+fn applyOrigins(m: &mut StageModel, text: &str) {
+  var mine = List[OriginRange]();
+  var t = Tok(0usize);
+  while true {
+    let stage = t.text(text);
+    if stage.len() == 0usize { break; }
+    let start = u32.from(t.uint(text));
+    let count = u32.from(t.uint(text));
+    let kind = t.text(text);
+    let nm = t.text(text);
+    if stage.view() == m.name.view() { mine.push(OriginRange(start, start + count, kind.view() == "exact", nm)); }
+  }
+  if mine.len() > 0usize { m.ranges = mine; }
+}
+
+// The index of the range holding vertex v (NO_ORIGIN: none)
+fn stageOriginOf(m: &StageModel, v: u32) u32 {
+  var i = 0usize;
+  while i < m.ranges.len() {
+    let r = &m.ranges[i];
+    if v >= r.start && v < r.end { return u32.from(i); }
+    i = i + 1usize;
+  }
+  NO_ORIGIN
+}
+
+fn originName(m: &StageModel, v: u32) String {
+  let o = stageOriginOf(m, v);
+  if o == NO_ORIGIN { return String.from("OTHER"); }
+  let r = &m.ranges[usize.from(o)];
+  var s = r.name.clone();
+  if !r.exact { s.append(" ~"); }
+  s
+}
+
+// A ray (model units) against the model's triangles, both sides; the box first
+fn rayPick(m: &StageModel, o: Vec3, d: Vec3) InspectPick {
+  var best = InspectPick(false, 0., 0u32, 0u32, Vec3(0., 0., 0.));
+  // slab test
+  var t0: f32 = 0.;
+  var t1: f32 = 1000000.;
+  var axis = 0usize;
+  while axis < 3usize {
+    let oo = if axis == 0usize { o.x } else if axis == 1usize { o.y } else { o.z };
+    let dd = if axis == 0usize { d.x } else if axis == 1usize { d.y } else { d.z };
+    let lo = if axis == 0usize { m.lo.x } else if axis == 1usize { m.lo.y } else { m.lo.z };
+    let hi = if axis == 0usize { m.hi.x } else if axis == 1usize { m.hi.y } else { m.hi.z };
+    if insAbs(dd) < 0.0000001 {
+      if oo < lo || oo > hi { return best; }
+    } else {
+      var a = (lo - oo) / dd;
+      var b = (hi - oo) / dd;
+      if a > b { let c = a; a = b; b = c; }
+      t0 = insMax(t0, a);
+      t1 = insMin(t1, b);
+      if t0 > t1 { return best; }
+    }
+    axis = axis + 1usize;
+  }
+  var bestT: f32 = 1000000.;
+  var bestTri = 0usize;
+  var k = 0usize;
+  while k + 2usize < m.tris.len() {
+    let p0 = *m.pos[usize.from(*m.tris[k])];
+    let e1 = *m.pos[usize.from(*m.tris[k + 1usize])] - p0;
+    let e2 = *m.pos[usize.from(*m.tris[k + 2usize])] - p0;
+    let h = d.cross(e2);
+    let det = e1.dot(h);
+    if insAbs(det) > 0.0000000001 {
+      let inv = 1. / det;
+      let s = o - p0;
+      let u = s.dot(h) * inv;
+      if u >= 0. && u <= 1. {
+        let q = s.cross(e1);
+        let v = d.dot(q) * inv;
+        if v >= 0. && u + v <= 1. {
+          let t = e2.dot(q) * inv;
+          if t > 0.0000001 && t < bestT { bestT = t; bestTri = k / 3usize; }
+        }
+      }
+    }
+    k = k + 3usize;
+  }
+  if bestT < 1000000. {
+    best.hit = true;
+    best.t = bestT;
+    best.point = o + d * bestT;
+    best.face = *m.triFace[bestTri];
+    let a = usize.from(*m.fstart[usize.from(best.face)]);
+    let b = usize.from(*m.fstart[usize.from(best.face) + 1usize]);
+    var near: f32 = 1000000000.;
+    var j = a;
+    while j < b {
+      let v = *m.fidx[j];
+      let dist = (*m.pos[usize.from(v)] - best.point).lengthSquared();
+      if dist < near { near = dist; best.vertex = v; }
+      j = j + 1usize;
+    }
+  }
+  best
+}
+
+fn makeTriMesh(pos: &List[Vec3], nor: &List[Vec3], idx: List[u32]) Mesh {
+  var mesh = Mesh(List[Vec3](), List[Vec3](), List[Vec2](), List[Color](), List[Vec4](), idx, List[Group]());
+  var i = 0usize;
+  while i < pos.len() { mesh.positions.push(*pos[i]); mesh.normals.push(*nor[i]); i = i + 1usize; }
+  mesh
+}
+
+// A mesh of only the vertices these triangles use (a piece is small; the whole vertex list a piece would carry made the first draw of the pieces layer stall for seconds)
+fn makeCompactMesh(pos: &List[Vec3], nor: &List[Vec3], tris: &List[u32]) Mesh {
+  var remap = List[u32]();
+  var i = 0usize;
+  while i < pos.len() { remap.push(0xFFFFFFFFu32); i = i + 1usize; }
+  var mesh = Mesh(List[Vec3](), List[Vec3](), List[Vec2](), List[Color](), List[Vec4](), List[u32](), List[Group]());
+  var k = 0usize;
+  while k < tris.len() {
+    let v = usize.from(*tris[k]);
+    if *remap[v] == 0xFFFFFFFFu32 {
+      remap.set(v, u32.from(mesh.positions.len()));
+      mesh.positions.push(*pos[v]);
+      mesh.normals.push(*nor[v]);
+    }
+    mesh.indices.push(*remap[v]);
+    k = k + 1usize;
+  }
+  mesh
+}
+
+fn pieceColor(i: usize) Color {
+  let r = [0.85f32, 0.35f32, 0.25f32, 0.9f32, 0.55f32, 0.2f32, 0.9f32, 0.6f32, 0.3f32, 0.8f32];
+  let g = [0.3f32, 0.7f32, 0.45f32, 0.8f32, 0.3f32, 0.8f32, 0.5f32, 0.6f32, 0.9f32, 0.65f32];
+  let b = [0.3f32, 0.9f32, 0.85f32, 0.25f32, 0.85f32, 0.3f32, 0.7f32, 0.25f32, 0.5f32, 0.4f32];
+  let k = i % 10usize;
+  Color(r[k] * r[k], g[k] * g[k], b[k] * b[k], 1.0f32)
+}
+
+fn sectionColor(i: usize) Color {
+  let r = [1.0f32, 0.2f32, 1.0f32, 0.1f32, 1.0f32, 0.6f32];
+  let g = [0.85f32, 1.0f32, 0.3f32, 0.9f32, 0.5f32, 0.3f32];
+  let b = [0.1f32, 0.3f32, 0.3f32, 1.0f32, 0.1f32, 1.0f32];
+  let k = i % 6usize;
+  Color(r[k], g[k], b[k], 1.0f32)
+}
+
+fn cageLike(name: &str, verts: usize) bool {
+  verts <= 1200usize || endsWith(name, "Half") || endsWith(name, "Raw") || endsWith(name, "Cage")
+}
+
+// The inspector inside Render
+// ---- W296: the script panel and the control panel (tool-local UI of the inspector; not the general menu design) ----
+
+const PANEL_EXTRA = "()[]=+~<>^#!@";        // glyphs the card font lacks; '@' is drawn as an ellipsis, '^' and '#' as arrows up and down
+const PANEL_EXTRA_ROWS: Array[u8, 91] = [
+  0x02u8,0x04u8,0x08u8,0x08u8,0x08u8,0x04u8,0x02u8,  0x08u8,0x04u8,0x02u8,0x02u8,0x02u8,0x04u8,0x08u8,  0x0Eu8,0x08u8,0x08u8,0x08u8,0x08u8,0x08u8,0x0Eu8,
+  0x0Eu8,0x02u8,0x02u8,0x02u8,0x02u8,0x02u8,0x0Eu8,  0x00u8,0x00u8,0x1Fu8,0x00u8,0x1Fu8,0x00u8,0x00u8,  0x00u8,0x04u8,0x04u8,0x1Fu8,0x04u8,0x04u8,0x00u8,
+  0x00u8,0x00u8,0x08u8,0x15u8,0x02u8,0x00u8,0x00u8,  0x01u8,0x02u8,0x04u8,0x08u8,0x04u8,0x02u8,0x01u8,  0x10u8,0x08u8,0x04u8,0x02u8,0x04u8,0x08u8,0x10u8,
+  0x04u8,0x0Eu8,0x15u8,0x04u8,0x04u8,0x04u8,0x04u8,  0x04u8,0x04u8,0x04u8,0x04u8,0x15u8,0x0Eu8,0x04u8,  0x04u8,0x04u8,0x04u8,0x04u8,0x04u8,0x00u8,0x04u8,
+  0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x15u8
+];
+// Lower case a-z, nine rows each (rows 0-6 as the card font, rows 7-8 below the line for g j p q y), so names read as written
+const PANEL_LOWER: Array[u8, 234] = [
+  0x00u8,0x00u8,0x0Eu8,0x01u8,0x0Fu8,0x11u8,0x0Fu8,0x00u8,0x00u8,
+  0x10u8,0x10u8,0x16u8,0x19u8,0x11u8,0x19u8,0x16u8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x0Eu8,0x11u8,0x10u8,0x11u8,0x0Eu8,0x00u8,0x00u8,
+  0x01u8,0x01u8,0x0Du8,0x13u8,0x11u8,0x13u8,0x0Du8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x0Eu8,0x11u8,0x1Fu8,0x10u8,0x0Eu8,0x00u8,0x00u8,
+  0x06u8,0x09u8,0x08u8,0x1Cu8,0x08u8,0x08u8,0x08u8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x0Fu8,0x11u8,0x11u8,0x0Fu8,0x01u8,0x11u8,0x0Eu8,
+  0x10u8,0x10u8,0x16u8,0x19u8,0x11u8,0x11u8,0x11u8,0x00u8,0x00u8,
+  0x04u8,0x00u8,0x0Cu8,0x04u8,0x04u8,0x04u8,0x0Eu8,0x00u8,0x00u8,
+  0x02u8,0x00u8,0x06u8,0x02u8,0x02u8,0x02u8,0x02u8,0x12u8,0x0Cu8,
+  0x10u8,0x10u8,0x12u8,0x14u8,0x18u8,0x14u8,0x12u8,0x00u8,0x00u8,
+  0x0Cu8,0x04u8,0x04u8,0x04u8,0x04u8,0x04u8,0x0Eu8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x1Au8,0x15u8,0x15u8,0x15u8,0x15u8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x16u8,0x19u8,0x11u8,0x11u8,0x11u8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x0Eu8,0x11u8,0x11u8,0x11u8,0x0Eu8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x1Eu8,0x11u8,0x11u8,0x1Eu8,0x10u8,0x10u8,0x10u8,
+  0x00u8,0x00u8,0x0Fu8,0x11u8,0x11u8,0x0Fu8,0x01u8,0x01u8,0x01u8,
+  0x00u8,0x00u8,0x16u8,0x19u8,0x10u8,0x10u8,0x10u8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x0Fu8,0x10u8,0x0Eu8,0x01u8,0x1Eu8,0x00u8,0x00u8,
+  0x00u8,0x08u8,0x1Cu8,0x08u8,0x08u8,0x09u8,0x06u8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x11u8,0x11u8,0x11u8,0x13u8,0x0Du8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x11u8,0x11u8,0x11u8,0x0Au8,0x04u8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x11u8,0x11u8,0x15u8,0x15u8,0x0Au8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x11u8,0x0Au8,0x04u8,0x0Au8,0x11u8,0x00u8,0x00u8,
+  0x00u8,0x00u8,0x11u8,0x11u8,0x11u8,0x0Fu8,0x01u8,0x11u8,0x0Eu8,
+  0x00u8,0x00u8,0x1Fu8,0x02u8,0x04u8,0x08u8,0x1Fu8,0x00u8,0x00u8
+];
+const SCRIPT_ROWS = 18usize;            // script lines in the window
+const PANEL_ROW = 36usize;              // pixels a script row (3 mm a pixel on a 1.2 m panel is 1 mm; a row is 3.6 cm)
+const CONTROL_ROW = 50usize;
+const ACT_UP = 200u32;
+const ACT_DOWN = 201u32;
+const ACT_SET0 = 300u32;                // 300 + set number
+const ACT_ORIGINAL = 310u32;
+const ACT_LABEL = 311u32;
+const ACT_UNDO = 312u32;
+const ACT_PREV = 313u32;
+const ACT_NEXT = 314u32;
+const ACT_SUBJECT = 315u32;
+const ACT_LINE0 = 1000u32;              // 1000 + stage number: jump to that stage
+
+// A pixel canvas of any size, with the card font and a few more glyphs; rows from the TOP
+struct PanelCanvas {
+  w: usize;
+  h: usize;
+  px: List[u8];
+
+  fn make(w: usize, h: usize, r: u8, g: u8, b: u8) PanelCanvas {
+    var px = List[u8].withCapacity(w * h * 4usize);
+    var i = 0usize;
+    while i < w * h { px.push(r); px.push(g); px.push(b); px.push(255u8); i = i + 1usize; }
+    PanelCanvas(w, h, px)
+  }
+
+  fn fill(self: &mut, x0: usize, y0: usize, ww: usize, hh: usize, r: u8, g: u8, b: u8) {
+    var y = y0;
+    while y < y0 + hh && y < h {
+      var x = x0;
+      while x < x0 + ww && x < w {
+        let o = (y * w + x) * 4usize;
+        px.set(o, r); px.set(o + 1usize, g); px.set(o + 2usize, b);
+        x = x + 1usize;
+      }
+      y = y + 1usize;
+    }
+  }
+
+  fn dot(self: &mut, x: usize, y: usize, s: usize, r: u8, g: u8, b: u8) {
+    self.fill(x, y, s, s, r, g, b);
+  }
+
+  fn glyph(self: &mut, c: u8, x: usize, y: usize, s: usize, r: u8, g: u8, b: u8) {
+    var d = c;
+    if d >= 'a' && d <= 'z' {
+      let lb = usize.from(d - 'a') * 9usize;
+      var lr = 0usize;
+      while lr < 9usize {
+        let bits = PANEL_LOWER[lb + lr];
+        var lc = 0usize;
+        while lc < 5usize {
+          if (bits & (16u8 >> u8.from(lc))) != 0u8 { self.dot(x + lc * s, y + lr * s, s, r, g, b); }
+          lc = lc + 1usize;
+        }
+        lr = lr + 1usize;
+      }
+      return;
+    }
+    var base = FONT_LETTERS.len() - 1usize;
+    var extra = false;
+    var found = false;
+    var i = 0usize;
+    while i < FONT_LETTERS.len() {
+      if FONT_LETTERS[i] == d { base = i; found = true; break; }
+      i = i + 1usize;
+    }
+    if !found {
+      i = 0usize;
+      while i < PANEL_EXTRA.len() {
+        if PANEL_EXTRA[i] == d { base = i; extra = true; break; }
+        i = i + 1usize;
+      }
+    }
+    var row = 0usize;
+    while row < 7usize {
+      let bits = if extra { PANEL_EXTRA_ROWS[base * 7usize + row] } else { FONT_ROWS[base * 7usize + row] };
+      var col = 0usize;
+      while col < 5usize {
+        if (bits & (16u8 >> u8.from(col))) != 0u8 { self.dot(x + col * s, y + row * s, s, r, g, b); }
+        col = col + 1usize;
+      }
+      row = row + 1usize;
+    }
+  }
+
+  // 'text' with each dot 's' pixels from (x, y) at its top left
+  fn text(self: &mut, text: &str, x: usize, y: usize, s: usize, r: u8, g: u8, b: u8) {
+    var at = x;
+    var i = 0usize;
+    while i < text.len() {
+      if at + 5usize * s > w { return; }
+      self.glyph(text[i], at, y, s, r, g, b);
+      at = at + 6usize * s;
+      i = i + 1usize;
+    }
+  }
+
+  // the same, ending at x
+  fn textEnd(self: &mut, text: &str, x: usize, y: usize, s: usize, r: u8, g: u8, b: u8) {
+    let wide = text.len() * 6usize * s;
+    self.text(text, if x > wide { x - wide } else { 0usize }, y, s, r, g, b);
+  }
+
+  fn image(self: &) Image {
+    var out = List[u8].withCapacity(w * h * 4usize);
+    var y = h;
+    while y > 0usize {
+      y = y - 1usize;
+      var x = 0usize;
+      while x < w * 4usize { out.push(px[y * w * 4usize + x]); x = x + 1usize; }
+    }
+    Image(i32.from(w), i32.from(h), 4, out)
+  }
+}
+
+// Where a panel stands: its centre, its right, up and the normal toward the viewer, its half sizes in metres, its canvas in pixels
+struct PanelSpot {
+  c: Vec3;
+  right: Vec3;
+  up: Vec3;
+  n: Vec3;
+  hw: f32;
+  hh: f32;
+  pw: usize;
+  ph: usize;
+}
+
+// Panels stand in the world on an arc about where the viewer starts (0, 0.8): the controls nearer the knights, the script
+// to their left, both turned to face the start. Panel 0 is the script (1.2 x 0.8 m), 1 the controls (0.56 x 0.8 m).
+fn panelSpot(p: usize) PanelSpot {
+  let sn: f32 = if p == 0usize { 0. - 0.9511 } else { 0. - 0.6428 };      // sine of the bearing (72 and 40 degrees to the left)
+  let cs: f32 = if p == 0usize { 0.3090 } else { 0.7660 };
+  let radius: f32 = if p == 0usize { 1.7 } else { 1.6 };
+  let c = Vec3(radius * sn, 1.3, 0.8 - radius * cs);
+  let n = Vec3(0. - sn, 0., cs);
+  let right = Vec3(cs, 0., sn);
+  let up = Vec3(0., 1., 0.);
+  if p == 0usize { PanelSpot(c, right, up, n, 0.6, 0.4, 1200usize, 800usize) }
+  else { PanelSpot(c, right, up, n, 0.28, 0.4, 560usize, 800usize) }
+}
+
+// What the panels hold between frames
+struct PanelUi {
+  scriptLines: List[String];       // one shortened line a stage, from script.txt in the set's folder
+  scriptFound: bool;
+  mName: List[String];             // meanings.txt: element name, then what it means
+  mText: List[String];
+  mRead: bool;
+  winStart: usize;                 // the first script line shown
+  lastAt: usize;
+  sKey: String;                    // what each panel's picture was made from: a new key remakes it
+  cKey: String;
+  sTex: TextureHandle;
+  sMat: MaterialHandle;
+  hasS: bool;
+  cTex: TextureHandle;
+  cMat: MaterialHandle;
+  hasC: bool;
+  sRect: List[u32];                // the script panel's items: x, y, w, h in pixels, four to an item
+  sAct: List[u32];
+  cRect: List[u32];
+  cAct: List[u32];
+  onPanel: bool;                   // the ray is on a panel (any part): no mark may be drawn
+  hoverPanel: i32;
+  hoverItem: i32;
+  prevTrig: bool;
+  panelHold: bool;                 // a pull that began on a panel: it draws nothing even if the ray moves to the knight
+  clickKey: bool;
+  mHover: MaterialHandle;
+  hoverMade: bool;
+
+  fn none() PanelUi {
+    PanelUi(List[String](), false, List[String](), List[String](), false, 0usize, 1000000usize, String(), String(),
+      TextureHandle.none(), MaterialHandle.none(), false, TextureHandle.none(), MaterialHandle.none(), false,
+      List[u32](), List[u32](), List[u32](), List[u32](), false, -1, -1, false, false, false, MaterialHandle.none(), false)
+  }
+}
+
+// 'text' cut to at most 'n' bytes, with an ellipsis (drawn from '@') when it was cut
+fn cutTo(text: &str, n: usize) String {
+  var s = String();
+  var i = 0usize;
+  while i < text.len() && i < n { s.appendByte(text[i]); i = i + 1usize; }
+  if text.len() > n && n > 0usize { s = String(); i = 0usize; while i + 1usize < n { s.appendByte(text[i]); i = i + 1usize; } s.appendByte('@'); }
+  s
+}
+
+// The element name without its ' ~' (approximate) mark
+fn baseName(name: &str) String {
+  var s = String();
+  var i = 0usize;
+  while i < name.len() && name[i] != ' ' { s.appendByte(name[i]); i = i + 1usize; }
+  s
+}
+
+// 'text' in lines of at most 'width' letters, broken at spaces
+fn wrapWords(text: &str, width: usize) List[String] {
+  var lines = List[String]();
+  var cur = String();
+  var word = String();
+  var i = 0usize;
+  while i <= text.len() {
+    if i == text.len() || text[i] == ' ' {
+      if word.len() > 0usize {
+        if cur.len() > 0usize && cur.len() + 1usize + word.len() > width { lines.push(cur); cur = String(); }
+        if cur.len() > 0usize { cur.append(" "); }
+        cur.append(word.view());
+        word = String();
+      }
+    } else { word.appendByte(text[i]); }
+    i = i + 1usize;
+  }
+  if cur.len() > 0usize { lines.push(cur); }
+  lines
+}
+
+const MEANINGS_FILE = "tools\\knight-inspector\\meanings.txt";      // relative to pegasus\, where the launchers cd
+
+// A panel item: its rectangle in pixels and what pressing it does
+fn addItem(rects: &mut List[u32], acts: &mut List[u32], x: usize, y: usize, w: usize, h: usize, act: u32) {
+  rects.push(u32.from(x)); rects.push(u32.from(y)); rects.push(u32.from(w)); rects.push(u32.from(h));
+  acts.push(act);
+}
+
+// Item lists: find the item holding pixel (x, y), or -1
+fn itemAt(rects: &List[u32], x: f32, y: f32) i32 {
+  var k = 0usize;
+  while k * 4usize + 3usize < rects.len() {
+    let rx = f32.from(*rects[k * 4usize]);
+    let ry = f32.from(*rects[k * 4usize + 1usize]);
+    let rw = f32.from(*rects[k * 4usize + 2usize]);
+    let rh = f32.from(*rects[k * 4usize + 3usize]);
+    if x >= rx && x < rx + rw && y >= ry && y < ry + rh { return i32.from(k); }
+    k = k + 1usize;
+  }
+  -1
+}
+
+pub struct Inspector {
+  pub spec: InspectSpec;
+  inputs: Option[StateReader[InspectInput]];
+  seen: Array[u32, 15];
+  refOn: bool;                 // W294: the original knight beside the inspected one
+  refMade: bool;
+  hRef: MeshHandle;
+  mRef: MaterialHandle;
+  squeezeL: bool;
+  ui: PanelUi;                 // W296: the script panel and the control panel
+  names: List[String];
+  originText: String;
+  at: usize;                   // index of the stage shown
+  loaded: bool;
+  failed: bool;
+  model: StageModel;
+  centre: Vec3;                // fixed by the first stage loaded: stepping compares in place
+  scale: f32;
+  sized: bool;
+  layers: u32;
+  label: bool;
+  cursor: usize;
+  hSurface: MeshHandle;        // GPU, per stage; none until the layer is first on
+  hWire: MeshHandle;
+  hBound: MeshHandle;
+  hSeam: MeshHandle;
+  hPieces: List[MeshHandle];
+  hSphere: MeshHandle;
+  mSurface: MaterialHandle;
+  mCage: MaterialHandle;
+  mMark: MaterialHandle;
+  mPieces: List[MaterialHandle];
+  made: bool;
+  edgesMade: bool;
+  builtAll: bool;
+  tSum: u64;
+  tMax: u64;
+  tN: u64;
+  hPlane: MeshHandle;
+  mouseDown: bool;
+  pick: InspectPick;
+  pickFrom: Vec3;
+  pickDir: Vec3;
+  pickAt: u64;
+  near: List[u32];             // vertices within reach of the pick, for the cage layer on a big stage
+  stroke: Option[MarkStroke];
+  strokes: List[MarkStroke];
+  lastSample: Vec3;
+  markNo: u32;
+  frames: u64;
+  labelText: String;
+  labelTex: TextureHandle;
+  labelMat: MaterialHandle;
+  hasLabel: bool;
+  xrOn: bool;
+  xrFrom: Vec3;
+  xrDir: Vec3;
+  xrDrawing: bool;
+  anchor: Vec3;
+  squeezeHeld: bool;               // the right grip was down last frame (its press is an edge)
+  setNames: List[String];          // W273: sets.txt lines `LETTER DIR`
+  setDirs: List[String];
+  setNo: usize;
+  setPending: bool;
+  setRead: bool;
+  hSect: List[MeshHandle];         // W273: one line mesh a group of the sections
+  sectGroup: List[usize];
+  sectMade: bool;
+  subjects: List[Subject];         // W299: the gallery
+  subjectNo: usize;
+  subjectPending: bool;
+  galleryRead: bool;
+  refShift: f32;                   // the original's distance to +x, fixed when a subject is sized (not the stage's width)
+
+  pub fn none() Inspector {
+    Inspector(InspectSpec.none(), None[StateReader[InspectInput]], [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+      true, false, MeshHandle.none(), MaterialHandle.none(), false, PanelUi.none(),
+      List[String](), String(), 0usize, false, false,
+      StageModel(String(), List[Vec3](), List[u32](), List[u32](), List[OriginRange](), List[u32](), List[u32](), List[Vec3](), Vec3(0., 0., 0.), Vec3(0., 0., 0.)),
+      Vec3(0., 0., 0.), 1., false, 1u32, true, 0usize,
+      MeshHandle.none(), MeshHandle.none(), MeshHandle.none(), MeshHandle.none(), List[MeshHandle](), MeshHandle.none(),
+      MaterialHandle.none(), MaterialHandle.none(), MaterialHandle.none(), List[MaterialHandle](), false, false, false, 0u64, 0u64, 0u64, MeshHandle.none(), false,
+      InspectPick(false, 0., 0u32, 0u32, Vec3(0., 0., 0.)), Vec3(0., 0., 0.), Vec3(0., 0., 0.), 0u64, List[u32](),
+      None[MarkStroke], List[MarkStroke](), Vec3(0., 0., 0.), 0u32, 0u64, String(), TextureHandle.none(), MaterialHandle.none(), false,
+      false, Vec3(0., 0., 0.), Vec3(0., 0., 0.), false, Vec3(-0.65, 0.6, -1.2), false,
+      List[String](), List[String](), 0usize, false, false, List[MeshHandle](), List[usize](), false,
+      List[Subject](), 0usize, false, false, 0.)
+  }
+
+  pub fn attach(self: &mut, s: InspectSpec, input: StateReader[InspectInput]) {
+    spec = s;
+    let want = if spec.layers == 0u32 { LAYER_SURFACE } else { spec.layers };
+    layers = want & 95u32;
+    label = (want & 32u32) != 0u32;      // bit 32 of --inspect-layers: the label on from the start (for a shot)
+    inputs = Some[StateReader[InspectInput]](input);
+  }
+
+  // From the headset (Render's finish): the right controller's ray and the buttons, as edges of this frame
+  pub fn xrFrame(self: &mut, hand: &HandRay, feet: Vec3, hands: &Array[HeadsetHand, 2]) {
+    if !spec.set { return; }
+    xrOn = hand.valid;
+    xrFrom = hand.from + feet;
+    xrDir = hand.along;
+    xrDrawing = hand.held;
+    var n = 0usize;
+    if hands[1usize].primary.pressed { n = IN_NEXT; }
+    if hands[1usize].secondary.pressed { n = IN_PREV; }
+    if hands[1usize].stickClick.pressed { n = IN_UNDO; }
+    let sq = hands[1usize].squeeze > 0.7;
+    if sq && !squeezeHeld { n = IN_LABEL; }
+    squeezeHeld = sq;
+    let sqL = hands[0usize].squeeze > 0.7;
+    if sqL && !squeezeL { n = IN_REF; }
+    squeezeL = sqL;
+    if hands[0usize].menu.pressed { cursor = (cursor + 1usize) % 6usize; }
+    if hands[0usize].secondary.pressed { n = if cursor == 5usize { IN_SECT } else { IN_LAYER0 + cursor }; }
+    if hands[0usize].stickClick.pressed { n = IN_SET; }      // W273: left stick click (left X is flight)
+    if n != 0usize || hands[0usize].secondary.pressed { self.command(n, 1u32); }
+  }
+
+  fn command(self: &mut, which: usize, times: u32) {
+    var k = 0u32;
+    while k < times {
+      if which < 5usize { layers = layers ^ (1u32 << u32.from(which)); }
+      else if which == IN_LABEL { label = !label; }
+      else if which == IN_REF { refOn = !refOn; }
+      else if which == IN_NEXT { if at + 1usize < names.len() { at = at + 1usize; loaded = false; } }
+      else if which == IN_PREV { if at > 0usize { at = at - 1usize; loaded = false; } }
+      else if which == IN_UNDO { self.undo(); }
+      else if which == IN_REPORT { self.report("report"); }
+      else if which == IN_SECT { layers = layers ^ LAYER_SECTIONS; }
+      else if which == IN_SUBJECT { if subjects.len() > 1usize { subjectNo = (subjectNo + 1usize) % subjects.len(); subjectPending = true; } }
+      else if which == IN_CLICK { ui.clickKey = true; }
+      else if which == IN_SET { if setDirs.len() > 1usize { setNo = (setNo + 1usize) % setDirs.len(); setPending = true; } }
+      k = k + 1u32;
+    }
+  }
+
+  fn undo(self: &mut) {
+    if strokes.len() == 0usize { return; }
+    match strokes.pop() {
+      case let Some(s) {
+        if s.file.len() > 0usize { _ = fs.removeFile(&Path.from(s.file.view())); }
+        print <- "inspect: undo mark "; print <- s.file; print <- "\n";
+      }
+      else {}
+    }
+  }
+
+  fn report(self: &, why: &str) {
+    print <- "inspect: "; print <- why; print <- " stage="; print <- model.name;
+    if pick.hit {
+      print <- " face="; print <- u64.from(pick.face); print <- " element="; print <- originName(&model, pick.vertex);
+      print <- " vertex="; print <- u64.from(pick.vertex);
+    } else { print <- " (nothing pointed at)"; }
+    print <- "\n";
+  }
+
+  fn release(self: &mut, g: &mut Gfx) {
+    if !hSurface.isNone() { _ = g.renderer.removeMesh(&mut g.device, hSurface); hSurface = MeshHandle.none(); }
+    if !hWire.isNone() { _ = g.renderer.removeMesh(&mut g.device, hWire); hWire = MeshHandle.none(); }
+    if !hBound.isNone() { _ = g.renderer.removeMesh(&mut g.device, hBound); hBound = MeshHandle.none(); }
+    if !hSeam.isNone() { _ = g.renderer.removeMesh(&mut g.device, hSeam); hSeam = MeshHandle.none(); }
+    var pi = 0usize;
+    while pi < hPieces.len() { let h = *hPieces[pi]; if !h.isNone() { _ = g.renderer.removeMesh(&mut g.device, h); } pi = pi + 1usize; }
+    hPieces.clear();
+    edgesMade = false;
+    builtAll = false;
+  }
+
+  fn path(self: &, tail: &str) String {
+    var p = spec.dir.clone();
+    p.append("\\"); p.append(tail);
+    p
+  }
+
+  fn load(self: &mut, g: &mut Gfx) {
+    self.release(g);
+    loaded = true;
+    pick.hit = false;
+    pickAt = 0u64;
+    near.clear();
+    var file = String();
+    file.append("s_"); file.append(names[at].view()); file.append(".poly");
+    match fs.readFile(&Path.from(self.path(file.view()).view())) {
+      case let Ok(text) {
+        match parsePoly(names[at].view(), text.view()) {
+          case let Some(m) {
+            var mm = m;
+            let yawR = subjects[subjectNo].yaw * 3.14159265 / 180.;
+            let upY = subjects[subjectNo].upY;
+            let cy = cos(yawR);
+            let sy = sin(yawR);
+            if upY || subjects[subjectNo].yaw != 0. {      // W299: stand the subject up in the inspector's z-up frame
+              var vi = 0usize;
+              while vi < mm.pos.len() { mm.pos.set(vi, framePoint(*mm.pos[vi], upY, cy, sy)); vi = vi + 1usize; }
+            }
+            finishModel(&mut mm);
+            applyOrigins(&mut mm, originText.view());
+            model = mm;
+            if !sized {
+              sized = true;
+              centre = (model.lo + model.hi) * 0.5;
+              let ext = insMax(model.hi.x - model.lo.x, insMax(model.hi.y - model.lo.y, model.hi.z - model.lo.z));
+              scale = if subjects[subjectNo].fit { if ext > 0.000001 { 1.15 / ext } else { 1. } } else { subjects[subjectNo].scale };
+              anchor = Vec3(subjects[subjectNo].ax, (model.hi.z - model.lo.z) * 0.5 * scale, subjects[subjectNo].az);      // W294: the model's z is up; its foot stands on the floor
+              refShift = if subjects[subjectNo].refDx > 0. { subjects[subjectNo].refDx } else { (model.hi.x - model.lo.x) * scale * 2. };
+            }
+            print <- "inspect: stage "; print <- model.name; print <- ": "; print <- u64.from(model.pos.len()); print <- " vertices, ";
+            print <- u64.from(model.fstart.len() - 1usize); print <- " faces, "; print <- u64.from(model.ranges.len()); print <- " ranges\n";
+            failed = false;
+          }
+          case is None[StageModel] { print <- "inspect: no polygons in "; print <- file; print <- "\n"; failed = true; }
+        }
+      }
+      else { print <- "inspect: cannot read "; print <- file; print <- "\n"; failed = true; }
+    }
+  }
+
+  // W299: the gallery file, `NAME DIR UP(z|y) SCALE(fit|metres a unit) UNIT(metres a unit) REFERENCE_STL ANCHOR_X ANCHOR_Z REF_DX YAW`
+  // a line each; without the file the knight alone, from the --inspect folder
+  fn readGallery(self: &mut) {
+    galleryRead = true;
+    if spec.gallery.len() > 0usize {
+      match fs.readFile(&Path.from(spec.gallery.view())) {
+        case let Ok(text) {
+          var t = Tok(0usize);
+          while true {
+            let nm = t.text(text.view());
+            if nm.len() == 0usize { break; }
+            let d = t.text(text.view());
+            let up = t.text(text.view());
+            let sc = t.text(text.view());
+            let un = t.text(text.view());
+            let rf = t.text(text.view());
+            let ax = t.text(text.view());
+            let az = t.text(text.view());
+            let dx = t.text(text.view());
+            let yw = t.text(text.view());
+            // W454: an optional last field `stage=NAME` (a name never starts so: the next word that doesn't is the next line's)
+            var st = String();
+            let saved = t.at;
+            let nx = t.text(text.view());
+            if nx.len() > 6usize && nx.view()[0usize] == 115u8 && nx.view()[1usize] == 116u8 && nx.view()[2usize] == 97u8 && nx.view()[3usize] == 103u8 && nx.view()[4usize] == 101u8 && nx.view()[5usize] == 61u8 {
+              var k = 6usize;
+              while k < nx.len() { st.appendByte(nx.view()[k]); k = k + 1usize; }
+            } else { t.at = saved; }
+            subjects.push(Subject(nm, d, up.view() == "y", sc.view() == "fit", decimal(sc.view()), decimal(un.view()), rf, decimal(ax.view()), decimal(az.view()), decimal(dx.view()), decimal(yw.view()), st));
+          }
+        }
+        else { print <- "inspect: cannot read the gallery "; print <- spec.gallery; print <- "\n"; }
+      }
+    }
+    if subjects.len() == 0usize {
+      subjects.push(Subject(String.from("knight"), spec.dir.clone(), false, true, 1., 0.001, String.from(REFERENCE_STL), 0. - 0.65, 0. - 1.2, 0., 0., String()));
+    }
+    if spec.subject < subjects.len() { subjectNo = spec.subject; }
+    spec.dir = subjects[subjectNo].dir.clone();
+    print <- "inspect: gallery "; print <- u64.from(subjects.len()); print <- " subjects, showing "; print <- subjects[subjectNo].name; print <- "\n";
+  }
+
+  // W299: switch subject: its bundle, its sets, its original; the size is taken again from the first stage loaded
+  fn openSubject(self: &mut, g: &mut Gfx) {
+    subjectPending = false;
+    match &stroke { case is Some { self.endStroke(); } else {} }
+    spec.stage = String();
+    spec.dir = subjects[subjectNo].dir.clone();
+    names = List[String]();
+    originText = String();
+    at = 0usize;
+    var i = 0usize;
+    while i < hSect.len() { _ = g.renderer.removeMesh(&mut g.device, *hSect[i]); i = i + 1usize; }
+    hSect.clear();
+    sectGroup.clear();
+    sectMade = false;
+    setNames = List[String]();
+    setDirs = List[String]();
+    setNo = 0usize;
+    setRead = false;
+    sized = false;
+    if !hRef.isNone() { _ = g.renderer.removeMesh(&mut g.device, hRef); hRef = MeshHandle.none(); }
+    self.makeReference(g);
+    self.first();
+    ui.sKey = String();
+    ui.cKey = String();
+    ui.hoverItem = -1;
+    loaded = false;
+  }
+
+  // W273: the sets (sets.txt beside stages.txt: lines `LETTER DIR`); setNo is the one whose DIR is spec.dir
+  fn readSets(self: &mut) {
+    setRead = true;
+    match fs.readFile(&Path.from(self.path("sets.txt").view())) {
+      case let Ok(text) {
+        var t = Tok(0usize);
+        while true {
+          let a = t.text(text.view());
+          if a.len() == 0usize { break; }
+          let d = t.text(text.view());
+          if d.len() == 0usize { break; }
+          if d.view() == spec.dir.view() { setNo = setDirs.len(); }
+          setNames.push(a);
+          setDirs.push(d);
+        }
+      }
+      else {}
+    }
+  }
+
+  // W273: switch to the next set, showing the same stage by name (else the final) and keeping centre and scale
+  fn openSet(self: &mut, g: &mut Gfx) {
+    setPending = false;
+    if setNo >= setDirs.len() { return; }
+    spec.stage = names[at].clone();
+    spec.dir = setDirs[setNo].clone();
+    names = List[String]();
+    originText = String();
+    var i = 0usize;
+    while i < hSect.len() { _ = g.renderer.removeMesh(&mut g.device, *hSect[i]); i = i + 1usize; }
+    hSect.clear();
+    sectGroup.clear();
+    sectMade = false;
+    self.first();
+    loaded = false;
+  }
+
+  // W273: sections.txt: `s GROUP P` then P polylines `N` and N points x y z (IEEE bits), a line mesh a group
+  fn makeSections(self: &mut, g: &mut Gfx) {
+    sectMade = true;
+    match fs.readFile(&Path.from(self.path("sections.txt").view())) {
+      case let Ok(text) {
+        var t = Tok(0usize);
+        while true {
+          let c = t.code(text.view());
+          if c == 0u32 { break; }
+          if c == 29440u32 {
+            let grp = usize.from(t.uint(text.view()));
+            let np = usize.from(t.uint(text.view()));
+            var pos = List[Vec3]();
+            var idx = List[u32]();
+            var p = 0usize;
+            while p < np {
+              let n = usize.from(t.uint(text.view()));
+              let base = u32.from(pos.len());
+              var k = 0usize;
+              while k < n {
+                let x = f32.fromBits(u32.from(t.uint(text.view())));
+                let y = f32.fromBits(u32.from(t.uint(text.view())));
+                let z = f32.fromBits(u32.from(t.uint(text.view())));
+                pos.push(Vec3(x, y, z));
+                if k > 0usize { idx.push(base + u32.from(k) - 1u32); idx.push(base + u32.from(k)); }
+                k = k + 1usize;
+              }
+              p = p + 1usize;
+            }
+            if idx.len() > 0usize { hSect.push(g.renderer.addLines(&mut g.device, pos.view(), idx.view())); sectGroup.push(grp); }
+          } else { _ = t.text(text.view()); }
+        }
+        print <- "inspect: sections "; print <- u64.from(hSect.len()); print <- " groups\n";
+      }
+      else { print <- "inspect: no sections.txt in "; print <- spec.dir; print <- "\n"; }
+    }
+  }
+
+  fn first(self: &mut) {
+    if !galleryRead { self.readGallery(); }
+    if !setRead { self.readSets(); }
+    match fs.readFile(&Path.from(self.path("stages.txt").view())) {
+      case let Ok(text) { names = stageNames(text.view()); }
+      else { print <- "inspect: cannot read stages.txt in "; print <- spec.dir; print <- "\n"; }
+    }
+    self.loadScript();
+    match fs.readFile(&Path.from(self.path("origins.txt").view())) {
+      case let Ok(text) { originText = text; }
+      else {}
+    }
+    // W454: --inspect-stage (the first subject only: openSubject clears it), else the gallery line's stage=, else final, else the newest
+    var want = spec.stage.clone();
+    if want.len() == 0usize { want = subjects[subjectNo].stage.clone(); }
+    if want.len() == 0usize { want = String.from("final"); }
+    var found = false;
+    var i = 0usize;
+    while i < names.len() { if names[i].view() == want.view() { at = i; found = true; } i = i + 1usize; }
+    if !found && names.len() > 0usize {
+      at = names.len() - 1usize;
+      print <- "inspect: no stage named "; print <- want; print <- ", opening the newest, "; print <- names[at]; print <- "\n";
+    }
+    if names.len() > 0usize { print <- "inspect: subject "; print <- subjects[subjectNo].name; print <- " opens on stage "; print <- names[at]; print <- "\n"; }
+    if names.len() == 0usize { failed = true; }
+  }
+
+  fn makeAssets(self: &mut, g: &mut Gfx) {
+    made = true;
+    hSphere = g.renderer.addMesh(&mut g.device, &Mesh.sphere(1., 8));
+    hPlane = g.renderer.addMesh(&mut g.device, &Mesh.plane(1, 1.));
+    mSurface = g.renderer.addMaterial(&mut g.device, &Material.shiny(Color(0.78, 0.78, 0.8, 1.), 0.2, 24.));
+    mRef = g.renderer.addMaterial(&mut g.device, &Material.shiny(Color(0.82, 0.74, 0.6, 1.), 0.2, 24.));
+    self.makeReference(g);
+    mCage = g.renderer.addMaterial(&mut g.device, &Material.plain(Color(1., 0.8, 0.1, 1.)).glowing(Color(1., 0.8, 0.1, 1.), 3.));
+    mMark = g.renderer.addMaterial(&mut g.device, &Material.plain(Color(1., 0.1, 0.05, 1.)).glowing(Color(1., 0.1, 0.05, 1.), 6.));
+    var i = 0usize;
+    while i < 11usize {
+      mPieces.push(g.renderer.addMaterial(&mut g.device, &Material.plain(pieceColor(i))));
+      i = i + 1usize;
+    }
+  }
+
+  // W294: the original knight (the source STL the procgen builds copy), display only: same frame as the stages, no layers, no picking
+  fn makeReference(self: &mut, g: &mut Gfx) {
+    refMade = true;
+    match fs.readFile(&Path.from(subjects[subjectNo].refPath.view())) {
+      case let Ok(bytes) {
+        let spec = ReferenceSpec(true, String(), Vec3(0., 0., 0.), 1., 0., Vec3(0.8, 0.7, 0.55));
+        var mesh = referenceMesh(bytes.view(), &spec);
+        smoothReferenceNormals(&mut mesh);
+        let yawR = subjects[subjectNo].yaw * 3.14159265 / 180.;
+        let upY = subjects[subjectNo].upY;
+        if upY || subjects[subjectNo].yaw != 0. {      // W299: the original in the same frame as the stages
+          let cy = cos(yawR);
+          let sy = sin(yawR);
+          var mesh2 = mesh;
+          var vi = 0usize;
+          while vi < mesh2.positions.len() { mesh2.positions.set(vi, framePoint(*mesh2.positions[vi], upY, cy, sy)); vi = vi + 1usize; }
+          vi = 0usize;
+          while vi < mesh2.normals.len() { mesh2.normals.set(vi, framePoint(*mesh2.normals[vi], upY, cy, sy)); vi = vi + 1usize; }
+          if mesh2.positions.len() > 0usize { hRef = g.renderer.addMesh(&mut g.device, &mesh2); }
+          print <- "inspect: reference "; print <- u64.from(mesh2.positions.len() / 3usize); print <- " triangles\n";
+          return;
+        }
+        if mesh.positions.len() > 0usize { hRef = g.renderer.addMesh(&mut g.device, &mesh); }
+        print <- "inspect: reference "; print <- u64.from(mesh.positions.len() / 3usize); print <- " triangles\n";
+      }
+      else { print <- "inspect: cannot read the reference "; print <- subjects[subjectNo].refPath; print <- "\n"; }
+    }
+  }
+
+  // ---- W296: the panels ----
+
+  fn setLetter(self: &) String {
+    if setNo < setNames.len() { setNames[setNo].clone() } else { String() }
+  }
+
+  // script.txt of the set: one shortened line a stage; the UTF-8 ellipsis becomes '@' (drawn as an ellipsis)
+  fn loadScript(self: &mut) {
+    ui.scriptLines.clear();
+    ui.scriptFound = false;
+    ui.winStart = 0usize;
+    ui.lastAt = 1000000usize;
+    ui.sKey = String();
+    match fs.readFile(&Path.from(self.path("script.txt").view())) {
+      case let Ok(text) {
+        var cur = String();
+        var i = 0usize;
+        let b = text.view();
+        while i < b.len() {
+          let c = b[i];
+          if c == '\n' { ui.scriptLines.push(cur); cur = String(); i = i + 1usize; }
+          else if c == '\r' { i = i + 1usize; }
+          else if c == 0xE2u8 && i + 2usize < b.len() && b[i + 1usize] == 0x80u8 && b[i + 2usize] == 0xA6u8 { cur.appendByte('@'); i = i + 3usize; }
+          else { cur.appendByte(c); i = i + 1usize; }
+        }
+        if cur.len() > 0usize { ui.scriptLines.push(cur); }
+        ui.scriptFound = ui.scriptLines.len() > 0usize;
+      }
+      else { print <- "inspect: no script.txt in "; print <- spec.dir; print <- "\n"; }
+    }
+  }
+
+  // meanings.txt: `name|plain words`
+  fn loadMeanings(self: &mut) {
+    ui.mRead = true;
+    match fs.readFile(&Path.from(MEANINGS_FILE)) {
+      case let Ok(text) {
+        let b = text.view();
+        var name = String();
+        var rest = String();
+        var inName = true;
+        var i = 0usize;
+        while i <= b.len() {
+          if i == b.len() || b[i] == '\n' {
+            if name.len() > 0usize { ui.mName.push(name); ui.mText.push(rest); }
+            name = String(); rest = String(); inName = true;
+          } else if b[i] == '\r' {}
+          else if inName && b[i] == '|' { inName = false; }
+          else if inName { name.appendByte(b[i]); }
+          else { rest.appendByte(b[i]); }
+          i = i + 1usize;
+        }
+      }
+      else { print <- "inspect: no meanings.txt\n"; }
+    }
+  }
+
+  fn meaningOf(self: &, name: &str) String {
+    let base = baseName(name);
+    var i = 0usize;
+    while i < ui.mName.len() {
+      if ui.mName[i].view() == base.view() { return ui.mText[i].clone(); }
+      i = i + 1usize;
+    }
+    String()
+  }
+
+  // the old panel textures go, so a new key can make the next
+  fn dropScript(self: &mut, g: &mut Gfx) {
+    if ui.hasS { _ = g.renderer.removeMaterial(&mut g.device, ui.sMat); _ = g.renderer.removeTexture(&mut g.device, ui.sTex); ui.hasS = false; }
+  }
+  fn dropControl(self: &mut, g: &mut Gfx) {
+    if ui.hasC { _ = g.renderer.removeMaterial(&mut g.device, ui.cMat); _ = g.renderer.removeTexture(&mut g.device, ui.cTex); ui.hasC = false; }
+  }
+
+  fn buildScript(self: &mut, g: &mut Gfx) {
+    let n = names.len();
+    if at != ui.lastAt {
+      ui.lastAt = at;
+      if at < ui.winStart || at >= ui.winStart + SCRIPT_ROWS { ui.winStart = if at > 3usize { at - 3usize } else { 0usize }; }
+    }
+    let top = if n > SCRIPT_ROWS { n - SCRIPT_ROWS } else { 0usize };
+    if ui.winStart > top { ui.winStart = top; }
+    var key = String();
+    key.append("S"); key.appendUInt(u64.from(subjectNo)); key.append("/"); key.appendUInt(u64.from(at)); key.append("/"); key.appendUInt(u64.from(ui.winStart)); key.append("/");
+    key.appendUInt(u64.from(setNo)); key.append("/"); key.appendUInt(u64.from(n)); key.append("/"); key.appendUInt(u64.from(ui.scriptLines.len()));
+    if key.view() == ui.sKey.view() && ui.hasS { return; }
+    ui.sKey = key.clone();
+    self.dropScript(g);
+    ui.sRect.clear();
+    ui.sAct.clear();
+    var c = PanelCanvas.make(1200usize, 800usize, 10u8, 14u8, 30u8);
+    let rowH = PANEL_ROW;
+    // header
+    c.fill(0usize, 0usize, 1200usize, rowH, 30u8, 50u8, 100u8);
+    var head = String();
+    head.append(subjects[subjectNo].name.view()); head.append(" SCRIPT, SET "); head.append(self.setLetter().view());
+    head.append("   STAGE "); head.appendUInt(u64.from(at + 1usize)); head.append(" OF "); head.appendUInt(u64.from(n));
+    c.text(head.view(), 10usize, 7usize, 3usize, 235u8, 235u8, 235u8);
+    // scroll up
+    c.fill(0usize, rowH, 1200usize, rowH, 40u8, 40u8, 70u8);
+    c.text("^  SCROLL UP", 440usize, rowH + 7usize, 3usize, 200u8, 220u8, 255u8);
+    addItem(&mut ui.sRect, &mut ui.sAct, 0usize, rowH, 1200usize, rowH, ACT_UP);
+    var r = 0usize;
+    while r < SCRIPT_ROWS {
+      let i = ui.winStart + r;
+      if i < n {
+        let y = (r + 2usize) * rowH;
+        let cur = i == at;
+        if cur { c.fill(0usize, y, 1200usize, rowH, 255u8, 215u8, 60u8); }
+        else if r % 2usize == 0usize { c.fill(0usize, y, 1200usize, rowH, 16u8, 22u8, 46u8); }
+        else { c.fill(0usize, y, 1200usize, rowH, 22u8, 30u8, 58u8); }
+        var line = String();
+        let num = i + 1usize;
+        if num < 10usize { line.append("0"); }
+        line.appendUInt(u64.from(num)); line.append(" ");
+        if ui.scriptFound && i < ui.scriptLines.len() { line.append(cutTo(ui.scriptLines[i].view(), 59usize).view()); }
+        else { line.append(names[i].view()); }
+        if cur { c.text(line.view(), 10usize, y + 7usize, 3usize, 0u8, 0u8, 0u8); c.text(line.view(), 11usize, y + 7usize, 3usize, 0u8, 0u8, 0u8); }
+        else { c.text(line.view(), 10usize, y + 7usize, 3usize, 225u8, 230u8, 240u8); }
+        addItem(&mut ui.sRect, &mut ui.sAct, 0usize, y, 1200usize, rowH, ACT_LINE0 + u32.from(i));
+      }
+      r = r + 1usize;
+    }
+    // scroll down and the hint
+    c.fill(0usize, (SCRIPT_ROWS + 2usize) * rowH, 1200usize, rowH, 40u8, 40u8, 70u8);
+    c.text("#  SCROLL DOWN", 410usize, (SCRIPT_ROWS + 2usize) * rowH + 7usize, 3usize, 200u8, 220u8, 255u8);
+    addItem(&mut ui.sRect, &mut ui.sAct, 0usize, (SCRIPT_ROWS + 2usize) * rowH, 1200usize, rowH, ACT_DOWN);
+    c.text("POINT AND PULL THE TRIGGER ON A LINE TO JUMP TO THAT STAGE", 10usize, (SCRIPT_ROWS + 3usize) * rowH + 11usize, 2usize, 150u8, 160u8, 190u8);
+    let img = c.image();
+    ui.sTex = g.renderer.addTexture(&mut g.device, &img);
+    ui.sMat = g.renderer.addMaterial(&mut g.device, &Material.textured(Color(1.5, 1.5, 1.5, 1.), ui.sTex));
+    ui.hasS = true;
+  }
+
+  // a button: a coloured bar with its words at the left (or centred) and an optional state word at the right
+  fn bar(self: &mut, c: &mut PanelCanvas, x: usize, y: usize, w: usize, label: &str, state: &str, r: u8, g: u8, b: u8, act: u32, centre: bool) {
+    c.fill(x, y, w, CONTROL_ROW - 6usize, r, g, b);
+    if centre {
+      let wide = label.len() * 18usize;
+      c.text(label, x + if w > wide { (w - wide) / 2usize } else { 0usize }, y + 10usize, 3usize, 240u8, 240u8, 240u8);
+    } else { c.text(label, x + 12usize, y + 10usize, 3usize, 240u8, 240u8, 240u8); }
+    if state.len() > 0usize { c.textEnd(state, x + w - 12usize, y + 10usize, 3usize, 255u8, 255u8, 255u8); }
+    if act != 0u32 { addItem(&mut ui.cRect, &mut ui.cAct, x, y, w, CONTROL_ROW - 6usize, act); }
+  }
+
+  fn buildControl(self: &mut, g: &mut Gfx) {
+    let n = names.len();
+    var key = String();
+    key.append("C"); key.appendUInt(u64.from(subjectNo)); key.append("/"); key.appendUInt(u64.from(at)); key.append("/"); key.appendUInt(u64.from(n)); key.append("/"); key.appendUInt(u64.from(setNo));
+    key.append("/"); key.appendUInt(u64.from(setDirs.len())); key.append("/"); key.appendUInt(u64.from(layers)); key.append("/");
+    key.append(if refOn { "1" } else { "0" }); key.append(if label { "1" } else { "0" }); key.append("/");
+    key.appendUInt(u64.from(strokes.len())); key.append("/"); key.appendUInt(u64.from(cursor)); key.append("/"); key.append(model.name.view());
+    if key.view() == ui.cKey.view() && ui.hasC { return; }
+    ui.cKey = key.clone();
+    self.dropControl(g);
+    ui.cRect.clear();
+    ui.cAct.clear();
+    var c = PanelCanvas.make(560usize, 800usize, 10u8, 14u8, 30u8);
+    let rowH = CONTROL_ROW;
+    var head = String();
+    head.append(subjects[subjectNo].name.view()); head.append("  STAGE "); head.appendUInt(u64.from(at + 1usize)); head.append(" OF "); head.appendUInt(u64.from(n));
+    c.text(head.view(), 10usize, 12usize, 3usize, 235u8, 235u8, 235u8);
+    var sl = String();
+    sl.append("SET "); sl.append(self.setLetter().view());
+    c.textEnd(sl.view(), 550usize, 12usize, 3usize, 150u8, 190u8, 255u8);
+    c.text(cutTo(model.name.view(), 30usize).view(), 10usize, rowH + 12usize, 3usize, 255u8, 220u8, 80u8);
+    // previous, next
+    self.bar(&mut c, 5usize, 2usize * rowH, 270usize, "< PREV", "", 40u8, 60u8, 120u8, ACT_PREV, true);
+    self.bar(&mut c, 285usize, 2usize * rowH, 270usize, "NEXT >", "", 40u8, 60u8, 120u8, ACT_NEXT, true);
+    // the layers
+    var k = 0usize;
+    while k < 6usize {
+      let bit = if k == 5usize { LAYER_SECTIONS } else { 1u32 << u32.from(k) };
+      let on = (layers & bit) != 0u32;
+      var nm = String();
+      nm.append(if cursor == k { "> " } else { "  " });
+      nm.append(if k == 0usize { "SURFACE" } else if k == 1usize { "WIREFRAME" } else if k == 2usize { "CAGE" } else if k == 3usize { "PIECES" } else if k == 4usize { "SEAMS" } else { "SECTIONS" });
+      if on { self.bar(&mut c, 5usize, (3usize + k) * rowH, 550usize, nm.view(), "ON", 30u8, 110u8, 50u8, u32.from(k), false); }
+      else { self.bar(&mut c, 5usize, (3usize + k) * rowH, 550usize, nm.view(), "OFF", 110u8, 30u8, 30u8, u32.from(k), false); }
+      k = k + 1usize;
+    }
+    // the sets
+    k = 0usize;
+    while k < 3usize {
+      var nm = String();
+      nm.append("SET ");
+      nm.append(if k == 0usize { "A" } else if k == 1usize { "B" } else { "C" });
+      let have = k < setDirs.len();
+      if have && k == setNo { self.bar(&mut c, 5usize + k * 187usize, 9usize * rowH, 176usize, nm.view(), "", 40u8, 100u8, 230u8, ACT_SET0 + u32.from(k), true); }
+      else if have { self.bar(&mut c, 5usize + k * 187usize, 9usize * rowH, 176usize, nm.view(), "", 55u8, 55u8, 70u8, ACT_SET0 + u32.from(k), true); }
+      else { self.bar(&mut c, 5usize + k * 187usize, 9usize * rowH, 176usize, nm.view(), "", 25u8, 25u8, 32u8, 0u32, true); }
+      k = k + 1usize;
+    }
+    if refOn { self.bar(&mut c, 5usize, 10usize * rowH, 550usize, "  ORIGINAL", "ON", 30u8, 110u8, 50u8, ACT_ORIGINAL, false); }
+    else { self.bar(&mut c, 5usize, 10usize * rowH, 550usize, "  ORIGINAL", "OFF", 110u8, 30u8, 30u8, ACT_ORIGINAL, false); }
+    if label { self.bar(&mut c, 5usize, 11usize * rowH, 550usize, "  PICK LABEL", "ON", 30u8, 110u8, 50u8, ACT_LABEL, false); }
+    else { self.bar(&mut c, 5usize, 11usize * rowH, 550usize, "  PICK LABEL", "OFF", 110u8, 30u8, 30u8, ACT_LABEL, false); }
+    var um = String();
+    um.append("  UNDO MARK ("); um.appendUInt(u64.from(strokes.len())); um.append(")");
+    self.bar(&mut c, 5usize, 12usize * rowH, 550usize, um.view(), "", 120u8, 85u8, 20u8, ACT_UNDO, false);
+    var sj = String();
+    sj.append("  SUBJECT");
+    let st = subjects[subjectNo].name.clone();
+    if subjects.len() > 1usize { self.bar(&mut c, 5usize, 13usize * rowH, 550usize, sj.view(), st.view(), 40u8, 60u8, 120u8, ACT_SUBJECT, false); }
+    else { self.bar(&mut c, 5usize, 13usize * rowH, 550usize, sj.view(), st.view(), 55u8, 55u8, 70u8, 0u32, false); }
+    var sc = String();
+    let unit = subjects[subjectNo].unit;
+    let ratio = if unit > 0. { scale / unit } else { 1. };
+    sc.append("SCALE ");
+    if ratio > 0.99 && ratio < 1.01 { sc.append("1 TO 1, REAL SIZE"); }
+    else { sc.append("x"); sc.appendUInt(u64.from(ratio + 0.5)); sc.append(" REAL SIZE"); }
+    sc.append("   UNIT ");
+    sc.append(if unit < 0.005 { "MM" } else if unit < 0.5 { "CM" } else { "M" });
+    c.text(sc.view(), 10usize, 14usize * rowH + 4usize, 2usize, 255u8, 220u8, 80u8);
+    c.text("TRIGGER PRESSES, ENTER CLICKS, KEY G SUBJECT", 10usize, 14usize * rowH + 28usize, 2usize, 150u8, 160u8, 190u8);
+    let img = c.image();
+    ui.cTex = g.renderer.addTexture(&mut g.device, &img);
+    ui.cMat = g.renderer.addMaterial(&mut g.device, &Material.textured(Color(1.5, 1.5, 1.5, 1.), ui.cTex));
+    ui.hasC = true;
+  }
+
+  // Where the ray meets the panels: the nearer one it is inside, and the item under it
+  fn scanPanels(self: &mut, from: Vec3, dir: Vec3) {
+    ui.onPanel = false;
+    ui.hoverPanel = -1;
+    ui.hoverItem = -1;
+    var best = 1000000.0f32;
+    var p = 0usize;
+    while p < 2usize {
+      let s = panelSpot(p);
+      let den = dir.dot(s.n);
+      if den < 0. - 0.0001 {
+        let t = (s.c - from).dot(s.n) / den;
+        if t > 0. && t < best {
+          let rel = from + dir * t - s.c;
+          let u = rel.dot(s.right);
+          let v = rel.dot(s.up);
+          if insAbs(u) <= s.hw && insAbs(v) <= s.hh {
+            best = t;
+            ui.onPanel = true;
+            ui.hoverPanel = i32.from(p);
+            let px = (u + s.hw) / (2. * s.hw) * f32.from(s.pw);
+            let py = (s.hh - v) / (2. * s.hh) * f32.from(s.ph);
+            ui.hoverItem = if p == 0usize { itemAt(&ui.sRect, px, py) } else { itemAt(&ui.cRect, px, py) };
+          }
+        }
+      }
+      p = p + 1usize;
+    }
+  }
+
+  // The hovered item pressed
+  fn pressItem(self: &mut) {
+    if ui.hoverItem < 0 { return; }
+    let k = usize.from(ui.hoverItem);
+    let act = if ui.hoverPanel == 0 { *ui.sAct[k] } else { *ui.cAct[k] };
+    if act < 6u32 { if act == 5u32 { self.command(IN_SECT, 1u32); } else { self.command(usize.from(act), 1u32); } }
+    else if act == ACT_UP { ui.winStart = if ui.winStart > 9usize { ui.winStart - 9usize } else { 0usize }; ui.sKey = String(); }
+    else if act == ACT_DOWN { ui.winStart = ui.winStart + 9usize; ui.sKey = String(); }
+    else if act == ACT_PREV { self.command(IN_PREV, 1u32); }
+    else if act == ACT_NEXT { self.command(IN_NEXT, 1u32); }
+    else if act == ACT_ORIGINAL { self.command(IN_REF, 1u32); }
+    else if act == ACT_LABEL { self.command(IN_LABEL, 1u32); }
+    else if act == ACT_SUBJECT { self.command(IN_SUBJECT, 1u32); }
+    else if act == ACT_UNDO { self.command(IN_UNDO, 1u32); }
+    else if act >= ACT_SET0 && act < ACT_SET0 + 3u32 {
+      let s = usize.from(act - ACT_SET0);
+      if s < setDirs.len() && s != setNo { setNo = s; setPending = true; }
+    }
+    else if act >= ACT_LINE0 {
+      let i = usize.from(act - ACT_LINE0);
+      if i < names.len() { at = i; loaded = false; }
+    }
+    print <- "inspect: panel press "; print <- u64.from(act); print <- "\n";
+  }
+
+  // one thin strip of the hover frame, in pixels of panel p, 4 mm in front
+  fn strip(self: &mut, g: &mut Gfx, s: &PanelSpot, cx: f32, cy: f32, halfX: f32, halfY: f32) {
+    let m = 2. * s.hw / f32.from(s.pw);
+    let at3 = s.c + s.right * ((cx - f32.from(s.pw) * 0.5) * m) + s.up * ((f32.from(s.ph) * 0.5 - cy) * m) + s.n * 0.004;
+    g.list.add(hPlane, ui.mHover, CardArt.place(s.right, s.up, s.n, at3, halfX * m, halfY * m));
+    g.list.dontCastShadow();
+  }
+
+  fn drawPanels(self: &mut, g: &mut Gfx) {
+    if !ui.mRead { self.loadMeanings(); }
+    if !ui.hoverMade {
+      ui.hoverMade = true;
+      ui.mHover = g.renderer.addMaterial(&mut g.device, &Material.plain(Color(0.3, 1., 1., 1.)).glowing(Color(0.3, 1., 1., 1.), 3.));
+    }
+    self.buildScript(g);
+    self.buildControl(g);
+    var p = 0usize;
+    while p < 2usize {
+      let s = panelSpot(p);
+      let mat = if p == 0usize { ui.sMat } else { ui.cMat };
+      g.list.add(hPlane, mat, CardArt.place(s.right, s.up, s.n, s.c, s.hw, s.hh));
+      g.list.dontCastShadow();
+      let rectLen = if p == 0usize { ui.sRect.len() } else { ui.cRect.len() };
+      // the hovered item may be from a panel built before a switch with more rows (knight -> horse drops the set rows)
+      if ui.hoverPanel == i32.from(p) && ui.hoverItem >= 0 && usize.from(ui.hoverItem) * 4usize + 3usize < rectLen {
+        let k = usize.from(ui.hoverItem);
+        var x = 0.0f32; var y = 0.0f32; var w = 0.0f32; var h = 0.0f32;
+        if p == 0usize {
+          x = f32.from(*ui.sRect[k * 4usize]); y = f32.from(*ui.sRect[k * 4usize + 1usize]);
+          w = f32.from(*ui.sRect[k * 4usize + 2usize]); h = f32.from(*ui.sRect[k * 4usize + 3usize]);
+        } else {
+          x = f32.from(*ui.cRect[k * 4usize]); y = f32.from(*ui.cRect[k * 4usize + 1usize]);
+          w = f32.from(*ui.cRect[k * 4usize + 2usize]); h = f32.from(*ui.cRect[k * 4usize + 3usize]);
+        }
+        self.strip(g, &s, x + w * 0.5, y + 2., w * 0.5, 2.);
+        self.strip(g, &s, x + w * 0.5, y + h - 2., w * 0.5, 2.);
+        self.strip(g, &s, x + 2., y + h * 0.5, 2., h * 0.5);
+        self.strip(g, &s, x + w - 2., y + h * 0.5, 2., h * 0.5);
+      }
+      p = p + 1usize;
+    }
+  }
+
+  // The layers' GPU parts, made when first wanted
+  fn ensureLayers(self: &mut, g: &mut Gfx) {
+    if hSurface.isNone() {
+      hSurface = g.renderer.addMesh(&mut g.device, &makeTriMesh(&model.pos, &model.normals, model.tris.clone()));
+    }
+    if hPieces.len() == 0usize {
+      var o = 0usize;
+      while o <= model.ranges.len() {
+        var l = List[u32]();
+        var k = 0usize;
+        while k + 2usize < model.tris.len() {
+          var oo = stageOriginOf(&model, *model.tris[k]);
+          if oo == NO_ORIGIN { oo = u32.from(model.ranges.len()); }
+          if usize.from(oo) == o { l.push(*model.tris[k]); l.push(*model.tris[k + 1usize]); l.push(*model.tris[k + 2usize]); }
+          k = k + 3usize;
+        }
+        if l.len() == 0usize { hPieces.push(MeshHandle.none()); }
+        else { hPieces.push(g.renderer.addMesh(&mut g.device, &makeCompactMesh(&model.pos, &model.normals, &l))); }
+        o = o + 1usize;
+      }
+    }
+    if !edgesMade {
+      self.makeEdges(g);
+    }
+  }
+
+  // Every edge once (the wireframe), the edges of one face (the boundary), and the edges between faces of different origins (seams)
+  fn makeEdges(self: &mut, g: &mut Gfx) {
+    var keys = List[u64]();
+    var f = 0usize;
+    while f + 1usize < model.fstart.len() {
+      let a = usize.from(*model.fstart[f]);
+      let b = usize.from(*model.fstart[f + 1usize]);
+      var k = a;
+      while k < b {
+        let v0 = *model.fidx[k];
+        let v1 = *model.fidx[if k + 1usize < b { k + 1usize } else { a }];
+        let lo = if v0 < v1 { v0 } else { v1 };
+        let hi = if v0 < v1 { v1 } else { v0 };
+        keys.push((u64.from(lo) << 44u64) | (u64.from(hi) << 24u64) | u64.from(u32.from(f)));
+        k = k + 1usize;
+      }
+      f = f + 1usize;
+    }
+    keys.sort();
+    var wire = List[u32]();
+    var bound = List[u32]();
+    var seam = List[u32]();
+    var i = 0usize;
+    while i < keys.len() {
+      let edge = *keys[i] >> 24u64;
+      var j = i + 1usize;
+      while j < keys.len() && (*keys[j] >> 24u64) == edge { j = j + 1usize; }
+      let lo = u32.from(edge >> 20u64);
+      let hi = u32.from(edge & 1048575u64);
+      wire.push(lo); wire.push(hi);
+      if j - i == 1usize { bound.push(lo); bound.push(hi); }
+      else {
+        let fa = usize.from(u32.from(*keys[i] & 16777215u64));
+        let fb = usize.from(u32.from(*keys[i + 1usize] & 16777215u64));
+        let oa = stageOriginOf(&model, *model.fidx[usize.from(*model.fstart[fa])]);
+        let ob = stageOriginOf(&model, *model.fidx[usize.from(*model.fstart[fb])]);
+        if oa != ob { seam.push(lo); seam.push(hi); }
+      }
+      i = j;
+    }
+    if wire.len() > 0usize { hWire = g.renderer.addLines(&mut g.device, model.pos.view(), wire.view()); }
+    if bound.len() > 0usize { hBound = g.renderer.addLines(&mut g.device, model.pos.view(), bound.view()); }
+    if seam.len() > 0usize { hSeam = g.renderer.addLines(&mut g.device, model.pos.view(), seam.view()); }
+    print <- "inspect: edges "; print <- u64.from(wire.len() / 2usize); print <- ", boundary "; print <- u64.from(bound.len() / 2usize);
+    print <- ", seams "; print <- u64.from(seam.len() / 2usize); print <- "\n";
+    edgesMade = true;
+  }
+
+  fn toWorld(self: &, p: Vec3) Vec3 { anchor + upFix((p - centre) * scale) }
+
+  // The matrix from the model's frame to the world for a model standing at 'at' (the same turn and scale for the inspected one and the reference)
+  fn modelMat(self: &, at: Vec3) Mat4 {
+    let o = at - upFix(centre * scale);
+    let ex = upFix(Vec3(scale, 0., 0.));
+    let ey = upFix(Vec3(0., scale, 0.));
+    let ez = upFix(Vec3(0., 0., scale));
+    Mat4([ex.x, ex.y, ex.z, 0.,  ey.x, ey.y, ey.z, 0.,  ez.x, ez.y, ez.z, 0.,  o.x, o.y, o.z, 1.])
+  }
+
+  fn writeStroke(self: &mut, s: &MarkStroke) String {
+    var j = String();
+    j.append("{\n  \"stage\": \""); j.append(s.stage.view());
+    j.append("\",\n  \"subject\": \""); j.append(s.subject.view());
+    j.append("\",\n  \"set\": \""); j.append(s.set.view());
+    j.append("\",\n  \"space\": \"model units of the stage dump; a y-up subject (people) is turned to z up by (x,y,z) -> (-x,z,y), then yawed about z by the gallery file yaw (the horse)\",\n  \"started\": \""); j.append(s.started.view());
+    j.append("\",\n  \"ended\": \""); j.append(rfc3339(Timestamp.now()).view());
+    j.append("\",\n  \"points\": [\n");
+    var seen = List[String]();
+    var faces = List[u32]();
+    var i = 0usize;
+    while i < s.points.len() {
+      let p = &s.points[i];
+      j.append("    {\"x\": "); j.appendF32(p.p.x); j.append(", \"y\": "); j.appendF32(p.p.y); j.append(", \"z\": "); j.appendF32(p.p.z);
+      j.append(", \"tMs\": "); j.appendUInt(p.tMs); j.append(", \"face\": "); j.appendUInt(u64.from(p.face));
+      j.append(", \"vertex\": "); j.appendUInt(u64.from(p.vertex)); j.append(", \"element\": \""); j.append(p.element.view());
+      j.append(if i + 1usize < s.points.len() { "\"},\n" } else { "\"}\n" });
+      var have = false;
+      each e in &seen { if e.view() == p.element.view() { have = true; } }
+      if !have { seen.push(p.element.clone()); }
+      var hf = false;
+      each f in &faces { if *f == p.face { hf = true; } }
+      if !hf { faces.push(p.face); }
+      i = i + 1usize;
+    }
+    j.append("  ],\n  \"elementsCrossed\": [");
+    i = 0usize;
+    while i < seen.len() { if i > 0usize { j.append(", "); } j.append("\""); j.append(seen[i].view()); j.append("\""); i = i + 1usize; }
+    j.append("],\n  \"facesCrossed\": [");
+    i = 0usize;
+    while i < faces.len() { if i > 0usize { j.append(", "); } j.appendUInt(u64.from(*faces[i])); i = i + 1usize; }
+    j.append("]\n}\n");
+    j
+  }
+
+  fn endStroke(self: &mut) {
+    var taken = None[MarkStroke];
+    taken <-> stroke;
+    match taken {
+      case let Some(s) {
+        var st = s;
+        if st.points.len() == 0usize { return; }
+        var dir = if spec.marks.len() > 0usize { spec.marks.clone() } else { self.path("marks") };
+        _ = fs.makeDirAll(&Path.from(dir.view()));
+        markNo = markNo + 1u32;
+        var f = dir.clone();
+        f.append("\\mark-"); f.appendInt(Timestamp.now().unixSeconds()); f.append("-"); f.appendUInt(u64.from(markNo)); f.append(".json");
+        let json = self.writeStroke(&st);
+        match fs.writeFile(&Path.from(f.view()), json.view()) {
+          case is Ok { st.file = f.clone(); print <- "inspect: mark saved "; print <- f; print <- " ("; print <- u64.from(st.points.len()); print <- " points)\n"; }
+          else { print <- "inspect: could not write "; print <- f; print <- "\n"; }
+        }
+        strokes.push(st);
+      }
+      else {}
+    }
+  }
+
+  fn addSample(self: &mut) {
+    if !pick.hit { return; }
+    let w = self.toWorld(pick.point);
+    var started = false;
+    match &stroke { case is Some { started = true; } else {} }
+    if !started {
+      stroke = Some[MarkStroke](MarkStroke(model.name.clone(), rfc3339(Timestamp.now()), Instant.now(), List[MarkPoint](), String(), self.setLetter(), subjects[subjectNo].name.clone()));
+      lastSample = w + Vec3(1., 1., 1.);
+    }
+    if (w - lastSample).length() < 0.0015 { return; }
+    lastSample = w;
+    match &mut stroke {
+      case var &mut Some(s) {
+        let ms = u64.from((Instant.now() - s.startedAt).nanos()) / 1000000u64;
+        s.points.push(MarkPoint(pick.point, ms, pick.face, pick.vertex, originName(&model, pick.vertex)));
+      }
+      else {}
+    }
+  }
+
+  fn updateLabel(self: &mut, g: &mut Gfx) {
+    var t = String();
+    var name = String();
+    if pick.hit {
+      name = originName(&model, pick.vertex);
+      t.append(model.name.view());
+      t.append("|"); t.append(self.setLetter().view());
+      t.append("|"); t.append(name.view()); t.append("|");
+      t.appendUInt(u64.from(pick.face)); t.append("|"); t.appendUInt(u64.from(pick.vertex));
+    }
+    if t.view() == labelText.view() && (hasLabel || !pick.hit) { return; }
+    labelText = t.clone();
+    if hasLabel { _ = g.renderer.removeMaterial(&mut g.device, labelMat); _ = g.renderer.removeTexture(&mut g.device, labelTex); hasLabel = false; }
+    if !pick.hit { return; }
+    var c = PanelCanvas.make(640usize, 320usize, 14u8, 18u8, 34u8);
+    var head = String();
+    head.append(model.name.view());
+    if self.setLetter().len() > 0usize { head.append("  SET "); head.append(self.setLetter().view()); }
+    c.text(cutTo(head.view(), 34usize).view(), 8usize, 8usize, 3usize, 235u8, 235u8, 235u8);
+    c.text(cutTo(name.view(), 34usize).view(), 8usize, 44usize, 3usize, 255u8, 220u8, 80u8);
+    var mean = self.meaningOf(name.view());
+    if endsWith(name.view(), " ~") { mean.append(" (APPROXIMATE: THE NAME COMES FROM MEASURED RANGES)"); }
+    let lines = wrapWords(mean.view(), 34usize);
+    var li = 0usize;
+    while li < lines.len() && li < 6usize {
+      c.text(lines[li].view(), 8usize, 84usize + li * 30usize, 3usize, 225u8, 230u8, 240u8);
+      li = li + 1usize;
+    }
+    var fv = String();
+    fv.append("FACE "); fv.appendUInt(u64.from(pick.face)); fv.append("  V "); fv.appendUInt(u64.from(pick.vertex));
+    c.text(fv.view(), 8usize, 296usize, 2usize, 150u8, 160u8, 190u8);
+    let img = c.image();
+    labelTex = g.renderer.addTexture(&mut g.device, &img);
+    labelMat = g.renderer.addMaterial(&mut g.device, &Material.textured(Color(1.6, 1.6, 1.6, 1.), labelTex));
+    hasLabel = true;
+  }
+
+  // Called by Render each frame, after the world is in the draw list. 'from' and 'dir': the eye and where it looks.
+  pub fn frame(self: &mut, g: &mut Gfx, eyeFrom: Vec3, eyeDir: Vec3) {
+    if !spec.set || failed { return; }
+    frames = frames + 1u64;
+    if names.len() == 0usize && !failed { self.first(); if failed { return; } }
+    if !made { self.makeAssets(g); }
+    if !loaded { self.load(g); if failed { return; } }
+    // commands from the keys
+    var inp = InspectInput.none();
+    var have = false;
+    match &mut inputs {
+      case var &mut Some(r) { inp = r.newest(); have = true; }
+      else {}
+    }
+    if have {
+      mouseDown = inp.drawing;
+      var i = 0usize;
+      while i < INSPECT_COUNTS {
+        let had = seen[i];
+        if inp.counts[i] != had { seen[i] = inp.counts[i]; self.command(i, inp.counts[i] - had); }
+        i = i + 1usize;
+      }
+    }
+    // W296: the panels under the ray; a trigger pull that starts on one presses and never draws
+    var from = eyeFrom;
+    var dir = eyeDir;
+    if xrOn { from = xrFrom; dir = xrDir; }
+    self.scanPanels(from, dir);
+    let trig = xrDrawing || mouseDown;
+    if trig && !ui.prevTrig && ui.onPanel { ui.panelHold = true; }
+    if !trig { ui.panelHold = false; }
+    let edge = (trig && !ui.prevTrig) || ui.clickKey || (spec.press > 0u64 && frames >= spec.press && ui.hoverItem >= 0);      // the simulated press: once, at the first frame from 'press' on with an item under the ray
+    ui.prevTrig = trig;
+    ui.clickKey = false;
+    if edge && ui.hoverItem >= 0 { self.pressItem(); if spec.press > 0u64 && frames >= spec.press { spec.press = 0u64; } }
+    if subjectPending { self.openSubject(g); if failed { return; } }
+    if setPending { self.openSet(g); if failed { return; } }
+    if !loaded { self.load(g); if failed { return; } }
+    if (layers & LAYER_SECTIONS) != 0u32 && !sectMade { self.makeSections(g); }
+    if !builtAll {
+      let bt0 = Instant.now();
+      self.ensureLayers(g);
+      builtAll = true;
+      if spec.demo { print <- "inspect: layer meshes built in "; print <- u64.from((Instant.now() - bt0).nanos()) / 1000u64; print <- " us\n"; }
+    }
+    let ft0 = Instant.now();
+    var drawing = trig && !ui.panelHold && !ui.onPanel;
+    if spec.demo && frames >= 20u64 && frames < 60u64 {          // a scripted stroke across the model
+      let a = (f32.from(frames - 20u64) - 20.) * 0.006;
+      dir = Vec3(eyeDir.x * cos(a) - eyeDir.z * sin(a), eyeDir.y, eyeDir.x * sin(a) + eyeDir.z * cos(a));
+      drawing = true;
+    }
+    if spec.demo && frames == 60u64 { drawing = false; }
+    // the pick, as the ray changed
+    let mo = upUnfix(from - anchor) * (1. / scale) + centre;
+    let dirM = upUnfix(dir);
+    if pickAt == 0u64 || (mo - pickFrom).lengthSquared() > 0. || (dirM - pickDir).lengthSquared() > 0. {
+      pickFrom = mo;
+      pickDir = dirM;
+      pickAt = frames;
+      let pt0 = Instant.now();
+      pick = rayPick(&model, mo, dirM);
+      if spec.demo { print <- "inspect: pick took "; print <- u64.from((Instant.now() - pt0).nanos()) / 1000u64; print <- " us (hit "; print <- pick.hit; print <- ")\n"; }
+      near.clear();
+      if pick.hit && !cageLike(model.name.view(), model.pos.len()) {
+        let reach = 0.04 / scale;
+        var v = 0usize;
+        while v < model.pos.len() && near.len() < 800usize {
+          if (*model.pos[v] - pick.point).length() < reach { near.push(u32.from(v)); }
+          v = v + 1usize;
+        }
+      }
+    }
+    if ui.onPanel { pick.hit = false; }
+    if drawing { self.addSample(); }
+    else { match &stroke { case is Some { self.endStroke(); } else {} } }
+    // drawing the layers
+    let m = self.modelMat(anchor);
+    if (layers & LAYER_PIECES) != 0u32 {
+      var i = 0usize;
+      while i < hPieces.len() {
+        if !hPieces[i].isNone() { g.list.add(*hPieces[i], *mPieces[i % 10usize], m); }
+        i = i + 1usize;
+      }
+    } else if (layers & LAYER_SURFACE) != 0u32 && !hSurface.isNone() {
+      g.list.add(hSurface, mSurface, m);
+    }
+    if (layers & LAYER_WIRE) != 0u32 && !hWire.isNone() { g.list.addLines(hWire, m, Color(0.9, 0.95, 1., 1.)); }
+    if (layers & LAYER_SEAMS) != 0u32 {
+      if !hBound.isNone() { g.list.addLines(hBound, m, Color(0.1, 1., 1., 1.)); }
+      if !hSeam.isNone() { g.list.addLines(hSeam, m, Color(1., 0.2, 1., 1.)); }
+    }
+    if (layers & LAYER_SECTIONS) != 0u32 {
+      var si = 0usize;
+      while si < hSect.len() { g.list.addLines(*hSect[si], m, sectionColor(*sectGroup[si])); si = si + 1usize; }
+    }
+    if (layers & LAYER_CAGE) != 0u32 {
+      let r = 0.005f32;
+      if cageLike(model.name.view(), model.pos.len()) {
+        var v = 0usize;
+        while v < model.pos.len() && v < 4000usize {
+          g.list.add(hSphere, mCage, Mat4.fromTrs(self.toWorld(*model.pos[v]), Quat.identity(), Vec3(r, r, r)));
+          v = v + 1usize;
+        }
+      } else {
+        each v in &near { g.list.add(hSphere, mCage, Mat4.fromTrs(self.toWorld(*model.pos[usize.from(*v)]), Quat.identity(), Vec3(r, r, r))); }
+      }
+    }
+    // W294: the original knight beside the inspected one, upright at the same scale a knight's width away
+    if refOn && !hRef.isNone() {
+      g.list.add(hRef, mRef, self.modelMat(anchor + Vec3(refShift, 0., 0.)));
+    }
+    self.drawPanels(g);
+    // the marks of this stage
+    each s in &strokes { if s.stage.view() == model.name.view() && s.subject.view() == subjects[subjectNo].name.view() { self.drawStroke(g, s); } }
+    match &stroke { case let Some(s) { self.drawStroke(g, s); } else {} }
+    // the label
+    if label {
+      self.updateLabel(g);
+      if hasLabel && pick.hit {
+        let w = self.toWorld(pick.point);
+        let n = Vec3(0. - dir.x, 0. - dir.y, 0. - dir.z);
+        let right0 = Vec3(0., 1., 0.).cross(n);
+        let rl = right0.length();
+        let right = if rl > 0.0001 { right0 * (1. / rl) } else { Vec3(1., 0., 0.) };
+        let up = n.cross(right);
+        // a third of the first size, beside the point on the viewer's right, a short leader of small spheres to it
+        let hw = 0.12f32;
+        let hh = 0.06f32;
+        let at3 = w + n * 0.03 + right * (0.02 + hw) + up * (0.012 + hh);
+        let ends = at3 - right * hw - up * hh;
+        let start = w;
+        var k = 1;
+        while k < 7 {
+          let q = start + (ends - start) * (f32.from(k) / 7.);
+          g.list.add(hSphere, mMark, Mat4.fromTrs(q, Quat.identity(), Vec3(0.0009, 0.0009, 0.0009)));
+          k = k + 1;
+        }
+        g.list.add(hPlane, labelMat, CardArt.place(right, up, n, at3, hw, hh));
+        g.list.dontCastShadow();
+      }
+    }
+    if spec.demo && builtAll {
+      let dt = u64.from((Instant.now() - ft0).nanos());
+      tN = tN + 1u64;
+      tSum = tSum + dt;
+      if dt > tMax { tMax = dt; }
+      if tN == 200u64 {
+        print <- "inspect: layers "; print <- layers; print <- ": "; print <- tN; print <- " frames, inspector mean "; print <- tSum / tN / 1000u64;
+        print <- " us, max "; print <- tMax / 1000u64; print <- " us\n";
+      }
+    }
+  }
+
+  fn drawStroke(self: &, g: &mut Gfx, s: &MarkStroke) {
+    let r = 0.0025f32;
+    each p in &s.points {
+      g.list.add(hSphere, mMark, Mat4.fromTrs(self.toWorld(p.p), Quat.identity(), Vec3(r, r, r)));
+    }
+  }
+}
