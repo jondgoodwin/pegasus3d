@@ -1,0 +1,272 @@
+// MOTIONS (W476): the gallery plays animations that the procgen programs (horse, woman, man) recorded to NAME.motion files, so it
+// needs to know nothing of gaits, wings or hair physics. The file's layout is in zz-horse\src\record.cone (its head comment): a
+// header, the body's and wings' triangles once, then per frame 16-bit points and 8-bit normals. A file is read and decoded off the
+// drawing thread (loadMotion, a thread that sends the result down a channel), one at a time; each frame is then expanded to the
+// dynamic meshes (fillMotion) with no allocation after the first frame. The hair is drawn as flat-coloured double-sided ribbons
+// made from the guide points (W471 may later draw them as real hair).
+
+const MOTION_MAGIC = 0x4F4D4750u32;
+const MOTION_MAX_BYTES = 120000000usize;
+
+// One motion, as read: the header's numbers, the triangles, and the frames still as bytes
+struct MotionData is Sendable {
+  name: String;
+  ok: bool;
+  fps: f32;
+  looped: bool;
+  frames: usize;
+  lo: Vec3;
+  hi: Vec3;
+  bodyV: usize;
+  wingV: usize;
+  hairPts: usize;
+  bodyColor: Vec3;
+  wingColor: Vec3;
+  groupColor: List[Vec3];
+  groupWidth: List[Vec3];       // x root width, y tip width (metres in the program's frame)
+  strandGroup: List[u32];
+  strandCount: List[u32];
+  strandScale: List[f32];
+  bodyIdx: List[u32];
+  wingIdx: List[u32];
+  data: List[u8];               // the frames, from 'frameStart'
+  frameStart: usize;
+  frameBytes: usize;
+
+  fn empty(name: &str) MotionData {
+    MotionData(String.from(name), false, 30., true, 0usize, Vec3(0., 0., 0.), Vec3(1., 1., 1.), 0usize, 0usize, 0usize, Vec3(0.5, 0.5, 0.5), Vec3(1., 1., 1.),
+      List[Vec3](), List[Vec3](), List[u32](), List[u32](), List[f32](), List[u32](), List[u32](), List[u8](), 0usize, 0usize)
+  }
+
+  fn seconds(self: &) f32 { if fps > 0. { f32.from(frames) / fps } else { 1. } }
+}
+
+struct LoadJob is Sendable {
+  path: String;
+  name: String;
+  tx: Sender[MotionData];
+}
+
+fn byteAt(d: &List[u8], at: usize) u32 { u32.from(*d[at]) }
+fn read16(d: &List[u8], at: usize) u32 { byteAt(d, at) | (byteAt(d, at + 1usize) << 8u32) }
+fn read32(d: &List[u8], at: usize) u32 { read16(d, at) | (read16(d, at + 2usize) << 16u32) }
+fn readF(d: &List[u8], at: usize) f32 { f32.fromBits(read32(d, at)) }
+
+// The file's bytes ('ok' false when it can't be read or is over the limit)
+fn readWhole(path: &str, out: &uni List[u8]) bool {
+  var p = String.from(path);
+  let f = libc.fopen(p.cstr(), "rb");
+  if !f { return false; }
+  var chunk = List[u8]();
+  var i = 0usize;
+  while i < 1048576usize { chunk.push(0u8); i = i + 1usize; }
+  var ok = true;
+  while true {
+    let n = libc.fread(&uni chunk[0usize], 1usize, 1048576usize, f);
+    if n == 0usize { break; }
+    var k = 0usize;
+    while k < n { out.push(*chunk[k]); k = k + 1usize; }
+    if out.len() > MOTION_MAX_BYTES { ok = false; break; }
+  }
+  libc.fclose(f);
+  ok
+}
+
+// Decode the header of the bytes in 'm.data'; the frames stay where they are (m.frameStart)
+fn parseMotion(m: &uni MotionData) {
+  let n = m.data.len();
+  if n < 100usize || read32(&m.data, 0usize) != MOTION_MAGIC || read32(&m.data, 4usize) != 1u32 { return; }
+  m.fps = readF(&m.data, 8usize);
+  m.looped = read32(&m.data, 12usize) != 0u32;
+  m.frames = usize.from(read32(&m.data, 16usize));
+  m.lo = Vec3(readF(&m.data, 20usize), readF(&m.data, 24usize), readF(&m.data, 28usize));
+  m.hi = Vec3(readF(&m.data, 32usize), readF(&m.data, 36usize), readF(&m.data, 40usize));
+  m.bodyV = usize.from(read32(&m.data, 44usize));
+  let bodyTri = usize.from(read32(&m.data, 48usize));
+  m.wingV = usize.from(read32(&m.data, 52usize));
+  let wingTri = usize.from(read32(&m.data, 56usize));
+  let groups = usize.from(read32(&m.data, 60usize));
+  let strands = usize.from(read32(&m.data, 64usize));
+  m.hairPts = usize.from(read32(&m.data, 68usize));
+  m.bodyColor = Vec3(readF(&m.data, 72usize), readF(&m.data, 76usize), readF(&m.data, 80usize));
+  m.wingColor = Vec3(readF(&m.data, 84usize), readF(&m.data, 88usize), readF(&m.data, 92usize));
+  var at = 96usize;
+  let need = at + groups * 20usize + strands * 12usize + (bodyTri + wingTri) * 12usize;
+  if need > n { return; }
+  var g = 0usize;
+  while g < groups {
+    m.groupColor.push(Vec3(readF(&m.data, at), readF(&m.data, at + 4usize), readF(&m.data, at + 8usize)));
+    m.groupWidth.push(Vec3(readF(&m.data, at + 12usize), readF(&m.data, at + 16usize), 0.));
+    at = at + 20usize;
+    g = g + 1usize;
+  }
+  var s = 0usize;
+  while s < strands {
+    m.strandGroup.push(read32(&m.data, at));
+    m.strandCount.push(read32(&m.data, at + 4usize));
+    m.strandScale.push(readF(&m.data, at + 8usize));
+    at = at + 12usize;
+    s = s + 1usize;
+  }
+  var i = 0usize;
+  while i < bodyTri * 3usize { m.bodyIdx.push(read32(&m.data, at)); at = at + 4usize; i = i + 1usize; }
+  i = 0usize;
+  while i < wingTri * 3usize { m.wingIdx.push(read32(&m.data, at)); at = at + 4usize; i = i + 1usize; }
+  m.frameStart = at;
+  m.frameBytes = (m.bodyV + m.wingV + m.hairPts) * 6usize + (m.bodyV + m.wingV + strands) * 4usize;
+  if m.frames > 0usize && m.frameBytes > 0usize && at + m.frames * m.frameBytes <= n { m.ok = true; }
+}
+
+// The thread: read, decode, send. A motion that can't be read is sent with ok false (so the gallery stops waiting for it)
+fn loadMotion(job: LoadJob) bool {
+  var m = MotionData.empty(job.name.view());
+  if readWhole(job.path.view(), &uni m.data) { parseMotion(&uni m); }
+  let back = job.tx.send(m);
+  match back { case is Some { false } case is None[MotionData] { true } }
+}
+
+fn startLoad(path: &str, name: &str, tx: &Sender[MotionData]) {
+  let job = LoadJob(String.from(path), String.from(name), tx.clone());
+  let t = thread.start(job, &loadMotion);
+  t.detach();
+}
+
+fn snorm(d: &List[u8], at: usize) f32 {
+  let b = i32.from(*d[at]);
+  f32.from(if b > 127i32 { b - 256i32 } else { b }) / 127.
+}
+
+// A motion's frame 'frame' as the body, the wings and the hair of the subject standing in the gallery's frame (framePoint). The
+// meshes' lists are reused; the triangles are put in once (when they hold none).
+fn fillMotion(m: &MotionData, frame: usize, upY: bool, cy: f32, sy: f32, body: &mut Mesh, wing: &mut Mesh, hair: &mut Mesh) {
+  let base = m.frameStart + frame * m.frameBytes;
+  let sc = Vec3((m.hi.x - m.lo.x) / 65535., (m.hi.y - m.lo.y) / 65535., (m.hi.z - m.lo.z) / 65535.);
+  let nb = m.bodyV;
+  let nw = m.wingV;
+  let posEnd = base + (nb + nw + m.hairPts) * 6usize;
+  // the vertices
+  body.positions.clear(); body.normals.clear();
+  wing.positions.clear(); wing.normals.clear();
+  var v = 0usize;
+  while v < nb + nw {
+    let a = base + v * 6usize;
+    let p = Vec3(m.lo.x + f32.from(read16(&m.data, a)) * sc.x, m.lo.y + f32.from(read16(&m.data, a + 2usize)) * sc.y, m.lo.z + f32.from(read16(&m.data, a + 4usize)) * sc.z);
+    let b = posEnd + v * 4usize;
+    let q = framePoint(Vec3(snorm(&m.data, b), snorm(&m.data, b + 1usize), snorm(&m.data, b + 2usize)), upY, cy, sy);
+    if v < nb { body.positions.push(framePoint(p, upY, cy, sy)); body.normals.push(q); }
+    else { wing.positions.push(framePoint(p, upY, cy, sy)); wing.normals.push(q); }
+    v = v + 1usize;
+  }
+  if body.indices.len() == 0usize && nb > 0usize {
+    var i = 0usize;
+    while i < m.bodyIdx.len() { body.indices.push(*m.bodyIdx[i]); i = i + 1usize; }
+  }
+  if wing.indices.len() == 0usize && nw > 0usize {
+    var i = 0usize;
+    while i < m.wingIdx.len() { wing.indices.push(*m.wingIdx[i]); i = i + 1usize; }
+  }
+  // the hair: a double-sided ribbon along each strand
+  hair.positions.clear(); hair.normals.clear(); hair.indices.clear();
+  let hairAt = base + (nb + nw) * 6usize;
+  let nrmAt = posEnd + (nb + nw) * 4usize;
+  var pt = 0usize;
+  var s = 0usize;
+  while s < m.strandCount.len() {
+    let cnt = usize.from(*m.strandCount[s]);
+    let grp = usize.from(*m.strandGroup[s]);
+    let w0 = if grp < m.groupWidth.len() { m.groupWidth[grp].x } else { 0.02 };
+    let w1 = if grp < m.groupWidth.len() { m.groupWidth[grp].y } else { 0.005 };
+    let ws = *m.strandScale[s];
+    var nrm = framePoint(Vec3(snorm(&m.data, nrmAt + s * 4usize), snorm(&m.data, nrmAt + s * 4usize + 1usize), snorm(&m.data, nrmAt + s * 4usize + 2usize)), upY, cy, sy);
+    let first = u32.from(hair.positions.len());
+    var prev = Vec3(0., 0., 0.);
+    var j = 0usize;
+    while j < cnt {
+      let a = hairAt + (pt + j) * 6usize;
+      let p = framePoint(Vec3(m.lo.x + f32.from(read16(&m.data, a)) * sc.x, m.lo.y + f32.from(read16(&m.data, a + 2usize)) * sc.y, m.lo.z + f32.from(read16(&m.data, a + 4usize)) * sc.z), upY, cy, sy);
+      // the way along the strand: toward the next point (the last: from the one before)
+      var t = Vec3(0., 0., 1.);
+      if j + 1usize < cnt {
+        let a2 = hairAt + (pt + j + 1usize) * 6usize;
+        let p2 = framePoint(Vec3(m.lo.x + f32.from(read16(&m.data, a2)) * sc.x, m.lo.y + f32.from(read16(&m.data, a2 + 2usize)) * sc.y, m.lo.z + f32.from(read16(&m.data, a2 + 4usize)) * sc.z), upY, cy, sy);
+        t = p2 - p;
+      } else if j > 0usize { t = p - prev; }
+      let tl = t.length();
+      if tl > 0.000001 { t = t * (1. / tl); }
+      // the card's face turned along with the strand: the root's normal with the part along the strand taken out
+      var n2 = nrm - t * nrm.dot(t);
+      let nl = n2.length();
+      if nl > 0.0001 { n2 = n2 * (1. / nl); nrm = n2; } else { n2 = nrm; }
+      var side = t.cross(n2);
+      let sl = side.length();
+      if sl > 0.000001 { side = side * (1. / sl); }
+      let u = if cnt > 1usize { f32.from(j) / f32.from(cnt - 1usize) } else { 0. };
+      let half = (w0 + (w1 - w0) * u) * ws * 0.5;
+      hair.positions.push(p - side * half); hair.normals.push(n2);
+      hair.positions.push(p + side * half); hair.normals.push(n2);
+      hair.positions.push(p - side * half); hair.normals.push(n2 * -1.);
+      hair.positions.push(p + side * half); hair.normals.push(n2 * -1.);
+      prev = p;
+      j = j + 1usize;
+    }
+    var q = 0usize;
+    while q + 1usize < cnt {
+      let c0 = first + u32.from(q) * 4u32;
+      let c1 = c0 + 4u32;
+      hair.indices.push(c0); hair.indices.push(c0 + 1u32); hair.indices.push(c1);
+      hair.indices.push(c0 + 1u32); hair.indices.push(c1 + 1u32); hair.indices.push(c1);
+      hair.indices.push(c0 + 2u32); hair.indices.push(c1 + 2u32); hair.indices.push(c0 + 3u32);
+      hair.indices.push(c0 + 3u32); hair.indices.push(c1 + 2u32); hair.indices.push(c1 + 3u32);
+      q = q + 1usize;
+    }
+    pt = pt + cnt;
+    s = s + 1usize;
+  }
+}
+
+// What the gallery holds about motions between frames (the Inspector's 'mo')
+struct MotionUi {
+  files: List[String];          // the motion files of the open subject's folder, by name, without .motion
+  stamps: List[u64];            // each file's size and time of writing, to see a replaced file
+  sel: usize;                   // 0 still, else files[sel - 1]
+  paused: bool;
+  speed: usize;                 // 0 a quarter, 1 a half, 2 full
+  cur: MotionData;              // the motion held (ok false: none)
+  curStamp: u64;
+  loading: bool;
+  tx: Sender[MotionData];
+  rx: Receiver[MotionData];
+  t: f32;                       // seconds into the motion
+  lastTick: Instant;
+  lastPoll: Instant;
+  hBody: MeshHandle;
+  hWing: MeshHandle;
+  hHair: MeshHandle;
+  mWing: MaterialHandle;
+  mHair: MaterialHandle;
+  bodyM: Mesh;
+  wingM: Mesh;
+  hairM: Mesh;
+  costSum: u64;
+  costMax: u64;
+  costN: u64;
+  polled: bool;
+  want: String;                 // --inspect-motion: the motion to open on, once found
+  shown: u64;                   // frames drawn from a motion (for the log)
+  lastFrame: usize;             // the motion frame in the meshes now (a frame is rebuilt only when it changes)
+
+  fn none() MotionUi {
+    var s: Sender[MotionData];
+    var r: Receiver[MotionData];
+    s, r = Channel[MotionData].make();
+    MotionUi(List[String](), List[u64](), 0usize, false, 2usize, MotionData.empty(""), 0u64, false, s, r, 0., Instant.now(), Instant.now(),
+      MeshHandle.none(), MeshHandle.none(), MeshHandle.none(), MaterialHandle.none(), MaterialHandle.none(),
+      Mesh(List[Vec3](), List[Vec3](), List[Vec2](), List[Color](), List[Vec4](), List[u32](), List[Group]()),
+      Mesh(List[Vec3](), List[Vec3](), List[Vec2](), List[Color](), List[Vec4](), List[u32](), List[Group]()),
+      Mesh(List[Vec3](), List[Vec3](), List[Vec2](), List[Color](), List[Vec4](), List[u32](), List[Group]()),
+      0u64, 0u64, 0u64, false, String(), 0u64, 0usize - 1usize)
+  }
+
+  fn speedFactor(self: &) f32 { if speed == 0usize { 0.25 } else if speed == 1usize { 0.5 } else { 1. } }
+  fn playing(self: &) bool { sel > 0usize && cur.ok && sel <= files.len() && files[sel - 1usize].view() == cur.name.view() }
+}
