@@ -33,6 +33,11 @@ foreach ($dir in $Folders) {
   Check "card from ${dir}: crossed to Pamela's garden" ((Select-String -Path $l -Pattern 'completes: crossing to .*pamela.ddd' -Quiet))
   Check "card from ${dir}: Pamela's garden loaded whole" ((Select-String -Path $l -Pattern 'pamela.ddd: .* 0 parts dropped' -Quiet))
 }
+# as Jon starts it: no --world, so his launch file's own world, the server's hub (needs the internet). A list's local world must open from a
+# web world too (14 Dec: it was read against the web world's address and answered 404)
+$l = Run-Pegasus 'pamela-from-web' 'C:\src\incubator' @('--no-audio', '--launch', $Launch, '--drive', (Join-Path $here 'drive\pamela-find.drive'), '--drive-log', "$out\pamela-from-web.log", '--drive-dir', $out)
+Check 'find from the server hub: the person was in a web world' ((Select-String -Path $l -Pattern 'loader: world https://.* 0 parts dropped' -Quiet))
+Check 'find from the server hub: Pamela''s garden loaded whole' ((Select-String -Path $l -Pattern 'pamela.ddd: .* 0 parts dropped' -Quiet))
 # the headset (a simulated one, PEGASUS_XR_SIM as xrsim-test.ps1): the beam on the hub's Pamela card, a trigger pull
 $env:PEGASUS_XR_SIM = Join-Path $here 'drive\pamela-xr.xrsim'
 $l = Run-Pegasus 'pamela-xr' 'C:\src\incubator' @('--no-audio', '--launch', $Launch, '--world', $hub)
