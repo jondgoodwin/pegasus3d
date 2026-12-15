@@ -12,14 +12,17 @@ START = 'part start, at: (-8, 0, 3.3), facing: (0, 0, -1)'
 # What gives off light at night: the material line, the colour it glows and how strongly (nits). By day they stay plain.
 GLOWS = [
     ('glow', 'srgb(255, 200, 112)', 120),
-    ('orbWarm', 'srgb(255, 214, 140)', 40),
-    ('orbCyan', 'srgb(150, 236, 255)', 40),
-    ('orbLilac', 'srgb(214, 180, 255)', 40),
+    ('orbWarm', 'srgb(255, 214, 140)', 8),
+    ('orbCyan', 'srgb(150, 236, 255)', 8),
+    ('orbLilac', 'srgb(214, 180, 255)', 8),
     ('fairy', 'srgb(255, 232, 170)', 150),
 ]
+# The orbs' glow is a deeper shade of their colour than their surface: the tone mapping pales a bright light, so a pastel glow
+# comes out nearly white
+ORB_GLOW = {'orbWarm': 'srgb(255, 176, 60)', 'orbCyan': 'srgb(40, 214, 255)', 'orbLilac': 'srgb(176, 110, 255)'}
 LAMP_DIVISOR = 8
-ORB_DIVISOR = 0.6
-ORB_BASE = 0.3
+ORB_DIVISOR = 0.8
+ORB_BASE = 1.0
 ORB_LAT = 12
 ORB_LON = 20
 
@@ -35,7 +38,8 @@ def make():
             # an orb's own surface is dark: the sky's light on a bright surface would wash out the colour its glow gives it
             rgb = [round(int(x) * ORB_BASE) for x in re.findall(r'\d+', c)]
             base = 'srgb(%d, %d, %d)' % tuple(rgb)
-        s = s.replace(old, f'    part {name}: [plain({base}), glowing(color: {c}, strength: {nits} nits)]', 1)
+        g = ORB_GLOW.get(name, c)
+        s = s.replace(old, f'    part {name}: [plain({base}), glowing(color: {g}, strength: {nits} nits)]', 1)
     # The night's exposure is set about 480 times more open than the day's, so every lamp is that much dimmer in the world's
     # units: its candela is divided by LAMP_DIVISOR (a porch light's 400 become 50)
     # (the orbs' lights are the garden's own light, so they keep ORB_DIVISOR of theirs: pools on the path and hedges round each orb)
