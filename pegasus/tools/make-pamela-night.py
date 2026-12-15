@@ -19,6 +19,8 @@ GLOWS = [
 ]
 LAMP_DIVISOR = 8
 ORB_DIVISOR = 1.5
+ORB_LAT = 12
+ORB_LON = 20
 
 def make():
     s = (HERE / 'pamela.ddd').read_text()
@@ -35,6 +37,9 @@ def make():
         d = ORB_DIVISOR if re.match(r'\s+part orb\d+Light:', line) else LAMP_DIVISOR
         return re.sub(r'intensity: (\d+) candela', lambda m: 'intensity: %d candela' % max(1, round(int(m.group(1)) / d)), line)
     s = '\n'.join(dim(l) for l in s.split('\n'))
+    # Round orbs: the day's 5 by 8 facets show corners against a dark sky; the night's are finer (the day world stays as it is)
+    s = re.sub(r'(part orb\d+: uvSphere\([^)]*?)latitudes: 5, longitudes: 8\)', r'\1latitudes: ORB_LAT, longitudes: ORB_LON)', s)
+    s = s.replace('ORB_LAT', str(ORB_LAT)).replace('ORB_LON', str(ORB_LON))
     return '// pamela-night.ddd: made by pegasus/tools/make-pamela-night.py from pamela.ddd (do not edit by hand)\n' + s
 
 if '--check' in sys.argv:
