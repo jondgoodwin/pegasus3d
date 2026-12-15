@@ -22,7 +22,7 @@ OUT = HERE / "src" / "gen" / "vocabgen.cone"
 
 FIRST_EIGHT = ["box", "plain", "srgb", "color", "rotation", "sunLight", "physical", "sphere"]
 
-NUMBERS = {"Pure", "Length", "Angle", "Illuminance", "Duration", "Intensity"}
+NUMBERS = {"Pure", "Length", "Angle", "Illuminance", "Duration", "Intensity", "Luminance"}
 # Ty -> slots
 SLOTS = {"Truth": 1, "SimTime": 1, "Point": 3, "Direction": 3, "Point2": 2, "LengthRange": 2, "Color": 4, "Rotation": 4}
 # list and handle types: one slot, read through the handles

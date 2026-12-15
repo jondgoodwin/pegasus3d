@@ -3,5 +3,5 @@
 # (pegasus\src\awaywindow.cone). window-away-check.ps1 fails a script that starts Pegasus without dot-sourcing this.
 $env:PEGASUS_TEST_WINDOW = 'away'
 # W479: a test never reads or writes the person's own history and bookmarks (.pegasus\person-default.txt in their home folder). Until
-# 15 Dec the tests did, and the oldest place in a history is Home, so the person's Home button led to a test's world.
+# 15 Dec the tests did, and a test's `home` line or a rolled-over history would have moved the person's Home (W490: Home is its own line).
 if (-not $env:PEGASUS_BROWSER_FILE) { $env:PEGASUS_BROWSER_FILE = Join-Path $env:TEMP "pegasus-test-person-$PID.txt" }
