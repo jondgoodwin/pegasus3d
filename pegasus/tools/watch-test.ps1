@@ -42,8 +42,6 @@ try {
   $p = Start-Run $log $copy @(); $procs += $p
   Check 'the run is up and the person walked' ((Wait-Lines $log 'drive: ready' 1 120000) -ge 0)
   Start-Sleep -Milliseconds 1200
-  $t = Wait-Lines $log 'zzz-never' 1 1   # (no-op: keeps the helper warm)
-  $sw = [Diagnostics.Stopwatch]::StartNew()
   Save $copy $moved
   $ms = Wait-Lines $log 'sim: the person is placed where they left' 1 5000
   Write-Host "     save to the world standing again: $ms ms (includes the 150 ms the file must hold still)"
