@@ -16,7 +16,7 @@ $fail = 0
 function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
 function Run-Home($name, $lines, $mutant, $wait) {
   $log = Join-Path $out "$name.log"
-  Remove-Item "$out\home-*.bmp" -ErrorAction SilentlyContinue
+  Remove-Item "$out\home-?-*.bmp" -ErrorAction SilentlyContinue
   $env:PEGASUS_BROWSER_FILE = Join-Path $out "$name-person.txt"
   if ($lines.Count -gt 0) { Set-Content $env:PEGASUS_BROWSER_FILE $lines } else { Remove-Item $env:PEGASUS_BROWSER_FILE -ErrorAction SilentlyContinue }
   if ($mutant) { $env:PEGASUS_MUTANT = $mutant } else { Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue }
@@ -26,7 +26,7 @@ function Run-Home($name, $lines, $mutant, $wait) {
   Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
   Remove-Item Env:PEGASUS_BROWSER_FILE -ErrorAction SilentlyContinue
   . (Join-Path $here 'testenv.ps1')      # (the next run's own person file)
-  Get-ChildItem "$out\home-*.bmp" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $out ("$name-" + $_.Name)) -Force }
+  Get-ChildItem "$out\home-?-*.bmp" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $out ("$name-" + $_.Name)) -Force }
   [pscustomobject]@{ Log = $log; Timed = $timedOut; Code = if ($timedOut) { -1 } else { $p.ExitCode } }
 }
 function Lines($log, $pat) { @(Select-String -Path $log -Pattern $pat | ForEach-Object { $_.Line }) }
