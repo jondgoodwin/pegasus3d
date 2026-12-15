@@ -2,6 +2,7 @@
 # the fixed 60 Hz rate, W442) must differ over the sea. PEGASUS_MUTANT=sea-frozen (the clock never reaches the water) must make them equal,
 # so this fails. Usage: pwsh -NoProfile -File tools\island-sea-test.ps1 [-Exe <pegasus.exe>] [-OutDir <dir>]   (exit 0 = the sea moves)
 param([string]$Exe = '', [string]$OutDir = '')
+. (Join-Path $PSScriptRoot 'testenv.ps1')      # (first: the window stays away, and the test's own person file)
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if (-not $Exe) { $Exe = Join-Path $root 'build\release\pegasus.exe' }
 if (-not $OutDir) { $OutDir = Join-Path $root 'build\island-sea' }
