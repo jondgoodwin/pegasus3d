@@ -9,12 +9,23 @@ HERE = pathlib.Path(__file__).resolve().parent.parent / 'worlds'
 SUN = '  part sun: sunLight(direction: (0.4, 1, 0.3), color: color(1, 0.96, 0.9), lux: 40000 lux, castsShadow: true)'
 MOON = '  part sun: sunLight(direction: (0.35, 0.55, 0.25), color: color(0.55, 0.65, 1), lux: 0.6 lux, castsShadow: true)   // the moon: low, cool, dim'
 START = 'part start, at: (-8, 0, 3.3), facing: (0, 0, -1)'
-NIGHT_START = 'part start, at: (-8, 0, 3.3), facing: (0, 0, -1), camera: camera(lens: 35 mm, exposure: -2.5)'
+# What gives off light at night: the material line, the colour it glows and how strongly (nits). By day they stay plain.
+GLOWS = [
+    ('glow', 'srgb(255, 200, 112)', 6000),
+    ('orbWarm', 'srgb(255, 214, 140)', 20000),
+    ('orbCyan', 'srgb(150, 236, 255)', 20000),
+    ('orbLilac', 'srgb(214, 180, 255)', 20000),
+    ('fairy', 'srgb(255, 232, 170)', 8000),
+]
 
 def make():
     s = (HERE / 'pamela.ddd').read_text()
     if SUN not in s or START not in s: raise SystemExit('pamela.ddd: the sun or start line is not as expected')
-    s = s.replace(SUN, MOON, 1).replace(START, NIGHT_START, 1)
+    s = s.replace(SUN, MOON, 1)
+    for name, c, nits in GLOWS:
+        old = f'    part {name}: plain({c})'
+        if old not in s: raise SystemExit(f'pamela.ddd: the {name} material is not as expected')
+        s = s.replace(old, f'    part {name}: [plain({c}), glowing(color: {c}, strength: {nits} nits)]', 1)
     s = s.replace('intensity: 160 candela', 'intensity: 700 candela')           # the orbs' lights count for more in the dark
     return '// pamela-night.ddd: made by pegasus/tools/make-pamela-night.py from pamela.ddd (do not edit by hand)\n' + s
 
