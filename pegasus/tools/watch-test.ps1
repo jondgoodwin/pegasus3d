@@ -91,6 +91,30 @@ try {
   Start-Sleep -Milliseconds 2000
   Check 'no-watch: the changed file is left alone' ((Lines $log "the world.s file changed").Count -eq 0)
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+
+  # 4: going from one local world to another: the second world's file is taken as the world has it (nothing remembered of the first),
+  # and a later save to it reloads once. (portala has a door to portalb in the same folder; --cross-at walks the person into it)
+  $wd = Join-Path $tmp 'two'
+  New-Item -ItemType Directory -Force $wd | Out-Null
+  Copy-Item (Join-Path $worlds 'portala.ddd') $wd
+  Copy-Item (Join-Path $worlds 'portalb.ddd') $wd
+  $pb = Join-Path $wd 'portalb.ddd'
+  $bText = [IO.File]::ReadAllText($pb)
+  $bMoved = $bText.Replace('cap4: box(x: -0.5 ..= 0.5, y: 5.2 ..= 6.2, z: -0.5 ..= 0.5), material: materials.glow, at: (0, 0, -22)', 'cap4: box(x: -0.5 ..= 0.5, y: 5.2 ..= 6.2, z: -0.5 ..= 0.5), material: materials.glow, at: (0, 0, -21)')
+  Check 'two worlds: the test change is in the text' ($bMoved -ne $bText)
+  $log = Join-Path $tmp 'd.log'
+  $p = Start-Process $exe -NoNewWindow -ArgumentList @('--no-audio', '--world', (Join-Path $wd 'portala.ddd'), '--cross-at', '60', '--drive', (Join-Path $here 'drive\watch-cross.drive'), '--drive-log', $log, '--drive-dir', $tmp) `
+    -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
+  $procs += $p
+  Check 'two worlds: the person crossed into the second world' ((Wait-Lines $log 'player: the person inhabits zone 1' 1 120000) -ge 0)
+  Start-Sleep -Milliseconds 3000
+  Check 'two worlds: standing 3 s in the second world, its file is not taken for a change' ((Lines $log "the world.s file changed").Count -eq 0)
+  Save $pb $bMoved
+  $ms = Wait-Lines $log "the world.s file changed" 1 5000
+  Check 'two worlds: a save to the second world reloads it' ($ms -ge 0)
+  Start-Sleep -Milliseconds 2500
+  Check 'two worlds: exactly one reload' ((Lines $log "the world.s file changed").Count -eq 1)
+  if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
 } catch { Write-Host "ERROR: $_"; $fail++ } finally {
   foreach ($q in $procs) { if (-not $q.HasExited) { Stop-Process -Id $q.Id -Force } }
   Pop-Location

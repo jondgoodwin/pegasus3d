@@ -54,7 +54,9 @@ A world opened from a local `.ddd` file (never a server's or an https world) is 
 the file, and, when its size or time changed (or it is under three seconds old, since the time counts whole seconds), a read of its text.
 A text that differs from the text the world has, and has held the same for 150 ms (so a half-saved file is never taken), makes Player run
 its ordinary `reload`, which keeps the person's feet and yaw: no new process or window. Sim tells Player the text of the file after its own
-write (a move put down, an undo: `BrowserSink.wrote`), so the browser never reloads for its own write. `--no-watch` turns it off. The
+write (a move put down, an undo: `BrowserSink.wrote`), so the browser never reloads for its own write. What Player remembers is one world's
+text: a crossing into a world with a different address forgets it, so the first look takes that file as the world has it (going to
+another local world, or coming back to one whose file changed meanwhile, is not a change); a reload of the same world keeps it. `--no-watch` turns it off. The
 world's included files are not watched yet (the Loader does not record which local files it read).
 
 ## What lives elsewhere
