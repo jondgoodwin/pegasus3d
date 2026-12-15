@@ -27,7 +27,9 @@ $env:PEGASUS_TEST_TRUST_CA = Join-Path $certs 'cert.pem'
 $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
 $failed = 0
 $procs = @()
-function Check($what, $ok) { if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
+$checked = 0
+$wantChecks = 10      # a run that breaks off part-way must not read as a pass
+function Check($what, $ok) { $script:checked++; if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
 function Wait-Text($file, $pattern, $secs, $proc = $null) {
   $end = (Get-Date).AddSeconds($secs)
   while ((Get-Date) -lt $end) { if ((Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet)) { return $true }; if ($proc -and $proc.HasExited) { return $false }; Start-Sleep -Milliseconds 150 }
@@ -47,7 +49,12 @@ function Make-Worlds($dir, $port, $base) {
   $g2 = [regex]::Replace($g, '(?s)    each i in 0 \.\.< 50 \{.*?\r?\n    \}\r?\n', $one)
   if ($g2 -eq $g) { Write-Output 'FAIL: the gallery text did not have the bird loop'; exit 1 }
   Set-Content -Path (Join-Path $dir 'galleryg.ddd') -Value $g2 -NoNewline
-  Copy-Item (Join-Path $worlds 'gallery.state.ddd') (Join-Path $dir 'galleryg.state.ddd') -Force
+  # the flock's rule flies even a lone bird off towards its home at 3 m/s: here it hovers, so the beam has something to hit. What a
+  # click does to it, and its fall, are the gallery's own rules, unchanged
+  $s = Get-Content (Join-Path $worlds 'gallery.state.ddd') -Raw
+  $s2 = ([regex]'set\(b\.place, b\.place \+ v \* dt\);').Replace($s, 'set(b.place, b.place);', 1)
+  if ($s2 -eq $s) { Write-Output 'FAIL: the gallery state did not have the line that moves a bird'; exit 1 }
+  Set-Content -Path (Join-Path $dir 'galleryg.state.ddd') -Value $s2 -NoNewline
 }
 
 try {
@@ -75,7 +82,7 @@ try {
   # One client run: the script's steps, the hub as its world, the headset simulator on. Returns the log's path.
   function Run-Case($tag, [string[]]$steps) {
     $sc = Join-Path $tmp "c-$tag.txt"; $log = Join-Path $tmp "c-$tag.out"
-    Set-Content $sc (@('wait 3000') + $steps + @('done'))
+    Set-Content $sc (@('wait 3000') + $steps)      # the end of the script quits Pegasus; a `done` line stops the script and does not
     $env:PEGASUS_XR_SIM = $sc
     $env:PEGASUS_BROWSER_FILE = Join-Path $tmp "person-$tag.txt"      # never the person's own bookmarks and history
     if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
@@ -83,7 +90,7 @@ try {
       -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
     Remove-Item Env:PEGASUS_XR_SIM; Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
     $script:procs += $p
-    if (-not $p.WaitForExit(150000)) { Stop-Process -Id $p.Id -Force; Write-Output "   TIMEOUT: $tag" }
+    if (-not $p.WaitForExit(150000)) { Stop-Process -Id $p.Id -Force; Write-Host "   TIMEOUT: $tag" }
     $log
   }
   function Ran($log) { (Has $log 'xrsim: done') -and -not (Has $log 'xrsim: FAIL') }
@@ -102,8 +109,9 @@ try {
     'aim at 0 350 0', 'pull', 'wait 800', 'expect marker off')
   Check '1c marker on, then X: the menu opens, the marker is off, a pull afterwards draws nothing' ((Ran $l) -and ((Count $l 'marker: stroke') -eq 0))
   # (d) Pamela's garden pulled without scrolling
-  $l = Run-Case 'pamela' @('button x', 'wait 800', 'aim menu Go to a world', 'pull', 'wait 1500', 'expect portal', 'aim portal Pamela', 'pull', 'wait 9000')
-  Check '1d Pamela''s garden is pulled in the list and entered without scrolling' ((Ran $l) -and (Has $l 'completes: crossing to .*pamela'))
+  $l = Run-Case 'pamela' @('button x', 'wait 800', 'aim menu Go to a world', 'pull', 'wait 1500', 'expect portal', 'aim portal Pamela', 'pull', 'wait 6000',
+    'aim at 0 120 -150', 'pull', 'wait 6000')
+  Check '1d Pamela''s garden is pulled in the list without scrolling, its doorway opens, and a pull on that goes in' ((Ran $l) -and (Has $l 'a doorway opens to .*pamela\.ddd') -and (Has $l 'player: crossing to .*pamela\.ddd') -and (Has $l 'player: the person inhabits zone 1'))
   # (e) Bookmark leaves the menu open and its button says "Bookmarked"
   $l = Run-Case 'mark' @('button x', 'wait 800', 'expect menu', 'aim menu Bookmark', 'pull', 'wait 800', 'expect menu', 'aim menu Bookmarked')
   Check '1e Bookmark keeps the world, leaves the menu open and says Bookmarked' ((Ran $l) -and (Has $l 'browser: bookmarked'))
@@ -126,4 +134,5 @@ finally {
   if ($env:XRHANDS_LOGS) { New-Item -ItemType Directory -Force $env:XRHANDS_LOGS | Out-Null; Copy-Item (Join-Path $tmp '*.out'), (Join-Path $tmp '*.err'), (Join-Path $tmp '*.txt') $env:XRHANDS_LOGS -Force }
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
+if ($checked -ne $wantChecks) { Write-Output "FAIL: $checked of $wantChecks checks ran"; $failed++ }
 if ($failed -eq 0) { Write-Output 'xrhands-test: all passed'; exit 0 } else { Write-Output "xrhands-test: $failed FAILED"; exit 1 }
