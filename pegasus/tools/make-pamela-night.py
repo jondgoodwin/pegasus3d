@@ -18,6 +18,7 @@ GLOWS = [
     ('fairy', 'srgb(255, 232, 170)', 150),
 ]
 LAMP_DIVISOR = 8
+ORB_DIVISOR = 1.5
 
 def make():
     s = (HERE / 'pamela.ddd').read_text()
@@ -28,8 +29,12 @@ def make():
         if old not in s: raise SystemExit(f'pamela.ddd: the {name} material is not as expected')
         s = s.replace(old, f'    part {name}: [plain({c}), glowing(color: {c}, strength: {nits} nits)]', 1)
     # The night's exposure is set about 480 times more open than the day's, so every lamp is that much dimmer in the world's
-    # units: its candela is divided by LAMP_DIVISOR (the orbs' 160 become 13)
-    s = re.sub(r'intensity: (\d+) candela', lambda m: 'intensity: %d candela' % max(1, round(int(m.group(1)) / LAMP_DIVISOR)), s)
+    # units: its candela is divided by LAMP_DIVISOR (a porch light's 400 become 50)
+    # (the orbs' lights are the garden's own light, so they keep ORB_DIVISOR of theirs: pools on the path and hedges round each orb)
+    def dim(line):
+        d = ORB_DIVISOR if re.match(r'\s+part orb\d+Light:', line) else LAMP_DIVISOR
+        return re.sub(r'intensity: (\d+) candela', lambda m: 'intensity: %d candela' % max(1, round(int(m.group(1)) / d)), line)
+    s = '\n'.join(dim(l) for l in s.split('\n'))
     return '// pamela-night.ddd: made by pegasus/tools/make-pamela-night.py from pamela.ddd (do not edit by hand)\n' + s
 
 if '--check' in sys.argv:
