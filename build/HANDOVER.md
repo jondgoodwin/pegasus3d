@@ -1,42 +1,20 @@
-# W326 handover (lane 4738, after 4736)
-Branch w326-callers-uni, worktree C:\src\pegasus3d-wt-w326b. Cone branch checked earlier: 7c5f1e922 (cone-wt-w326probe); Cone master C:\src\cone.
-
-## Part A: DONE and verified (on the commit before Part B edits, 8b3919d)
-- pegasus and pegasusserver release builds OK (logs C:\src\zz-lane4738\build-pegasus.log, build-server.log); `--checks` exit 0 for both (checks-pegasus.txt, checks-server.txt); conformance.py: 21 worlds, 0 differences (conformance.txt). Headset not tried.
-- Still owed for Part A: re-check pegasusserver and pegasus with `congo check` on master AND on Cone's branch once at the very end (the last small edits came after the earlier master checks); chk.ps1 below.
-
-## Part B: browser in progress (guidebrowser not started)
-- `conv-uni.py` applied to browser (2857). Commit "W326 part B wip" holds the script conversion + index fixes; later edits (hoist.py, viewsurface) are uncommitted/ in the tree: commit them.
-- Check: `pwsh -NoProfile -File C:\src\factory\tools\loaded-run.ps1 -LrBuild -LrLane N pwsh -NoProfile -File C:\src\zz-lane4736\chk.ps1 -snap C:\src\cone -tree C:\src\pegasus3d-wt-w326b -tag bN-master -pkgs browser` (takes ~15 s). Then `python -I C:\src\zz-lane4738\errs.py C:\src\zz-w326\bN-master-browser.log` lists each error compactly. Edit/Write tools or script FILES only (a shell command with sed -i is blocked); files are CRLF.
-- Helper scripts in C:\src\zz-lane4738: fixidx.py (log root names: NAME[ -> NAME.viewUni()[ on 1013/1034 lines), globidx.py (root names: `&uni a.NAME[` -> viewUni everywhere), hoist.py (log root: hoists h.addMesh/h.addMaterial/door.defineSkinnedMesh out of h.part/door.send calls into lets), fix_vs.py (done, don't rerun).
-- Errors went 210 -> 78 (b3-master-browser.log) -> since then hoist.py (28 statements: bakedworld/*, personview, creaturelook) and viewsurface (wanted/makeView/materialFor made free fns wantedSize/surfaceView/surfaceMaterial) applied; NOT yet re-checked. Re-run the check first.
-- Known remaining, with the planned fix (from reading the code):
-  * heavy.cone 217-220: `self.stat(&uni frameNs[p], q)`: make `stat` a free fn (it uses no field) and call it without self.
-  * hud.cone 397..439: `uilayout.panel(&uni ui, ui.root, ..)`: `let root = ui.root;` above, use `root`; the `uilayout.hotbarBind(&uni ui, uilayout.hotbarSlot(&ui, bar, k), ..)`: hoist hotbarSlot into a let. hud 668: `relayout(.., atlas: &uni Atlas ..)` captured by a closure that calls extern `layoutText(.., &mut Atlas ..)` (error 1490): change the parameter to `atlas: &mut Atlas` (callback: stays &mut; log it).
-  * ragdoll.cone 140/141 and physics.cone 318/331: `phys.rigs[i]` elements: add `rigs` to globidx names (`&uni phys.rigs[` -> viewUni) ; also `looks` (viewactor 1556), probably `threads`, `puppets`, `peers`, `history`, `batches`, `props`, `birds`, `parts` if errors say 1034/1013.
-  * physics.cone 202,229-231,241: `x.push(self.boxBody(..))`: `let b = self.boxBody(..); x.push(b);` (unique names per fn).
-  * props.cone 273: `makePin(phys, p, ..)` reads only `p.pinShape` (u32): make it `makePin(phys, pinShape: u32, at, rot)`, callers (props.cone 125 and 273) pass `p.pinShape`.
-  * creatures.cone 342: `self.replay(&uni out)`: add free fn `rosterInto(on: bool, guards: &List[usize], bull: usize, wormUp: bool, wormSince: u64, dest: &uni List[CreatureInfo])` with replay's body; replay calls it; line 342 calls it with `&uni out`.
-  * creaturethink.cone 72: `let to = patrolPlace(c.patrolK);` above, then `bullPlan(c, pos, to)`.
-  * spellsim.cone 184: add `let casterAt = caster.body.position;` before `var p`, use it at 186 (check later uses of `caster`).
-  * parts/events.cone 110: `let wid = wheel.insert(Instant.fromNanos(atNs), tokenOf(h));` then `self.setId(h, wid)`.
-  * script.cone 431: re-borrow `let cast = &uni st.cast;` right after `asmDrive(st, f);` (the first `cast` is used again at ~435).
-  * ridescript.cone 200: `let basket = st.world.basket(); let rp = rider(st).part;` above, then `st.scene.isInside(basket, rp)`.
-  * viewactor.cone 1297: `let ob = &uni cast.beings.viewUni()[b];` before the `if`, use `ob.figure` / `ob.body` (two args into one being).
-  * checks.cone 1142: `let now = s.now();` above `lights.tick(&uni s.door, now, mats)`.
-  * solidchecks.cone 328, 340: `let bw = &uni c.beings.viewUni()[w];` then `bw.figure.step(&uni c.phys, &uni bw.body, go, 1. / 60.)`.
-  * support.cone 81 and creaturethink.cone 282 (`b.figure.carried(&c, ..)` 1034): see where `b` is bound; probably an `&mut`/`&` binding from a List: use viewUni.
-  * after the browser passes on master: check against Cone's branch (`git -C C:\src\cone-wt-w326probe fetch origin; git -C ... checkout --detach origin/lane4719-uni-m1`, write the head down), then fix new refusals.
-- Then: browser release build (`browser\build.ps1`? check the folder) + `browser.exe --checks` (set PEGASUS_BROWSER_FILE; use `Start-Process -NoNewWindow` and dot-source pegasus\tools\testenv.ps1: see C:\src\zz-lane4738\runchecks.ps1). Then guidebrowser: conv-uni, check master + Cone's branch (congo check only, no build).
-- Handle tables, callbacks, FFI stay &mut: if `&uni hs.data[..]` gets 1034, put it back.
-- Never add `as *T as &uni T`. Cast check at the end: `git diff origin/master HEAD -- '*.cone' | grep -E '^\+' | grep -cE 'as [*][^;]* as &'` must be 0.
-- Report: C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\lane-w326-callers-to-uni-report-2026-12-16.md (counts before/after via conv-uni --count, log of what stayed &mut: so far nativecheck's SimHandles callbacks, `hs.data` borrows, simactor failPrepared clone, hud relayout atlas param; both Cone heads; each check result; Part A about 19:40 to 20:15 EST 16 Dec builds+checks done; Part B start time).
-- tools\nativecheck.cone has a pre-existing Error 1011 FIXED_FUEL on master (not committed fix).
-- Run loaded-run builds through the PowerShell tool in the background, plain command (not `&` in bash).
-
-## Lane 4739 update (replaces the "Part B" section's status above)
-- browser: DONE. Checks pass on Cone master and Cone branch 7c5f1e922 (commit 523066e4). Release build OK (zz-lane4739/build-browser.log), `browser.exe --checks` exit 0, "Checks: OK" (zz-lane4739/checks-browser.txt). Helper scripts h1..h11.py (zz-lane4739) are done, do not rerun. Build script: zz-lane4739/build-browser.ps1; checks: zz-lane4738/runchecks.ps1 -exe -log with PEGASUS_BROWSER_FILE set.
-- Stayed/changed to &mut in browser (log for report): hud.cone relayout `atlas` param (closure calls extern layoutText with &mut Atlas). New free fns: heavy.cone `stat`, creatures.cone `rosterInto`; props.cone `makePin` takes pinShape:u32. viewactor.cone takes states/selfs out by swap (`taking <-> states`) instead of clearing after the loop; simactor.cone `legacy` hoisted out of the client loop (pure read).
-- guidebrowser: conv-uni applied (2102), globidx (pgs,items,readout,chips,stages,cards,pgChips,zones,marks,rackSecs,rackItems,markers,cache), fixidx (chips,cells,hdrs,strip,wood,xs,slate,decals,passes), g3.py/g3b.py hand fixes applied. simhost.cone REVERTED to master (SimHandles callbacks). Receivers set back to `&mut` (log): incubator.cone loadMark, memForget, moveItem, bring, closePage, openPageAs (self lent with a borrow of its own field); docpanel.cone errorStrip and richRef (usize cast to ref). NOT YET re-checked after those: run chk.ps1 on guidebrowser (tag g3-master) then errs.py (file names in errs.py output carry a "guide" prefix: guideincubator = guidebrowser/src/incubator.cone). Known still to do: incubator.cone syncTrees (~4412) `ids.push(pgs[i].id.clone())` inside `match &uni pgs.viewUni()[i].doc`: bind `let pg = &uni pgs.viewUni()[i];`, match `&uni pg.doc`, use `pg.id.clone()`; toolcheck.cone (SimHandles) must stay &mut; callbacks if 1056 errors remain.
-- Then: guidebrowser check on Cone branch (fetch, checkout --detach origin/lane4719-uni-m1, note head), cast grep (must be 0), `conv-uni.py --count` for the before/after table (before: 7,125), Part A re-check with congo check on master AND Cone branch (pegasusserver, pegasus), report file, result.json (outcome report, left=[] when all done). Merge-checks: left to the merge.
-- Notes: wrap loaded-run ONCE (chk.ps1 itself is not wrapped). Scripts that write files must be created with the Write tool (a hook blocks the write-mode file open in bash heredocs); run them from the worktree root.
+# W446 handover (lane 4515 -> successor). Worktree C:\src\pegasus3d-wt-4387, branch w446-water-surfaces. Read the brief, then this.
+(HANDOVER-w446.md in the root is lane 4387's, stale: its steps 1-3,5,6 are done.)
+## State
+- pegasus.exe BUILT (build8) with compile fixes (tools.cone f32, watercheck.cone, renderactor.cone uploadLook typed floats); sqlite3.lib copied to sqlite/c/out (ignored by git).
+- UNCOMMITTED/NEW since that build: watercheck.cone rewritten again (missing-value case now builds shape s0 over materials.bare and expects made=false+notes; the old check failed only on "missing value is a note"); tools/shotdiff.py, water-moves.ps1 edited. So REBUILD is needed (pegasus/build.ps1) to test the check.
+- --checks on build8: exit 1, only "check water ... missing value" FAILED (320 other checks ok): C:\src\zz-lanes\4515\checks1.log.
+- Shots work and the water looks good (fall with streaks, pool ripples+ring, mist). water-moves run 1 (C:\src\zz-lanes\4515\moves1.log, shots in zz-lanes\4515\moves\): pictures differ across steps (300k-458k of 652800 scene px), same step twice differs only in the window's chrome (banner, hint panel, wall-clock fade) -> compare rows 110..619 via shotdiff.py (1 px differed at step 150). Script now does that; not re-run since the edit.
+- pamela-water.ddd shows a banner "'solid' is not built yet; this part is not solid" at 17:5 (ground's `solid(self, derived)`) at step 150: probably a load race, same form as first.ddd; look if cheap, otherwise report.
+## Tool traps
+- Builds take 10-25 min under load: run in background, poll < 4 min with `timeout 225 bash -c 'until grep -q "^exit" LOG; do sleep 8; done'`. Background commands die at the timeout you give (max 7200000).
+- loaded-run.ps1 sometimes REFUSES "nested 3 deep" from the Bash tool (ancestor command lines match loaded-run.ps1); an immediate retry or the PowerShell tool works. Don't disguise the name (the auto-mode classifier denies that).
+- Bash hook blocks python/sed that write files in place: use the Edit/Write tools. Scripts written by Write may open files for writing.
+- pegasus.exe needs C:\libs\SDL3-3.4.16\lib\x64 on PATH.  Shots are BMP data under .png: tools C:\src\zz-lanes\4515\tools\bmp2png.py conv in.png out.png [downscale] converts (stdlib only).
+## Left
+1. Rebuild; --checks must exit 0 (water check green). Mutant check of the water check not required; mutant `water-frozen` is for the moves check.
+2. Run tools\water-moves.ps1 (-Lane 4515, -Out folder) -> ok; and with `-Mutant water-frozen` -> must FAIL (exit 1). Save logs.
+3. Frame time with/without water: e.g. copy of the world with the 3 water materials replaced by physical(...); say the method (look for a frame-time print in pegasus.cone / renderactor; none known). If none, add minimal timing print under an env var or measure --steps wall time.
+4. Pictures: bmp2png into Sessions\w446-fall.png, w446-pool.png, w446-wide.png (use --shot-view; W441's views in C:\src\zz-pamela-trial\shot.ps1; its pictures in C:\src\zz-pamela-trial\water\f1..f3, wide.png); compare in the report (pool calmer: ripple amplitude ~exp(-0.7r), mist soft alpha shell, splash ring).
+5. guide browser: guidebrowser/src/build.cone lookOf ~164 - add the comment that water draws as the plain translucent stand-in colour (physical=false, covers per kind); say so in the report.
+6. `pwsh tools\merge-checks.ps1` passes; commit; report Sessions\lane-w446-water-surfaces-report-2026-12-14.md (spelling FOR REVIEW; new public names: WaterRec, noWater, WATER_NONE/FALL/POOL/MIST, vocab row `water`, toolWater (pub? check), CACHE_FORMAT 3, makeWaterPipeline, WATERFX_SPIRV; Gfx.water/waterMade; checkWater; tools/water-moves.ps1, tools/shotdiff.py; env PEGASUS_MUTANT=water-frozen); merge to pegasus3d master myself, push without force; result.json outcome report with branch, head, worktree, tests (`pwsh -NoProfile -File pegasus\build.ps1`, `pegasus\build\release\pegasus.exe --checks`, `pwsh -NoProfile -File pegasus\tools\water-moves.ps1`).
