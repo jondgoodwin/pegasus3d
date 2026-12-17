@@ -233,6 +233,10 @@ def main() -> int:
             behav += ", identical in order" + (f" (pegasus also: {missed}, the guide's baseline click missed)" if missed else "")
         if clicked and (not same or nopart):
             behdiff += 1
+            # actors print a line in several writes, so another's line can tear it and an event goes unread: keep the output to tell
+            raw = Path(tempfile.gettempdir()) / f"conformance-{name}-{os.getpid()}.txt"
+            raw.write_text("\n".join(plines), encoding="utf-8")
+            behav += f" (pegasus's output: {raw})"
         behav += "".join(f"; {l}" for l in nopart)
         if [e for e in ge if e not in pe]:
             behav += f"; guide only {[e for e in ge if e not in pe]}"
