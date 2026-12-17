@@ -195,7 +195,7 @@ def generate():
            "// The vocabulary table, and one shim for each of its rows (see partbuild.cone).", ""]
     for i, r in enumerate(rs):
         out.append(f"// {i}: {r['name']}")
-        out.append(f"fn row{i}(names: &mut Names) ToolSignature {{")
+        out.append(f"fn row{i}(names: &uni Names) ToolSignature {{")
         out.append("  var path = List[u32]();")
         if not r["name"].startswith("["):
             for part in r["name"].split(":")[0].split("."):
@@ -218,7 +218,7 @@ def generate():
         out.append("}")
         out.append("")
     out.append("// The table: every row, in the list's order")
-    out.append("pub fn vocabulary(names: &mut Names) Vocabulary {")
+    out.append("pub fn vocabulary(names: &uni Names) Vocabulary {")
     out.append("  var v = Vocabulary.empty();")
     for i, r in enumerate(rs):
         out.append(f"  v.tools.push(row{i}(names));")
