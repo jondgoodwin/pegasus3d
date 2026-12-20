@@ -34,14 +34,14 @@ Inherits: [Strangers' worlds](strangers-worlds.md) (what a world may learn of th
 The person is the human. Player is the actor that acts for the person at this machine. It establishes who they are (a
 signed-in account, or a guest) and holds what is attached to them: their resources and settings, browser-wide and for
 each world they enter, such as which avatar they use there and how its camera is set. It forwards what they do on their
-devices as actions to the zone's Sim, and to the other actors where an action is meant for them (a page they are typing
+devices as actions to the scene's Sim, and to the other actors where an action is meant for them (a page they are typing
 into, the browser's own controls). What a world learns of the person is what Player hands over
 ([Strangers' worlds](strangers-worlds.md)). Its handshakes are in [Player](../actors/player.md).
 
 The manual's authors meet the person as a visitor.
 
 ### The avatar
-- An avatar is a part in the world like any other, visible or not. It belongs to the zone's Sim, and its camera is a
+- An avatar is a part in the world like any other, visible or not. It belongs to the scene's Sim, and its camera is a
   part of it (below).
 - A world's own avatar is defined wholly in the world. A person's own avatar, from their store, lends its look if the
   world allows it. The avatar's behaviour is always the world's.
@@ -117,7 +117,7 @@ An AI is not a Player: Player acts for the human at this machine. Where an AI ch
   want drawn.
 - **A world's data about the person** (inventory, progress, rights in that world). Recommended: the world's server
   keeps it, under the world's own record of the person. Persistence in general is open in
-  [Worlds and zones](worlds-and-zones.md).
+  [Worlds and scenes](worlds-and-scenes.md).
 - **How bindings are resolved.** In [Actions and triggers](actions-and-triggers.md).
 
 ### Deferred, with safety and identity
@@ -153,7 +153,7 @@ Not decided; taken up with safety and identity.
   handshake.
 - [Strangers' worlds](strangers-worlds.md): what a world may learn, the reserved inputs, the browser's own prompts.
 - [Parts and imports](parts-and-imports.md): avatars as imported parts and the registry of parts.
-- [Worlds and zones](worlds-and-zones.md): the one sequence that enters a world, and what travels between zones.
+- [Worlds and scenes](worlds-and-scenes.md): the one sequence that enters a world, and what travels between scenes.
 - [Actions and triggers](actions-and-triggers.md): bindings as triggers, and the person's actions.
 - [Render](../actors/render.md): the camera and the eye. [Audio](../actors/audio.md): the listener and the microphone.
 - The manual's visitors, avatars and outside pages, which this note rules over, and its frames and cameras pages.

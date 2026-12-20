@@ -23,24 +23,24 @@ Both models exist in Cone, and choosing between them is done structure by struct
 
 ### Design choices: who owns what
 
-Each row is a per-structure decision `[design choice]`. Parts are Sim's and meshes and textures are Render's. A structure no actor changes has no owner. "Sim" is a zone's Sim. A row marked (open) is proposed and rests on an item in Open.
+Each row is a per-structure decision `[design choice]`. Parts are Sim's and meshes and textures are Render's. A structure no actor changes has no owner. "Sim" is a scene's Sim. A row marked (open) is proposed and rests on an item in Open.
 
 | Data | Owner | How it is reached or shared |
 |---|---|---|
-| Parts: ids, tree, placement, visibility, look, and references to their content, surface and sounds | A zone's Sim; the client Sim holds its copy and the server's wins | Creation and edits are requests to Sim; Render and Audio read through the snapshot |
+| Parts: ids, tree, placement, visibility, look, and references to their content, surface and sounds | A scene's Sim; the client Sim holds its copy and the server's wins | Creation and edits are requests to Sim; Render and Audio read through the snapshot |
 | Snapshot of parts after a step | Nobody once published; the Sim that made it | A latest value of immutable data; Render keeps the two newest; read by Render and Audio ([Sim](../actors/sim.md)) |
 | Draw meshes | Render | Moved in from the Loader as bulk under the upload budget; an edit sends Render a copy |
 | Textures, from worlds and from surfaces | Render | Loader bulk, or a surface's latest value |
 | Materials | Render | Moved in from the Loader |
 | Collision and pick shapes | Sim | The Loader builds each once and moves it; immutable, so physics, navigation and picking share it inside Sim |
 | Navigation mesh | Sim | Built by the Loader and moved |
-| Physics world: bodies, contacts | A zone's Sim | Inner to the step |
+| Physics world: bodies, contacts | A scene's Sim | Inner to the step |
 | Beings: bodies, intents, the predicted body and its history | The client Sim (predicted), the server Sim (authority) | The step and reconciliation; others see them through the snapshot |
 | Platform poses and their short history (open) | Sim | Published in the snapshot with velocity, and with each part's frame |
-| Timers, areas, the zone's clock | A zone's Sim | Triggers into Sim's handlers |
+| Timers, areas, the scene's clock | A scene's Sim | Triggers into Sim's handlers |
 | Behaviour code (open: its form) | Sim | Built by the Loader and moved; lives while its part lives |
-| Behaviour state: the world's heap (open) | A zone's Sim, with its own collector | Handlers only |
-| World-wide state, and what travels between zones (open: the owner's role) | The world's owner | (open) |
+| Behaviour state: the world's heap (open) | A scene's Sim, with its own collector | Handlers only |
+| World-wide state, and what travels between scenes (open: the owner's role) | The world's owner | (open) |
 | Head pose | Render reads the headset at the frame's display time and publishes it as drawn; on the desktop, Render reads Player's mouse look | A latest value; Player and the client Sim take the published copy; whether Audio does is open ([Audio](../actors/audio.md)) |
 | Controllers, keyboard, mouse, focus | Player | OS signals go to Player only |
 | Account, privileges, avatars owned (open: the identity service) | The identity service on a server; Player at this machine | A world gets only what Player hands over |
@@ -56,7 +56,7 @@ Each row is a per-structure decision `[design choice]`. Parts are Sim's and mesh
 | Room layout in the studio | The studio's Sim | Edits are messages; the Loader writes the world back |
 | Browser preferences | Player | Written through Player |
 | Start-up options | Nobody | Read only |
-| Replay of a zone for late joiners (open) | The server Sim | Published to joining clients |
+| Replay of a scene for late joiners (open) | The server Sim | Published to joining clients |
 | Network connections | The client Sim (state, events); the Loader (assets) | Through the network library ([Network](../actors/network.md)) |
 | Per-frame scratch (open: the memory model) | Each actor | A frame arena |
 
@@ -85,12 +85,12 @@ These are the rows of the table marked (open). Each is recommended as the table 
 
 - **Immutable data shared by reference** as a form of free transit, for what many read and none change: snapshots, built shapes, large inputs, fonts, start-up options. Recommended: yes.
 - **The Loader's catalog** builds each thing once, knows what exists, frees GPU content nobody uses, re-supplies after eviction, so that no shared library exists. Recommended: yes.
-- **The world's heap.** Behaviour state belongs to a zone's Sim, with its own collector. Recommended: yes.
+- **The world's heap.** Behaviour state belongs to a scene's Sim, with its own collector. Recommended: yes.
 - **The microphone.** Audio owns the device; Player decides who hears it. Recommended: yes, since capture runs on the audio clock and echo cancellation needs the speaker's signal.
 - **Disk.** The Loader owns content (worlds, assets, the bake cache); a surface owns its one source; one origin rule covers both. Recommended: yes.
 - **The desktop picture's lock.** None was found between actors; the one lock is inside the desktop capture's buffer swap. Recommended: keep it there, and add none until a structure needs one.
-- **The replay of a zone for late joiners.** Recommended: the server Sim's.
-- **The world's owner.** What state it holds beyond what spans zones, where it runs, who starts it and the zone Sims. The table's row waits on it.
+- **The replay of a scene for late joiners.** Recommended: the server Sim's.
+- **The world's owner.** What state it holds beyond what spans scenes, where it runs, who starts it and the scene Sims. The table's row waits on it.
 - **The whole memory model.** The ideas in hand: ids as weak references into tables; resource scopes with use counts and deferred GPU destruction; a frame arena in each actor; a collector per actor for irregular graphs. None is decided.
 - **A long session.** Nothing has run longer than a short measured run, and GPU content is never freed by despawn in the island. The catalog is the proposed mechanism; the measurement is owed.
 - **The per-frame allocation count.** Whether it matters, or is left until a cost is shown.

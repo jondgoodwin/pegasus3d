@@ -51,7 +51,7 @@ Inherits: [Strangers' worlds](strangers-worlds.md) (a world learns only what Pla
 ### What a trigger is
 - A trigger has two parts: a stimulus, and a response. The response is an action, or a list of them, and all of them
   are sent. When the response is code in the world's language it is a handler.
-- Triggers belong to the content language. They fire on parts inside the zone's Sim.
+- Triggers belong to the content language. They fire on parts inside the scene's Sim.
 - A handler that overruns its budget is stopped and its changes dropped, so a person's own movement never waits for a world's code. The step answers triggers in a reactive order, decided in [Sim](../actors/sim.md).
 - A click shows the chain. Player sends an action: pressed, along this ray, at the time of the frame the person saw,
   addressed to the person's avatar's hand. Only Sim knows what lies under the ray, so Sim turns it into the trigger
@@ -60,7 +60,7 @@ Inherits: [Strangers' worlds](strangers-worlds.md) (a world learns only what Pla
 
 ### The four domains
 - Each domain is the set of actors that take actions for it. Player routes an action to different actors by its domain.
-- An action in the world domain goes to the zone's Sim and needs no routing. It cannot affect the browser, the person
+- An action in the world domain goes to the scene's Sim and needs no routing. It cannot affect the browser, the person
   or another world.
 - The list of requests a world may send into the browser and person domains is open (below).
 
@@ -110,7 +110,7 @@ The island is `C:\src\pegasus3d` master (`browser/src/`); the studio is the bran
   [The person](person.md)'s body privacy?
 - **The pointer on a focused surface.** Typing goes from Player straight to the page ([Strangers' worlds](strangers-worlds.md)).
   Options for the pointer: Player sends it straight to that surface, Sim learning only that focus moved; or it passes
-  through the zone's Sim. Recommended: straight to the surface.
+  through the scene's Sim. Recommended: straight to the surface.
 - **Re-testing a click on the server.** Whether the server Sim re-tests a forwarded press's ray against where things
   were, as a defence against cheating. Not built first.
 - **The microphone.** Options: Audio owns the device and Player decides who hears it; or Player owns both. Recommended:
@@ -119,7 +119,7 @@ The island is `C:\src\pegasus3d` master (`browser/src/`); the studio is the bran
 
 ### The actions proposal
 The manual's actions proposal pages offer a design for what the decided parts leave open. It is a proposal, not
-judged. Its summary, with its "world" read as "zone":
+judged. Its summary, with its "world" read as "scene":
 - The record is 64 bytes: a 40-byte head (verb, domain, delivery kind, flags for person, predicted and more, chain
   depth, receiver handle, origin handle, moment, sequence number, cause) and 24 bytes of values.
 - The origin is filled in by the trusted side (Player, the server from the connection, Sim for handlers and engine
@@ -138,8 +138,8 @@ judged. Its summary, with its "world" read as "zone":
 - Effects are staged: a handler's actions take effect together when it finishes, or are all dropped if it overruns, and
   a handler does not see its own writes.
 - Caps, all proposed and unmeasured: 65,535 names and 1 MB of name text per table; 100,000 units of work per handler
-  with a 2 ms backstop; 256 actions per handler; chain depth 8; 4 ms of reaction per zone per step; a queue of 16,384
-  (1,024 reserved for persons); 64 waiting per part; 256 timers per part and 65,536 per zone; a person's once-actions
+  with a 2 ms backstop; 256 actions per handler; chain depth 8; 4 ms of reaction per scene per step; a queue of 16,384
+  (1,024 reserved for persons); 64 waiting per part; 256 timers per part and 65,536 per scene; a person's once-actions
   60 a second with bursts of 20.
 - Privileges: six kinds of origin (person, mind, rule, engine, interface, editor); checks at the device, the client
   to server boundary and the world to browser boundary; a person flag that a rule cannot set, needed for requests
@@ -164,7 +164,7 @@ judged. Its summary, with its "world" read as "zone":
 10. May a client act ahead of the server on more than its own body? Recommended: not at first.
 
 ### Its known inconsistencies
-- It is written for one Sim per world and has no zones; crossing between the zones of one world is not among its flows.
+- It is written for one Sim per world and has no scenes; crossing between the scenes of one world is not among its flows.
 - Its `created` trigger is sent at spawn in one page and on arrival of the part's code in two.
 - Its handles assume authored parts are numbered in a fixed load order, which progressive arrival does not give.
 - It changes the sense of "trigger", from the stimulus alone to a stimulus with its response, without saying so.
