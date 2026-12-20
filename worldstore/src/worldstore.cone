@@ -1,3 +1,41 @@
+//! What a world's server keeps of its world: the values that must survive a restart, saved to disk and read back by name.
+//!
+//! A [`WorldStore`] is opened over an [`Engine`], which does the actual keeping; [`SqliteEngine`] keeps them in one SQLite
+//! file per world. The caller describes its world as it is now in a [`WorldShape`]: its fields, place fields, parts and
+//! player fields, each in the caller's own order. Every value is kept under the name of its field or part, not its position,
+//! so a world whose fields are reordered or added to still reads back what it kept.
+//!
+//! Opening a store brings it to the shape. A name that is new starts empty and a name that has gone is retired, its values
+//! moved to tables of their own where they stay. A name whose type has changed, or a store that belongs to another world or
+//! another format, refuses the open with a message and changes nothing. Before an open changes anything, a copy of the store
+//! is made beside it. A field of type "part" holds a part, and a part that is no longer in the world reads back as -1 (none).
+//! [`WorldStore.open`] leaves what the store holds in a [`Loaded`], as a list of [`Change`]s to put into the world, with the
+//! lines that are worth telling whoever runs the server.
+//!
+//! While the world runs, each step's changes are given to [`WorldStore.endStep`], which keeps them on disk before it returns,
+//! all or none. [`WorldStore.endStepApplied`], [`WorldStore.endStepWith`] and [`WorldStore.endStepAll`] also keep the presses a
+//! step applied and the players' own values in the same transaction. A server that must not wait for the disk gives the
+//! store to a [`StoreWriter`], which commits groups of steps off the server's step and reports the newest committed step
+//! through a [`Committed`].
+//!
+//! ```cone
+//! mod keepworld;
+//! import collections use *;
+//! import worldstore use *;
+//!
+//! fn main() i32 {
+//!   var shape = WorldShape.empty("garden");
+//!   shape.fields.push(FieldSpec(String.from("score"), String.from("number"), true));
+//!   var rec = Loaded.empty();
+//!   var store = WorldStore[SqliteEngine].open(SqliteEngine.open("garden.db").unwrap(), &shape, &mut rec).unwrap();
+//!   var changes = List[Change]();
+//!   changes.push(Change.ofField(0usize, 7.0.bits()));
+//!   store.endStep(&changes).unwrap();
+//!   store.close();
+//!   0i32
+//! }
+//! ```
+
 // worldstore: what a world's server keeps of its world (W311; `Incubator\3D Web\WI\world-store-design-2026-12-07.md`,
 // items 1-5). Four operations, with no SQL in them: open, endStep, checkpoint, close. Beneath them an Engine (engine.cone).
 //
@@ -25,64 +63,100 @@ import sync use LatestWriter, LatestReader, latestCell, CellRead;
 
 const FORMAT = 1i64;
 
-/// A field as the world declares it now: its name, its type ("number", "truth", "part" or "text"), and whether it is kept
+/// A field as the world declares it now: its name, its type and whether the store keeps it.
 pub struct FieldSpec {
+  /// The field's name, which is what its stored values are kept under.
   pub name: String;
+  /// The field's type: "number", "truth", "part" or "text". A changed type refuses the open.
   pub type: String;
+  /// Whether the store keeps this field's value. A field that is not kept is left out of the store, and changes to it are ignored.
   pub stored: bool;
 }
 
-/// The world as it is now. Every index a Change uses is a position in one of these lists.
+/// The world as it is now, as the caller describes it to [`WorldStore.open`]. Every index a [`Change`] uses is a position in
+/// one of these lists.
 pub struct WorldShape {
+  /// The world's name. A store made for one world refuses to open for another.
   pub name: String;
-  pub parts: List[String];          // each part's path in the world's tree, by slot
+  /// Each part's path in the world's tree, in slot order: a part's position here is its slot.
+  pub parts: List[String];
+  /// The world's fields, in the caller's own order.
   pub fields: List[FieldSpec];
-  pub places: List[String];         // the place fields' names (each holds three words, per part)
-  pub players: List[FieldSpec];     // W313: the fields each player has ("number" or "truth"), kept by player
+  /// The names of the place fields, in the caller's own order. Each holds three words for every part.
+  pub places: List[String];
+  /// The fields each player has, which are of type "number" or "truth". They are kept by player.
+  pub players: List[FieldSpec];
 
+  /// Makes a shape with the given world name and no parts, fields, place fields or player fields; the caller then pushes its own.
   pub fn empty(name: &str) WorldShape { WorldShape(String.from(name), List[String](), List[FieldSpec](), List[String](), List[FieldSpec]()) }
 }
 
-/// One stored value of one player's, changed (W313): 'field' a position in the shape's players
+/// One stored value of one player's, changed.
 pub struct PlayerChange {
+  /// The name of the player the value belongs to.
   pub who: String;
+  /// The value's field, as a position in the shape's `players` list.
   pub field: usize;
+  /// The new value, as the 64 bits of the number or truth.
   pub bits: u64;
 }
 
-pub const CHANGE_FIELD = 0u8;       // 'at' a field, 'x' the bits of its f64 value (a part field: the slot, -1 for none)
-pub const CHANGE_OFFSET = 1u8;      // 'at' a slot; 'x', 'y', 'z' the bits of where it stands
-pub const CHANGE_WORD = 2u8;        // 'at' a slot, 'place' a place field, 'word' 0..2 of it, 'x' its bits
+/// The `kind` of a [`Change`] to a field's value: `at` is the field and `x` holds the bits of its f64 value. For a field of
+/// type "part", `x` holds the target's slot as an f64, and -1 means none.
+pub const CHANGE_FIELD = 0u8;
+/// The `kind` of a [`Change`] to where a part stands: `at` is the slot and `x`, `y` and `z` hold the bits of its position.
+pub const CHANGE_OFFSET = 1u8;
+/// The `kind` of a [`Change`] to one word of a place field: `at` is the slot, `place` the place field, `word` which of its
+/// three words (0 to 2) and `x` the bits of its value.
+pub const CHANGE_WORD = 2u8;
 
-/// One stored value, changed or recovered
+/// One stored value, changed or recovered. Which of its numbers mean anything depends on its `kind`: build one with
+/// [`Change.ofField`], [`Change.ofOffset`] or [`Change.ofWord`] rather than by hand.
 pub struct Change {
+  /// What the change is to: [`CHANGE_FIELD`], [`CHANGE_OFFSET`] or [`CHANGE_WORD`].
   pub kind: u8;
+  /// The position of what changed: a field's position in the shape's `fields`, or a part's slot.
   pub at: usize;
+  /// For a place-field word, the place field's position in the shape's `places`; otherwise 0.
   pub place: usize;
+  /// For a place-field word, which word it is, from 0 to 2; otherwise 0.
   pub word: usize;
+  /// The new value as 64 bits: a field's value, a position's x, or a word. For a part field it is the target's slot as an f64.
   pub x: u64;
+  /// For a position, the bits of its y; otherwise 0.
   pub y: u64;
+  /// For a position, the bits of its z; otherwise 0.
   pub z: u64;
 
+  /// Makes the change that sets field `f` (its position in the shape's `fields`) to the value whose 64 bits are `bits`.
   pub fn ofField(f: usize, bits: u64) Change { Change(CHANGE_FIELD, f, 0usize, 0usize, bits, 0u64, 0u64) }
+  /// Makes the change that moves the part in `slot` to the position whose coordinates have the bits `x`, `y` and `z`.
   pub fn ofOffset(slot: usize, x: u64, y: u64, z: u64) Change { Change(CHANGE_OFFSET, slot, 0usize, 0usize, x, y, z) }
+  /// Makes the change that sets word `w` (0 to 2) of place field `k` (its position in the shape's `places`) of the part in `slot` to `bits`.
   pub fn ofWord(slot: usize, k: usize, w: usize, bits: u64) Change { Change(CHANGE_WORD, slot, k, w, bits, 0u64, 0u64) }
 }
 
-/// The newest press applied from one sender in one of its connection epochs (W321): written in the same transaction as the
-/// step's other changes
+/// The newest press the world applied from one sender in one of that sender's connection epochs. It is kept in the same
+/// transaction as the step's other changes, so that after a restart the server knows which presses it has already done.
 pub struct Applied {
+  /// The sender, by name.
   pub who: String;
+  /// The sender's connection epoch that the press came in.
   pub epoch: u64;
+  /// The sequence number of the newest press applied from this sender in this epoch.
   pub seq: u32;
 }
 
-/// What an open found: the values to put into the world, and lines worth telling whoever runs the server
+/// What [`WorldStore.open`] found: the values to put into the world, and anything to tell whoever runs the server.
 pub struct Loaded {
+  /// The stored values, as changes at their positions in the shape that was given to open.
   pub changes: List[Change];
+  /// Lines worth telling whoever runs the server, such as that the world changed and where the copy of the store is.
   pub lines: List[String];
+  /// The newest press applied from each sender and epoch.
   pub applied: List[Applied];
 
+  /// Makes a `Loaded` with nothing in it, to hand to [`WorldStore.open`].
   pub fn empty() Loaded { Loaded(List[Change](), List[String](), List[Applied]()) }
 }
 
@@ -200,18 +274,20 @@ fn typeChange(old: &Entry, shape: &WorldShape, stored: &List[Entry]) String {
   why
 }
 
-/// An open store of one world, over an engine
-pub struct WorldStore[E: Engine] is Sendable {   // W386: handed once to the StoreWriter, which alone uses it after
+/// An open store of one world, over an engine `E`. A store is handed once to a [`StoreWriter`], which alone uses it afterwards.
+pub struct WorldStore[E: Engine] is Sendable {
   engine: E;
   fieldNum: List[i64];              // by the shape's field, the store's number (-1: not kept)
   fieldIsPart: List[bool];
   partNum: List[i64];               // by slot
   placeNum: List[i64];              // by place field
-  playerNum: List[i64];             // W313: by the shape's player field, the store's number (-1: not kept)
+  playerNum: List[i64];             // by the shape's player field, the store's number (-1: not kept)
 
-  /// Opens the store for the world 'shape' describes: refuses another world's, another format's, or a changed type;
-  /// otherwise brings the schema to the shape (copying the store aside first if that changes anything) and leaves in
-  /// 'rec' every value the store holds for it
+  /// Opens the store held by `engine` for the world that `shape` describes, and leaves in `rec` every value the store holds
+  /// for it. It refuses, with an error saying why and with nothing changed, when the store is another world's or another
+  /// format's, or when a name now has a different type. Otherwise it brings the store to the shape: names that are new are
+  /// added and names that are gone are retired, and if either happens to a store that already held a world, a copy of the
+  /// store is made beside it first and `rec.lines` says where.
   pub fn open(var engine: E, shape: &WorldShape, rec: &mut Loaded) Result[WorldStore[E], AnyError] {
     var store = WorldStore[E](engine, List[i64](), List[bool](), List[i64](), List[i64](), List[i64]());
     store.prepare(shape, rec)?;
@@ -491,19 +567,23 @@ pub struct WorldStore[E: Engine] is Sendable {   // W386: handed once to the Sto
     engine.commit()
   }
 
-  /// What a step changed that must never be lost: kept, on disk, when this returns Ok
+  /// Keeps what a step changed, which must never be lost: when this returns `Ok` the changes are on disk, all of them, and
+  /// when it returns `Err` none of them are. A step that changed nothing writes nothing.
   pub fn endStep(self: &uni, changes: &List[Change]) Result[void, AnyError] { self.write(changes, &List[Applied](), &List[PlayerChange]()) }
 
-  /// The same, with the presses the step applied (W321) kept in the same transaction: "sender 'who', epoch, applied up to seq"
+  /// Does what [`WorldStore.endStep`] does, and in the same transaction keeps the presses the step applied: for each sender
+  /// and epoch, the newest press that was applied.
   pub fn endStepApplied(self: &uni, changes: &List[Change], presses: &List[Applied]) Result[void, AnyError] { self.write(changes, presses, &List[PlayerChange]()) }
 
-  /// The same, with the players' changes in the same transaction (W313: "I give you my coins" cannot be split by a crash)
+  /// Does what [`WorldStore.endStep`] does, and in the same transaction keeps the players' changes, so that a crash cannot
+  /// split a change that moves a value from one player to another.
   pub fn endStepWith(self: &uni, changes: &List[Change], players: &List[PlayerChange]) Result[void, AnyError] { self.write(changes, &List[Applied](), players) }
 
-  /// All three in one transaction: the changes, the applied presses (W321) and the players' changes (W313)
+  /// Keeps the changes, the applied presses and the players' changes together in one transaction.
   pub fn endStepAll(self: &uni, changes: &List[Change], presses: &List[Applied], players: &List[PlayerChange]) Result[void, AnyError] { self.write(changes, presses, players) }
 
-  /// A player's stored values, as changes at their positions in the shape's players (none stored: no changes)
+  /// Reads one player's stored values, as changes at their positions in the shape's `players` list. A player with nothing
+  /// stored gives an empty list.
   pub fn loadPlayer(self: &uni, who: &str) Result[List[Change], AnyError] {
     var out = List[Change]();
     let rows = engine.run(Query.PlayerGet, &with1(Value.text(who)))?;
@@ -520,7 +600,8 @@ pub struct WorldStore[E: Engine] is Sendable {   // W386: handed once to the Sto
     Ok[List[Change], AnyError](out)
   }
 
-  /// Every player's stored values, as changes by person (W395: Sim reads them once, before the writer takes the store, and keeps them)
+  /// Reads every player's stored values, as changes by player and field. This is meant to be called once, before a
+  /// [`StoreWriter`] takes the store, so that the caller can keep the values in memory.
   pub fn loadPlayers(self: &uni) Result[List[PlayerChange], AnyError] {
     var out = List[PlayerChange]();
     let rows = engine.run(Query.PlayerAll, &List[Value]())?;
@@ -537,7 +618,7 @@ pub struct WorldStore[E: Engine] is Sendable {   // W386: handed once to the Sto
     Ok[List[PlayerChange], AnyError](out)
   }
 
-  /// Every stored value of the player is deleted (the prototype's drop-on-leave mutant)
+  /// Deletes every stored value of the player `who`, in one transaction.
   pub fn dropPlayer(self: &uni, who: &str) Result[void, AnyError] {
     engine.begin()?;
     match engine.run(Query.PlayerDrop, &with1(Value.text(who))) {
@@ -547,12 +628,14 @@ pub struct WorldStore[E: Engine] is Sendable {   // W386: handed once to the Sto
     engine.commit()
   }
 
-  /// What may be a little old after a crash, written now and then
+  /// Keeps changes that may be a little old after a crash, which a caller writes now and then rather than every step. It
+  /// writes them in one transaction, the same as [`WorldStore.endStep`].
   pub fn checkpoint(self: &uni, changes: &List[Change]) Result[void, AnyError] { self.write(changes, &List[Applied](), &List[PlayerChange]()) }
 
+  /// Closes the store and its engine. The store is not used after this.
   pub fn close(self: &uni) { engine.close(); }
 
-  /// The engine underneath, for an engine's own business (the tests read what their engine in memory holds)
+  /// Gives the engine underneath, for a caller that needs to ask it something of its own, as the tests do of their engine in memory.
   pub fn under(self: &uni) &uni E { &uni self.engine }
 }
 

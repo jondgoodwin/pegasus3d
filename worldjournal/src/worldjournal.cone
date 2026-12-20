@@ -1,18 +1,35 @@
-// The world journal's reader (W387). The server's old save (`--journal DIR`, W278) was a folder of
+//! A reader for the old world journal: the folder in which the Pegasus server used to save a world.
+//!
+//! The server's old save (`--journal DIR`) was a folder of log segments and snapshots. A log segment holds records one after
+//! another; every record has a log sequence number (an lsn) that counts up from 1 and never repeats. A snapshot holds the
+//! whole state of the world as of one lsn. A step is its records followed by a commit record. This library gives back only
+//! whole committed steps: a torn, corrupt or uncommitted end of the log is dropped.
+//!
+//! Nothing writes a journal any more. The library only reads one, so that the server can carry an old world over into its
+//! store. It changes nothing in the folder. [`readJournal`] reads a folder into a [`Recovered`], which holds the newest
+//! snapshot whose checksum is good and the committed [`Record`]s after it. [`Crc32c`] is the checksum the journal uses.
+//!
+//! ```cone
+//! mod readold;
+//! import path use Path;
+//! import worldjournal use *;
+//!
+//! fn main() i32 {
+//!   var rec = Recovered.empty();
+//!   let folder = Path.from("old-world");
+//!   if readJournal(&folder, &mut rec) is Err { return 1i32; }
+//!   if rec.hasSnapshot { /* start from rec.snapshot, as of rec.snapshotLsn */ }
+//!   0i32
+//! }
+//! ```
+
+// The journal's layout on disk, for the library's maintainers (all numbers little-endian):
 //   - log segments, 'log-<first lsn, 16 hex digits>.wal': records one after another, each
-//         crc32c u32 | length u32 | lsn u64 | kind u32 | the data bytes      (little-endian, 20 bytes before the data)
-//     where the crc covers everything after itself. An lsn (log sequence number) is given to every record, counts
-//     up from 1 and never repeats.
-//   - snapshots, 'snap-<lsn, 16 hex digits>.snap': the whole state as of one lsn:
+//         crc32c u32 | length u32 | lsn u64 | kind u32 | the data bytes      (20 bytes before the data)
+//     where the crc covers everything after itself.
+//   - snapshots, 'snap-<lsn, 16 hex digits>.snap':
 //         magic u32 | lsn u64 | length u64 | crc32c u32 | the state bytes     (the crc covers lsn, length and state)
-// A step is its records and then a commit record. Only whole committed steps are given back: a torn, corrupt or
-// uncommitted tail is dropped.
-//
-// Nothing writes a journal any more. This package only reads one, once, so that the server can carry an old world over
-// into its store (pegasuscore's journalmigrate.cone). It changes nothing in the folder.
-//
-//   var rec = Recovered.empty();
-//   readJournal(&folder, &mut rec)?;     // 'rec' now holds the newest good snapshot and the committed records after it
+// The server's journalmigrate.cone in pegasuscore is the one caller.
 
 mod worldjournal;
 
@@ -27,11 +44,13 @@ const snapMagic = 0x4E534A57u32;
 
 // -------- crc32c --------
 
-// CRC32C (Castagnoli, polynomial 0x1EDC6F41, reflected 0x82F63B78; the check value of "123456789" is E3069283), by
-// a byte-at-a-time table made once.
+/// The CRC32C checksum (Castagnoli's polynomial) that the journal uses to detect a torn or corrupt record. Make one with
+/// [`Crc32c.make`] and reuse it: it holds the table that the checksum is calculated from. The checksum of the text
+/// `123456789` is E3069283.
 pub struct Crc32c {
-  table: List[u32];
+  table: List[u32];   // byte-at-a-time table, polynomial 0x1EDC6F41 reflected as 0x82F63B78
 
+  /// Makes a checksum calculator, building its table.
   pub fn make() Crc32c {
     var t = List[u32].withCapacity(256usize);
     var n = 0u32;
@@ -48,7 +67,8 @@ pub struct Crc32c {
     Crc32c(t)
   }
 
-  // The crc of data[from, to), continuing from 'crc' (0 to start)
+  /// Returns the checksum of `data` from index `from` up to but not including `to`, continuing from `crc`. Pass 0 as `crc` to
+  /// start a new checksum, or the result of an earlier call to go on from where it ended.
   pub fn update(self: &, crc: u32, data: &Array[u8], from: usize, to: usize) u32 {
     var c = crc ^ 0xFFFFFFFFu32;
     var i = from;
@@ -91,30 +111,37 @@ fn lsnOfName(name: &str, prefix: &str, suffix: &str) Option[u64] {
 
 // -------- what reading gives back --------
 
-// One record of a committed step
+/// One record of a committed step, as the journal stored it.
 pub struct Record {
+  /// The record's log sequence number, which counts up from 1 and is never repeated.
   pub lsn: u64;
+  /// The record's kind, a number whose meaning belongs to the program that wrote the journal.
   pub kind: u32;
+  /// The record's payload bytes.
   pub data: List[u8];
 }
 
 alias Records = List[Record];
 
-// What the journal held
+/// What the journal held: the newest good snapshot and the committed records after it. Start from [`Recovered.empty`] and let
+/// [`readJournal`] fill it in.
 pub struct Recovered {
-  // Whether a good snapshot was found, and if so its lsn and its state bytes
+  /// Whether a snapshot with a good checksum was found.
   pub hasSnapshot: bool;
+  /// The log sequence number the snapshot was taken at; 0 when there is no snapshot.
   pub snapshotLsn: u64;
+  /// The snapshot's state bytes; empty when there is no snapshot.
   pub snapshot: List[u8];
-  // Every committed record after the snapshot, in order (commit records are not among them)
+  /// Every committed record after the snapshot, in order. Commit records are not among them.
   pub records: Records;
-  // The lsn of the last committed record (the snapshot's lsn when the log holds nothing past it)
+  /// The log sequence number of the last committed record, or the snapshot's when the log holds nothing after it.
   pub lastLsn: u64;
-  // How many bytes of log were dropped as torn, corrupt or uncommitted, and how many snapshot files were bad
+  /// How many bytes of log were dropped because they were torn, corrupt or not part of a committed step.
   pub droppedBytes: usize;
+  /// How many snapshot files were ignored because their checksum or header was wrong.
   pub badSnapshots: usize;
 
-  // A Recovered that holds nothing, for 'readJournal' to fill
+  /// Returns a `Recovered` that holds nothing, ready for [`readJournal`] to fill.
   pub fn empty() Recovered { Recovered(false, 0u64, List[u8](), Records(), 0u64, 0usize, 0usize) }
 }
 
@@ -181,9 +208,11 @@ fn readBytesOf(p: &Path) Result[List[u8], AnyError] {
 
 // -------- reading a folder --------
 
-// Read the journal in 'folder' into 'rec' (which should be empty): the newest snapshot whose crc is good, then the log
-// from the oldest segment on, until something is not a whole committed step. Changes nothing in the folder. (A segment
-// that a trim left as 'log-....wal.new', with the segment it replaced gone, is read as that segment.)
+// A segment that a trim left as 'log-....wal.new', with the segment it replaced gone, is read as that segment.
+/// Reads the journal in `folder` into `rec`, which should be empty. It takes the newest snapshot whose checksum is good, then
+/// the committed steps of the log after it, and stops at the first thing that is not a whole committed step; what it
+/// skipped is counted in `rec.droppedBytes` and `rec.badSnapshots`. It changes nothing in the folder. Returns an error when
+/// the folder or one of its files cannot be read.
 pub fn readJournal(folder: &Path, rec: &mut Recovered) Result[void, AnyError] {
   let crc = Crc32c.make();
   let entries = fs.readDir(folder)?;
