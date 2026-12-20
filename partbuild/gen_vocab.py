@@ -217,7 +217,8 @@ def generate():
         out.append(f"  ToolSignature(path, params, Ty.{r['makes']}, {slots_of(r['makes'])}u32, 1u32, {form_id})")
         out.append("}")
         out.append("")
-    out.append("// The table: every row, in the list's order")
+    out.append("/// The table of tools: every row of the list, in the list's order, with each row's path, parameters and what it makes.")
+    out.append("/// Give it to `conescript` when reading a world, so the checker and the builder share one set of signatures.")
     out.append("pub fn vocabulary(names: &uni Names) Vocabulary {")
     out.append("  var v = Vocabulary.empty();")
     for i, r in enumerate(rs):
@@ -245,7 +246,7 @@ def generate():
         out.append("  true")
         out.append("}")
         out.append("")
-    out.append("// The shims, by the table's row numbers")
+    out.append("/// The shims, one for each row of the table, by the table's row numbers. `toolImports` offers them to a world's code.")
     out.append("pub fn toolShims() ToolShims {")
     out.append("  var s = ToolShims();")
     for i in range(len(rs)):

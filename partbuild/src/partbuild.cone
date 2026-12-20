@@ -1,4 +1,55 @@
-// Part building: the tools a world's parts are made with, as one table and one shim for each of its rows.
+//! Building a world's parts: what a browser calls to turn a world's code into the shapes, materials, lights and cameras it shows.
+//!
+//! A world is written in ConeScript and read by the `conescript` library into an `Understood` world. This library knows the
+//! tools a world's parts are made with (`box`, `lathe`, `carve`, `union`, `plain`, `sunLight` and the rest), as one table
+//! (the vocabulary) and one function, called a shim, for each row of it. A browser reads a world with [`readWorld`], makes one
+//! [`PartBuilder`] for it with [`PartBuilder.make`], and asks it for each part in the world's order with [`PartBuilder.buildPart`].
+//! A part comes back as [`PartProducts`]: plain data, which the browser maps to its own products. This library knows `sculpt` and
+//! its brushes, not a window, a GPU or a renderer; what it makes is a list of `PolyMesh` pieces triangulated into one `Mesh`, an
+//! outline, a stroke, a [`MaterialRec`], a [`ModifierRec`], a light ([`SunRec`], [`LampRec`]) or a [`CameraRec`].
+//!
+//! A tool that refuses (a shim says why, through [`refuse`]) stops the unit it was called from: the part is left out
+//! (`made` is false) and its `notes` say why, and the rest of the world is built.
+//!
+//! ```cone
+//! mod buildone;
+//! import stdio use *;
+//! import collections use *;
+//! import conescript use *;
+//! import partbuild use *;
+//!
+//! fn main() i32 {
+//!   var text = String.from("part hello\n");
+//!   text.append("  part lid: box(x: -1 ..= 1, y: -1 ..= 1, z: -1 ..= 1), material: plain(color(0.5, 0.5, 0.5))\n");
+//!   let reading = readWorld(text.view());
+//!   if reading.problems.len() > 0usize { return 1i32; }
+//!   let w = &reading.understood;
+//!   match PartBuilder.make(w, toolImports(&w.vocab, &w.names)) {
+//!     case let Ok(made) {
+//!       var builder = made;
+//!       var i = 0usize;
+//!       while i < w.order.len() {
+//!         let slot = *w.order[i];
+//!         let p = builder.buildPart(slot, w.nodes[slot].kind);
+//!         if !p.made { return 1i32; }
+//!         i = i + 1usize;
+//!       }
+//!     }
+//!     case let Err(problems) { return 1i32; }
+//!   }
+//!   0i32
+//! }
+//! ```
+//!
+//! # What it has
+//!
+//! - Read a world: [`readWorld`]
+//! - Build its parts: [`toolImports`], [`PartBuilder`], and the products [`PartProducts`] and [`PartLight`]
+//! - Materials and lights as data: [`MaterialRec`], [`WaterRec`], [`ModifierRec`], [`SunRec`], [`LampRec`], [`CameraRec`]
+//! - The values a tool holds in a handle: [`ToolValue`], read back with the `read...` functions such as [`readPieces`]
+//! - Mesh tools: [`smoothByAngle`], [`deleteFacesWhere`], [`weldBoundary`], [`fillSmallHoles`], [`uvSphere`] and others
+//! - A mesh file as a part's shape: [`readMeshFile`], with the caps `MESHFILE_MAX_...`
+//! - Edge patches: [`edgePatchMesh`]
 //
 // The table (conescript's Vocabulary) is written by a person as vocab.list and turned into Cone by gen_vocab.py
 // (gen/vocabgen.cone, committed). A shim is the one function that makes a row's call: it reads its arguments from
@@ -6,10 +57,6 @@
 // (ToolHandles) and writes its result over the same slots. A browser packs a call's arguments into slots (the table
 // says how many, and what each default is), calls the shim, and reads the result back. The checker reads the same
 // table, so the signatures are written once.
-//
-// This package knows sculpt and its brushes, not a window, a GPU or a renderer: what a shim makes is plain data (a
-// list of PolyMesh pieces, an outline, a spine, a stroke, a material, a modifier, a light, a camera), which each
-// browser maps to its own products.
 
 mod partbuild;
 
@@ -26,93 +73,146 @@ import detmath;
 import gltfimport use *;
 import imagedecode use sniff, ImageFormat;
 
-// How a surface answers light (the guide browser's Look, as plain data)
+/// How a surface answers light, as plain data: a plain or a physical material, with what it covers, reflects and gives off.
 pub struct MaterialRec {
-  pub color: Color;            // linear
-  pub physical: bool;          // physical(...): by roughness and metal; else plain(...)
+  /// The surface colour, in linear light.
+  pub color: Color;
+  /// True for a material made by roughness and metal (`physical(...)`); false for a plain one (`plain(...)`).
+  pub physical: bool;
+  /// How rough the surface is, from 0 (smooth) to 1 (matte). Used when `physical`.
   pub roughness: f32;
+  /// How metallic the surface is, from 0 (not at all) to 1 (fully). Used when `physical`.
   pub metal: f32;
-  pub covers: f32;             // how much of what is behind it is hidden: 1 opaque, below 1 see-through
-  pub coat: f32;               // a clear coat's strength, 0 none (physical only)
+  /// How much of what is behind the surface it hides: 1 is opaque, below 1 is see-through.
+  pub covers: f32;
+  /// The strength of a clear coat over the surface, 0 for none. Used when `physical`.
+  pub coat: f32;
+  /// How rough the clear coat is, from 0 (smooth) to 1 (matte).
   pub coatRoughness: f32;
-  pub reflects: f32;           // how much of the scene it mirrors, 0 the sky alone (physical only)
-  pub glow: Color;           // what it gives off itself, in nits (color times strength; black none): glowing(color:, strength:)
-  pub water: WaterRec;         // W446: moving water (water(...)); kind WATER_NONE for every other material
+  /// How much of the scene the surface mirrors; 0 shows the sky alone. Used when `physical`.
+  pub reflects: f32;
+  /// What the surface gives off itself, in nits: the colour times the strength, black for none (`glowing(color:, strength:)`).
+  pub glow: Color;
+  /// The moving water this material shows (`water(...)`); its `kind` is `WATER_NONE` for every other material.
+  pub water: WaterRec;
 }
 
-// W446 (FOR REVIEW: the spelling `water(...)` is a stand-in): what a water material carries. 'kind' is the shader's code
+/// The `WaterRec.kind` of a material that is not water.
 pub const WATER_NONE = 0u32;
+/// The `WaterRec.kind` of a waterfall.
 pub const WATER_FALL = 2u32;
+/// The `WaterRec.kind` of a pool that a waterfall lands in.
 pub const WATER_POOL = 3u32;
+/// The `WaterRec.kind` of the mist at the foot of a fall.
 pub const WATER_MIST = 4u32;
+/// What a water material carries: which kind of water it is and the numbers that shape it.
 pub struct WaterRec {
-  pub kind: u32;               // WATER_NONE, WATER_FALL, WATER_POOL or WATER_MIST
-  pub width: f32;              // a fall's width across, metres
-  pub height: f32;             // a fall's height above its foot, metres
-  pub speed: f32;              // how fast it moves (1: the default)
-  pub impact: Vec3;            // a pool's: where the fall lands, in the part's own space
+  /// Which water this is: `WATER_NONE`, `WATER_FALL`, `WATER_POOL` or `WATER_MIST`.
+  pub kind: u32;
+  /// A fall's width across, in metres.
+  pub width: f32;
+  /// A fall's height above its foot, in metres.
+  pub height: f32;
+  /// How fast the water moves; 1 is the default speed.
+  pub speed: f32;
+  /// For a pool, where the fall lands, in the part's own space.
+  pub impact: Vec3;
 }
 
+/// The water of a material that is not water: kind `WATER_NONE`, with speed 1.
 pub fn noWater() WaterRec { WaterRec(WATER_NONE, 0., 0., 1., Vec3(0., 0., 0.)) }
 
-// No glow: black
+/// The glow of a material that gives off no light: black.
 pub fn noGlow() Color { Color(0., 0., 0., 1.) }
 
-// A material with nothing said: grey, matte, opaque
+/// The material of a part whose world said none: grey, matte and opaque.
 pub fn greyMaterial() MaterialRec {
   MaterialRec(Color(0.5, 0.5, 0.5, 1.), false, 1., 0., 1., 0., 0.05, 0., noGlow(), noWater())
 }
 
-// What a modifier changes (its kind) and the numbers it carries
+/// The `ModifierRec.kind` of `translucent(covers:)`: `a` is how much it covers.
 pub const MOD_COVERS = 0u32;     // translucent(covers:): a = covers
+/// The `ModifierRec.kind` of `clearCoat(amount:, roughness:)`: `a` is the amount and `b` the roughness.
 pub const MOD_COAT = 1u32;       // clearCoat(amount:, roughness:): a = amount, b = roughness
+/// The `ModifierRec.kind` of `reflective(amount:)`: `a` is the amount.
 pub const MOD_REFLECTS = 2u32;   // reflective(amount:): a = amount
+/// The `ModifierRec.kind` of `glowing(color:, strength:)`: `a`, `b` and `c` are the colour's channels times the strength, in nits.
 pub const MOD_GLOWS = 3u32;      // glowing(color:, strength:): a, b, c = the color's channels times the strength, in nits
+/// A change to a material (translucent, clear coat, reflective or glowing), as a kind and up to three numbers.
 pub struct ModifierRec {
+  /// What the modifier changes: `MOD_COVERS`, `MOD_COAT`, `MOD_REFLECTS` or `MOD_GLOWS`.
   pub kind: u32;
+  /// The modifier's first number; what it means depends on `kind`.
   pub a: f32;
+  /// The modifier's second number; what it means depends on `kind`.
   pub b: f32;
+  /// The modifier's third number; what it means depends on `kind`.
   pub c: f32;
 }
 
-// sunLight(...): 'toSun' points to the sun; the light on a surface facing it is 'color' times 'lux'
+/// A sun, made by `sunLight(...)`: the light on a surface facing it is `color` times `lux`.
 pub struct SunRec {
+  /// The direction that points toward the sun.
   pub toSun: Vec3;
+  /// The colour of the sunlight.
   pub color: Color;
+  /// How bright the light is on a surface facing the sun, in lux.
   pub lux: f32;
+  /// True when the sun casts shadows.
   pub shadows: bool;
 }
 
-// spotLight(...) or pointLight(...), not yet placed: its aim is in its part's own frame
+/// A spot or point lamp, made by `spotLight(...)` or `pointLight(...)` and not yet placed. Its aim is in its part's own frame.
 pub struct LampRec {
+  /// The direction a spot lamp points, in the part's own frame. A point lamp has none that matters.
   pub aim: Vec3;
+  /// The colour of the lamp's light.
   pub color: Color;
+  /// How bright the lamp is, in candela.
   pub candela: f32;
+  /// How far the lamp's light reaches, in metres.
   pub reach: f32;
+  /// The size of the lamp's light source, in metres; 0 is a point.
   pub source: f32;
+  /// A spot lamp's cone angle, in radians; unused for a point lamp.
   pub cone: f32;
+  /// How much of a spot lamp's cone edge is softened, as an angle in radians.
   pub softEdge: f32;
+  /// True for a spot lamp, false for a point lamp.
   pub spot: bool;
+  /// True when the lamp casts shadows.
   pub shadows: bool;
 }
 
-// camera(...)
+/// A camera, made by `camera(...)`: how a picture is taken.
 pub struct CameraRec {
+  /// The lens's focal length, in metres (0.05 is a 50 mm lens).
   pub lens: f32;
+  /// How wide the aperture is; 0 (the default) keeps everything in focus.
   pub aperture: f32;
+  /// The distance in focus, in metres.
   pub focus: f32;
+  /// An exposure adjustment; 0 (the default) leaves the exposure as it is.
   pub exposure: f32;
 }
 
-// A brush stroke as written: the recipe carve resolves against the shape it is carved onto
+/// A brush stroke as written: the recipe that `carve` resolves against the shape it is carved onto.
 pub struct StrokeSpec {
-  pub kind: u32;               // sculptbrush's brush
-  pub hasAlong: bool;          // false: one dab at 'at'
-  pub along: sculpt.Profile;   // flat points on the side seen from 'onto'
+  /// Which brush makes the stroke (one of `sculptbrush`'s).
+  pub kind: u32;
+  /// False when the stroke is a single dab at `at`; true when it runs along `along`.
+  pub hasAlong: bool;
+  /// The flat points the stroke runs along, as seen from `onto`.
+  pub along: sculpt.Profile;
+  /// Where a single dab lands, as a flat point seen from `onto`.
   pub at: Vec2;
+  /// Which side of the shape the stroke is seen from; each flat point is carried straight onto the surface that faces this way.
   pub onto: Vec3;
+  /// The brush's radius, in metres.
   pub radius: f32;
-  pub given: f32;              // strength as written: negative takes away
+  /// The strength as written: a negative strength takes material away.
+  pub given: f32;
+  /// How much of each end of the stroke thins away, as a hand lifts: a fraction of its length, up to 0.49; 0 for none.
   pub ends: f32;
 }
 
