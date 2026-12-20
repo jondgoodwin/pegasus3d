@@ -1,15 +1,40 @@
-// noiseprotocol: the Noise Protocol Framework (revision 34) pattern NK, `Noise_NK_25519_ChaChaPoly_SHA256`, over OpenSSL 3's EVP.
-//
-// NK: the initiator (the browser) knows the responder's (the world server's) static X25519 key beforehand; the initiator stays
-// anonymous at this layer.
-//     <- s
-//     ...
-//     -> e, es
-//     <- e, ee
-// Two messages, one round trip. Each may carry a payload (the first's is encrypted under a key only the server can derive, the
-// second's under both ephemerals too). `split` then gives one cipher per direction, and `handshakeHash` is the value a statement is
-// bound to (the "channel binding" of Noise's section 11.2).
-//
+//! The Noise Protocol Framework (revision 34), pattern NK: `Noise_NK_25519_ChaChaPoly_SHA256`, an encrypted channel set up in one
+//! round trip.
+//!
+//! In NK the initiator (the browser) knows the responder's (the world server's) static X25519 key beforehand, and the initiator stays
+//! anonymous at this layer. The handshake is two messages: the initiator's `e, es` and the responder's `e, ee`. Each may carry a
+//! payload (the first's is encrypted under a key only the server can derive, the second's under both ephemerals too). When the
+//! handshake is finished, `split` gives one `CipherState` per direction, in a `Transport`, and `handshakeHash` is the value a
+//! statement is bound to (the "channel binding" of Noise's section 11.2).
+//!
+//! The responder makes a `HandshakeState` with `HandshakeState.asResponder` and its static secret; the initiator makes one with
+//! `HandshakeState.asInitiator` and the responder's public key. The initiator calls `writeMessage`, then `readMessage`; the responder
+//! calls `readMessage`, then `writeMessage`. The smaller pieces (`KeyPair`, `dh`, `hkdf`, `hmacSha256`, `sha256`, `zeroize`) are public too.
+//!
+//! ```cone
+//! mod noisedemo;
+//! import collections use *;
+//! import noiseprotocol use *;
+//!
+//! fn main() i32 {
+//!   let server = KeyPair.generate();
+//!   let prologue = List[u8]();
+//!   var ini = HandshakeState.asInitiator(prologue.view(), server.publicKey().view()).unwrap();
+//!   var res = HandshakeState.asResponder(prologue.view(), server.secretBytes().view()).unwrap();
+//!   let hello = List[u8]();
+//!   let m1 = ini.writeMessage(hello.view()).unwrap();
+//!   let got1 = res.readMessage(m1.view()).unwrap();
+//!   let m2 = res.writeMessage(hello.view()).unwrap();
+//!   let got2 = ini.readMessage(m2.view()).unwrap();
+//!   var a = ini.split().unwrap();
+//!   var b = res.split().unwrap();
+//!   let note = List[u8]();
+//!   let sealed = a.send.seal(note.view(), hello.view()).unwrap();
+//!   let opened = b.recv.open(note.view(), sealed.view());
+//!   if ini.finished() && res.finished() && opened is Some { 0i32 } else { 1i32 }
+//! }
+//! ```
+
 // What is OpenSSL's: X25519 (EVP_PKEY_derive), ChaCha20-Poly1305 (the tag is checked inside OpenSSL's decrypt, never by a loop
 // here), SHA-256 (EVP_Digest) and the random source. HMAC and HKDF are written here as the Noise spec defines them (section 4.3,
 // HMAC-based, not OpenSSL's HKDF API). Keys and secrets are zeroed (OPENSSL_cleanse) when their holder dies.
@@ -52,12 +77,12 @@ const CTRL_SET_TAG = 17i32;              // EVP_CTRL_AEAD_SET_TAG
 const TAG = 16usize;
 const MAX_COUNTER = 0xffffffffffffffffu64;   // reserved by the spec: never used as a nonce
 
-/// The protocol's name, hashed into the start of every handshake
+/// The protocol's name, "Noise_NK_25519_ChaChaPoly_SHA256", which both sides hash into the start of every handshake.
 pub const protocolName = "Noise_NK_25519_ChaChaPoly_SHA256";
 
 // ---- bytes ----
 
-/// n bytes from OpenSSL's random source
+/// Returns 'n' random bytes from OpenSSL's random source.
 pub fn randomBytes(n: usize) List[u8] {
   var out = List[u8]();
   out.resize(n, 0u8);
@@ -65,7 +90,7 @@ pub fn randomBytes(n: usize) List[u8] {
   out
 }
 
-/// Zeroes the bytes of 'b' where the compiler cannot drop the write
+/// Sets every byte of 'b' to zero, in a way the compiler cannot drop. Use it on a secret you are done with.
 pub fn zeroize(b: &mut List[u8]) {
   if b.len() > 0usize { OPENSSL_cleanse(b.viewMut() as *u8, b.len()); }
 }
@@ -92,7 +117,7 @@ fn zeros(n: usize) List[u8] {
 
 // ---- SHA-256, HMAC and HKDF (Noise section 4.3) ----
 
-/// SHA-256 of 'data' (32 bytes)
+/// Returns the SHA-256 hash of 'data' (32 bytes).
 pub fn sha256(data: &Array[u8]) List[u8] {
   var out = zeros(32usize);
   var scratch = zeros(1usize);                 // EVP_Digest wants a pointer even for no input
@@ -101,7 +126,7 @@ pub fn sha256(data: &Array[u8]) List[u8] {
   out
 }
 
-/// HMAC-SHA256 (RFC 2104) of 'data' under 'key', 32 bytes: H((K xor opad) || H((K xor ipad) || data)), the block 64 bytes
+/// Returns the HMAC-SHA256 (RFC 2104) of 'data' under 'key' (32 bytes); a key longer than the 64-byte block is hashed first.
 pub fn hmacSha256(key: &Array[u8], data: &Array[u8]) List[u8] {
   var k = if key.len > 64usize { sha256(key) } else { copyOf(key) };
   k.resize(64usize, 0u8);
@@ -117,16 +142,20 @@ pub fn hmacSha256(key: &Array[u8], data: &Array[u8]) List[u8] {
   out
 }
 
-/// What HKDF gives: two or three 32-byte outputs (the third is empty for the two-output form)
+/// What `hkdf` gives: two or three 32-byte outputs. They are zeroed when the value dies.
 pub struct Derived {
+  /// The first 32-byte output.
   pub first: List[u8];
+  /// The second 32-byte output.
   pub second: List[u8];
+  /// The third 32-byte output; it is empty when only two outputs were asked for.
   pub third: List[u8];
 
   fn final(self: &uni) { zeroize(&mut first); zeroize(&mut second); zeroize(&mut third); }
 }
 
-/// The spec's HKDF(chaining_key, input_key_material, num_outputs) for 2 or 3 outputs
+/// Returns the Noise spec's HKDF(chaining_key, input_key_material, num_outputs): three outputs when 'outputs' is 3 or more, and two
+/// otherwise.
 pub fn hkdf(chainingKey: &Array[u8], input: &Array[u8], outputs: usize) Derived {
   var temp = hmacSha256(chainingKey, input);
   var one = List[u8](); one.push(1u8);
@@ -146,7 +175,7 @@ pub fn hkdf(chainingKey: &Array[u8], input: &Array[u8], outputs: usize) Derived 
 
 // ---- X25519 ----
 
-/// The public key of a 32-byte X25519 secret, none if the secret is not 32 bytes
+/// Returns the public key of a 32-byte X25519 secret; the result is None if the secret is not 32 bytes.
 pub fn publicKeyOf(secret: &Array[u8]) Option[List[u8]] {
   if secret.len != 32usize { return None[List[u8]]; }
   let h = EVP_PKEY_new_raw_private_key(NID_X25519, null, secret as *u8, 32usize);
@@ -159,8 +188,8 @@ pub fn publicKeyOf(secret: &Array[u8]) Option[List[u8]] {
   Some[List[u8]](out)
 }
 
-/// The shared secret of X25519 between 'secret' and the other side's 'pub'; none if either is not 32 bytes or the result is
-/// all zero (a low-order point), which the Noise spec says to refuse
+/// Returns the X25519 shared secret between 'secret' and the other side's public key 'pk'. The result is None if either is not 32
+/// bytes or the shared secret is all zero (a low-order point), which the Noise spec says to refuse.
 pub fn dh(secret: &Array[u8], pk: &Array[u8]) Option[List[u8]] {
   if secret.len != 32usize || pk.len != 32usize { return None[List[u8]]; }
   let mine = EVP_PKEY_new_raw_private_key(NID_X25519, null, secret as *u8, 32usize);
@@ -188,14 +217,15 @@ pub fn dh(secret: &Array[u8], pk: &Array[u8]) Option[List[u8]] {
   Some[List[u8]](out)
 }
 
-/// An X25519 key pair; the secret is zeroed when it dies
+/// An X25519 key pair. The secret is zeroed when the pair dies.
 pub struct KeyPair {
   secret: List[u8];
   pk: List[u8];
 
+  /// Makes a new key pair from a random secret.
   pub fn generate() KeyPair { KeyPair.fromSecret(randomBytes(32usize).view()).unwrap() }
 
-  /// From a 32-byte secret (what 'secretBytes' gives back)
+  /// Makes the key pair of a 32-byte secret (what 'secretBytes' gives back); the result is None if the secret is not 32 bytes.
   pub fn fromSecret(secret: &Array[u8]) Option[KeyPair] {
     match publicKeyOf(secret) {
       case let Some(p) { Some[KeyPair](KeyPair(copyOf(secret), p)) }
@@ -203,9 +233,10 @@ pub struct KeyPair {
     }
   }
 
+  /// Returns a copy of the 32-byte public key.
   pub fn publicKey(self: &) List[u8] { copyOf(pk.view()) }
 
-  /// A copy of the 32-byte secret: the caller keeps it as it keeps any secret, and 'zeroize's it when done
+  /// Returns a copy of the 32-byte secret. Keep it as you keep any secret, and 'zeroize' it when done.
   pub fn secretBytes(self: &) List[u8] { copyOf(secret.view()) }
 
   fn final(self: &uni) { zeroize(&mut secret); }
@@ -265,41 +296,44 @@ fn aeadOpen(key: &Array[u8], counter: u64, ad: &Array[u8], sealed: &Array[u8]) O
   Some[List[u8]](out)
 }
 
-/// The spec's CipherState: a key and a counter. Sealing and opening advance the counter. A cipher with no key (the start of a
-/// handshake) passes bytes through.
+/// The Noise spec's CipherState: a ChaCha20-Poly1305 key and a counter. 'seal' and 'open' advance the counter. The key is zeroed
+/// when the cipher dies.
 pub struct CipherState {
   key: List[u8];
   n: u64;
 
-  /// A cipher under the 32-byte 'key', its counter at 0
+  /// Makes a cipher under the 32-byte 'key', its counter at 0.
   pub fn keyed(key: &Array[u8]) CipherState { CipherState(copyOf(key), 0u64) }
 
   fn bare() CipherState { CipherState(List[u8](), 0u64) }
 
+  /// Returns whether the cipher has a key. A cipher without one cannot seal or open.
   pub fn hasKey(self: &) bool { key.len() == 32usize }
 
-  /// The counter the next 'seal' and 'open' use
+  /// Returns the counter the next 'seal' and 'open' use.
   pub fn counter(self: &) u64 { n }
 
-  /// Sets the counter (a receiver that tracks its own window sets it before 'open')
+  /// Sets the counter; a receiver that tracks its own window sets it before 'open'.
   pub fn setCounter(self: &mut, counter: u64) { n = counter; }
 
-  /// ciphertext || tag of 'plain' with 'ad' authenticated, under the counter, which then advances; none with no key or if the
-  /// counter is used up
+  /// Returns the ciphertext followed by the 16-byte tag for 'plain', with 'ad' authenticated, under the counter, which then
+  /// advances. The result is None if the cipher has no key or the counter is the last value (all ones), which is never used.
   pub fn seal(self: &mut, ad: &Array[u8], plain: &Array[u8]) Option[List[u8]] {
     let r = self.sealAt(n, ad, plain);
     if r is Some { n = n + 1u64; }
     r
   }
 
-  /// The plaintext, or none if the tag fails (the counter then stays)
+  /// Returns the plaintext of 'sealed' (ciphertext and tag) with 'ad' authenticated, and advances the counter. The result is None if
+  /// the tag does not verify or the cipher has no key, and the counter then stays.
   pub fn open(self: &mut, ad: &Array[u8], sealed: &Array[u8]) Option[List[u8]] {
     let r = self.openAt(n, ad, sealed);
     if r is Some { n = n + 1u64; }
     r
   }
 
-  /// 'seal' under a counter the caller names, the cipher's own left as it is (a packet layer's own sequence number)
+  /// Does what 'seal' does under the counter 'counter', which the caller names, and leaves the cipher's own counter as it is. A
+  /// packet layer uses it with its own sequence number.
   pub fn sealAt(self: &, counter: u64, ad: &Array[u8], plain: &Array[u8]) Option[List[u8]] {
     if key.len() != 32usize || counter == MAX_COUNTER { return None[List[u8]]; }
     let out = aeadSeal(key.view(), counter, ad, plain);
@@ -307,7 +341,7 @@ pub struct CipherState {
     Some[List[u8]](out)
   }
 
-  /// 'open' under a counter the caller names
+  /// Does what 'open' does under the counter 'counter', which the caller names, and leaves the cipher's own counter as it is.
   pub fn openAt(self: &, counter: u64, ad: &Array[u8], sealed: &Array[u8]) Option[List[u8]] {
     if key.len() != 32usize || counter == MAX_COUNTER { return None[List[u8]]; }
     aeadOpen(key.view(), counter, ad, sealed)
@@ -357,17 +391,19 @@ struct SymmetricState {
   fn final(self: &uni) { zeroize(&mut ck); }
 }
 
-/// The two ciphers after the handshake, as one side uses them: 'send' for what it sends, 'recv' for what it receives
+/// The two ciphers after the handshake, as one side uses them.
 pub struct Transport {
+  /// The cipher for what this side sends.
   pub send: CipherState;
+  /// The cipher for what this side receives.
   pub recv: CipherState;
 }
 
 // ---- the handshake ----
 
-/// One side of a `Noise_NK_25519_ChaChaPoly_SHA256` handshake. The initiator writes, reads; the responder reads, writes.
-/// A message that cannot be taken (wrong turn, short, a failed tag, a bad key) gives none and leaves the handshake failed:
-/// make a new one.
+/// One side of a `Noise_NK_25519_ChaChaPoly_SHA256` handshake. The initiator calls `writeMessage` then `readMessage`; the responder
+/// calls `readMessage` then `writeMessage`. A message that cannot be taken (wrong turn, too short, a failed tag, a bad key) gives
+/// None and leaves the handshake failed: make a new one.
 pub struct HandshakeState {
   initiator: bool;
   sym: SymmetricState;
@@ -378,7 +414,8 @@ pub struct HandshakeState {
   step: i32;                  // messages done; 2 is finished, -1 is failed
   forcedE: List[u8];          // a given ephemeral secret (the test vectors'), or empty for a random one
 
-  /// The initiator, who knows the responder's static public key 'rs' (32 bytes); 'prologue' is mixed in, both sides having it
+  /// Makes the initiator's side, who knows the responder's static public key 'rs' (32 bytes; the result is None if it is not). Both
+  /// sides must give the same 'prologue', which is mixed into the handshake.
   pub fn asInitiator(prologue: &Array[u8], rs: &Array[u8]) Option[HandshakeState] {
     if rs.len != 32usize { return None[HandshakeState]; }
     var sym = SymmetricState.start(protocolName);
@@ -387,7 +424,8 @@ pub struct HandshakeState {
     Some[HandshakeState](HandshakeState(true, sym, List[u8](), copyOf(rs), List[u8](), List[u8](), 0i32, List[u8]()))
   }
 
-  /// The responder, holding the static secret 'secret' (32 bytes)
+  /// Makes the responder's side, holding the static secret 'secret' (32 bytes; the result is None if it is not). Both sides must
+  /// give the same 'prologue'.
   pub fn asResponder(prologue: &Array[u8], secret: &Array[u8]) Option[HandshakeState] {
     match publicKeyOf(secret) {
       case let Some(p) {
@@ -400,9 +438,11 @@ pub struct HandshakeState {
     }
   }
 
-  /// For the published test vectors only: use this 32-byte ephemeral secret rather than a random one
+  /// Makes this side use the given 32-byte ephemeral secret instead of a random one. It is for checking the published test vectors
+  /// only; a real handshake must not call it.
   pub fn withEphemeral(self: &mut, secret: &Array[u8]) { forcedE = copyOf(secret); }
 
+  /// Returns whether both messages are done, so that 'split' gives the ciphers.
   pub fn finished(self: &) bool { step == 2i32 }
 
   fn fail(self: &mut) { step = -1i32; }
@@ -412,7 +452,7 @@ pub struct HandshakeState {
     publicKeyOf(eSecret.view())
   }
 
-  /// The next message to send, carrying 'payload'; none when it is not this side's turn or something failed
+  /// Returns the next message to send, carrying 'payload'. The result is None when it is not this side's turn or something failed.
   pub fn writeMessage(self: &mut, payload: &Array[u8]) Option[List[u8]] {
     let myTurn = if initiator { step == 0i32 } else { step == 1i32 };
     if !myTurn { return None[List[u8]]; }
@@ -434,7 +474,8 @@ pub struct HandshakeState {
     Some[List[u8]](out)
   }
 
-  /// Takes the other side's next message; its payload, or none (and the handshake failed) if it cannot be taken
+  /// Takes the other side's next message 'message' and returns its payload. The result is None, and the handshake has failed, if the
+  /// message cannot be taken.
   pub fn readMessage(self: &mut, message: &Array[u8]) Option[List[u8]] {
     let myTurn = if initiator { step == 1i32 } else { step == 0i32 };
     if !myTurn || message.len < 32usize { if step >= 0i32 { self.fail(); } return None[List[u8]]; }
@@ -452,10 +493,10 @@ pub struct HandshakeState {
     }
   }
 
-  /// The handshake hash (32 bytes), the same on both sides once the messages are done; a statement is bound to it
+  /// Returns the handshake hash (32 bytes), the same on both sides once the messages are done. A statement is bound to it.
   pub fn handshakeHash(self: &) List[u8] { copyOf(sym.h.view()) }
 
-  /// The two ciphers, as this side uses them; none until the handshake is finished
+  /// Returns the two ciphers as this side uses them; the result is None until the handshake is finished.
   pub fn split(self: &) Option[Transport] {
     if step != 2i32 { return None[Transport]; }
     let d = hkdf(sym.ck.view(), List[u8]().view(), 2usize);
