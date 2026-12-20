@@ -84,7 +84,7 @@ A world may give a part a mesh made elsewhere, beside the shapes it describes as
 ### What the browser owes the language
 
 - **Where a rule lives** (on the server, on the client or on both) is open in [Local and connected](local-and-connected.md).
-- **The order of a step.** What happens in what order within one step of a zone's Sim is owned by [Sim](../actors/sim.md), which decides a reactive order; the manual's events and subscriptions pages follow it.
+- **The order of a step.** What happens in what order within one step of a scene's Sim is owned by [Sim](../actors/sim.md), which decides a reactive order; the manual's events and subscriptions pages follow it.
 - **What a handler may reach.** A handler reaches parts only through the language's interface, under a time budget with a watchdog. See [Strangers' worlds](strangers-worlds.md).
 
 ### How a world's code becomes something that runs

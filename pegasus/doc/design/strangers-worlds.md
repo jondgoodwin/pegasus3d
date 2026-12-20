@@ -21,12 +21,12 @@ Inherits: [The content language](content-language.md) (ConeScript is resilient; 
 - **A world learns only what Player hands over.** It forbids a world reading identity, devices, typing or body data on its own. `[design choice]`
 - **A stranger's world is never run as native code it supplied.** It forbids a server or a world sending compiled code for the browser to run. `[design choice]`
 - **A world that hangs stalls only itself:** its own Sims and nothing outside the world. It forbids a hung world stalling another world or the browser. `[design choice]`
-- **The smallest unit that can stall is a zone's Sim,** and a handler's budget bounds the stall to one step. A world's zones are separate Sims and do not stall each other. `[design choice]`
+- **The smallest unit that can stall is a scene's Sim,** and a handler's budget bounds the stall to one step. A world's scenes are separate Sims and do not stall each other. `[design choice]`
 - **What the person types into a focused page goes from Player straight to that page,** through no world. It forbids a world reading what the person types into a page. `[design choice]`
 
 ### The unit is the world
 
-- The line goes around the whole world: its zones and their Sims, its code and its memory.
+- The line goes around the whole world: its scenes and their Sims, its code and its memory.
 - A world may be local, with no network. A person building their own space on their own disk is in a world like any other, and the same line surrounds it.
 
 ### What a world's code may reach
@@ -63,13 +63,13 @@ ConeScript's resilience ([The content language](content-language.md)) means, for
 
 ### Designs not yet settled
 
-- **A world's memory.** Proposed: the memory a world's code uses (its behaviour state) belongs to its zone's Sim, with that Sim's own collector, and no other actor reads it. Recommended: yes.
+- **A world's memory.** Proposed: the memory a world's code uses (its behaviour state) belongs to its scene's Sim, with that Sim's own collector, and no other actor reads it. Recommended: yes.
 - **Secrets.** Proposed: a world that wants a secret keeps it in a field or rule that lives only on the server, out of the description anyone can download. Recommended: yes.
 - **What a world receives at entry.** Options: a statement from Player (a world's own id for the person, a chosen name and avatar, claims such as guest or an age band), with the world able to ask for grants; a conversation with the identity service. Recommended: the statement, and a world never reads identity on its own.
 - **Packages and imports.** Options: a world never names a package (packages are Cone code shipped with the browser) and imports parts, which are content under the same limits; or a world names approved packages. Recommended: the first, because a world that could name any package could name a network library.
 - **The web page sandbox.** Recommended: switched on for every stranger's page.
 - **How a stranger's code runs.** Three statements stand together: the language must not feel like two languages; the content language is much simpler than Cone and may get a generator of its own; the Loader compiles behaviour code to native code. Options: Cone's compiler restricted to what the language allows; a small generator of the content language's own; an interpreter first. Whatever turns a world's description into runnable form is attack surface and is treated so (fuzzed, budgeted). Recommended: the description always arrives as source and the browser's own generator, which emits only what the language allows and inserts the budget checks, turns it into runnable form. Which generator is not settled.
-- **Failure beyond one part.** What a person sees and what a world is told when a part fails to build, a handler is dropped, a zone's Sim dies or the server goes away; how a fault in one world's code is confined to it; how the browser shuts down cleanly; what recovery after a part's error means.
+- **Failure beyond one part.** What a person sees and what a world is told when a part fails to build, a handler is dropped, a scene's Sim dies or the server goes away; how a fault in one world's code is confined to it; how the browser shuts down cleanly; what recovery after a part's error means.
 - **Preparing and entering through a portal.** Whether preparing a far world and entering it are two requests to Player; what an imported portal part may do inside its host beyond its one request. Recommended: two requests.
 - **What a registry fetch reveals** about which parts and avatars are near whom. Recommended: caching close to readers, which hides most of it.
 
@@ -86,7 +86,7 @@ Not decided; taken up with safety and identity.
 - [Parts and imports](parts-and-imports.md): what an imported part is and whose authority it runs with.
 - [The person](person.md): identity, grants, the private body, safety and comfort.
 - [The content language](content-language.md): resilience, and why a world can name no thread, socket or file.
-- [Worlds and zones](worlds-and-zones.md): entering a world.
+- [Worlds and scenes](worlds-and-scenes.md): entering a world.
 - [The frame and its deadlines](frame-and-deadlines.md): why a world's code cannot delay the picture.
 - [Player](../actors/player.md): what Player hands over and the browser's own controls.
 - [Sim](../actors/sim.md): handlers, their budget and the world's heap.

@@ -83,10 +83,10 @@ it yields to a principle wherever the two meet, and it is the first thing to que
 | Local data and local ownership are preferred | [Isolation and ownership](isolation.md) | a shared structure where an owned one would do |
 | The server owns the truth of a shared world; a world with no server runs whole on the person's machine | [Local and connected](local-and-connected.md) | a client's word deciding a shared outcome; a world that needs a server to run alone |
 | A body's position is relative to the moving thing it stands on, and the eyes are placed at the last moment | [Local and connected](local-and-connected.md) | a rider corrected because the platform moved; solving a moving platform by knowing its path |
-| A zone is closed and simulated by its own Sim; a person is in one zone at a time | [Worlds and zones](worlds-and-zones.md) | state shared live between zones; a person simulated in two places |
-| An instance starts from the zone's definition or a save, never from a live copy | [Worlds and zones](worlds-and-zones.md) | copying a running zone |
-| World-wide state is distinct from zone state | [Worlds and zones](worlds-and-zones.md) | a zone's Sim owning what must outlive or span zones |
-| The browser offers the superset of mechanisms; a world's builder chooses the policies | [Worlds and zones](worlds-and-zones.md) | one world's rules built into the browser |
+| A scene is closed and simulated by its own Sim; a person is in one scene at a time | [Worlds and scenes](worlds-and-scenes.md) | state shared live between scenes; a person simulated in two places |
+| An instance starts from the scene's definition or a save, never from a live copy | [Worlds and scenes](worlds-and-scenes.md) | copying a running scene |
+| World-wide state is distinct from scene state | [Worlds and scenes](worlds-and-scenes.md) | a scene's Sim owning what must outlive or span scenes |
+| The browser offers the superset of mechanisms; a world's builder chooses the policies | [Worlds and scenes](worlds-and-scenes.md) | one world's rules built into the browser |
 | Player acts on behalf of the human at this machine | [The person](person.md) | anything that is not the human at this machine being a Player |
 | The avatar is a part in the world and its behaviour is always the world's; which avatar, and how its camera is set, are the person's | [The person](person.md) | an avatar that brings its own rules into a world |
 | An action is one data structure everywhere: a verb, a receiver, parameters | [Actions and triggers](actions-and-triggers.md) | a second encoding of "do this" in any actor |
@@ -111,7 +111,7 @@ could have gone the other way.
 | [Strangers' worlds](strangers-worlds.md) | One world cannot affect another, or the browser | the island's world is trusted compiled code with no watchdog; the studio's worlds carry almost no code |
 | [Isolation and ownership](isolation.md) | The means of isolation is chosen per structure | data is moved between actors in the island; several structures are built or held twice |
 | [Local and connected](local-and-connected.md) | The server owns a shared world's truth; a world alone runs whole on one machine | two modes in the island; the studio has no network play |
-| [Worlds and zones](worlds-and-zones.md) | A world is zones, each closed and simulated alone, with world-wide state apart | one world, one zone, in both programs; the island's portal joins two places in one scene |
+| [Worlds and scenes](worlds-and-scenes.md) | A world is scenes, each closed and simulated alone, with world-wide state apart | one world, one scene, in both programs; the island's portal joins two places in one scene |
 | [The person](person.md) | Player acts for the human; the avatar is the world's part and the person's choice | a name at join in the island; no identity in the studio |
 | [Actions and triggers](actions-and-triggers.md) | One reactive currency from device to world | five encodings of an action across the two programs |
 | [Parts and imports](parts-and-imports.md) | Worlds are built of parts, their own and imported | no import in either program |
@@ -125,7 +125,7 @@ could have gone the other way.
 | Audio | Sound out on time | the mixer and the speakers | [Audio](../actors/audio.md) |
 | Render | The picture on time; the only submitter to the GPU; reads the head pose | the GPU's resources; the display and headset; draw meshes and textures | [Render](../actors/render.md) |
 | Player | Acts for the human at this machine | the session, settings, devices and bindings | [Player](../actors/player.md) |
-| Sim | Everything that changes the parts of one zone; one program in three roles: whole, server, client | parts and their state, the shapes, physics, the world's code | [Sim](../actors/sim.md) |
+| Sim | Everything that changes the parts of one scene; one program in three roles: whole, server, client | parts and their state, the shapes, physics, the world's code | [Sim](../actors/sim.md) |
 | Loader | Assets in, and built | transports, the build pipeline | [Loader](../actors/loader.md) |
 | Surfaces | Live 2-D pictures: documents, web pages, the desktop | each producer's source and picture | [Surfaces](../actors/surfaces.md) |
 
@@ -140,9 +140,10 @@ One meaning each. Where the ConeScript manual uses a word differently, the entry
 | Word | Meaning |
 |---|---|
 | World | The whole thing a builder publishes and a person enters. |
-| Zone | One closed, separately simulated piece of a world. A world has one or more. The manual calls this a scene; which word stays is open. |
-| Instance | One running copy of a zone, started from its definition or a save. |
-| Region | Reserved for a later idea: part of a world too big for one server, drawn across its borders. Not a zone. |
+| Scene | One closed, separately simulated piece of a world. A world has one or more. ConeScript uses the same word. |
+| Zone | Kept for the space that notices who is inside it, `area` today. Not used in these notes until its form is agreed. Before 20 Dec 2026 these notes said zone for a scene, and some names in the code still do. |
+| Instance | One running copy of a scene, started from its definition or a save. |
+| Region | Reserved for a later idea: part of a world too big for one server, drawn across its borders. Not a scene. |
 | Part | The unit a world is made of: a node in the world's tree. |
 | Being | A part that acts: an avatar, a villager. |
 | Avatar | The being a person inhabits. Its camera is a part of it. |
@@ -151,7 +152,7 @@ One meaning each. Where the ConeScript manual uses a word differently, the entry
 | Action | The data structure that says "do this": a verb, a receiver, parameters. |
 | Trigger | A stimulus and its response; the response is one or more actions. |
 | Design choice | A rule chosen in the design work to serve the principles; not a principle. |
-| Whole, server and client Sim | The three roles of the one Sim program: whole (local play: it holds the truth and runs every rule), server (the truth of a shared zone), client (on the person's machine in a shared zone). |
+| Whole, server and client Sim | The three roles of the one Sim program: whole (local play: it holds the truth and runs every rule), server (the truth of a shared scene), client (on the person's machine in a shared scene). |
 | State | A message whose newest version replaces the older ones; a missed one costs nothing. |
 | Platform | A part other bodies stand on or ride; its frame of reference is the platform's frame. "Frame" alone means one drawn picture. |
 | Grant | A permission the person gives a world, such as the microphone. |
@@ -159,14 +160,14 @@ One meaning each. Where the ConeScript manual uses a word differently, the entry
 | Binding | A trigger whose stimulus is a device signal. |
 | Handler | A trigger's response when it is code in the world's language. |
 | Message | What actors send each other. An action travels inside one. |
-| Snapshot | The state of a zone's parts after one step, published whole and never changed. |
+| Snapshot | The state of a scene's parts after one step, published whole and never changed. |
 | Latest value | Data whose newest version is all that matters: one writer overwrites, readers never wait. |
 | Event | A message that must arrive once, in order. |
 | Bulk | A large transfer accepted over many frames. |
 | Move | Handing a thing to a new owner; the sender no longer has it. |
 | Content key | The identity of a built thing: what was built, from what, with what arguments. A part refers to its content by key. |
 | Surface | A live 2-D picture with its own source and clock, shown on a part. |
-| Step | One fixed advance of a zone's simulation. |
+| Step | One fixed advance of a scene's simulation. |
 
 ## The manual
 
@@ -177,7 +178,7 @@ say what the browser must do and why. Where a decided design changes what a page
 |---|---|
 | actions, events, subscriptions, behaviors | [Actions and triggers](actions-and-triggers.md), [Sim](../actors/sim.md) |
 | visitors, avatars, outside | [The person](person.md), [Strangers' worlds](strangers-worlds.md) |
-| worlds, portals | [Worlds and zones](worlds-and-zones.md) |
+| worlds, portals | [Worlds and scenes](worlds-and-scenes.md) |
 | loading | [Arrival](arrival.md) |
 | distribution | [Local and connected](local-and-connected.md) |
 | parts, designs, packages, composing | [Parts and imports](parts-and-imports.md) |
@@ -212,7 +213,7 @@ its consumers.
 | Fact | Owner | Consumers |
 |---|---|---|
 | The six actors and what each owns | this index | every actor note; the message table |
-| The meaning of zone, action and trigger | this index | every note; the manual's worlds, actions and events pages |
+| The meaning of scene, action and trigger | this index | every note; the manual's worlds, actions and events pages |
 | What a snapshot holds and who reads it | [Sim](../actors/sim.md) | Render, Audio, Network |
 | The order of a step | [Sim](../actors/sim.md) | Actions and triggers; The content language; the manual's events and subscriptions pages |
 | Sim's three roles, and the protocol of connected play | [Sim](../actors/sim.md) | Local and connected, Network, Server |
