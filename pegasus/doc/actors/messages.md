@@ -52,7 +52,7 @@ Proposed: a stream of microphone samples is bulk. Recommended: this.
 
 The rows listed under Design choices are decided; the others are proposed, and are the working standard the actor notes' proposed handshakes follow until they are settled. The mark **T** in the last column is a trigger: a message that names its handler in the content language.
 
-"Sim" is a zone's Sim. "client Sim" and "server Sim" are its two versions ([Sim](sim.md)). A row marked (open) depends on a question held in the note it names.
+"Sim" is a scene's Sim. "client Sim" and "server Sim" are its two versions ([Sim](sim.md)). A row marked (open) depends on a question held in the note it names.
 
 | From → to | Message | Kind | T |
 |---|---|---|---|
@@ -67,7 +67,7 @@ The rows listed under Design choices are decided; the others are proposed, and a
 | Render → Player, client Sim | frame time; head and hands as drawn (whether Audio reads it is open: [Audio](audio.md)) | latest value | |
 | Player → Audio | inhabiting X (the listener's avatar) | event | |
 | Player → Audio | who may hear the microphone (open: [Player](player.md), the microphone) | event | |
-| Audio → Player | the microphone, for whoever Player allows (open: [Player](player.md), the microphone; and [Audio](audio.md) and [Network](network.md), for how it reaches people in a zone) | bulk (stream) | |
+| Audio → Player | the microphone, for whoever Player allows (open: [Player](player.md), the microphone; and [Audio](audio.md) and [Network](network.md), for how it reaches people in a scene) | bulk (stream) | |
 | Player → Surface | keys, text, pointer on the focused surface | event | |
 | Player ↔ identity service | sign-in; the account, synced settings, and a signed statement for a world (open: [Player](player.md), identity) | event | |
 | client Sim → Render, Audio | the snapshot after each step, never changed after publishing | latest value | |
@@ -75,14 +75,14 @@ The rows listed under Design choices are decided; the others are proposed, and a
 | client Sim → Render | one-off effects (a burst of particles) | event | |
 | Sim → Loader | build content K for part P, at a priority set by nearness | event | |
 | Sim → Loader | priorities changed; part P no longer uses K | state; event | |
-| Sim → Loader | write this world back to its origin (an edit saved) (open: [Worlds and zones](../design/worlds-and-zones.md)) | bulk | |
+| Sim → Loader | write this world back to its origin (an edit saved) (open: [Worlds and scenes](../design/worlds-and-scenes.md)) | bulk | |
 | Player → Loader | open world W for Sim S, which Player has started | event | |
 | Loader → Sim | the world image and Sim units | move | |
 | Loader → Sim | collision shape, pick shape, navigation mesh, behaviour code for K | move | T (`Arrived` on P) |
 | Loader → Sim | the origin's file changed (local worlds): new content for K | move | T (`Changed`) |
 | Loader → Render | the mesh for a mesh key; the material and its textures for a material key | bulk (move) | |
 | Render → Loader | K dropped (eviction, device lost): re-supply if still used; memory budget left | event; state | |
-| Render → Loader | want: part P of this zone needs its level L drawn (Render sends it only when its pick changes; the Loader keeps the last one for a part Sim has not asked for yet and serves it after Sim's ask) | event | |
+| Render → Loader | want: part P of this scene needs its level L drawn (Render sends it only when its pick changes; the Loader keeps the last one for a part Sim has not asked for yet and serves it after Sim's ask) | event | |
 | Loader → Audio | decoded samples for K | bulk (move) | |
 | Surface → Render | newest picture, with its changed rectangle (open: [Surfaces](surfaces.md)) | latest value | |
 | Render → Surface | visible or not, size on screen (open: [Surfaces](surfaces.md)) | latest value | |
@@ -92,14 +92,14 @@ The rows listed under Design choices are decided; the others are proposed, and a
 | client Sim ↔ server Sim | actions, joins, creations, possession, world events | event | T (server side) |
 | server Sim → client Sim | on joining: declarations (ids, places, platforms, areas, content keys) | bulk | |
 | client Loader ↔ an origin's server | assets | bulk, on its own connection or a lower-priority stream | |
-| Sim (zone A) → Player → Sim (zone B) | crossing a portal: prepare X at R; enter X at R; admit at R; admitted (avatar, camera); release in A (the order in [Worlds and zones](../design/worlds-and-zones.md), crossing a portal) | event | T (`Entered` in B, `Left` in A) |
+| Sim (scene A) → Player → Sim (scene B) | crossing a portal: prepare X at R; enter X at R; admit at R; admitted (avatar, camera); release in A (the order in [Worlds and scenes](../design/worlds-and-scenes.md), crossing a portal) | event | T (`Entered` in B, `Left` in A) |
 | Sim ↔ world's owner | (open: [Sim](sim.md)) | | |
 | Sim inside (between parts) | triggers: `Entered`, `Left`, `Rang`, `Dusk`, `Dawn`, a handler's message to another part | event | T |
 
 Reading the table:
 - A world's character, run by an AI, has no row: where it lives is open in [The person](../design/person.md).
 - Who owns the microphone is open in [Player](player.md); the rows that depend on it are marked. The head pose itself is read last by Render and never travels as a message ([The frame and its deadlines](../design/frame-and-deadlines.md)); Render reads the headset and publishes the pose as drawn.
-- Rows marked (open): each question is held in the note the row names: the browser interface as a local world (Player), the steps of crossing a portal (Worlds and zones), the world's owner (Sim), writing a world back to its origin (Worlds and zones), and how the microphone reaches other people (Audio, Network).
+- Rows marked (open): each question is held in the note the row names: the browser interface as a local world (Player), the steps of crossing a portal (Worlds and scenes), the world's owner (Sim), writing a world back to its origin (Worlds and scenes), and how the microphone reaches other people (Audio, Network).
 
 ### Questions the table raises
 

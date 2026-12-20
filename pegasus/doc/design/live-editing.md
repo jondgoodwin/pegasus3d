@@ -10,7 +10,7 @@ This note covers changing a world while it runs: creating and destroying parts, 
 
 **Changing a world's code reloads the world.** It forbids swapping code under a running instance.
 
-Inherits: [Parts and imports](parts-and-imports.md) (a part is an id, and Sim owns the live parts), [Worlds and zones](worlds-and-zones.md) (an instance starts from the zone's definition or a save), [Arrival](arrival.md) (new content reaches a part as any content does).
+Inherits: [Parts and imports](parts-and-imports.md) (a part is an id, and Sim owns the live parts), [Worlds and scenes](worlds-and-scenes.md) (an instance starts from the scene's definition or a save), [Arrival](arrival.md) (new content reaches a part as any content does).
 
 ## The design
 
@@ -27,7 +27,7 @@ Inherits: [Parts and imports](parts-and-imports.md) (a part is an id, and Sim ow
 
 ### Changing a world's code
 
-Changing a world's code reloads the world: the running instance ends and a new instance starts from the changed definition ([Worlds and zones](worlds-and-zones.md)). Nothing swaps code under a running instance, and an instance is never copied live. What state survives a reload is open.
+Changing a world's code reloads the world: the running instance ends and a new instance starts from the changed definition ([Worlds and scenes](worlds-and-scenes.md)). Nothing swaps code under a running instance, and an instance is never copied live. What state survives a reload is open.
 
 ## What exists today
 

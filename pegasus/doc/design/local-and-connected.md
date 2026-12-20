@@ -2,7 +2,7 @@
 
 `[planned]`
 
-This note follows one concern across every actor: how a zone plays on one machine alone and on many machines together. It takes the position that the server owns the truth of a shared world, that a client Sim predicts what the person controls, that a world with no server runs whole on the person's machine, and that a rider is held in the frame of what it stands on. Much of the detail (interpolation delay, where a world's rules run, how a takeover runs) is open. Today the island plays alone by turn-taking and connected by overlapping, in two modes; the studio has no network play.
+This note follows one concern across every actor: how a scene plays on one machine alone and on many machines together. It takes the position that the server owns the truth of a shared world, that a client Sim predicts what the person controls, that a world with no server runs whole on the person's machine, and that a rider is held in the frame of what it stands on. Much of the detail (interpolation delay, where a world's rules run, how a takeover runs) is open. Today the island plays alone by turn-taking and connected by overlapping, in two modes; the studio has no network play.
 
 ## Principles
 
@@ -10,7 +10,7 @@ This note follows one concern across every actor: how a zone plays on one machin
 
 **A body's position is relative to the moving thing it stands on, and the eyes are placed at the last moment.** It forbids correcting a rider because the platform moved, and solving a moving platform by knowing its path.
 
-Inherits: [the index](_index.md), [Worlds and zones](worlds-and-zones.md) (a Sim simulates one zone).
+Inherits: [the index](_index.md), [Worlds and scenes](worlds-and-scenes.md) (a Sim simulates one scene).
 
 ## The design
 
@@ -67,20 +67,20 @@ Taking over another being, spectating and riding are each a change of what the p
 
 ### Designs not yet settled
 
-- **Where a world's rules run** is settled by the file they are in, not by a `lives:` on each rule ([Worlds and zones](worlds-and-zones.md), a world's state and its rendering): the state file's rules run on the server (or whole on the client of a world with no server), the rendering's on every machine. The manual's distribution page, which gives each rule a place of its own, changes to match. What stays open here is client prediction of the world's code, which comes later and writes to predicted copies.
+- **Where a world's rules run** is settled by the file they are in, not by a `lives:` on each rule ([Worlds and scenes](worlds-and-scenes.md), a world's state and its rendering): the state file's rules run on the server (or whole on the client of a world with no server), the rendering's on every machine. The manual's distribution page, which gives each rule a place of its own, changes to match. What stays open here is client prediction of the world's code, which comes later and writes to predicted copies.
 - **The takeover sequence when connected.** Proposed: Player asks the client Sim to inhabit the being, the server Sim checks the person's privilege and replies, Player tells Render and Audio, and the client Sim starts predicting the new body from Sim's state.
 - **Crossing between frames.** Recommended, from the ship model: show the ship predicted to the present near an exit, and have the server accept the pose the person drew within 1 m.
 - **Declared motion.** Whether a world may declare a motion as data (a balloon's path) as an optional smoothing. Recommended: yes, as an option only.
 - **Interpolation delay and snapshot rate.** How far in the past others are drawn, and how often the server publishes, are unmeasured for the new browser; the island's constants are 100 ms and 30 a second. The delay is also the lever left on near-miss fairness: how old the person's view is.
 - **Still hard for platforms.** Moving between frames; a pilot's correction, which moves everyone aboard (a decaying offset on the frame); firing from a deck; a ship's roll and comfort in a headset; whether a tilted deck works with the platform's collision shape. None is designed.
-- **Failure.** What the person sees, and what a world is told, when the server goes away or a zone's Sim stops.
+- **Failure.** What the person sees, and what a world is told, when the server goes away or a scene's Sim stops.
 
 ## What lives elsewhere
 
 - [Sim](../actors/sim.md): the step, the client and server versions, the snapshot, handlers and their budget.
 - [Network](../actors/network.md): what crosses the wire, state and event streams, the library both the client Sim and the Loader use.
 - [Server](../actors/server.md): the program that runs a shared world.
-- [Worlds and zones](worlds-and-zones.md): zones, instances, entering a world.
+- [Worlds and scenes](worlds-and-scenes.md): scenes, instances, entering a world.
 - [The frame and its deadlines](frame-and-deadlines.md): Render's deadline, the test mode, the head pose.
 - [The person](person.md): inhabiting, the camera, the avatar.
 - [The content language](content-language.md): where a rule lives, as an author writes it.

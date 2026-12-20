@@ -37,7 +37,7 @@ interface), [Isolation and ownership](isolation.md) (where to isolate).
 - Editing, creating and destroying objects while a world runs: [Live editing](live-editing.md).
 
 ### How a world reaches parts
-A world never reaches into the scene: it reaches parts only through its door. What a world may ask is the language's
+A world never reaches into the drawn scene: it reaches parts only through its door. What a world may ask is the language's
 interface, under the limits in [Strangers' worlds](strangers-worlds.md).
 
 ### Importing parts
@@ -50,7 +50,7 @@ interface, under the limits in [Strangers' worlds](strangers-worlds.md).
 - Its look is its own capability and is not necessarily a live window.
 - On proximity, a button or another trigger, it gets ready: the far world is made ready and visible through it.
 - On entry it sends an action telling the browser that a new world is being entered. The action goes to Player, and
-  Player runs the entering sequence (see [Worlds and zones](worlds-and-zones.md)).
+  Player runs the entering sequence (see [Worlds and scenes](worlds-and-scenes.md)).
 - For now, a portal prepares its far world only when the person explicitly asks. Preparing fetches from the far world's
   server, which would otherwise learn the person's address before the person chose to go.
 
@@ -107,7 +107,7 @@ The island is `C:\src\pegasus3d` master (`browser/src/`); the studio is the bran
   frees GPU content nobody uses and re-supplies after eviction.
 - **Ids.** Options: one registry with a global pool of ids, shared by everything; or two layers, a dense
   generation-checked id inside a world, and for what crosses a boundary a world id (a domain and path for authored
-  parts, an authority's namespace and a counter for spawned ones). Recommended: ids belong to the world, each zone's Sim
+  parts, an authority's namespace and a counter for spawned ones). Recommended: ids belong to the world, each scene's Sim
   allocating within it, and what crosses a boundary is a handle the browser maps, because the isolation line around a
   world forbids a pool shared with a stranger's world and two worlds met in a portal may number their parts alike.
   Related: authored parts' ids must not depend on the order content arrives, since arrival is progressive; the
@@ -133,7 +133,7 @@ The island is `C:\src\pegasus3d` master (`browser/src/`); the studio is the bran
 
 - [The person](person.md): a person's avatar, its camera, and the registry choice per world.
 - [Arrival](arrival.md): the content key, and a part showing when its content is resident.
-- [Worlds and zones](worlds-and-zones.md): entering a world, zones, and what travels with the person.
+- [Worlds and scenes](worlds-and-scenes.md): entering a world, scenes, and what travels with the person.
 - [Strangers' worlds](strangers-worlds.md): what an imported part's code may reach.
 - [The content language](content-language.md): how a world's parts are written.
 - [Sim](../actors/sim.md) and [Loader](../actors/loader.md): owners of the live parts and of what is built.
