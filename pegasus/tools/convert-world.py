@@ -14,7 +14,8 @@ convert exactly stays old, with a note); 0 `solid: false`; 3 plain( -> matte(; 2
 `material: if ... { } else { }` (brackets from an earlier run come off). One way to say "where" (21 Dec): 7 `area(self, SHAPE)`
 becomes a `zone NAME: SHAPE, at: p;` line; 8 a shape's own `at:` becomes `move(shape, by: p)`; 9 every range box left (nested in
 join/union/let/var/move/turn, or a part's own that rule 4 could not put in `at:`) becomes `move(box(width, height, depth), by: centre)`;
-only a mistake world's deliberate mistake (backward range, a unit bound, an unclosed fixture) keeps the old `box(x: ..)`. Run again over a converted file and nothing changes
+only a mistake world's deliberate mistake (backward range, a unit bound, an unclosed fixture) keeps the old `box(x: ..)`. 10 `union(a, b)`
+and `difference(a, b)` take one list of shapes: `union([a, b])`, `union([a, b], crease: 1)`. Run again over a converted file and nothing changes
 (every rule leaves alone what is already in the new form; tested over every tracked .ddd by convert-world-test.py).
 
 How it works: a file is read as the old lexer reads it (a thing is a logical line: its physical lines, joined while a bracket is
@@ -230,6 +231,7 @@ class Doc:
         self.zones = []                   # (file, line, name) of each area made a zone
         self.wrapped = 0                  # boxes wrapped in move (rule 9)
         self.moved_at = 0                 # shapes whose at: became a move (rule 8)
+        self.listed = 0                   # union and difference calls turned from a pair into a list (rule 10)
         self.materials = material_calls()
         self.lights = light_calls()
         self.read(text)
@@ -789,6 +791,39 @@ def rule_9_box_in_move(doc):
             doc.wrapped += 1
 
 
+def pair_boolean(thing):
+    """The last call `union(a, b)`, `difference(a, b)` of the thing written as a pair (two shapes by position, then perhaps a
+    crease), as (first, close, new text), or None if there is none."""
+    for name, i, j, m in reversed(find_calls(thing, {'union', 'difference'})):
+        inner = text_of(thing.toks[j + 1:m])
+        args = split_top(inner)
+        if args is None:
+            continue
+        args = [a.strip() for a in args]
+        plain = [a for a in args if a and not re.match(r'[A-Za-z_]\w*\s*:(?!:)', a)]
+        labelled = [a for a in args if a and a not in plain]
+        if len(plain) == 3:
+            labelled.append('crease: ' + plain.pop())      # the old third position was the crease
+        if len(plain) != 2:
+            continue
+        return i, m, '%s(%s)' % (name, ', '.join(['[%s]' % ', '.join(plain)] + labelled))
+    return None
+
+
+def rule_10_boolean_lists(doc):
+    """`union(a, b)`, `difference(a, b)` (and a crease, `union(a, b, crease: 1)`) take their shapes as one list: `union([a, b])`,
+    `union([a, b], crease: 1)`. A call inside another is done innermost last-first, so each is read again after the one before.
+    `intersection([a, b])` is new and has no old form."""
+    for t in doc.live():
+        while True:
+            got = pair_boolean(t)
+            if got is None:
+                break
+            i, m, text = got
+            t.replace(i, m, text)
+            doc.listed += 1
+
+
 def rule_0_not_solid(doc):
     """Water, glows, fire and the sky say `solid: false` (a part is solid unless it says so), as the last setting: a part whose
     material is glow, water, pondWater, sea or sky, or whose shape is islandSea(...) or water(...). Not a material's own
@@ -893,7 +928,7 @@ def closes_at_end(toks, sig):
     return True
 
 
-RULES = [rule_5_solid, rule_7_zone, rule_4_box, rule_8_shape_at, rule_9_box_in_move, rule_0_not_solid, rule_3_matte, rule_2_kind_words, rule_1_blocks, rule_6_bare_if]
+RULES = [rule_5_solid, rule_7_zone, rule_4_box, rule_8_shape_at, rule_9_box_in_move, rule_10_boolean_lists, rule_0_not_solid, rule_3_matte, rule_2_kind_words, rule_1_blocks, rule_6_bare_if]
 
 
 # ---- the text out
