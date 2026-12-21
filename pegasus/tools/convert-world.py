@@ -8,8 +8,11 @@ usage: convert-world.py FILE.ddd ...          rewrite each file in place; print 
 
 The language's written form keeps changing while Jon goes through it. A change to the form is made HERE (a new rule, or an
 edit to one), then this is run over every world: worlds are never edited by hand for it. The rule is the manual's page for the form;
-each is one function below, called in the order of RULES. Run again over a converted file and nothing changes (every rule
-leaves alone what is already in the new form).
+each is one function below, called in the order of RULES: 5 solid(self, derived) goes; 4 box(x: a ..= b ...) becomes
+box(width, height, depth) with the bottom centre in `at:` (expressions, rotation and portal-card boxes included; a box it cannot
+convert exactly stays old, with a note); 0 `solid: false`; 3 plain( -> matte(; 2 kind words; 1 braces and semicolons; 6 a bare
+`material: if ... { } else { }` (brackets from an earlier run come off). Run again over a converted file and nothing changes
+(every rule leaves alone what is already in the new form; tested over every tracked .ddd by convert-world-test.py).
 
 How it works: a file is read as the old lexer reads it (a thing is a logical line: its physical lines, joined while a bracket is
 open or a line ends in ','; things nest by indentation) into Things whose text is kept as tokens, so what a rule does not touch
