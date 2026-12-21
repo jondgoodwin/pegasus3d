@@ -77,7 +77,7 @@ try {
   # (--cross-back-at never fires; it gives each later zone 900 steps, 15 s, in place of 300: the card to the missing world must reach
   # the 10 s crossing limit before that world's zone, which never gets a world to hold at, ends the headless run.)
   $m =(Get-Content (Join-Path $worlds 'cardshub.ddd') -Raw) -replace '(?m)^world cardshub\b', 'world cardsa' -replace 'to: cardsb, as: card, title: "Desert"', 'to: cardsd, as: card, title: "Desert"' `
-    -replace 'to: "https://localhost:@PORT@/cardsb.ddd"', 'to: cardsserver' -replace 'to: cardsb, as: card, title: "Far card"', 'to: nowhere, as: card, title: "Nowhere"' -replace 'at: \(0, 0.97, -4.5\)', 'at: (0, 1.3, -1.0)'
+    -replace 'to: "https://localhost:@PORT@/cardsb.ddd"', 'to: cardsserver' -replace 'to: cardsb, as: card, title: "Far card"', 'to: nowhere, as: card, title: "Nowhere"' -replace 'at: \(0, 0.97, -4.5\)', 'at: (0, 1.15, -1.0)'   # the card's middle stays at 1.3: a Guide 1 box stands on its origin
   Set-Content (Join-Path $dir 'cardsa.ddd') $m -NoNewline
   $d = (Get-Content (Join-Path $worlds 'cardsb.ddd') -Raw) -replace '(?m)^world cardsb\b', 'world cardsd' -replace 'to: cardshub\b', 'to: cardsa' -replace 'at: \(0, 0.97, 2.5\)', 'at: (0, 0.97, 5.0)' -replace 'at: \(0, 0, 2.4\)', 'at: (0, 0, 4.9)'
   Set-Content (Join-Path $dir 'cardsd.ddd') $d -NoNewline
