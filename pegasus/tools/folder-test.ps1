@@ -1,5 +1,5 @@
 # A server that reads its world from a folder (W160), end to end on loopback. Run from anywhere:  pwsh tools\folder-test.ps1 [-Url ADDRESS]
-# The folder is pegasus\worlds; clients fetch the world from -Url (default Jon's server), over https:
+# The folder is pegasus\worlds; clients fetch the world from -Url (default: the folder itself, served on loopback), over https:
 # 1. the folder-served server: a client with no copy of the world (--world-from-server) is told the address, fetches from there,
 #    and joins; its checks pass and `check part hashes` reports 0 differences;
 # 2. a file of the folder changes (a copy of the folder is used for this): a NEW instance starts from it on the next port, the running
@@ -7,7 +7,7 @@
 # 3. a client with the old definition (from the address, which the copy no longer matches) is refused by the new instance, with the
 #    reason said on the server's side and on the client's.
 # Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
-param([string]$Url = 'https://ddd.jondgoodwin.com/pegasus/worlds/first.ddd')
+param([string]$Url = '')   # left out: this tree's own first.ddd over loopback https; give Jon's server (https://ddd.jondgoodwin.com/pegasus/worlds/first.ddd) to test the published copy
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
@@ -17,7 +17,7 @@ $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
 if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }
-$name = Split-Path -Leaf $Url
+$name = if ($Url) { Split-Path -Leaf $Url } else { 'first.ddd' }
 $tmp = Join-Path $env:TEMP "w160-folder-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $failed = 0
@@ -30,8 +30,23 @@ function Wait-Text($file, $pattern, $secs) {
 }
 $procs = @()
 try {
+  if (-not $Url) {
+    # no -Url: the folder's own first.ddd, served over https on loopback, so the test checks this tree's worlds and not a published copy
+    $certs = Join-Path $tmp 'certs'
+    $null = & (Join-Path $here 'selfsigned.ps1') $certs
+    $env:PEGASUS_TEST_TRUST_CA = Join-Path $certs 'cert.pem'
+    $fout = Join-Path $tmp 'f.out'
+    $file = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), $worlds, '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
+      -RedirectStandardOutput $fout -RedirectStandardError (Join-Path $tmp 'f.err') -PassThru -WindowStyle Hidden
+    $procs += $file
+    $fport = 0
+    for ($i = 0; $i -lt 600 -and $fport -eq 0 -and -not $file.HasExited; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path $fout) -and ((Get-Content $fout -Raw) -match 'on (\d+)')) { $fport = [int]$Matches[1] } }
+    if ($fport -eq 0) { Write-Output 'FAIL: the file server did not start'; exit 3 }
+    $Url = "https://127.0.0.1:$fport/first.ddd"
+    $name = Split-Path -Leaf $Url
+  }
   # 1
-  $port1 = 0                                          # the system chooses (a port picked at random can be another run's), read from the log
+  $port1 = 0                                         # the system chooses (a port picked at random can be another run's), read from the log
   $s1 = Start-Process $srvExe -ArgumentList @('--port', "$port1", '--world-dir', $worlds, '--world-url', $Url, '--loopback', '--dev-names', '--until-empty', '--steps', '1800') `
     -RedirectStandardOutput "$tmp\s1.out" -RedirectStandardError "$tmp\s1.err" -PassThru -WindowStyle Hidden
   $procs += $s1
