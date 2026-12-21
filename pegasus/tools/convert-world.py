@@ -393,12 +393,17 @@ def vec(v):
 def rule_0_not_solid(doc):
     """Water, glows, fire and the sky say `solid: false` (a part is solid unless it says so), as the last setting: a part whose
     material is glow, water, pondWater, sea or sky, or whose shape is islandSea(...) or water(...). Not a material's own
-    definition, and not a part named grass (the ground, in chess and first)."""
+    definition, and not a part named grass (the ground, in chess and first). A material the world itself defines with `water(...)`
+    (pamela-water's fall, pool and mist) is water too."""
+    names = list(NOT_SOLID_MATERIALS)
+    for t in doc.live():
+        if is_material_definition(t) and t.call_name() == 'water' and t.name():
+            names.append(re.escape(t.name()))
     for t in doc.live():
         if t.word != 'part' or is_material_definition(t) or t.name() == 'grass' or 'solid' in t.settings():
             continue
         material = t.setting_text('material') or ''
-        if re.search(r'\bmaterials\.(%s)\b' % '|'.join(NOT_SOLID_MATERIALS), material) or t.call_name() in NOT_SOLID_SHAPES:
+        if re.search(r'\bmaterials\.(%s)\b' % '|'.join(names), material) or t.call_name() in NOT_SOLID_SHAPES:
             t.append_item('solid: false')
 
 

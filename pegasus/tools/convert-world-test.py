@@ -69,6 +69,9 @@ def test_rule_0():
     new, _ = conv('part w\n  part sea: islandSea()   // wide\n  part pond: water(size: 3)\n  part grass: box(x: 0 ..= 1, y: 0 ..= 1, z: 0 ..= 1), material: materials.sky\n')
     check('rule 0: solid: false after the settings, before the comment; grass left alone',
           new.split('\n')[1:3], ['  part sea: islandSea(), solid: false;  // wide', '  part pond: water(size: 3), solid: false;'])
+    new2, _ = conv('part w\n  part materials\n    part fall: water(kind: fall)\n    part rock: plain(srgb(1, 1, 1))\n  part a: box(x: 0 ..= 1, y: 0 ..= 1, z: 0 ..= 1), material: materials.fall\n  part b: box(x: 0 ..= 1, y: 0 ..= 1, z: 0 ..= 1), material: materials.rock\n')
+    check('rule 0: a material the world defines with water(...) is water; others are not',
+          [('solid: false' in l) for l in new2.split('\n') if l.strip().startswith('part a') or l.strip().startswith('part b')], [True, False])
     check('rule 0: a part named grass is left alone', 'grass: box(width: 1, height: 1, depth: 1), material: materials.sky, at: (0.5, 0, 0.5);' in new, True)
 
 
