@@ -1,13 +1,13 @@
 # Is this tree fit for master? (W369) One command for the merge checks: builds pegasus, the server and the account service with the
 # given compiler, runs both --checks, the end-to-end scripts and the conformance run, and prints PASS or FAIL at the first failing step.
 # Usage: pwsh -NoProfile -File tools\merge-checks.ps1 [-Compiler <cone tree>] [-LogDir <dir>]
-#   -Compiler  the Cone tree whose conec, conestd and congo build (default C:\src\cone)
+#   -Compiler  the Cone tree whose conec, conestd and congo build (default $env:CONE_ROOT, else C:\src\cone)
 #   -LogDir    one log per step (default <tree>\build\merge-checks)
 # Exit 0 only if every step passed; stops at the first failure. Never refreshes or touches the hub (C:\src\pegasus-hub), from any tree.
 # Never runs --xr or a window that needs a person; stops only the processes it started, by their ids (a step that outlives its
 # limit is stopped by its id; the test scripts stop their own servers). Does not call loaded-run.ps1: wrap it from outside.
 # The conformance step compares against the guide browser's exe: $env:GUIDE_EXE, else the main checkout's (a reference, not built here).
-param([string]$Compiler = 'C:\src\cone', [string]$LogDir = '')
+param([string]$Compiler = $(if ($env:CONE_ROOT) { $env:CONE_ROOT } else { 'C:\src\cone' }), [string]$LogDir = '')
 $ErrorActionPreference = 'Stop'
 $tree = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')).TrimEnd('\')
 $snap = [IO.Path]::GetFullPath($Compiler).TrimEnd('\')
