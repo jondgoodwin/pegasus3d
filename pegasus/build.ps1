@@ -6,8 +6,11 @@ $env:CONGO_HOME = "$PSScriptRoot\..\tools\congo-home"   # where congo finds the 
 $env:CONEC = "$snap\build\x64-release\conec.exe"
 $env:CONESTD = "$snap\build\x64-release\conestd.lib"
 Push-Location $PSScriptRoot
-python "$snap\tools\congo\congo.py" build --release 2>&1 | Select-Object -Last 40
-$built = $LASTEXITCODE -eq 0
+$out = python "$snap\tools\congo\congo.py" build --release 2>&1
+$code = $LASTEXITCODE
+$out | Select-Object -Last 40
+# a failed compile or link must fail the script (it once returned 0 after a failed link)
+$built = ($code -eq 0)
 Pop-Location
 # W293: the OpenXR loader goes beside the exe as SDL3.dll does (--xr needs it; the Khronos release's x64 loader, the same file the hub copy has)
 $xrLoader = "C:\src\openxr\openxr_loader_windows-1.1.65\x64\bin\openxr_loader.dll"
@@ -17,3 +20,4 @@ if ($built) {
 }
 # after a main checkout's build, the copy Quest Link starts is refreshed (tools\hub-refresh.ps1; a worktree's build changes nothing)
 if ($built) { & "$PSScriptRoot\tools\hub-refresh.ps1" -Root "$PSScriptRoot\.." }
+if (-not $built) { Write-Output "BUILD FAILED (congo exit $code)"; exit 1 }
