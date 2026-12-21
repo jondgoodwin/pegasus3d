@@ -552,9 +552,19 @@ def looks_new(text):
     return False
 
 
+# Worlds that stay in the old form, each with its reason: they are made of mistakes, to show what the reader says about the
+# old form's mistakes (the lines and columns of tools\checkworlds-expected\NAME.txt), so a converted copy would test something else.
+LEAVE_OLD = {
+    'guidebrowser/worlds/broken.ddd': 'a mistake in every part, to check that each loses only its own part (old form)',
+    'guidebrowser/worlds/misbehaved.ddd': 'mistakes in behaviours, checked by line and column (old form)',
+    'guidebrowser/worlds/unchecked.ddd': 'mistakes the checker finds, checked by line and column (old form)',
+    'pegasus/worlds/halfbroken.ddd': 'a world that half loads: its mistakes are checked by line and column (old form)',
+}
+
+
 def worlds(root):
     out = subprocess.check_output(['git', 'ls-files', '*.ddd'], cwd=root, text=True).split('\n')
-    return [root / f for f in out if f]
+    return [root / f for f in out if f and f not in LEAVE_OLD]
 
 
 def main(argv):
