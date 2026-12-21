@@ -84,13 +84,20 @@ def test_rule_4_box_arithmetic():
           ('  part b: box(x: 0 ..= n, y: 0 ..= 1, z: 0 ..= 1);', 1))
 
 
+def test_rule_4_card_keeps_box():
+    new, notes = conv('part w\n  part c: box(x: -0.2 ..= 0.2, y: -0.1 ..= 0.1, z: 0 ..= 0.02), at: (0, 1, 0)\n'
+                      '    portal(self, to: far, as: card, title: "Far")\n')
+    check('rule 4: a portal card keeps its centred box, with a note', (new.split('\n')[1].startswith('  part c: box(x: -0.2 ..= 0.2, y: -0.1'), len(notes)),
+          (True, 1))
+
+
 def test_rule_5_solid():
     new, _ = conv('part w\n  part a: box(x: 0 ..= 1, y: 0 ..= 1, z: 0 ..= 1)\n    solid(self, derived)\n  part b\n    solid(self, hull)\n')
     check('rule 5: solid(self, derived) goes, other solid lines stay', new.count('solid(self'), 1)
     check('rule 5: the other solid line stays', 'solid(self, hull)' in new, True)
 
 
-for t in (test_whole_world, test_rule_0, test_rule_4_box_arithmetic, test_rule_5_solid):
+for t in (test_whole_world, test_rule_0, test_rule_4_box_arithmetic, test_rule_4_card_keeps_box, test_rule_5_solid):
     t()
 if failed:
     print('%d failed: %s' % (len(failed), ', '.join(failed)))

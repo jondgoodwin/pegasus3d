@@ -330,6 +330,15 @@ def drop_deleted(doc):
     doc.link()
 
 
+def holds_card_portal(t):
+    """Whether the part t has a `portal(self, ..., as: card, ...)` inside it."""
+    for child in t.children:
+        code = child.code().replace(' ', '')       # the tokens of a thing, without its spaces
+        if not child.deleted and code.startswith('portal(') and 'as:card' in code:
+            return True
+    return False
+
+
 def rule_4_box(doc):
     """`box(x: a ..= b, y: c ..= d, z: e ..= f)` is `box(width: b-a, height: d-c, depth: f-e)`, and the box's bottom centre
     ((a+b)/2, c, (e+f)/2) is added to the part's `at:`. Only where every number is plain and nothing turns the part; else the
@@ -349,6 +358,10 @@ def rule_4_box(doc):
         turned = FRAME_SETTINGS & set(settings)
         if turned:
             doc.note(t, 'box(x: ..) on a part with %s, left in the old form' % ', '.join(sorted(turned)))
+            continue
+        if holds_card_portal(t):
+            doc.note(t, 'box(x: ..) on a portal card, left in the old form: the browser takes the part\'s origin as the middle of the '
+                        'card\'s face (pegasuscore/src/simactor.cone announceCards), and the new box stands on it')
             continue
         centre = ((a + b) / 2, c, (e + f) / 2)
         if 'at' in settings:
