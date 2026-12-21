@@ -101,9 +101,9 @@ The kinds of handshake are those of [Messages](messages.md): the rows the first 
 ### What it owns
 
 - The live parts of the scene and everything attached to them. A part is an id, allocated by Sim, and refers to its content by key, never by a GPU handle ([Parts and imports](../design/parts-and-imports.md)).
-- The physics world.
+- The physics world: one `rigiddynamics.World` for a scene, owned by Sim in all three roles (Pegasus, W517: `Physics`, `pegasuscore/src/walker.cone`). Today it holds the land (a static zigzag heightfield body on the ground layer) and nothing else solid; nothing in it is stepped, because nothing in it moves but the visitors' characters, which are not bodies (they pass through each other until each has one, W521). Each visitor has one `Character` (a `Walker`), held beside the visitor's row: the server's `ClientRow`, the client's `Predictor`, and the whole role's own person.
 - The world's code as it runs.
-- On the client, the predicted body and the body history; on the server, the truth of the scene.
+- On the client, the predicted body and the body history; on the server, the truth of the scene. The body's state is the character's: position, facing, velocity, whether it stands (`grounded`), `onSteep`, the ground's normal and point, the steep ground's normal, and what it stands on as a part id (`NO_PART` for the land, never a body id: each world keeps its own map of part ids to bodies). That is what the server's acknowledgement carries (`BodyAck`, 97 bytes with the step's other fields; floats on the wire) and what a replay restarts from; `feet` in the same acknowledgement is only what is shown.
 - Creating, destroying and editing parts live are requests to Sim ([Live editing](../design/live-editing.md)).
 - Collision shapes, pick shapes and navigation meshes, built once by the Loader and moved to Sim (see Design choices).
 
