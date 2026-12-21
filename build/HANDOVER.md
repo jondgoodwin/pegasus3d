@@ -1,20 +1,29 @@
-# W446 handover (lane 4515 -> successor). Worktree C:\src\pegasus3d-wt-4387, branch w446-water-surfaces. Read the brief, then this.
-(HANDOVER-w446.md in the root is lane 4387's, stale: its steps 1-3,5,6 are done.)
-## State
-- pegasus.exe BUILT (build8) with compile fixes (tools.cone f32, watercheck.cone, renderactor.cone uploadLook typed floats); sqlite3.lib copied to sqlite/c/out (ignored by git).
-- UNCOMMITTED/NEW since that build: watercheck.cone rewritten again (missing-value case now builds shape s0 over materials.bare and expects made=false+notes; the old check failed only on "missing value is a note"); tools/shotdiff.py, water-moves.ps1 edited. So REBUILD is needed (pegasus/build.ps1) to test the check.
-- --checks on build8: exit 1, only "check water ... missing value" FAILED (320 other checks ok): C:\src\zz-lanes\4515\checks1.log.
-- Shots work and the water looks good (fall with streaks, pool ripples+ring, mist). water-moves run 1 (C:\src\zz-lanes\4515\moves1.log, shots in zz-lanes\4515\moves\): pictures differ across steps (300k-458k of 652800 scene px), same step twice differs only in the window's chrome (banner, hint panel, wall-clock fade) -> compare rows 110..619 via shotdiff.py (1 px differed at step 150). Script now does that; not re-run since the edit.
-- pamela-water.ddd shows a banner "'solid' is not built yet; this part is not solid" at 17:5 (ground's `solid(self, derived)`) at step 150: probably a load race, same form as first.ddd; look if cheap, otherwise report.
-## Tool traps
-- Builds take 10-25 min under load: run in background, poll < 4 min with `timeout 225 bash -c 'until grep -q "^exit" LOG; do sleep 8; done'`. Background commands die at the timeout you give (max 7200000).
-- loaded-run.ps1 sometimes REFUSES "nested 3 deep" from the Bash tool (ancestor command lines match loaded-run.ps1); an immediate retry or the PowerShell tool works. Don't disguise the name (the auto-mode classifier denies that).
-- Bash hook blocks python/sed that write files in place: use the Edit/Write tools. Scripts written by Write may open files for writing.
-- pegasus.exe needs C:\libs\SDL3-3.4.16\lib\x64 on PATH.  Shots are BMP data under .png: tools C:\src\zz-lanes\4515\tools\bmp2png.py conv in.png out.png [downscale] converts (stdlib only).
-## Left
-1. Rebuild; --checks must exit 0 (water check green). Mutant check of the water check not required; mutant `water-frozen` is for the moves check.
-2. Run tools\water-moves.ps1 (-Lane 4515, -Out folder) -> ok; and with `-Mutant water-frozen` -> must FAIL (exit 1). Save logs.
-3. Frame time with/without water: e.g. copy of the world with the 3 water materials replaced by physical(...); say the method (look for a frame-time print in pegasus.cone / renderactor; none known). If none, add minimal timing print under an env var or measure --steps wall time.
-4. Pictures: bmp2png into Sessions\w446-fall.png, w446-pool.png, w446-wide.png (use --shot-view; W441's views in C:\src\zz-pamela-trial\shot.ps1; its pictures in C:\src\zz-pamela-trial\water\f1..f3, wide.png); compare in the report (pool calmer: ripple amplitude ~exp(-0.7r), mist soft alpha shell, splash ring).
-5. guide browser: guidebrowser/src/build.cone lookOf ~164 - add the comment that water draws as the plain translucent stand-in colour (physical=false, covers per kind); say so in the report.
-6. `pwsh tools\merge-checks.ps1` passes; commit; report Sessions\lane-w446-water-surfaces-report-2026-12-14.md (spelling FOR REVIEW; new public names: WaterRec, noWater, WATER_NONE/FALL/POOL/MIST, vocab row `water`, toolWater (pub? check), CACHE_FORMAT 3, makeWaterPipeline, WATERFX_SPIRV; Gfx.water/waterMade; checkWater; tools/water-moves.ps1, tools/shotdiff.py; env PEGASUS_MUTANT=water-frozen); merge to pegasus3d master myself, push without force; result.json outcome report with branch, head, worktree, tests (`pwsh -NoProfile -File pegasus\build.ps1`, `pegasus\build\release\pegasus.exe --checks`, `pwsh -NoProfile -File pegasus\tools\water-moves.ps1`).
+# HANDOVER: fix-converter-rest (lane 9202), worktree C:\src\pegasus3d-wt-fixconvert, branch fix-converter-rest
+Brief: the original prompt (steps 1-7, acceptance 1-5). Do not edit conescript/, pegasuscore/, pegasus/src. No push/merge.
+
+## Done (committed in the WIP commit)
+- pegasus/tools/convert-world.py rewritten in parts: no looks_new fast path (every rule is idempotent on new form); a Thing keeps
+  the ';'/'{' it already ends with (Thing.term, a Tok) out of sig() so rules edit before it; Doc.read treats a kind-word header
+  ending '{' as a block opener (bracket_delta); rule_1 skips things with term; wrap_if removed and replaced by rule_6_bare_if
+  (unwraps the old `(if ...)` workaround); rule_4_box rewritten (expressions via Ex/add/sub/span, common-prefix pair `s-0.25 ..= s+0.25`
+  -> width 0.5 centred on s, constants folded exactly, rotation: handled by rotate_centre when on-axis or quarter turns,
+  card exception removed, backward constant range / bound with unit / unreadable ranges left old with a note); LEAVE_OLD removed.
+- convert-world.py --all run over every .ddd (incl. broken, misbehaved, unchecked, halfbroken); `--check --all` exits 0 (idempotent).
+  pamela-night.ddd regenerated by make-pamela-night.py (identical to the converted one; --check ok).
+- Changed worlds: guidebrowser board, home (block at (0,0.4,0), rotation kept), broken, misbehaved, unchecked; pegasus cardsb, cardshub (cards:
+  at y 1.12 -> 0.97, NEED reader branch), chess, first, portala, (bare `if`, `, at:` after it: NEED reader branch), pamela, pamela-night, halfbroken.
+## Left to do
+1. Tests in pegasus/tools/convert-world-test.py: replace test_rule_4_card_keeps_box (now converts: cardsb.ddd:30 cardHome at (0,0.97,2.5)); add tests on
+   real lines: chess.ddd:125-127 (squares -> box(width: 0.5, height: 0.08, depth: 0.5) ... at: (0.5 * file, 0, -0.5 * rank), bare if);
+   pamela.ddd:290 ridge (width 0.24 height 0.12 depth 6.6 at (0,5,0)); home.ddd:7 rotation (at (0,0.4,0)); an expression non-constant case (`0 ..= n`
+   -> ranges as expression); rotation not exact -> stays old with note; idempotence test: run convert twice over every `git ls-files *.ddd`, no change
+   (also state files; the old test's NEW/OLD whole world still holds, check it). Run: python pegasus/tools/convert-world-test.py.
+   Also update the docstring (rules list, "run again changes nothing").
+2. Build guidebrowser (loaded-run.ps1 -LrBuild -LrLane 9202 -LrCores 2; see how pegasus3d builds guidebrowser: guidebrowser/ build script) and regenerate
+   `python tools/checkworlds.py --update` and `python tools/checkhashes.py --update` + tools/mesh-hashes-pegasus (see fa1ee0cb); READ the diffs of
+   broken/misbehaved/unchecked/halfbroken .txt: every mistake in the old expected files must still be reported (note: unchecked f/g/j/k/l/m kept old boxes;
+   e (backward range) kept old; broken noColon/trailing/good4 kept old). Report which mesh hashes changed (boxes converted: expected only for those).
+3. W512 world comparison (meshhash --dump before/after) old (origin/master) vs new for each changed world; list worlds needing reader branch.
+4. grep acceptance 3: `git ls-files '*.ddd' | xargs grep -n "box(x:"` -> remaining are nested boxes inside shapes (let/fn/join/union/move, board, incubator, pamela walls etc.,
+   cannot take at:) and mistake-world boxes; list per file in the report.
+5. pegasus build + pegasus.exe --checks (through loaded-run.ps1), then commit, write build\REPORT-fix-converter.md, final report, SubagentHandback.

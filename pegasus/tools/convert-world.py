@@ -8,8 +8,11 @@ usage: convert-world.py FILE.ddd ...          rewrite each file in place; print 
 
 The language's written form keeps changing while Jon goes through it. A change to the form is made HERE (a new rule, or an
 edit to one), then this is run over every world: worlds are never edited by hand for it. The rule is the manual's page for the form;
-each is one function below, called in the order of RULES. Run again over a converted file and nothing changes (every rule
-leaves alone what is already in the new form).
+each is one function below, called in the order of RULES: 5 solid(self, derived) goes; 4 box(x: a ..= b ...) becomes
+box(width, height, depth) with the bottom centre in `at:` (expressions, rotation and portal-card boxes included; a box it cannot
+convert exactly stays old, with a note); 0 `solid: false`; 3 plain( -> matte(; 2 kind words; 1 braces and semicolons; 6 a bare
+`material: if ... { } else { }` (brackets from an earlier run come off). Run again over a converted file and nothing changes
+(every rule leaves alone what is already in the new form; tested over every tracked .ddd by convert-world-test.py).
 
 How it works: a file is read as the old lexer reads it (a thing is a logical line: its physical lines, joined while a bracket is
 open or a line ends in ','; things nest by indentation) into Things whose text is kept as tokens, so what a rule does not touch
@@ -28,6 +31,7 @@ LIGHT_FALLBACK = {'sunLight', 'pointLight', 'spotLight'}
 MATERIAL_FALLBACK = {'physical', 'plain', 'matte', 'water', 'reflective', 'translucent', 'clearCoat', 'glowing'}
 NOT_SOLID_MATERIALS = ('glow', 'water', 'pondWater', 'sea', 'sky')      # rule 0: the materials of what is not solid
 NOT_SOLID_SHAPES = ('islandSea', 'water')                                # rule 0: and the shapes of it
+KIND_WORDS = {'world', 'part', 'folder', 'material', 'light', 'arrival', 'player'}   # the words a thing that holds others may begin with
 FRAME_SETTINGS = {'rotation', 'scale', 'facing', 'turn', 'size'}         # rule 4: settings that turn or scale a part's own frame
 
 
@@ -71,6 +75,17 @@ def code_of(line):
     return line
 
 
+def bracket_delta(code):
+    """How many more brackets the code opens than it closes (a text in quotes holds none)."""
+    n = 0
+    for c in re.sub(r'"[^"]*"', '""', code):
+        if c in '([{':
+            n += 1
+        elif c in ')]}':
+            n -= 1
+    return n
+
+
 # ---- things: the logical lines of a file
 
 class Thing:
@@ -81,7 +96,9 @@ class Thing:
         self.toks = tokenize('\n'.join(lines))
         self.parent = None
         self.children = []
+        self.term = None                  # the token of a ';' or block-opening '{' the thing already ends with (new form), else None
         self.word = self.first_word()     # what it begins with: 'part', 'fn', 'each', 'on', '}' ...
+        self.term = self.find_term()
         self.ending = ''                  # what rule 1 puts at its end: '{', ';' or nothing
         self.deleted = False
 
@@ -93,8 +110,19 @@ class Thing:
         return t.text
 
     def sig(self):
-        """The indices of the tokens that are not spaces, line ends or comments."""
-        return [i for i, t in enumerate(self.toks) if not is_blank(t)]
+        """The indices of the tokens that are not spaces, line ends or comments, and not the ';' or '{' the thing already ends with."""
+        return [i for i, t in enumerate(self.toks) if not is_blank(t) and t is not self.term]
+
+    def find_term(self):
+        """A thing already in the new form ends with ';' (it holds nothing) or, for a kind word, '{' (it holds others): that token
+        belongs to the form, not to the thing's code, so the rules leave it where it is and write no second one."""
+        sig = [i for i, t in enumerate(self.toks) if not is_blank(t)]
+        if len(sig) < 2:
+            return None
+        last = self.toks[sig[-1]].text
+        if (last == ';' and self.word not in ('each', 'fn', '}')) or (last == '{' and self.word in KIND_WORDS):
+            return self.toks[sig[-1]]
+        return None
 
     def code(self):
         return text_of(self.toks[i] for i in self.sig())
@@ -230,11 +258,11 @@ class Doc:
             if code:
                 loop = len(cur['lines']) == 1 and re.match(r'each\b', code) and code.endswith('{')
                 body = code[:-1] if loop else code
-                for c in re.sub(r'"[^"]*"', '""', body):
-                    if c in '([{':
-                        depth += 1
-                    elif c in ')]}':
-                        depth -= 1
+                if not loop and code.endswith('{') and re.match(r'(%s)\b' % '|'.join(KIND_WORDS), cur['lines'][0].strip()):
+                    # a header of the new form ('part x {'): its '{' opens the block of its children, not a bracket of the line
+                    if depth + bracket_delta(code[:-1]) <= 0:
+                        body = code[:-1]
+                depth += bracket_delta(body)
                 cur['comma'] = code.endswith(',')
                 if depth <= 0 and not cur['comma']:
                     self.add(cur)
@@ -330,56 +358,299 @@ def drop_deleted(doc):
     doc.link()
 
 
-def holds_card_portal(t):
-    """Whether the part t has a `portal(self, ..., as: card, ...)` inside it."""
-    for child in t.children:
-        code = child.code().replace(' ', '')       # the tokens of a thing, without its spaces
-        if not child.deleted and code.startswith('portal(') and 'as:card' in code:
-            return True
-    return False
-
-
 def rule_4_box(doc):
-    """`box(x: a ..= b, y: c ..= d, z: e ..= f)` is `box(width: b-a, height: d-c, depth: f-e)`, and the box's bottom centre
-    ((a+b)/2, c, (e+f)/2) is added to the part's `at:`. Only where every number is plain and nothing turns the part; else the
-    box stays as it was, and is noted."""
+    """`box(x: a ..= b, y: c ..= d, z: e ..= f)` is `box(width: b - a, height: d - c, depth: f - e)`, and the box's bottom centre
+    ((a + b) / 2, c, (e + f) / 2) is added to the part's `at:`. A bound that is an expression is written as an expression (the part
+    line allows + - * / of what is known at load), and made plainer only where that is exact: numbers worked out, and a pair of
+    bounds that differ by a plain number (`s - 0.25 ..= s + 0.25`) is the number wide and centred on `s`. A part with a `rotation:`
+    takes the centre turned by it where that is exact. A box on any other turned or scaled part, or one whose `at:` is not three
+    values, stays as it was, and is noted."""
     for t in doc.live():
         if t.word not in ('part', 'material', 'light') or t.call_name() != 'box':
             continue
         v = t.value()
         text = text_of(t.toks[v[0]:v[1] + 1])
-        m = BOX.fullmatch(text)
-        if not m:
+        ranges = box_ranges(text)
+        if ranges is None:
             if 'x:' in text and '..=' in text:
-                doc.note(t, 'box(x: ..) with numbers that are not plain, left in the old form')
+                doc.note(t, 'box(x: ..) whose ranges could not be read, left in the old form')
             continue
-        a, b, c, d, e, f = (Fraction(m.group(i).replace(' ', '')) for i in range(1, 7))
+        if any(lo.num is not None and hi.num is not None and hi.num < lo.num for lo, hi in ranges):
+            doc.note(t, 'box(x: ..) with a range that runs backward, left in the old form (it is a mistake the reader reports)')
+            continue
         settings = t.settings()
         turned = FRAME_SETTINGS & set(settings)
-        if turned:
-            doc.note(t, 'box(x: ..) on a part with %s, left in the old form' % ', '.join(sorted(turned)))
+        if turned - {'rotation'}:
+            doc.note(t, 'box(x: ..) on a part with %s, left in the old form' % ', '.join(sorted(turned - {'rotation'})))
             continue
-        if holds_card_portal(t):
-            doc.note(t, 'box(x: ..) on a portal card, left in the old form: the browser takes the part\'s origin as the middle of the '
-                        'card\'s face (pegasuscore/src/simactor.cone announceCards), and the new box stands on it')
-            continue
-        centre = ((a + b) / 2, c, (e + f) / 2)
+        sizes, centre = [], []
+        for (lo, hi), mid in zip(ranges, (True, False, True)):
+            size, centre_of = span(lo, hi, mid)
+            sizes.append(size)
+            centre.append(centre_of)
+        if 'rotation' in settings:
+            s = settings['rotation']
+            turned_centre = rotate_centre(text_of(t.toks[s[0]:s[1] + 1]), centre)
+            if turned_centre is None:
+                doc.note(t, 'box(x: ..) on a part whose rotation: is not plain degrees about a plain axis with an exact result, '
+                            'left in the old form')
+                continue
+            centre = turned_centre
         if 'at' in settings:
             s = settings['at']
-            old = AT.fullmatch(text_of(t.toks[s[0]:s[1] + 1]))
-            if not old:
-                doc.note(t, 'box(x: ..) with an at: that is not three plain numbers, left in the old form')
+            parts = tuple_items(text_of(t.toks[s[0]:s[1] + 1]))
+            if parts is None or len(parts) != 3:
+                doc.note(t, 'box(x: ..) with an at: that is not three values in brackets, left in the old form')
                 continue
-            at = tuple(Fraction(old.group(i).replace(' ', '')) + centre[i - 1] for i in (1, 2, 3))
-            t.replace(s[0], s[1], vec(at))
-        elif centre != (0, 0, 0):
-            t.append_item('at: ' + vec(centre))
-        t.replace(v[0], v[1], 'box(width: %s, height: %s, depth: %s)' % (num(b - a), num(d - c), num(f - e)))
+            at = tuple(add(Ex.of(p), c) for p, c in zip(parts, centre))
+            t.replace(s[0], s[1], '(%s)' % ', '.join(x.text() for x in at))
+        elif any(not c.is_zero() for c in centre):
+            t.append_item('at: (%s)' % ', '.join(c.text() for c in centre))
+        t.replace(v[0], v[1], 'box(width: %s, height: %s, depth: %s)' % tuple(x.text() for x in sizes))
 
 
-NUM = r'(-?\s*\d+(?:\.\d+)?)'
-BOX = re.compile(r'box\(\s*x:\s*%s\s*\.\.=\s*%s\s*,\s*y:\s*%s\s*\.\.=\s*%s\s*,\s*z:\s*%s\s*\.\.=\s*%s\s*\)' % ((NUM,) * 6))
-AT = re.compile(r'\(\s*%s\s*,\s*%s\s*,\s*%s\s*\)' % ((NUM,) * 3))
+# ---- the values of a box's bounds: a plain number (a Fraction, worked out exactly) or an expression (its text)
+
+class Ex:
+    """A value of a part line: `num` (a Fraction) when it is a plain number, else `src`, the text of an expression."""
+    def __init__(self, num=None, src=None):
+        self.num = num
+        self.src = src
+
+    @staticmethod
+    def of(text):
+        text = ' '.join(text.split())
+        n = constant(text)
+        return Ex(num=n) if n is not None else Ex(src=text)
+
+    def is_zero(self):
+        return self.num is not None and self.num == 0
+
+    def text(self):
+        return num(self.num) if self.num is not None else self.src
+
+    def additive(self):
+        """Does the text have a + or - outside brackets (so a product or a minus needs brackets round it)?"""
+        return self.num is None and top_level_sign(self.src) is not None or self.num is not None and self.num < 0
+
+
+def top_level_sign(src):
+    """The index in src of a '+' or '-' outside brackets (a leading minus included), or None."""
+    depth = 0
+    for i, c in enumerate(src):
+        if c in '([{':
+            depth += 1
+        elif c in ')]}':
+            depth -= 1
+        elif depth == 0 and c in '+-':
+            return i
+    return None
+
+
+def constant(text):
+    """The exact value of text when it is only decimal numbers with + - * and brackets, else None."""
+    toks = [t.text for t in tokenize(text) if not is_blank(t)]
+    pos = [0]
+
+    def peek():
+        return toks[pos[0]] if pos[0] < len(toks) else None
+
+    def take():
+        pos[0] += 1
+        return toks[pos[0] - 1]
+
+    def atom():
+        t = peek()
+        if t == '-':
+            take()
+            return -atom()
+        if t == '(':
+            take()
+            x = expr()
+            if take() != ')':
+                raise ValueError
+            return x
+        if t is not None and re.fullmatch(r'\d+(\.\d+)?', t):
+            take()
+            return Fraction(t)
+        raise ValueError
+
+    def term():
+        x = atom()
+        while peek() == '*':
+            take()
+            x *= atom()
+        return x
+
+    def expr():
+        x = term()
+        while peek() in ('+', '-'):
+            x = x + term() if take() == '+' else x - term()
+        return x
+
+    try:
+        x = expr()
+        return x if pos[0] == len(toks) else None
+    except (ValueError, IndexError):
+        return None
+
+
+def paren(x):
+    return '(%s)' % x.text() if x.additive() else x.text()
+
+
+def add(p, q):
+    """p + q, worked out where both are plain numbers, a zero left out."""
+    if p.num is not None and q.num is not None:
+        return Ex(num=p.num + q.num)
+    if q.is_zero():
+        return p
+    if p.is_zero():
+        return q
+    if q.num is not None and q.num < 0:
+        return Ex(src='%s - %s' % (p.text(), num(-q.num)))
+    return Ex.of('%s + %s' % (p.text(), q.text())) if not q.text().startswith('-') else Ex(src='%s - %s' % (p.text(), q.text()[1:].strip()))
+
+
+def sub(b, a):
+    """b - a, worked out where both are plain numbers."""
+    if a.num is not None:
+        return add(b, Ex(num=-a.num))
+    if b.is_zero():
+        return Ex(src='-' + paren(a))
+    return Ex(src='%s - %s' % (b.text(), paren(a)))
+
+
+def split_constant(x):
+    """(rest, c): the expression x as `rest + c` with c a plain number at its end, or (x, 0)."""
+    if x.num is not None:
+        return None
+    m = re.fullmatch(r'(.+?)\s*([+-])\s*(\d+(?:\.\d+)?)', x.src)
+    if m and bracket_delta(m.group(1)) == 0:
+        return Ex.of(m.group(1)), Fraction(m.group(3)) * (1 if m.group(2) == '+' else -1)
+    return x, Fraction(0)
+
+
+def span(lo, hi, middle):
+    """(size, centre) of the bounds lo ..= hi: the size hi - lo, and the middle of them when `middle` (x and z) or lo (y: the bottom)."""
+    if lo.num is not None and hi.num is not None:
+        return Ex(num=hi.num - lo.num), (Ex(num=(lo.num + hi.num) / 2) if middle else lo)
+    a, b = split_constant(lo), split_constant(hi)
+    if a and b and a[0].text() == b[0].text() and (a[1] != 0 or b[1] != 0):
+        # s + c1 ..= s + c2: c2 - c1 wide, and the middle is s plus the middle of c1 and c2
+        return Ex(num=b[1] - a[1]), (add(a[0], Ex(num=(a[1] + b[1]) / 2)) if middle else lo)
+    size = sub(hi, lo)
+    if not middle:
+        return size, lo
+    total = add(lo, hi)
+    return size, Ex(src='(%s) / 2' % total.text() if total.additive() else '%s / 2' % total.text())
+
+
+def box_ranges(text):
+    """[(lo, hi)] for x, y, z of the text `box(x: a ..= b, y: c ..= d, z: e ..= f)` as Ex values, or None if it is not that."""
+    toks = tokenize(text)
+    sig = [t for t in toks if not is_blank(t)]
+    if len(sig) < 4 or sig[0].text != 'box' or sig[1].text != '(' or sig[-1].text != ')':
+        return None
+    args = split_top(text.strip()[text.index('(') + 1:-1])
+    if args is None or len(args) != 3:
+        return None
+    out = []
+    for arg, key in zip(args, 'xyz'):
+        m = re.match(r'\s*%s\s*:(.*)' % key, arg, re.S)
+        if not m:
+            return None
+        bounds = split_top(m.group(1), '..=')
+        if bounds is None or len(bounds) != 2 or not all(b.strip() and is_sum_of_values(b) for b in bounds):
+            return None
+        out.append((Ex.of(bounds[0]), Ex.of(bounds[1])))
+    return out
+
+
+def is_sum_of_values(text):
+    """Is the text numbers, names, brackets and + - * / only, each value following an operator (no `1 lux`: a bound with a unit or
+    two values side by side is not turned into sums, it is left as written)?"""
+    prev = None
+    for t in tokenize(text):
+        if is_blank(t):
+            continue
+        if t.kind in ('num', 'name') and prev in ('num', 'name', ')'):
+            return False
+        prev = t.kind if t.kind in ('num', 'name') else t.text
+        if t.kind in ('str', 'comment'):
+            return False
+    return True
+
+
+def split_top(text, sep=','):
+    """text split at sep outside brackets and quotes, or None if its brackets do not match."""
+    out, depth, start, i = [], 0, 0, 0
+    quoted = False
+    while i < len(text):
+        c = text[i]
+        if c == '"':
+            quoted = not quoted
+        elif not quoted:
+            if c in '([{':
+                depth += 1
+            elif c in ')]}':
+                depth -= 1
+            elif depth == 0 and text.startswith(sep, i):
+                out.append(text[start:i])
+                i += len(sep)
+                start = i
+                continue
+        i += 1
+    if depth != 0:
+        return None
+    out.append(text[start:])
+    return out
+
+
+def tuple_items(text):
+    """The items of a value written `(a, b, c)`, or None if the value is not one bracketed list."""
+    text = text.strip()
+    if not (text.startswith('(') and text.endswith(')')):
+        return None
+    inner = text[1:-1]
+    if split_top(inner, ',') is None or bracket_delta(inner) != 0:
+        return None
+    # the first '(' must close at the very end
+    depth = 0
+    for i, c in enumerate(text):
+        depth += c == '('
+        depth -= c == ')'
+        if depth == 0 and i < len(text) - 1:
+            return None
+    return [p.strip() for p in split_top(inner, ',')]
+
+
+ROTATION = re.compile(r'rotation\(\s*(%s)\s*deg\s*(?:,\s*about:\s*\(\s*(%s)\s*,\s*(%s)\s*,\s*(%s)\s*\))?\s*\)' % ((r'-?\d+(?:\.\d+)?',) * 4))
+
+
+def rotate_centre(text, centre):
+    """The centre (three Ex) turned by `rotation(N deg)` or `rotation(N deg, about: (x, y, z))`, when that is exact: the centre is
+    plain numbers, and it lies on the axis or the turn is a whole number of quarter turns about an axis along x, y or z. Else None."""
+    m = ROTATION.fullmatch(' '.join(text.split()))
+    if not m or any(c.num is None for c in centre):
+        return None
+    angle = Fraction(m.group(1))
+    axis = tuple(Fraction(m.group(i)) for i in (2, 3, 4)) if m.group(2) is not None else (Fraction(0), Fraction(1), Fraction(0))
+    if axis == (0, 0, 0):
+        return None
+    v = tuple(c.num for c in centre)
+    cross = (axis[1] * v[2] - axis[2] * v[1], axis[2] * v[0] - axis[0] * v[2], axis[0] * v[1] - axis[1] * v[0])
+    if cross == (0, 0, 0):
+        return centre                      # on the axis: the turn does not move it
+    quarters = angle / 90
+    if quarters.denominator != 1 or sorted(abs(x) for x in axis) != [0, 0, max(abs(x) for x in axis)]:
+        return None
+    k = int(quarters) % 4
+    unit = tuple(x / max(abs(y) for y in axis) for x in axis)
+    cos, sin = (1, 0, -1, 0)[k], (0, 1, 0, -1)[k]
+    dot = sum(a * b for a, b in zip(unit, v))
+    ucross = (unit[1] * v[2] - unit[2] * v[1], unit[2] * v[0] - unit[0] * v[2], unit[0] * v[1] - unit[1] * v[0])
+    return [Ex(num=v[i] * cos + ucross[i] * sin + unit[i] * dot * (1 - cos)) for i in range(3)]
 
 
 def num(x):
@@ -464,16 +735,12 @@ def rule_1_blocks(doc):
     after the `{` or `;`."""
     for t in doc.live():
         t.ending = ''
-        if t.word in ('}', 'fn', 'each'):
+        if t.word in ('}', 'fn', 'each') or t.term is not None:       # a thing already in the new form has its ending
             continue
         t.ending = '{' if t.children else ';'
         if t.children and not opens_block(t):
             doc.note(t, 'holds others, but what ends its line cannot be followed by a brace')
             t.ending = ';'
-    # a part header may not carry a brace at its top level (an `if` value): put the value in parentheses
-    for t in doc.live():
-        if t.word in ('part', 'world', 'folder', 'material', 'light', 'arrival', 'player'):
-            wrap_if(t)
 
 
 def opens_block(thing):
@@ -482,15 +749,32 @@ def opens_block(thing):
     return last.kind in ('name', 'num', 'str') or last.text in (')', ']')
 
 
-def wrap_if(thing):
-    """`material: if a { b } else { c }` is read by the new form's reader as a block at the '{': put it in parentheses."""
-    for key, (a, b) in thing.settings().items():
-        if thing.toks[a].text == 'if' and thing.toks[b].text == '}':
-            thing.toks[a:b + 1] = [Tok('op', '(')] + thing.toks[a:b + 1] + [Tok('op', ')')]
-            return
+def rule_6_bare_if(doc):
+    """`material: if a { b } else { c }` is written as it is. An earlier run of this converter put brackets round it, because the
+    reader then took the '{' after a value for a block; the reader is fixed, so those brackets come off again."""
+    for t in doc.live():
+        if t.word not in KIND_WORDS:
+            continue
+        for key, (a, b) in sorted(t.settings().items(), key=lambda kv: -kv[1][0]):
+            sig = [i for i in range(a, b + 1) if not is_blank(t.toks[i])]
+            if len(sig) > 3 and t.toks[sig[0]].text == '(' and t.toks[sig[1]].text == 'if' and t.toks[sig[-1]].text == ')' \
+                    and bracket_delta(text_of(t.toks[sig[0]:sig[-1] + 1])) == 0 and closes_at_end(t.toks, sig):
+                t.toks[sig[-1]:sig[-1] + 1] = []
+                t.toks[sig[0]:sig[0] + 1] = []
 
 
-RULES = [rule_5_solid, rule_4_box, rule_0_not_solid, rule_3_matte, rule_2_kind_words, rule_1_blocks]
+def closes_at_end(toks, sig):
+    """Does the bracket opening at sig[0] close at sig[-1] (and not before)?"""
+    depth = 0
+    for i in sig[:-1]:
+        depth += toks[i].text in ('(', '[', '{')
+        depth -= toks[i].text in (')', ']', '}')
+        if depth == 0:
+            return False
+    return True
+
+
+RULES = [rule_5_solid, rule_4_box, rule_0_not_solid, rule_3_matte, rule_2_kind_words, rule_1_blocks, rule_6_bare_if]
 
 
 # ---- the text out
@@ -547,8 +831,6 @@ def render(doc):
 
 def convert(text, name='', state=None):
     """The text of a world in the new form, and the notes (what was left unconverted)."""
-    if looks_new(text):
-        return text, []
     doc = Doc(text, name, name.endswith('.state.ddd') if state is None else state)
     doc.link()
     for rule in RULES:
@@ -556,28 +838,9 @@ def convert(text, name='', state=None):
     return render(doc), doc.notes
 
 
-def looks_new(text):
-    """Is the file already in the new form (its first line of code begins `world` and ends with '{')? It is left as it is."""
-    for line in text.split('\n'):
-        code = code_of(line).strip()
-        if code:
-            return code.startswith('world ') and code.endswith('{')
-    return False
-
-
-# Worlds that stay in the old form, each with its reason: they are made of mistakes, to show what the reader says about the
-# old form's mistakes (the lines and columns of tools\checkworlds-expected\NAME.txt), so a converted copy would test something else.
-LEAVE_OLD = {
-    'guidebrowser/worlds/broken.ddd': 'a mistake in every part, to check that each loses only its own part (old form)',
-    'guidebrowser/worlds/misbehaved.ddd': 'mistakes in behaviours, checked by line and column (old form)',
-    'guidebrowser/worlds/unchecked.ddd': 'mistakes the checker finds, checked by line and column (old form)',
-    'pegasus/worlds/halfbroken.ddd': 'a world that half loads: its mistakes are checked by line and column (old form)',
-}
-
-
 def worlds(root):
     out = subprocess.check_output(['git', 'ls-files', '*.ddd'], cwd=root, text=True).split('\n')
-    return [root / f for f in out if f and f not in LEAVE_OLD]
+    return [root / f for f in out if f]
 
 
 def main(argv):

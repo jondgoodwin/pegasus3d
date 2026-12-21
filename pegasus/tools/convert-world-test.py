@@ -79,16 +79,60 @@ def test_rule_4_box_arithmetic():
     new, _ = conv('part w\n  part b: box(x: -1.5 ..= 2, y: 1 ..= 4, z: 0 ..= 0.5), at: (1, 1, 1)\n')
     check('rule 4: the bottom centre is added to at', new.split('\n')[1],
           '  part b: box(width: 3.5, height: 3, depth: 0.5), at: (1.25, 2, 1.25);')
-    new, notes = conv('part w\n  part b: box(x: 0 ..= n, y: 0 ..= 1, z: 0 ..= 1)\n')
-    check('rule 4: a range that is not plain numbers stays old, with a note', (new.split('\n')[1], len(notes)),
-          ('  part b: box(x: 0 ..= n, y: 0 ..= 1, z: 0 ..= 1);', 1))
+    new, notes = conv('part w\n  part b: box(x: 2 ..= 1, y: 0 ..= 1, z: 0 ..= 1)\n')
+    check('rule 4: a backward range stays old, with a note', (new.split('\n')[1], len(notes)),
+          ('  part b: box(x: 2 ..= 1, y: 0 ..= 1, z: 0 ..= 1);', 1))
 
 
-def test_rule_4_card_keeps_box():
-    new, notes = conv('part w\n  part c: box(x: -0.2 ..= 0.2, y: -0.1 ..= 0.1, z: 0 ..= 0.02), at: (0, 1, 0)\n'
+def test_rule_4_card_converts():
+    # real line: pegasus/worlds/cardsb.ddd:30 (cardHome); a card's box converts like any other, the middle of the face is the box's
+    new, notes = conv('part w\n  part cardHome: box(x: -0.21 ..= 0.21, y: -0.15 ..= 0.15, z: -0.012 ..= 0.012), material: materials.frame, at: (0, 1.12, 2.5)\n'
                       '    portal(self, to: far, as: card, title: "Far")\n')
-    check('rule 4: a portal card keeps its centred box, with a note', (new.split('\n')[1].startswith('  part c: box(x: -0.2 ..= 0.2, y: -0.1'), len(notes)),
-          (True, 1))
+    check('rule 4: a portal card box converts, centred (cardsb.ddd:30)', (new.split('\n')[1], notes),
+          ('  part cardHome: box(width: 0.42, height: 0.3, depth: 0.024), material: materials.frame, at: (0, 0.97, 2.5) {', []))
+
+
+def test_rule_4_expressions():
+    # real lines: pegasus/worlds/chess.ddd:125-127 (a square of the board, a bracketed if after it)
+    new, notes = conv('part w\n  part sq[8 * rank + file]: box(x: 0.5 * file - 0.25 ..= 0.5 * file + 0.25, y: 0 ..= 0.08,\n'
+                      '                                z: -0.5 * rank - 0.25 ..= -0.5 * rank + 0.25),\n'
+                      '                            material: (if (file + rank) % 2 == 0 { materials.walnut } else { materials.maple })\n')
+    check('rule 4: expression ranges become width/height/depth and at (chess.ddd:125); the bracketed if is unwrapped (rule 6)',
+          (new.split('\n', 1)[1].rsplit('}\n', 1)[0], notes),
+          ('  part sq[8 * rank + file]: box(width: 0.5, height: 0.08, depth: 0.5),\n'
+           '                            material: if (file + rank) % 2 == 0 { materials.walnut } else { materials.maple }, at: (0.5 * file, 0, -0.5 * rank);\n', []))
+    # real line: pegasus/worlds/pamela.ddd:290 (ridge)
+    new, _ = conv('part w\n  part ridge: box(x: -0.12 ..= 0.12, y: 2.3 + 2.7 ..= 2.3 + 2.82, z: -3.3 ..= 3.3), material: materials.straw\n')
+    check('rule 4: constants are folded exactly (pamela.ddd:290)', new.split('\n')[1],
+          '  part ridge: box(width: 0.24, height: 0.12, depth: 6.6), material: materials.straw, at: (0, 5, 0);')
+    new, _ = conv('part w\n  part r: box(x: 0 ..= n, y: 0 ..= 1, z: 0 ..= 1)\n')
+    check('rule 4: a range with a variable bound is converted as an expression', new.split('\n')[1],
+          '  part r: box(width: n, height: 1, depth: 1), at: (n / 2, 0, 0.5);')
+
+
+def test_rule_4_rotation():
+    # real lines: guidebrowser/worlds/home.ddd:7-8 (block, turned about its own vertical axis)
+    new, notes = conv('part w\n  part block: box(x: -0.3 ..= 0.3, y: 0.4 ..= 1, z: -0.3 ..= 0.3), material: materials.slate,\n'
+                      '              at: (0, 0, 0), rotation: rotation(30 deg)\n')
+    check('rule 4: a centre on the rotation axis is not moved by it (home.ddd:7)', (new.split('\n', 1)[1].rsplit('}\n', 1)[0], notes),
+          ('  part block: box(width: 0.6, height: 0.6, depth: 0.6), material: materials.slate,\n'
+           '              at: (0, 0.4, 0), rotation: rotation(30 deg);\n', []))
+    new, notes = conv('part w\n  part b: box(x: 1 ..= 2, y: 0 ..= 1, z: 0 ..= 1), rotation: rotation(30 deg)\n')
+    check('rule 4: a rotation that would move the centre inexactly leaves the box old, with a note',
+          (new.split('\n')[1].startswith('  part b: box(x: 1 ..= 2'), len(notes)), (True, 1))
+
+
+def test_idempotent_over_all_worlds():
+    import subprocess
+    root = HERE.parent.parent
+    files = subprocess.run(['git', 'ls-files', '*.ddd'], cwd=root, capture_output=True, text=True, check=True).stdout.split()
+    bad = []
+    for f in files:
+        once, _ = cw.convert((root / f).read_text(encoding='utf-8'), f)
+        twice, _ = cw.convert(once, f)
+        if once != twice:
+            bad.append(f)
+    check('converting twice changes nothing, over %d tracked .ddd files' % len(files), bad, [])
 
 
 def test_rule_5_solid():
@@ -97,7 +141,8 @@ def test_rule_5_solid():
     check('rule 5: the other solid line stays', 'solid(self, hull)' in new, True)
 
 
-for t in (test_whole_world, test_rule_0, test_rule_4_box_arithmetic, test_rule_4_card_keeps_box, test_rule_5_solid):
+for t in (test_whole_world, test_rule_0, test_rule_4_box_arithmetic, test_rule_4_card_converts, test_rule_4_expressions, test_rule_4_rotation, test_rule_5_solid,
+          test_idempotent_over_all_worlds):
     t()
 if failed:
     print('%d failed: %s' % (len(failed), ', '.join(failed)))
