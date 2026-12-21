@@ -141,7 +141,7 @@ One meaning each. Where the ConeScript manual uses a word differently, the entry
 |---|---|
 | World | The whole thing a builder publishes and a person enters. |
 | Scene | One closed, separately simulated piece of a world. A world has one or more. ConeScript uses the same word. |
-| Zone | Kept for the space that notices who is inside it, `area` today. Not used in these notes until its form is agreed. Before 20 Dec 2026 these notes said zone for a scene, and some names in the code still do. |
+| Zone | The space that notices who is inside it, written `zone NAME: SHAPE, at: p;` on a part (a sphere, box or cylinder, placed like a part by `at:`, `rotation:` and `scale:`). It was `area(self, ...)` until 21 Dec 2026. Before 20 Dec 2026 these notes said zone for a scene, and some names in the code still do. |
 | Instance | One running copy of a scene, started from its definition or a save. |
 | Region | Reserved for a later idea: part of a world too big for one server, drawn across its borders. Not a scene. |
 | Part | The unit a world is made of: a node in the world's tree. |
