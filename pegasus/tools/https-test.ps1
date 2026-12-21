@@ -1,6 +1,6 @@
 # Worlds over https, end to end on loopback with a self-signed certificate (tools\selfsigned.ps1; pegasus trusts it only through its
 # test switch PEGASUS_TEST_TRUST_CA). Run from anywhere:  pwsh tools\https-test.ps1
-# 1. first.ddd and the split world open over https, cold (a fresh cache) and warm (the cache filled): the run's checks pass, and the
+# 1. first.ddd and the split world (cut from first.ddd as the test starts) open over https, cold (a fresh cache) and warm (the cache filled): the run's checks pass, and the
 #    split world's second open fetches the manifest and no file;
 # 2. a certificate that is not the trusted one, and no trust switch at all (the system's roots do not know it), each refuse the fetch:
 #    the refusal is said once, the world does not open, and no file is fetched;
@@ -12,20 +12,21 @@ $here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $serverExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'    # the server is its own program (W149)
 if (-not (Test-Path -LiteralPath $serverExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($serverExe)) (build pegasusserver)"; exit 1 }
-$worlds = Join-Path $here '..\worlds'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
 if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }
 
-# The split world's files must be the bytes the manifest says: a checkout that turned their line ends into CRLF (a stale working copy
-# from before .gitattributes marked them -text) makes every size wrong, and the cold and warm tests fail for that and nothing else
-$splitDir = Join-Path $worlds 'split'
-foreach ($line in (Get-Content (Join-Path $splitDir 'first.world') | Where-Object { $_ -match '^\S+ \d+ ' })) {
-  $f = $line -split ' '
-  if ((Get-Item (Join-Path $splitDir $f[0])).Length -ne [int64]$f[1]) {
-    Write-Output "$($f[0]) is not the size the manifest says: the checkout's line ends are wrong (git checkout -- pegasus/worlds/split): not running"; exit 2
-  }
-}
+# The split world is cut here, from worlds\first.ddd, into a folder of this test's own under the build folder (the pieces are not
+# checked in; splitworld.py writes the sizes and hashes of the bytes it cuts). That folder is served as the worlds folder: first.ddd
+# and its state file beside split\first.world.
+$worlds = Join-Path $here '..\build\tests\https-test-worlds'
+Remove-Item -Recurse -Force $worlds -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $worlds | Out-Null
+foreach ($f in 'first.ddd', 'first.state.ddd') { Copy-Item (Join-Path $here "..\worlds\$f") $worlds }
+python (Join-Path $here 'splitworld.py') (Join-Path $worlds 'first.ddd') (Join-Path $worlds 'split') first | Out-Null
+if ($LASTEXITCODE -ne 0) { Write-Output 'FAIL: splitworld.py could not cut worlds\first.ddd'; exit 1 }
+$firstFiles = @(Get-Content (Join-Path $worlds 'split\first.world') | Where-Object { $_ -match '^\S+ \d+ ' }).Count
+Write-Output "cut worlds\first.ddd into $firstFiles files in $((Resolve-Path (Join-Path $worlds 'split')).Path)"
 
 $tmp = Join-Path $env:TEMP "https-test-$PID"
 $certs = Join-Path $tmp 'certs'
@@ -65,7 +66,7 @@ try {
     if (-not $okCold) { $cold -split "`n" | Where-Object { $_ -match 'fetch:|arrival:|loader:|check |nearest' } | Select-Object -First 12 | ForEach-Object { Write-Output "   $_" } }
     $warm = Open $w[0] $w[1]
     $okWarm = ($warm -match 'jobs started nearest first: yes: ok') -and ($warm -match '0 built')
-    if ($w[0] -like '*.world') { $okWarm = $okWarm -and ($warm -match 'arrival: 15 files: 15 kept, 0 fetched') }
+    if ($w[0] -like '*.world') { $okWarm = $okWarm -and ($warm -match "arrival: $firstFiles files: $firstFiles kept, 0 fetched") }
     Check "$($w[0]) over https, warm: nothing built$(if ($w[0] -like '*.world') { ', every file kept, none fetched' })" $okWarm
     if (-not $okWarm) { $warm -split "`n" | Where-Object { $_ -match 'arrival: \d+ files|mesh cache:|fetch:' } | ForEach-Object { Write-Output "   $_" } }
   }

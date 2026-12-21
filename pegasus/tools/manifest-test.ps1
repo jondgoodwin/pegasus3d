@@ -26,7 +26,24 @@ param(
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
-if (-not $World) { $World = Join-Path $here '..\worlds\split\first.world' }
+if (-not $World) {
+  # the world is cut from worlds\first.ddd as the test starts, into a folder of this test's own under the build folder
+  $cutDir = Join-Path $here '..\build\tests\manifest-test-cut'
+  Remove-Item -Recurse -Force $cutDir -ErrorAction SilentlyContinue
+  # A manifest world carries no state file, and test 8 needs rules in the world's own text. So the text cut is first.ddd with its
+  # worldState line replaced by the state file's lines (they are the root part's own, indented as its children), as the world was
+  # when the pieces were first checked in.
+  $inlineDir = Join-Path $here '..\build\tests\manifest-test-inline'
+  Remove-Item -Recurse -Force $inlineDir -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Force $inlineDir | Out-Null
+  $stateLines = @(Get-Content (Join-Path $here '..\worlds\first.state.ddd') | ForEach-Object { if ($_.Trim()) { '  ' + $_ } else { $_ } })
+  $firstLines = @(Get-Content (Join-Path $here '..\worlds\first.ddd') | Where-Object { $_ -notmatch '^\s*worldState\(file:' })
+  Set-Content -Path (Join-Path $inlineDir 'first.ddd') -Value ($firstLines + $stateLines) -Encoding ascii
+  python (Join-Path $here 'splitworld.py') (Join-Path $inlineDir 'first.ddd') $cutDir first | Out-Null
+  if ($LASTEXITCODE -ne 0) { Write-Output 'FAIL: splitworld.py could not cut worlds\first.ddd'; exit 1 }
+  $World = Join-Path $cutDir 'first.world'
+  Write-Output "cut worlds\first.ddd into $(@(Get-Content $World | Where-Object { $_ -match '^\S+ \d+ ' }).Count) files in $((Resolve-Path $cutDir).Path)"
+}
 $src = Split-Path -Parent (Resolve-Path $World).Path
 $name = Split-Path -Leaf $World
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
