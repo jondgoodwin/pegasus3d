@@ -19,7 +19,7 @@ param(
   [ValidateSet('cold', 'warm', 'slowed')][string]$Condition = 'cold',
   [int]$Runs = 5,
   [string]$Url = 'https://ddd.jondgoodwin.com/pegasus/worlds/stress/stress.world',
-  [string]$World = '',      # the local copy of the manifest, which the key count is read from (default: worlds\stress\stress.world)
+  [string]$World = '',      # the local copy of the manifest, which the key count is read from (default: worlds\stress.ddd, cut when the test runs)
   [double]$Mbit = 2,
   [double]$LatencyMs = 150,
   [string]$Keep = '',
@@ -31,7 +31,17 @@ param(
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = (Resolve-Path (Join-Path $here '..\build\release\pegasus.exe')).Path
-if (-not $World) { $World = Join-Path $here '..\worlds\stress\stress.world' }
+if (-not $World) {
+  # the world is cut from worlds\stress.ddd as the test starts, into a folder of this test's own under the build folder (its state
+  # file beside the pieces, as the published copy has it)
+  $cutDir = Join-Path $here '..\build\tests\stress-test-cut'
+  Remove-Item -Recurse -Force $cutDir -ErrorAction SilentlyContinue
+  python (Join-Path $here 'splitworld.py') (Join-Path $here '..\worlds\stress.ddd') $cutDir stress | Out-Null
+  if ($LASTEXITCODE -ne 0) { Write-Output 'FAIL: splitworld.py could not cut worlds\stress.ddd'; exit 1 }
+  Copy-Item (Join-Path $here '..\worlds\stress.state.ddd') $cutDir
+  $World = Join-Path $cutDir 'stress.world'
+  Write-Output "cut worlds\stress.ddd into $(@(Get-Content $World | Where-Object { $_ -match '^\S+ \d+ ' }).Count) files in $((Resolve-Path $cutDir).Path)"
+}
 $worldPath = (Resolve-Path $World).Path
 $root = Split-Path -Parent $worldPath
 $name = Split-Path -Leaf $worldPath

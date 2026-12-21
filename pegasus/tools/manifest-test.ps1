@@ -26,7 +26,15 @@ param(
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
-if (-not $World) { $World = Join-Path $here '..\worlds\split\first.world' }
+if (-not $World) {
+  # the world is cut from worlds\first.ddd as the test starts, into a folder of this test's own under the build folder
+  $cutDir = Join-Path $here '..\build\tests\manifest-test-cut'
+  Remove-Item -Recurse -Force $cutDir -ErrorAction SilentlyContinue
+  python (Join-Path $here 'splitworld.py') (Join-Path $here '..\worlds\first.ddd') $cutDir first | Out-Null
+  if ($LASTEXITCODE -ne 0) { Write-Output 'FAIL: splitworld.py could not cut worlds\first.ddd'; exit 1 }
+  $World = Join-Path $cutDir 'first.world'
+  Write-Output "cut worlds\first.ddd into $(@(Get-Content $World | Where-Object { $_ -match '^\S+ \d+ ' }).Count) files in $((Resolve-Path $cutDir).Path)"
+}
 $src = Split-Path -Parent (Resolve-Path $World).Path
 $name = Split-Path -Leaf $World
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
