@@ -8,6 +8,11 @@ $env:CONGO_HOME = "$PSScriptRoot\..\tools\congo-home"
 $env:CONEC = "$snap\build\x64-release\conec.exe"
 $env:CONESTD = "$snap\build\x64-release\conestd.lib"
 Push-Location $PSScriptRoot
-python "$snap\tools\congo\congo.py" build --release 2>&1 | Select-Object -Last 40
-if (Test-Path build\release\pegasusserver.exe) { Copy-Item build\release\pegasusserver.exe build\release\pegasus-server.exe -Force }
+$out = python "$snap\tools\congo\congo.py" build --release 2>&1
+$code = $LASTEXITCODE
+$out | Select-Object -Last 40
+# a failed compile or link must fail the script (it once returned 0 after a failed link)
+$built = ($code -eq 0)
+if ($built -and (Test-Path build\release\pegasusserver.exe)) { Copy-Item build\release\pegasusserver.exe build\release\pegasus-server.exe -Force }
 Pop-Location
+if (-not $built) { Write-Output "BUILD FAILED (congo exit $code)"; exit 1 }
