@@ -127,7 +127,7 @@ def test_rule_9_nested_and_leftovers():
     # real line: pegasus/worlds/chess.ddd:47 (a box nested in a join/union)
     new, notes = conv('part w\n  part p: union(box(x: -0.03 ..= 0.03, y: 0.515 ..= 0.6, z: -0.2 ..= 0.2), sphere(radius: 1))\n')
     check('rule 9: a nested range box is a move of the sized box (chess.ddd:47)', (new.split('\n')[1], notes),
-          ('  part p: union(move(box(width: 0.06, height: 0.085, depth: 0.4), by: (0, 0.515, 0)), sphere(radius: 1));', []))
+          ('  part p: union([move(box(width: 0.06, height: 0.085, depth: 0.4), by: (0, 0.515, 0)), sphere(radius: 1)]);', []))
     # real line: pegasus/worlds/pamela-night.ddd:150 (a var, bounds with names)
     new, _ = conv('part w\n  fn f(x0, y0) {\n    var acc = box(x: x0 ..= x0 + 0.01, y: y0 ..= y0 + 0.01, z: 0 ..= 0.01);\n  }\n')
     check('rule 9: bounds that are expressions stay expressions (pamela-night.ddd:150)', 'var acc = move(box(width: 0.01, height: 0.01, depth: 0.01), by: (x0 + 0.005, y0, 0.005));' in new, True)
