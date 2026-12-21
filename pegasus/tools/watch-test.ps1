@@ -101,7 +101,7 @@ try {
   Copy-Item (Join-Path $worlds 'portalb.ddd') $wd
   $pb = Join-Path $wd 'portalb.ddd'
   $bText = [IO.File]::ReadAllText($pb)
-  $bMoved = $bText.Replace('cap4: box(x: -0.5 ..= 0.5, y: 5.2 ..= 6.2, z: -0.5 ..= 0.5), material: materials.glow, at: (0, 0, -22)', 'cap4: box(x: -0.5 ..= 0.5, y: 5.2 ..= 6.2, z: -0.5 ..= 0.5), material: materials.glow, at: (0, 0, -21)')
+  $bMoved = $bText.Replace('cap4: box(width: 1, height: 1, depth: 1), material: materials.glow, at: (0, 5.2, -22)', 'cap4: box(width: 1, height: 1, depth: 1), material: materials.glow, at: (0, 5.2, -21)')
   Check 'two worlds: the test change is in the text' ($bMoved -ne $bText)
   $log = Join-Path $tmp 'd.log'
   $p = Start-Process $exe -NoNewWindow -ArgumentList @('--no-audio', '--world', (Join-Path $wd 'portala.ddd'), '--cross-at', '60', '--drive', (Join-Path $here 'drive\watch-cross.drive'), '--drive-log', $log, '--drive-dir', $tmp) `
