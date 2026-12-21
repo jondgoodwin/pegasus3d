@@ -136,7 +136,7 @@ LOOK_VIEWS = {
 LOOK_FRAME = 400        # past the guide's settling: its auto-exposure has come up by then, and a big world has arrived
 # Worlds broken on purpose, whose driven run must end FAILED (W248): (problems in the loader line, parts left out after the
 # builds; broken builds nothing, and since W252 its run still says the after-build line)
-EXPECT_FAILED = {"broken": (12, 8), "unchecked": (14, 13)}
+EXPECT_FAILED = {"broken": (12, 8), "unchecked": (15, 13)}   # unchecked: +1 since its boxes are in the new form, whose parts are solid, so the world's one "'solid' is not built yet" problem is said
 
 LOOK_CELL_LIMIT = 40.0 # a 3 x 3 cell's mean colour that differs from the guide's by more than this (of 255) is a look difference
 
