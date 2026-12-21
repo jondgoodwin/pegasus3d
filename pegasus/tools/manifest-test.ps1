@@ -38,7 +38,10 @@ if (-not $World) {
   New-Item -ItemType Directory -Force $inlineDir | Out-Null
   $stateLines = @(Get-Content (Join-Path $here '..\worlds\first.state.ddd') | ForEach-Object { if ($_.Trim()) { '  ' + $_ } else { $_ } })
   $firstLines = @(Get-Content (Join-Path $here '..\worlds\first.ddd') | Where-Object { $_ -notmatch '^\s*worldState\(file:' })
-  Set-Content -Path (Join-Path $inlineDir 'first.ddd') -Value ($firstLines + $stateLines) -Encoding ascii
+  # (W514: the world is a block now, so the state lines go in before its closing brace)
+  $last = $firstLines.Count - 1
+  while ($last -ge 0 -and $firstLines[$last] -notmatch '^\}') { $last-- }
+  Set-Content -Path (Join-Path $inlineDir 'first.ddd') -Value (@($firstLines[0..($last - 1)]) + $stateLines + @($firstLines[$last..($firstLines.Count - 1)])) -Encoding ascii
   python (Join-Path $here 'splitworld.py') (Join-Path $inlineDir 'first.ddd') $cutDir first | Out-Null
   if ($LASTEXITCODE -ne 0) { Write-Output 'FAIL: splitworld.py could not cut worlds\first.ddd'; exit 1 }
   $World = Join-Path $cutDir 'first.world'

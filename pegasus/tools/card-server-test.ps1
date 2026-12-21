@@ -27,9 +27,9 @@ $udp = (New-Object System.Net.Sockets.UdpClient 0); $port = $udp.Client.LocalEnd
 $a = (Get-Content (Join-Path $worlds 'cardshub.ddd') -Raw) -replace '(?m)^world cardshub\b', 'world cardsa' -replace 'to: cardsb\b', 'to: cardsserver' -replace 'to: "https://localhost:@PORT@/cardsb.ddd"', 'to: cardsserver'
 Set-Content (Join-Path $dir 'cardsa.ddd') $a -NoNewline
 $b = (Get-Content (Join-Path $worlds 'cardsb.ddd') -Raw) -replace '(?m)^world cardsb\b', 'world cardsserver' -replace 'to: cardshub\b', 'to: cardsa' -replace 'at: \(0, 0.97, 2.5\)', 'at: (0, 0.97, 5.0)' -replace 'at: \(0, 0, 2.4\)', 'at: (0, 0, 4.9)'
-$b = $b -replace '(?m)^(part cardsserver[^\r\n]*)', "`$1`n  worldState(server: `"localhost:$port`")"
+$b = $b -replace '(?m)^(world cardsserver[^\r\n]*)', "`$1`n  worldState(server: `"localhost:$port`");"
 Set-Content (Join-Path $dir 'cardsserver.ddd') $b -NoNewline
-Set-Content (Join-Path $dir 'cardsserver.state.ddd') "// state: what only the server may know`nfield held: part = None, mutable: true`neach p in pillars.parts {`n  on(clicked(p), set(held, p))`n}`n"
+Set-Content (Join-Path $dir 'cardsserver.state.ddd') "// state: what only the server may know`nfield held: part = None, mutable: true;`neach p in pillars.parts {`n  on(clicked(p), set(held, p));`n}`n"
 foreach ($f in 'cardshub.preview.png', 'cardsb.preview.png') { Copy-Item (Join-Path $worlds $f) $dir }
 $procs = @()
 try {

@@ -121,9 +121,9 @@ try {
   $b0 = Get-Content (Join-Path $pg "worlds\portalb.ddd") -Raw
   function Make-Far($name, $udp, $backTo) {   # a served world: its rendering file names its server
     $b = $b0 -replace '(?m)^world portalb\b', "world $name" -replace 'to: portala\b', "to: $backTo"
-    $b = $b -replace "(?m)^(part $name[^\r\n]*)", "`$1`n  worldState(server: `"127.0.0.1:$udp`")"
+    $b = $b -replace "(?m)^(world $name[^\r\n]*)", "`$1`n  worldState(server: `"127.0.0.1:$udp`");"
     Set-Content -Path (Join-Path $wdir "$name.ddd") -Value $b -NoNewline
-    Set-Content -Path (Join-Path $wdir "$name.state.ddd") -Value "// state`nfield held: part = None, mutable: true`neach p in pillars.parts {`n  on(clicked(p), set(held, p))`n}`n"
+    Set-Content -Path (Join-Path $wdir "$name.state.ddd") -Value "// state`nfield held: part = None, mutable: true;`neach p in pillars.parts {`n  on(clicked(p), set(held, p));`n}`n"
   }
   function Make-Door($name, $to) {            # a static world whose door leads to $to
     $a = $a0 -replace 'to: portalb\b', "to: $to" -replace '(?m)^world portala\b', "world $name"
@@ -132,7 +132,8 @@ try {
   Make-Door "osa" "osb"; Make-Door "osx" "xsx"; Make-Far "osb" $udpB "osa"; Make-Far "xsx" $udpX "osa"
   # osc: a served world with a door (the walk of --cross-at reaches it) leading to osb, another server's world
   Make-Door "osc" "osb"
-  Add-Content -Path (Join-Path $wdir "osc.ddd") -Value "`n  worldState(server: `"127.0.0.1:$udpC`")"
+  $oscPath = Join-Path $wdir "osc.ddd"; $oscText = (Get-Content $oscPath -Raw).TrimEnd()   # (the world is a block: the pointer goes in before its closing brace)
+  Set-Content -Path $oscPath -Value ($oscText.Substring(0, $oscText.Length - 1) + "  worldState(server: `"127.0.0.1:$udpC`");`n}`n") -NoNewline
   Copy-Item (Join-Path $wdir "osb.state.ddd") (Join-Path $wdir "osc.state.ddd")
   $fs = Start-P "files" "python" @("-u", (Join-Path $here "worldserve.py"), $wdir, "--port", "0", "--tls", (Join-Path $certs "cert.pem"), (Join-Path $certs "key.pem"))
   $fport = 0

@@ -61,7 +61,8 @@ try {
   $before = (Lines $log 'sim: the person is placed where they left').Count
   # (the Loader is lenient: a bad part is dropped and the world still opens, with the problem banner; a toast is for a world it refuses whole,
   # such as one whose worldState pointer cannot be read)
-  Save $copy ($moved + "`n  worldState(((`n")
+  $movedText = $moved.TrimEnd()   # (W514: the world is a block, so the broken pointer goes in before its closing brace)
+  Save $copy ($movedText.Substring(0, $movedText.Length - 1) + "  worldState(((`n}`n")
   $ms = Wait-Lines $log 'browser: toast: worldState could not be read' 1 5000
   Check 'a refused file: the toast names the Loader first error line' ($ms -ge 0)
   Write-Host ("     the toast came $ms ms after the save; log: " + ((Lines $log 'could not be joined|browser: toast') -join ' | '))

@@ -24,7 +24,7 @@ The browser ships and compiles a world's source itself, and never runs native co
 
 **Reload.** Changing a world's code reloads the world; nothing is swapped under a running instance ([Live editing](../design/live-editing.md)).
 
-**Two written forms, for now.** The reader takes a world in either of two written forms, chosen per file (a file is in the new form if its first thing ends its line with `{`, otherwise it is in the old, indented form), and builds the same image from both while the worlds move to the new one. The new form's details are in the ConeScript manual (Guide 1). When the old form is removed, this point goes.
+**Two written forms, for now.** The reader takes a world in either of two written forms, chosen per file (a file is in the new form if its first thing ends its line with `{`, otherwise it is in the old, indented form), and builds the same image from both while the worlds move to the new one. The new form's details are in the ConeScript manual (Guide 1). Every world in the repository is now in the new form (W514, `tools\convert-world.py`); the old form is read only until its removal, and the few inline worlds that tests write in the old form are there to test that reading. When the old form is removed, this point goes.
 
 **What it fetches of a world.** The Loader fetches a world's rendering file from its URL and reads its pointer: for a server, it opens the rendering for Sim, which joins; for a state file, it fetches that too and opens both, rendering first, for a whole Sim. On a server it reads both from the deployed folder. It never fetches a state file for a world that names a server ([Worlds and scenes](../design/worlds-and-scenes.md), a world's state and its rendering). `[design choice]`
 

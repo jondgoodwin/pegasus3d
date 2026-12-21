@@ -67,9 +67,9 @@ function Make-Worlds($serverPort, $dirOut) {
   $a = (Get-Content (Join-Path $worlds 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: portalsb' -replace '(?m)^world portala\b', 'world portalsa'
   Set-Content -Path (Join-Path $dirOut 'portalsa.ddd') -Value $a -NoNewline
   $b = (Get-Content (Join-Path $worlds 'portalb.ddd') -Raw) -replace '(?m)^world portalb\b', 'world portalsb' -replace 'to: portala\b', 'to: portalsa'
-  $b = $b -replace '(?m)^(part portalsb[^\r\n]*)', "`$1`n  worldState(server: `"${ServerHost}:$serverPort`")"
+  $b = $b -replace '(?m)^(world portalsb[^\r\n]*)', "`$1`n  worldState(server: `"${ServerHost}:$serverPort`");"
   Set-Content -Path (Join-Path $dirOut 'portalsb.ddd') -Value $b -NoNewline
-  Set-Content -Path (Join-Path $dirOut 'portalsb.state.ddd') -Value "// portalsb's state (W161): what only its server may know`nfield held: part = None, mutable: true`neach p in pillars.parts {`n  on(clicked(p), set(held, p))`n}`n"
+  Set-Content -Path (Join-Path $dirOut 'portalsb.state.ddd') -Value "// portalsb's state (W161): what only its server may know`nfield held: part = None, mutable: true;`neach p in pillars.parts {`n  on(clicked(p), set(held, p));`n}`n"
 }
 $procs = @()
 try {

@@ -48,7 +48,7 @@ function Make-Worlds($dir, $port, $extraField) {
   $g = $g -replace '(?m)^  light sun:', ($door + '  light sun:')
   Set-Content -Path (Join-Path $dir 'galleryg.ddd') -Value $g -NoNewline
   $s = Get-Content (Join-Path $worlds 'gallery.state.ddd') -Raw
-  if ($extraField) { $s = $s -replace '(?m)^(  field shotCount: [^\r\n]*)', "`$1`n  field bestStreak: number = 0, mutable: true" }
+  if ($extraField) { $s = $s -replace '(?m)^(  field shotCount: [^\r\n]*)', "`$1`n  field bestStreak: number = 0, mutable: true;" }
   Set-Content (Join-Path $dir 'galleryg.state.ddd') $s -NoNewline
 }
 

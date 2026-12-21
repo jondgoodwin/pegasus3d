@@ -21,8 +21,8 @@ function Check($what, $ok) { if ($ok) { Write-Output "PASS: $what" } else { Writ
 $ddd = Get-Content (Join-Path $worlds 'gallery.ddd') -Raw
 $state = Get-Content (Join-Path $worlds 'gallery.state.ddd') -Raw
 $shotLine = [regex]::Match($state, '(?m)^field shot: part[^\r\n]*').Value
-$tally = 'field tally: number = 1, mutable: true'
-$bonus = 'field bonus: number = 2, mutable: true'
+$tally = 'field tally: number = 1, mutable: true;'
+$bonus = 'field bonus: number = 2, mutable: true;'
 
 # A copy of the gallery in its own folder: the fields declared as 'fields', 'rules' added to the state file, the world edited by 'edit'
 # What a click would have set: written into the store the first server made (see store-seed.py)
@@ -66,7 +66,7 @@ try {
   Check 'control: the same world again reads shot, tally and bonus back, and copies nothing' ((Has $t 'shot' 'grave') -and (Has $t 'tally' '7.0') -and (Has $t 'bonus' '9.0') -and (Copies $db).Count -eq 0)
 
   # (a), (e)
-  $added = Make-World 'added' ($three + 'field extra: number = 5, mutable: true')
+  $added = Make-World 'added' ($three + 'field extra: number = 5, mutable: true;')
   $db = Fresh 'a'; $t = Run $added $db; Says $t | ForEach-Object { "   (a) $_" }
   Check '(a) a field added: the old values back, the new field at its default' ((Has $t 'shot' 'grave') -and (Has $t 'tally' '7.0') -and (Has $t 'bonus' '9.0') -and (Has $t 'extra' '5.0'))
   $c = Copies $db
@@ -89,7 +89,7 @@ try {
   Check '(c) a field removed: its row is in retired_field, the others are read' (($kept -contains 'bonus 9.0') -and (Has $t 'tally' '7.0'))
 
   # (d)
-  $typed = Make-World 'typed' @($shotLine, 'field tally: bool = false, mutable: true', $bonus)
+  $typed = Make-World 'typed' @($shotLine, 'field tally: bool = false, mutable: true;', $bonus)
   $db = Fresh 'd'; $t = Run $typed $db; Says $t | ForEach-Object { "   (d) $_" }
   Check "(d) a field's type changed: the server refuses, naming the field, and copies nothing" (($t -match "pegasus-server: store .*'tally'") -and ($t -match 'no store, no service') -and (Copies $db).Count -eq 0)
 
