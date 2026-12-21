@@ -4,7 +4,9 @@ file, "NAME SIZE HASH PATH"; the world's text is the files' texts one after the 
     python splitworld.py WORLD.ddd OUT_DIR NAME [--max-indent N] [--pad BYTES]
 
 Each file starts at a line whose indent is at most --max-indent (default 2: the root's children) and that begins a part or the
-like, so a file is a run of whole declarations; the concatenation is the original text exactly. --pad adds that many bytes of
+like, so a file is a run of whole declarations; the concatenation is the original text exactly. It cuts both written forms: the
+old by indentation alone, the new (Guide 1) the same way, since each thing's closing `}` is on a line of its own at the thing's
+own indent and stays with the chunk of the thing it closes. --pad adds that many bytes of
 comment lines to the end of each file (a world whose files are bigger than first.ddd's few hundred bytes: the text is the same
 world, the files are heavier, so a slow link has something to carry).
 
@@ -24,11 +26,17 @@ def content_hash(data):
     return hashlib.sha256(data).hexdigest()
 
 
+# the words that declare a thing with a name: the old form's `part` and the new form's kinds (Guide 1)
+PART_KINDS = ("part", "folder", "material", "light", "arrival")
+
+
 def part_name(stripped):
-    """The name after 'part ' ('part lawn: physical(...)' is lawn), or None if the line does not declare a part."""
-    if not stripped.startswith("part "):
+    """The name after the kind word ('part lawn: physical(...)' and 'material lawn: matte(...);' are lawn), or None if the
+    line does not declare a named part (the new form's `world` and `player` lines have none)."""
+    kind = stripped.split(" ")[0]
+    if kind not in PART_KINDS:
         return None
-    rest = stripped[5:]
+    rest = stripped[len(kind) + 1:]
     end = 0
     while end < len(rest) and (rest[end].isalnum() or rest[end] == "_"):
         end += 1
@@ -53,7 +61,7 @@ def main():
     for line in lines:
         stripped = line.lstrip(" ")
         indent = len(line) - len(stripped)
-        starts = stripped.split("(")[0].split(" ")[0] in ("part", "worldAvatars", "fn", "each", "on", "solid", "field")
+        starts = stripped.split("(")[0].split(" ")[0] in PART_KINDS + ("world", "player", "worldAvatars", "fn", "each", "on", "solid", "field")
         code = bool(stripped) and not stripped.startswith("//")
         if code:
             while stack and stack[-1][0] >= indent:

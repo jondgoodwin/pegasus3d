@@ -529,19 +529,22 @@ def render(doc):
 
 def convert(text, name='', state=None):
     """The text of a world in the new form, and the notes (what was left unconverted)."""
+    if looks_new(text):
+        return text, []
     doc = Doc(text, name, name.endswith('.state.ddd') if state is None else state)
-    if looks_new(doc):
-        return text, doc.notes
     doc.link()
     for rule in RULES:
         rule(doc)
     return render(doc), doc.notes
 
 
-def looks_new(doc):
-    """Is the file already in the new form (its first thing ends with '{')? It is left as it is."""
-    first = doc.things[0] if doc.things else None
-    return bool(first and first.code().endswith('{') and first.word in ('world', 'part'))
+def looks_new(text):
+    """Is the file already in the new form (its first line of code begins `world` and ends with '{')? It is left as it is."""
+    for line in text.split('\n'):
+        code = code_of(line).strip()
+        if code:
+            return code.startswith('world ') and code.endswith('{')
+    return False
 
 
 def worlds(root):
