@@ -11,7 +11,10 @@ edit to one), then this is run over every world: worlds are never edited by hand
 each is one function below, called in the order of RULES: 5 solid(self, derived) goes; 4 box(x: a ..= b ...) becomes
 box(width, height, depth) with the bottom centre in `at:` (expressions, rotation and portal-card boxes included; a box it cannot
 convert exactly stays old, with a note); 0 `solid: false`; 3 plain( -> matte(; 2 kind words; 1 braces and semicolons; 6 a bare
-`material: if ... { } else { }` (brackets from an earlier run come off). Run again over a converted file and nothing changes
+`material: if ... { } else { }` (brackets from an earlier run come off). One way to say "where" (21 Dec): 7 `area(self, SHAPE)`
+becomes a `zone NAME: SHAPE, at: p;` line; 8 a shape's own `at:` becomes `move(shape, by: p)`; 9 every range box left (nested in
+join/union/let/var/move/turn, or a part's own that rule 4 could not put in `at:`) becomes `move(box(width, height, depth), by: centre)`;
+only a mistake world's deliberate mistake (backward range, a unit bound, an unclosed fixture) keeps the old `box(x: ..)`. Run again over a converted file and nothing changes
 (every rule leaves alone what is already in the new form; tested over every tracked .ddd by convert-world-test.py).
 
 How it works: a file is read as the old lexer reads it (a thing is a logical line: its physical lines, joined while a bracket is
@@ -224,6 +227,9 @@ class Doc:
         self.things = []
         self.tail = []                    # the lines after the last thing
         self.notes = []                   # what was left unconverted, one line each
+        self.zones = []                   # (file, line, name) of each area made a zone
+        self.wrapped = 0                  # boxes wrapped in move (rule 9)
+        self.moved_at = 0                 # shapes whose at: became a move (rule 8)
         self.materials = material_calls()
         self.lights = light_calls()
         self.read(text)
@@ -364,7 +370,7 @@ def rule_4_box(doc):
     line allows + - * / of what is known at load), and made plainer only where that is exact: numbers worked out, and a pair of
     bounds that differ by a plain number (`s - 0.25 ..= s + 0.25`) is the number wide and centred on `s`. A part with a `rotation:`
     takes the centre turned by it where that is exact. A box on any other turned or scaled part, or one whose `at:` is not three
-    values, stays as it was, and is noted."""
+    values, is left for rule 9 (wrapped in `move`). A range that runs backward stays old, and is noted."""
     for t in doc.live():
         if t.word not in ('part', 'material', 'light') or t.call_name() != 'box':
             continue
@@ -379,10 +385,8 @@ def rule_4_box(doc):
             doc.note(t, 'box(x: ..) with a range that runs backward, left in the old form (it is a mistake the reader reports)')
             continue
         settings = t.settings()
-        turned = FRAME_SETTINGS & set(settings)
-        if turned - {'rotation'}:
-            doc.note(t, 'box(x: ..) on a part with %s, left in the old form' % ', '.join(sorted(turned - {'rotation'})))
-            continue
+        if (FRAME_SETTINGS - {'rotation'}) & set(settings):
+            continue                       # rule 9 wraps it in move(...), which is exact on a scaled or turned frame
         sizes, centre = [], []
         for (lo, hi), mid in zip(ranges, (True, False, True)):
             size, centre_of = span(lo, hi, mid)
@@ -392,16 +396,13 @@ def rule_4_box(doc):
             s = settings['rotation']
             turned_centre = rotate_centre(text_of(t.toks[s[0]:s[1] + 1]), centre)
             if turned_centre is None:
-                doc.note(t, 'box(x: ..) on a part whose rotation: is not plain degrees about a plain axis with an exact result, '
-                            'left in the old form')
-                continue
+                continue                   # rule 9 wraps it in move(...)
             centre = turned_centre
         if 'at' in settings:
             s = settings['at']
             parts = tuple_items(text_of(t.toks[s[0]:s[1] + 1]))
             if parts is None or len(parts) != 3:
-                doc.note(t, 'box(x: ..) with an at: that is not three values in brackets, left in the old form')
-                continue
+                continue                   # rule 9 wraps it in move(...)
             at = tuple(add(Ex.of(p), c) for p, c in zip(parts, centre))
             t.replace(s[0], s[1], '(%s)' % ', '.join(x.text() for x in at))
         elif any(not c.is_zero() for c in centre):
@@ -674,6 +675,120 @@ def vec(v):
     return '(%s)' % ', '.join(num(x) for x in v)
 
 
+# ---- rules 7-9: one way to say "where" (Jon, 21 Dec)
+
+SHAPE_CALLS = {'box', 'sphere', 'cylinder', 'cone', 'capsule', 'torus', 'ellipsoid', 'disc', 'uvSphere'}
+
+
+def find_calls(thing, names):
+    """[(name, first, open, close)]: the token indices of each call `NAME(...)` of the thing (NAME in names, not after a '.'), left
+    to right. A call with a comment inside is left out."""
+    out = []
+    toks = thing.toks
+    for i, t in enumerate(toks):
+        if t.kind != 'name' or t.text not in names:
+            continue
+        j = i + 1
+        while j < len(toks) and toks[j].kind in ('ws', 'nl'):
+            j += 1
+        if j >= len(toks) or toks[j].text != '(':
+            continue
+        k = i - 1
+        while k >= 0 and toks[k].kind in ('ws', 'nl'):
+            k -= 1
+        if k >= 0 and toks[k].text == '.':
+            continue
+        depth = 0
+        end = None
+        for m in range(j, len(toks)):
+            if toks[m].kind == 'op' and toks[m].text in '([{':
+                depth += 1
+            elif toks[m].kind == 'op' and toks[m].text in ')]}':
+                depth -= 1
+                if depth == 0:
+                    end = m
+                    break
+        if end is None or any(toks[x].kind == 'comment' for x in range(j, end)):
+            continue
+        out.append((t.text, i, j, end))
+    return out
+
+
+def take_at(call_text):
+    """(the call without its `at: p` argument, p) for a call written `name(a, b, at: p)`, or None if it has no such argument."""
+    inner = call_text[call_text.index('(') + 1:call_text.rindex(')')]
+    args = split_top(inner)
+    if args is None:
+        return None
+    keep, at = [], None
+    for a in args:
+        m = re.match(r'\s*at\s*:(.*)', a, re.S)
+        if m and at is None:
+            at = ' '.join(m.group(1).split())
+        else:
+            keep.append(a.strip())
+    if at is None:
+        return None
+    return '%s(%s)' % (call_text[:call_text.index('(')], ', '.join(keep)), at
+
+
+def rule_7_zone(doc):
+    """`area(self, SHAPE)` is a zone line in the same braces: `zone NAME: SHAPE', at: p;` where SHAPE' is the shape without its
+    `at:` and p that point (no `at:` if it had none). NAME is the part's name and `Zone` (`lampZone`). Nothing refers to an area
+    by name: its events go to `self`, the part."""
+    for t in doc.live():
+        if t.word != 'area':
+            continue
+        sig = t.sig()
+        m = re.fullmatch(r'area\(self,(.*)\)', text_of(t.toks[sig[0]:sig[-1] + 1]), re.S)
+        if not m or t.parent is None or not t.parent.name():
+            doc.note(t, 'area(...) that is not `area(self, SHAPE)` in a named part, left in the old form')
+            continue
+        shape = ' '.join(m.group(1).split())
+        got = take_at(shape)
+        shape, at = got if got else (shape, None)
+        name = t.parent.name() + 'Zone'
+        t.replace(sig[0], sig[-1], 'zone %s: %s%s' % (name, shape, ', at: %s' % at if at else ''))
+        t.word = 'zone'
+        doc.zones.append((doc.name, t.number, name))
+
+
+def rule_8_shape_at(doc):
+    """A shape that carries `at: p` inside its call, `sphere(radius: r, at: p)`, is `move(sphere(radius: r), by: p)`: the same
+    place, exact even on a part that is turned. (On an area the point goes to the zone line: rule 7.)"""
+    for t in doc.live():
+        if t.word == 'zone':
+            continue
+        for name, i, j, m in reversed(find_calls(t, SHAPE_CALLS)):
+            got = take_at(text_of(t.toks[i:m + 1]))
+            if got:
+                t.replace(i, m, 'move(%s, by: %s)' % got)
+                doc.moved_at += 1
+
+
+def rule_9_box_in_move(doc):
+    """Every range box left, `box(x: a ..= b, y: c ..= d, z: e ..= f)`, wherever it stands (inside join, union, let, var, move, turn,
+    or a part's own box that rule 4 could not put in `at:`), is `move(box(width: b - a, height: d - c, depth: f - e), by:
+    ((a + b) / 2, c, (e + f) / 2))`: the new box stands on its bottom centre, which is exactly where the range put it. Plain
+    numbers are worked out exactly (as in rule 4), else it is written as an expression. A box whose centre is the origin is the bare
+    `box(...)`. A range that runs backward, or a bound the reader reports (a unit, two values), stays: a mistake world's own mistake."""
+    for t in doc.live():
+        for name, i, j, m in reversed(find_calls(t, {'box'})):
+            ranges = box_ranges(text_of(t.toks[i:m + 1]))
+            if ranges is None or any(lo.num is not None and hi.num is not None and hi.num < lo.num for lo, hi in ranges):
+                continue
+            sizes, centre = [], []
+            for (lo, hi), mid in zip(ranges, (True, False, True)):
+                size, centre_of = span(lo, hi, mid)
+                sizes.append(size)
+                centre.append(centre_of)
+            box = 'box(width: %s, height: %s, depth: %s)' % tuple(x.text() for x in sizes)
+            if any(not c.is_zero() for c in centre):
+                box = 'move(%s, by: (%s))' % (box, ', '.join(c.text() for c in centre))
+            t.replace(i, m, box)
+            doc.wrapped += 1
+
+
 def rule_0_not_solid(doc):
     """Water, glows, fire and the sky say `solid: false` (a part is solid unless it says so), as the last setting: a part whose
     material is glow, water, pondWater, sea or sky, or whose shape is islandSea(...) or water(...). Not a material's own
@@ -778,7 +893,7 @@ def closes_at_end(toks, sig):
     return True
 
 
-RULES = [rule_5_solid, rule_4_box, rule_0_not_solid, rule_3_matte, rule_2_kind_words, rule_1_blocks, rule_6_bare_if]
+RULES = [rule_5_solid, rule_7_zone, rule_4_box, rule_8_shape_at, rule_9_box_in_move, rule_0_not_solid, rule_3_matte, rule_2_kind_words, rule_1_blocks, rule_6_bare_if]
 
 
 # ---- the text out
