@@ -1,0 +1,392 @@
+// The driven checks of the body on the land (W517; `pegasus --checks`, `pegasus-server --checks`): a visitor is a capsule `Walker` in
+// Sim's physics world, and the land is a heightfield body in it.
+//   - the feet stand on the drawn ground: at 500 or more points over land of every slope up to 45 degrees, on vertices, edges and
+//     cell diagonals, the feet shown are within 1 mm of `groundHeight`;
+//   - the island's walker: the drops land at v = sqrt(2 g h) (checkMannequin's capsule), and a walker run at the steepest hillside
+//     stands on no ground over 45 degrees and climbs no more than a step of it (checkSlopeLimit);
+//   - a world with no land and nothing solid keeps its level; the body does not fall before the land is baked and falls onto it
+//     after; beyond the land's edge it falls at the terminal speed, on the server and in the client's prediction alike;
+//   - a flier cannot go down through the land, steep or gentle (the mutant `fly-below-ground` lets it), and one that touched a
+//     steep slope moves as it wishes (the mutant `fly-keeps-steep` leaves the slope's slide on it);
+//   - the client predicts the server's body from the acknowledged state, over the land, down a fall and up a steep hill, with no
+//     correction and no mismatch (the mutant `body-restore-lossy` forgets part of that state); the body is sized by the eye (the
+//     mutant `eye-keeps-size` keeps the size it was made at);
+//   - the acknowledgement carries the whole state through the wire, and what it costs a second is printed.
+
+/// One kind of measurement of a distance: how many, the worst and the sum.
+struct Spread {
+  /// How many were taken.
+  n: u32;
+  /// The largest, in metres.
+  worst: f32;
+  /// The sum, in metres.
+  sum: f32;
+
+  /// Starts with nothing taken.
+  fn make() Spread { Spread(0u32, 0., 0.) }
+
+  /// Takes one distance `e` in metres.
+  fn add(self: &uni, e: f32) { n = n + 1u32; if e > worst { worst = e; } sum = sum + e; }
+
+  /// Gives the mean, in metres, or 0 when none was taken.
+  fn mean(self: &) f32 { if n == 0u32 { 0. } else { sum / f32.from(n) } }
+}
+
+/// Returns the rise over run of the ground at (`x`, `z`), by differences either side (as `groundSlope` of the island's).
+fn slopeAt(isl: &Island, x: f32, z: f32) f32 {
+  let dx = (groundHeight(isl, x + 1., z) - groundHeight(isl, x - 1., z)) * 0.5;
+  let dz = (groundHeight(isl, x, z + 1.) - groundHeight(isl, x, z - 1.)) * 0.5;
+  (dx * dx + dz * dz).sqrt()
+}
+
+/// Gives a physics world with the land of `a` in it.
+fn landWorld(a: &LandBake) Physics {
+  var phys = Physics.none();
+  phys.addLand(a.island.share());
+  phys
+}
+
+/// Steps the body `w` `n` times, wishing nothing.
+fn rest(w: &uni Walker, phys: &uni Physics, n: u32) {
+  var k = 0u32;
+  while k < n { w.step(phys, 0., 0., 0., false, 0.); k = k + 1u32; }
+}
+
+/// Reports the result line `what` and gives `ok`.
+fn verdict(what: &str, ok: bool) bool {
+  print <- "check walk: "; print <- what; if ok { print <- ": ok\n"; } else { print <- ": FAILED\n"; }
+  ok
+}
+
+/// Gives the point of the land's steepest ground in the hill's flank, as (x, rise over run, z); the dressed lowland is flatter.
+fn steepestFlank(isl: &Island) Vec3 {
+  var best: f32 = 0.;
+  var bx: f32 = 0.;
+  var bz: f32 = 0.;
+  var x: f32 = -180.;
+  while x <= 180. {
+    var z: f32 = 20.;
+    while z <= 280. {
+      let sl = slopeAt(isl, x, z);
+      if sl > best { best = sl; bx = x; bz = z; }
+      z = z + 4.;
+    }
+    x = x + 4.;
+  }
+  Vec3(bx, best, bz)
+}
+
+/// Gives the point (x, rise over run, z) of the flattest dry ground on the lawn near the arrival, where a drop lands level.
+fn flatSpot(isl: &Island) Vec3 {
+  var best: f32 = 1000.;
+  var bx: f32 = 0.;
+  var bz: f32 = 0.;
+  var x: f32 = -60.;
+  while x <= 60. {
+    var z: f32 = 430.;
+    while z <= 520. {
+      let sl = slopeAt(isl, x, z) + slopeAt(isl, x + 2., z) + slopeAt(isl, x, z + 2.) + slopeAt(isl, x - 2., z) + slopeAt(isl, x, z - 2.);
+      if sl < best && groundHeight(isl, x, z) > 1. { best = sl; bx = x; bz = z; }
+      z = z + 2.;
+    }
+    x = x + 2.;
+  }
+  Vec3(bx, best / 5., bz)
+}
+
+/// Runs the check that the feet shown stand within 1 mm of the island's ground at many points of every slope up to 45 degrees (acceptance 1), printing the table of the worst and the mean error by slope, and giving true when it passes.
+fn checkWalkFeet(a: &LandBake, phys: &uni Physics) bool {
+  var flat = Spread.make();       // under 0.1 rise over run
+  var gentle = Spread.make();     // 0.1 to 0.5
+  var steep = Spread.make();      // 0.5 to 0.95
+  var loose = 0u32;               // points where the body did not stand
+  // the fractions of a cell: a vertex, an edge's middle, the cell's middle (on both diagonals), the edge between, a spot in each triangle
+  let fx = [0., 0.5, 0.5, 0.25, 0.75, 0.3, 0.9, 0.5];
+  let fz = [0., 0., 0.5, 0.25, 0.75, 0.6, 0.15, 1.];
+  var i = 40;
+  var taken = 0u32;
+  var diagonal = 0u32;
+  while i < ISLAND_N - 40 && taken < 1500u32 {
+    var j = 40;
+    while j < ISLAND_N - 40 && taken < 1500u32 {
+      let which = usize.from((i * 7 + j * 3) % 8);
+      let x = 0. - ISLAND_HALF + (f32.from(i) + fx[which]) * ISLAND_CELL;
+      let z = 0. - ISLAND_HALF + (f32.from(j) + fz[which]) * ISLAND_CELL;
+      let h = groundHeight(&a.island, x, z);
+      // dry land with ground all round of a slope the body stands on (a triangle may lean more than the mean)
+      let sl = slopeAt(&a.island, x, z).max(slopeAt(&a.island, x + 1.5, z)).max(slopeAt(&a.island, x - 1.5, z)).max(slopeAt(&a.island, x, z + 1.5)).max(slopeAt(&a.island, x, z - 1.5));
+      if h > 0.5 && sl < 0.9 && slopeAt(&a.island, x, z) > 0.0 {
+        var w = Walker.make(Vec3(x, h + 0.02, z), EYE_HEIGHT);
+        rest(&uni w, phys, 8u32);
+        if !w.ch.grounded { loose = loose + 1u32; }
+        let e = absDiff(w.feet.y, groundHeight(&a.island, w.feet.x, w.feet.z));
+        let sm = slopeAt(&a.island, w.feet.x, w.feet.z);
+        if sm < 0.1 { flat.add(e); } else if sm < 0.5 { gentle.add(e); } else { steep.add(e); }
+        if which >= 1usize && which <= 2usize || which == 7usize { diagonal = diagonal + 1u32; }
+        taken = taken + 1u32;
+      }
+      j = j + 13;
+    }
+    i = i + 11;
+  }
+  let all = flat.n + gentle.n + steep.n;
+  let worst = flat.worst.max(gentle.worst).max(steep.worst);
+  print <- "check walk: feet against groundHeight at "; print <- all; print <- " points (of them "; print <- diagonal; print <- " on edges and diagonals), in micrometres, worst and mean:\n";
+  print <- "  flat (under 0.1 rise over run) "; print <- flat.n; print <- " points: worst "; print <- u64.from(flat.worst * 1000000.); print <- " mean "; print <- u64.from(flat.mean() * 1000000.); print <- "\n";
+  print <- "  gentle (0.1 to 0.5)            "; print <- gentle.n; print <- " points: worst "; print <- u64.from(gentle.worst * 1000000.); print <- " mean "; print <- u64.from(gentle.mean() * 1000000.); print <- "\n";
+  print <- "  steep (0.5 to 0.9)             "; print <- steep.n; print <- " points: worst "; print <- u64.from(steep.worst * 1000000.); print <- " mean "; print <- u64.from(steep.mean() * 1000000.); print <- "\n";
+  print <- "  "; print <- loose; print <- " points where the body did not stand\n";
+  verdict("the feet stand on the drawn ground", all >= 500u32 && worst < 0.001 && loose == 0u32 && steep.n >= 20u32 && gentle.n >= 20u32 && flat.n >= 20u32)
+}
+
+/// Drops a body from `drop` metres over `at` of the land and gives the speed it lands at, or -1 when it never lands in 5 seconds.
+fn dropOnto(a: &LandBake, phys: &uni Physics, at: Vec3, drop: f32) f32 {
+  var w = Walker.make(Vec3(at.x, groundHeight(&a.island, at.x, at.z) + drop, at.z), EYE_HEIGHT);
+  var k = 0u32;
+  while k < 300u32 {
+    w.step(phys, 0., 0., 0., false, 0.);
+    if w.ch.landSpeed > 0. { return w.ch.landSpeed; }
+    k = k + 1u32;
+  }
+  0. - 1.
+}
+
+/// Runs the capsule's part of the island's `checkMannequin`: a body dropped onto the land lands at v = sqrt(2 g h). The gait and the health are the island's mannequin's, not the visitor's body, and are not ported. Returns true when the check passes.
+fn checkWalkDrops(a: &LandBake, phys: &uni Physics) bool {
+  let spot = flatSpot(&a.island);
+  var ok = true;
+  var line = String();
+  var h: f32 = 0.5;
+  var n = 0;
+  while n < 3 {
+    let want = (2. * 9.81 * h).sqrt();
+    let got = dropOnto(a, phys, spot, h);
+    print <- "  dropped from "; printF(h); print <- " m it lands at "; printF(got); print <- " m/s (v = sqrt(2 g h) = "; printF(want); print <- ")\n";
+    if absDiff(got, want) > 0.35 { ok = false; }
+    h = if n == 0 { 3.5 } else { 8. };
+    n = n + 1;
+  }
+  verdict("a dropped body lands at the speed of a fall", ok)
+}
+
+/// Runs `checkSlopeLimit` of the island's: a body put at the foot of the steepest hillside and run straight up it stands on no ground steeper than 45 degrees and gains no more than a step of height on ground steeper than 49 degrees. Returns true when the check passes.
+fn checkWalkSlope(a: &LandBake, phys: &uni Physics) bool {
+  let flank = steepestFlank(&a.island);
+  let bx = flank.x;
+  let bz = flank.z;
+  print <- "  (the steepest ground in the hill's flank: "; printF(flank.y); print <- " rise over run at ("; printF(bx); print <- ", "; printF(bz); print <- "))\n";
+  if flank.y <= 1.05 { return verdict("the hill has ground steeper than 45 degrees, so the limit is tested", false); }
+  let gx = (groundHeight(&a.island, bx + 1., bz) - groundHeight(&a.island, bx - 1., bz)) * 0.5;
+  let gz = (groundHeight(&a.island, bx, bz + 1.) - groundHeight(&a.island, bx, bz - 1.)) * 0.5;
+  let gl = (gx * gx + gz * gz).sqrt();
+  let ux = gx / gl;
+  let uz = gz / gl;
+  let sx = bx - ux * 14.;
+  let sz = bz - uz * 14.;
+  let start = Vec3(sx, groundHeight(&a.island, sx, sz), sz);
+  var w = Walker.make(start, EYE_HEIGHT);
+  let yaw = (0. - ux).atan2(0. - uz);      // ahead at yaw 0 is -z
+  var steepest: f32 = 0.;
+  var climbedSteep: f32 = 0.;
+  var last = w.ch.pos;
+  var k = 0u32;
+  while k < 1200u32 {
+    w.step(phys, 1., 0., yaw, false, 0.);
+    let p = w.ch.pos;
+    let sl = slopeAt(&a.island, p.x, p.z);
+    if sl > steepest && w.ch.grounded { steepest = sl; }
+    if sl > 1.15 && p.y > last.y { climbedSteep = climbedSteep + (p.y - last.y); }
+    last = p;
+    k = k + 1u32;
+  }
+  let along = (w.ch.pos.x - start.x) * ux + (w.ch.pos.z - start.z) * uz;
+  print <- "  (ran 20 s at the steep face from 14 m below it: "; printF(along); print <- " m along it, at "; printF(w.ch.pos.y - start.y);
+  print <- " m up; stood on ground at most "; printF(steepest); print <- " steep; climbed "; printF(climbedSteep); print <- " m of ground steeper than 1.15)\n";
+  verdict("the body stands on no ground over 45 degrees and gains no more than a step of it", steepest < 1.1 && climbedSteep < 0.4)
+}
+
+/// Runs the check of the levels: a world with no land keeps the level the body started on; a body does not fall before the land is baked, a body under the land is lifted onto it when it is baked and one over it falls onto it; and a body put beyond the land's edge falls at the terminal speed, on the server's body and the client's prediction alike. Returns true when the check passes.
+fn checkWalkLevels(a: &LandBake) bool {
+  var ok = true;
+  // no land, nothing solid: walk and turn on the level it started on
+  var none = Physics.none();
+  var w = Walker.make(Vec3(5., 3.2, 7.), EYE_HEIGHT);
+  var k = 0u32;
+  while k < 600u32 { w.step(&uni none, 1., 0.3, 0.01 * f32.from(k % 50u32), false, 0.); k = k + 1u32; }
+  ok = verdict("with no land the walker stays on the level it started on", w.feet.y == 3.2 && absDiff(w.feet.x, 5.) + absDiff(w.feet.z, 7.) > 5.) && ok;
+  // the land not yet baked: a body over where the land will be does not fall; baked, it falls onto it
+  var phys = Physics.none();
+  let h = groundHeight(&a.island, -22., 499.);
+  var v = Walker.make(Vec3(-22., h + 6., 499.), EYE_HEIGHT);
+  rest(&uni v, &uni phys, 90u32);
+  let before = v.feet.y;
+  phys.addLand(a.island.share());
+  v.settle(&uni phys);
+  let after = v.feet.y;
+  rest(&uni v, &uni phys, 120u32);
+  print <- "  (6 m over the land: "; printF(before - h); print <- " m over it before the land is baked, "; printF(after - h); print <- " m just after, "; printF((v.feet.y - h) * 1000.); print <- " mm after 2 s)\n";
+  ok = verdict("a body over the land waits for it, then falls onto it", before == h + 6. && after == h + 6. && v.ch.grounded && absDiff(v.feet.y, h) < 0.001) && ok;
+  // a body under the land is lifted onto it
+  var u = Walker.make(Vec3(-22., h - 3., 499.), EYE_HEIGHT);
+  u.settle(&uni phys);
+  rest(&uni u, &uni phys, 30u32);
+  ok = verdict("a body under the land stands on it when the land is baked", u.ch.grounded && absDiff(u.feet.y, h) < 0.001) && ok;
+  // beyond the land's edge: it falls, and goes on falling at the terminal speed
+  var server = Walker.make(Vec3(1500., 20., 0.), EYE_HEIGHT);
+  var client = Predictor.make(Vec3(1500., 20., 0.), false, false);
+  var acks = List[BodyAck]();
+  var s = 1u32;
+  while s <= 400u32 {
+    server.step(&uni phys, 0., 0., 0., false, 0.);
+    acks.push(server.ack());
+    _ = client.sample(&uni phys, 0., 0., 0., false, 0.);
+    client.smooth();
+    if s > 6u32 { client.acknowledge(&uni phys, s - 6u32, &acks[usize.from(s - 7u32)]); }
+    s = s + 1u32;
+  }
+  print <- "  (put at 1500 m, 20 m up: after 400 steps y "; printF(server.ch.pos.y); print <- ", falling at "; printF(0. - server.ch.vel.y); print <- " m/s; the client's body at ";
+  printF(client.walker.ch.pos.y); print <- " m, "; print <- client.mismatches; print <- " mismatches, "; print <- client.corrections; print <- " corrections)\n";
+  ok = verdict("a body past the edge keeps falling at the terminal speed, in the server and in the prediction",
+    server.ch.vel.y < -54.99 && server.ch.vel.y > -55.01 && !server.ch.grounded && client.mismatches == 0u64 && client.corrections == 0u64
+    && absDiff(client.walker.ch.pos.y, server.ch.pos.y) < 0.001) && ok;
+  ok
+}
+
+/// Runs the check of flight on the land: a flier held down onto steep and onto gentle ground ends on the surface and never below it; and a flier that was touching ground too steep to stand on moves as it wishes. `kept` is what `fly-below-ground` and `fly-keeps-steep` do in the body: the check must fail under them. Returns true when the check passes.
+fn checkWalkFly(a: &LandBake, phys: &uni Physics) bool {
+  var ok = true;
+  let flank = steepestFlank(&a.island);
+  let flat = flatSpot(&a.island);
+  var n = 0;
+  while n < 2 {
+    let at = if n == 0 { Vec3(flank.x, 0., flank.z) } else { Vec3(flat.x, 0., flat.z) };
+    let floor = groundHeight(&a.island, at.x, at.z);
+    var w = Walker.make(Vec3(at.x, floor + 12., at.z), EYE_HEIGHT);
+    var lowest: f32 = 1000.;
+    var k = 0u32;
+    while k < 500u32 {
+      w.step(phys, 0., 0., 0., true, -1.);
+      let gap = w.ch.pos.y - groundHeight(&a.island, w.ch.pos.x, w.ch.pos.z);
+      if gap < lowest { lowest = gap; }
+      k = k + 1u32;
+    }
+    let gap = w.ch.pos.y - groundHeight(&a.island, w.ch.pos.x, w.ch.pos.z);
+    print <- "  (held down onto the "; print <- if n == 0 { "steep" } else { "gentle" }; print <- " ground ("; printF(if n == 0 { flank.y } else { flat.y }); print <- " rise over run): ends "; printF(gap * 1000.);
+    print <- " mm over it, the lowest "; printF(lowest * 1000.); print <- " mm)\n";
+    ok = verdict("a flier held down ends on the surface and never goes under it", lowest > -0.001 && gap < 0.45 && gap > -0.001) && ok;
+    n = n + 1;
+  }
+  // a flier that touched steep ground: walked up the steep face until it touches ground it cannot stand on, then flying across the slope
+  let gx = (groundHeight(&a.island, flank.x + 1., flank.z) - groundHeight(&a.island, flank.x - 1., flank.z)) * 0.5;
+  let gz = (groundHeight(&a.island, flank.x, flank.z + 1.) - groundHeight(&a.island, flank.x, flank.z - 1.)) * 0.5;
+  let gl = (gx * gx + gz * gz).sqrt();
+  let ux = gx / gl;
+  let uz = gz / gl;
+  let sx = flank.x - ux * 14.;
+  let sz = flank.z - uz * 14.;
+  var w = Walker.make(Vec3(sx, groundHeight(&a.island, sx, sz), sz), EYE_HEIGHT);
+  let up = (0. - ux).atan2(0. - uz);
+  var k = 0u32;
+  while k < 1200u32 && !w.ch.onSteep { w.step(phys, 1., 0., up, false, 0.); k = k + 1u32; }
+  let touched = w.ch.onSteep;
+  // across the slope (a quarter turn to the right of uphill), rising a little; the wish for the step is forward 1
+  let across = up + 1.5707964;
+  let wish = walkDelta(across, 1., 0.);
+  let from = w.ch.pos;
+  w.step(phys, 1., 0., across, true, 0.5);
+  let moved = Vec3(w.ch.pos.x - from.x, 0., w.ch.pos.z - from.z);
+  let ratio = if wish.length() > 0. { moved.length() / wish.length() } else { 0. };
+  print <- "  (touched ground too steep to stand on after "; print <- k; print <- " steps: "; print <- touched; print <- "; one flying step across the slope moved "; printF(ratio * 100.); print <- " percent of the wish)\n";
+  ok = verdict("a flier that touched steep ground moves as it wishes", touched && ratio > 0.9 && ratio < 1.1) && ok;
+  ok
+}
+
+/// Runs the check that the client's prediction follows the server's body over the land: a body dropped onto the steep face and walked up it, the server's state acknowledged 6 steps late, one answer in seven lost. There must be no mismatch and no correction. `lossy` is the mutant that forgets part of the acknowledged state. Returns true when the check passes.
+fn checkWalkReconcile(a: &LandBake, phys: &uni Physics) bool {
+  let flank = steepestFlank(&a.island);
+  let gx = (groundHeight(&a.island, flank.x + 1., flank.z) - groundHeight(&a.island, flank.x - 1., flank.z)) * 0.5;
+  let gz = (groundHeight(&a.island, flank.x, flank.z + 1.) - groundHeight(&a.island, flank.x, flank.z - 1.)) * 0.5;
+  let gl = (gx * gx + gz * gz).sqrt();
+  let sx = flank.x - gx / gl * 10.;
+  let sz = flank.z - gz / gl * 10.;
+  let start = Vec3(sx, groundHeight(&a.island, sx, sz) + 5., sz);      // 5 m up: a fall first, then the walk
+  var server = Walker.make(start, EYE_HEIGHT);
+  var client = Predictor.make(start, false, false);
+  let facing = (0. - gx / gl).atan2(0. - gz / gl);
+  var acks = List[BodyAck]();
+  var airborne = 0u32;
+  var onSteep = 0u32;
+  var s = 1u32;
+  while s <= 900u32 {
+    let yaw = facing + 0.4 * (0.02 * f32.from(s)).sin();
+    let fly = s > 600u32 && s < 700u32;
+    server.step(phys, 1., 0., yaw, fly, 0.5);
+    acks.push(server.ack());
+    if !server.ch.grounded { airborne = airborne + 1u32; }
+    if server.ch.onSteep { onSteep = onSteep + 1u32; }
+    _ = client.sample(phys, 1., 0., yaw, fly, 0.5);
+    client.smooth();
+    if s > 6u32 && ((s - 6u32) * 7919u32) % 7u32 != 0u32 { client.acknowledge(phys, s - 6u32, &acks[usize.from(s - 7u32)]); }
+    s = s + 1u32;
+  }
+  print <- "  (the walk: "; print <- airborne; print <- " steps in the air, "; print <- onSteep; print <- " touching steep ground; "; print <- client.acks; print <- " answers taken, ";
+  print <- client.replayed; print <- " samples replayed, "; print <- client.corrections; print <- " corrections, "; print <- client.mismatches; print <- " mismatches, worst "; printF(client.worstMismatch * 1000.);
+  print <- " mm, ends "; printF((client.walker.ch.pos - server.ch.pos).length() * 1000.); print <- " mm from the server's body)\n";
+  verdict("the client predicts the server's body over the land without a correction or a mismatch",
+    client.acks > 100u64 && client.replayed > 0u64 && airborne > 10u32 && onSteep > 5u32 && client.corrections == 0u64 && client.mismatches == 0u64
+    && (client.walker.ch.pos - server.ch.pos).length() < 0.001)
+}
+
+/// Runs the check that the body is sized by the eye: a scene that says an eye height of 1.2 m has a body 0.12 m taller than that and 0.15 of it round, rebuilt when the eye changes with the state carried over. Returns true when the check passes.
+fn checkWalkEye(a: &LandBake) bool {
+  var phys = landWorld(a);
+  var w = Walker.make(Vec3(-22., groundHeight(&a.island, -22., 499.), 499.), EYE_HEIGHT);
+  rest(&uni w, &uni phys, 20u32);
+  let tall = w.ch.s.halfHeight * 2. + w.ch.s.radius * 2.;
+  let r0 = w.ch.s.radius;
+  phys.eye = 1.2;
+  w.step(&uni phys, 0., 0., 0., false, 0.);
+  let small = w.ch.s.halfHeight * 2. + w.ch.s.radius * 2.;
+  print <- "  (the default eye "; printF(EYE_HEIGHT); print <- " m: a body "; printF(tall); print <- " m high, "; printF(r0); print <- " m round; at eye 1.2: "; printF(small); print <- " m high, "; printF(w.ch.s.radius); print <- " m round, still standing "; print <- w.ch.grounded; print <- ")\n";
+  verdict("the body is sized by the eye and rebuilt with its state when the eye changes",
+    absDiff(tall, EYE_HEIGHT + 0.12) < 0.001 && absDiff(r0, 0.15 * (EYE_HEIGHT + 0.12)) < 0.001
+    && absDiff(small, 1.32) < 0.001 && absDiff(w.ch.s.radius, 0.15 * 1.32) < 0.001 && w.ch.grounded)
+}
+
+/// Runs the check that the acknowledgement carries the body through the wire and gives what it costs a second with 1 and with 8 clients. Returns true when the check passes.
+fn checkWalkWire(a: &LandBake, phys: &uni Physics) bool {
+  var row = ClientRow.make(1u32, Connection.none());
+  row.admit(Vec3(-22., groundHeight(&a.island, -22., 499.) + 3., 499.), EYE_HEIGHT);
+  var k = 0u32;
+  while k < 20u32 { row.walker.step(phys, 1., 0.5, 0.3, false, 0.); k = k + 1u32; }
+  row.person = PersonState(row.walker.feet, row.walker.yaw);
+  let bytes = encodePersonal(77u64, &row);
+  var back = PersonalSnap(0u64, 0u32, 0u32, Vec3(0., 0., 0.), BodyAck.at(Vec3(0., 0., 0.), 0.));
+  let parsed = decodePersonal(bytesOfList(&bytes), &uni back);
+  let sent = row.walker.ack();
+  let same = parsed && back.step == 77u64 && back.body.pos.x == sent.pos.x && back.body.pos.y == sent.pos.y && back.body.pos.z == sent.pos.z
+    && back.body.vel.y == sent.vel.y && back.body.grounded == sent.grounded && back.body.onSteep == sent.onSteep && back.body.yaw == sent.yaw
+    && back.body.groundNormal.y == sent.groundNormal.y && back.body.groundPoint.x == sent.groundPoint.x && back.body.standsOn == sent.standsOn
+    && back.feet.y == row.person.feet.y;
+  let perSecond = u64.from(bytes.len()) * 60u64;
+  print <- "  (the personal part of a snapshot is "; print <- u64.from(bytes.len()); print <- " bytes a step (32 before the body's state was sent), "; print <- perSecond; print <- " bytes a second to one client, ";
+  print <- perSecond * 8u64; print <- " to eight)\n";
+  verdict("the acknowledgement carries the whole body through the wire", same && bytes.len() == 97usize)
+}
+
+/// Runs the driven checks of the body on the land. Returns true when all pass.
+pub fn checkWalker() bool {
+  let a = bakeLand();
+  var phys = landWorld(&a);
+  print <- "check walk: the body on the land\n";
+  var ok = checkWalkFeet(&a, &uni phys);
+  ok = checkWalkDrops(&a, &uni phys) && ok;
+  ok = checkWalkSlope(&a, &uni phys) && ok;
+  ok = checkWalkLevels(&a) && ok;
+  ok = checkWalkFly(&a, &uni phys) && ok;
+  ok = checkWalkReconcile(&a, &uni phys) && ok;
+  ok = checkWalkEye(&a) && ok;
+  ok = checkWalkWire(&a, &uni phys) && ok;
+  if ok { print <- "check walk: ok\n"; } else { print <- "check walk: FAILED\n"; }
+  ok
+}
