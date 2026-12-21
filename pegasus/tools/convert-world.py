@@ -568,7 +568,7 @@ def main(argv):
         old = path.read_text(encoding='utf-8')
         new, notes = convert(old, path.name)
         for n in notes:
-            print(n)
+            print(n, file=sys.stderr)
         if to_stdout:
             sys.stdout.write(new)
         elif new != old:

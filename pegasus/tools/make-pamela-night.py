@@ -6,9 +6,10 @@ usage: make-pamela-night.py            writes pegasus/worlds/pamela-night.ddd
 import pathlib, re, sys
 
 HERE = pathlib.Path(__file__).resolve().parent.parent / 'worlds'
-SUN = '  part sun: sunLight(direction: (0.4, 1, 0.3), color: color(1, 0.96, 0.9), lux: 40000 lux, castsShadow: true)'
-MOON = '  part sun: sunLight(direction: (0.35, 0.55, 0.25), color: color(0.55, 0.65, 1), lux: 0.6 lux, castsShadow: true)   // the moon: low, cool, dim'
-START = 'part start, at: (-8, 0, 3.3), facing: (0, 0, -1)'
+# (pamela.ddd is in the form of Guide 1: `light`, `material` and `arrival` words, each line ending `;` or `{`)
+SUN = '  light sun: sunLight(direction: (0.4, 1, 0.3), color: color(1, 0.96, 0.9), lux: 40000 lux, castsShadow: true);'
+MOON = '  light sun: sunLight(direction: (0.35, 0.55, 0.25), color: color(0.55, 0.65, 1), lux: 0.6 lux, castsShadow: true);   // the moon: low, cool, dim'
+START = 'arrival start, at: (-8, 0, 3.3), facing: (0, 0, -1);'
 # What gives off light at night: the material line, the colour it glows and how strongly (nits). By day they stay plain.
 GLOWS = [
     ('glow', 'srgb(255, 200, 112)', 120),
@@ -31,7 +32,7 @@ def make():
     if SUN not in s or START not in s: raise SystemExit('pamela.ddd: the sun or start line is not as expected')
     s = s.replace(SUN, MOON, 1)
     for name, c, nits in GLOWS:
-        old = f'    part {name}: plain({c})'
+        old = f'    material {name}: matte({c});'
         if old not in s: raise SystemExit(f'pamela.ddd: the {name} material is not as expected')
         base = c
         if name.startswith('orb'):
@@ -39,12 +40,12 @@ def make():
             rgb = [round(int(x) * ORB_BASE) for x in re.findall(r'\d+', c)]
             base = 'srgb(%d, %d, %d)' % tuple(rgb)
         g = ORB_GLOW.get(name, c)
-        s = s.replace(old, f'    part {name}: [plain({base}), glowing(color: {g}, strength: {nits} nits)]', 1)
+        s = s.replace(old, f'    material {name}: [matte({base}), glowing(color: {g}, strength: {nits} nits)];', 1)
     # The night's exposure is set about 480 times more open than the day's, so every lamp is that much dimmer in the world's
     # units: its candela is divided by LAMP_DIVISOR (a porch light's 400 become 50)
     # (the orbs' lights are the garden's own light, so they keep ORB_DIVISOR of theirs: pools on the path and hedges round each orb)
     def dim(line):
-        d = ORB_DIVISOR if re.match(r'\s+part orb\d+Light:', line) else LAMP_DIVISOR
+        d = ORB_DIVISOR if re.match(r'\s+light orb\d+Light:', line) else LAMP_DIVISOR
         return re.sub(r'intensity: (\d+) candela', lambda m: 'intensity: %d candela' % max(1, round(int(m.group(1)) / d)), line)
     s = '\n'.join(dim(l) for l in s.split('\n'))
     # Round orbs: the day's 5 by 8 facets show corners against a dark sky; the night's are finer (the day world stays as it is)
