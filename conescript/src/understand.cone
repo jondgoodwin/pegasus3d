@@ -426,6 +426,9 @@ pub struct AreaInfo {
   pub qy: f64;
   pub qz: f64;
   pub qw: f64;
+  /// For an area of kind `AREA_TREE`: its tree of point tests, in the space of the zone line (the line's `at:` is the origin and `rotation:`
+  /// turns it; its `scale:` is already in the numbers), each node before its parent and the root last. Empty for the other kinds.
+  pub nodes: List[ZoneNode];
 }
 
 /// The kind of an area that is a ball, in the part's own frame.
@@ -434,6 +437,10 @@ pub const AREA_SPHERE = 0u32;
 pub const AREA_BOX = 1u32;
 /// The kind of an area that is a cylinder standing on its bottom, in the part's own frame.
 pub const AREA_CYLINDER = 2u32;
+/// The kind of an area that is any other space: a half space, a box or cylinder with no limit in height, or a union, intersection or
+/// difference of spaces. Its `nodes` hold the tree of point tests (`zoneHolds`); the area's `cx`, `cy`, `cz` and `qx`..`qw` place
+/// that tree's origin and turn it.
+pub const AREA_TREE = 3u32;
 
 // The world is a name (the subset has no text value): the world file of that name beside this one
 /// A portal: a part that names another world and an arrival in it.
@@ -3743,44 +3750,272 @@ struct Checker {
       o = o + 1usize;
     }
     if !placed { return; }
-    match self.value(&args[1].value, Ty.Volume, slot) {
+    // The space: a ball, a box, a cylinder or a half space, or any nesting of union, intersection and difference of them, as a tree
+    // of point tests (zone.cone). A plain ball, box or cylinder with its height keeps the old areas' numbers and test.
+    var nodes = List[ZoneNode]();
+    match self.zoneTree(&args[1].value, scale, slot, &uni nodes) {
+      case let Some(root) {
+        if nodes.len() == 1usize && !nodes[root].limitless && nodes[root].op != ZONE_HALF {
+          var kind = AREA_SPHERE;
+          if nodes[root].op == ZONE_BOX { kind = AREA_BOX; } else if nodes[root].op == ZONE_CYLINDER { kind = AREA_CYLINDER; }
+          self.areas.push(AreaInfo(at, slot, nodes[root].radius, c[0], c[1], c[2], true, kind, nodes[root].width, nodes[root].height, nodes[root].depth, q[0], q[1], q[2], q[3], List[ZoneNode]()));
+        } else {
+          self.areas.push(AreaInfo(at, slot, 0., c[0], c[1], c[2], true, AREA_TREE, 0., 0., 0., q[0], q[1], q[2], q[3], nodes));
+        }
+      }
+      case is None {}
+    }
+  }
+
+  // One node of a zone's space (zone.cone), its children first: the node's index in `nodes`, or None after a mistake, reported. The
+  // numbers are read here and no code runs them: a computed one is refused, not taken as 0 (W230). `scale` is the zone line's: each
+  // length is multiplied by it as it is read.
+  fn zoneTree(self: &uni, e: &Expr, scale: f64, slot: usize, nodes: &uni List[ZoneNode]) Option[usize] {
+    match e {
+      case let Call(call) {
+        if call.callee.len() == 1usize {
+          let word = self.names.text(*call.callee[0]);
+          if word == "union" || word == "intersection" || word == "difference" {
+            return self.zoneCombine(*call.callee[0], call.at, &call.args, scale, slot, nodes);
+          }
+          if word == "move" || word == "turn" || word == "scale" {
+            return self.zonePiece(*call.callee[0], call.at, &call.args, scale, slot, nodes);
+          }
+        }
+      }
+      else {}
+    }
+    var bad = "a zone's space is written out, for now: sphere(radius: 2 m), box(width: 2 m, height: 1 m, depth: 3 m), cylinder(radius: 1 m, height: 2 m) or halfSpace(facing: up), or a union, intersection or difference of them";
+    match self.value(e, Ty.Volume, slot) {
       case let Some(v) {
-        // The numbers are read here and no code runs them: a computed one is refused, not taken as 0 (W230)
-        var written = false;
         match &v {
           case let Make(m) {
             // the row's own parameters, by position (gen_vocab checks the layout): sphere (radius), box (width, height, depth),
-            // cylinder (radius, height); each row's last, at, is refused where a shape is written (a zone's place is its line's)
+            // cylinder (radius, height), halfSpace (facing); a box's and a cylinder's last, at, is refused where a shape is written
+            // (a zone's place is its line's)
             let shape = self.names.text(*self.vocab.tools[usize.from(m.tool)].path[0usize]);
-            var kind = AREA_SPHERE;
-            if shape == "box" { kind = AREA_BOX; } else if shape == "cylinder" { kind = AREA_CYLINDER; }
+            if shape == "halfSpace" {
+              match &m.args[0] {
+                case let Tuple(items) {
+                  if items.len() == 3usize && allNums(items) {
+                    let x = numOf(&items[0]); let y = numOf(&items[1]); let z = numOf(&items[2]);
+                    let len = mathApply(OP_F64_POW, x * x + y * y + z * z, 0.5);
+                    if len > 0. {
+                      var n = newZoneNode(ZONE_HALF);
+                      n.nx = x / len; n.ny = y / len; n.nz = z / len;
+                      nodes.push(n);
+                      zoneBox(nodes, nodes.len() - 1usize);
+                      return Some[usize](nodes.len() - 1usize);
+                    }
+                    self.fail(e.spot(), "halfSpace(facing:) needs a direction that is not zero: up, down, left, right, front, back or (x, y, z)", "", "");
+                    return None;
+                  }
+                }
+                else {}
+              }
+              self.fail(e.spot(), "halfSpace(facing:) is written out, for now: facing: up, or facing: (0, 1, 0)", "", "");
+              return None;
+            }
+            // a box or cylinder with no height: written has no limit up or down. (The vocabulary's default is only a place to stand.)
+            var given = false;
+            var unlabeled = 0usize;
+            match e {
+              case let Call(call) {
+                var k = 0usize;
+                while k < call.args.len() {
+                  if call.args[k].label == N_HEIGHT { given = true; }
+                  if call.args[k].label == N_NONE { unlabeled = unlabeled + 1usize; }
+                  k = k + 1usize;
+                }
+              }
+              else {}
+            }
+            if unlabeled >= 2usize { given = true; }
+            var node = newZoneNode(ZONE_SPHERE);
             var middle = true;
-            var radius = 0.;
-            var width = 0.;
-            var height = 0.;
-            var depth = 0.;
-            if kind == AREA_SPHERE {
-              if isNum(&m.args[0]) { radius = numOf(&m.args[0]); } else { middle = false; }
-            } else if kind == AREA_BOX {
-              if isNum(&m.args[0]) && isNum(&m.args[1]) && isNum(&m.args[2]) {
-                width = numOf(&m.args[0]); height = numOf(&m.args[1]); depth = numOf(&m.args[2]);
-              } else { middle = false; }
-            } else {
-              if isNum(&m.args[0]) && isNum(&m.args[1]) { radius = numOf(&m.args[0]); height = numOf(&m.args[1]); }
+            if shape == "box" {
+              node.op = ZONE_BOX;
+              if isNum(&m.args[0]) && isNum(&m.args[2]) { node.width = numOf(&m.args[0]) * scale; node.depth = numOf(&m.args[2]) * scale; }
               else { middle = false; }
+              if given { if isNum(&m.args[1]) { node.height = numOf(&m.args[1]) * scale; } else { middle = false; } }
+              else { node.limitless = true; }
+            } else if shape == "cylinder" {
+              node.op = ZONE_CYLINDER;
+              if isNum(&m.args[0]) { node.radius = numOf(&m.args[0]) * scale; } else { middle = false; }
+              if given { if isNum(&m.args[1]) { node.height = numOf(&m.args[1]) * scale; } else { middle = false; } }
+              else { node.limitless = true; }
+            } else {
+              if isNum(&m.args[0]) { node.radius = numOf(&m.args[0]) * scale; } else { middle = false; }
             }
             if middle {
-              written = true;
-              self.areas.push(AreaInfo(at, slot, radius * scale, c[0], c[1], c[2], true, kind, width * scale, height * scale, depth * scale, q[0], q[1], q[2], q[3]));
+              nodes.push(node);
+              zoneBox(nodes, nodes.len() - 1usize);
+              return Some[usize](nodes.len() - 1usize);
             }
           }
           else {}
         }
-        if !written {
-          self.fail(args[1].value.spot(), "a zone's space is written out, for now: sphere(radius: 2 m), box(width: 2 m, height: 1 m, depth: 3 m) or cylinder(radius: 1 m, height: 2 m)", "", "");
+        self.fail(e.spot(), bad, "", "");
+        return None;
+      }
+      case is None { return None; }
+    }
+  }
+
+  // union([a, b, c]), intersection([a, b]) or difference([a, b, c]) (the first without the rest): a zone's pieces are one list; the
+  // pair form union(a, b) is refused. Folded left into two-child nodes: difference([a, b, c]) is (a minus b) minus c.
+  fn zoneCombine(self: &uni, name: u32, at: Spot, args: &List[Arg], scale: f64, slot: usize, nodes: &uni List[ZoneNode]) Option[usize] {
+    var op = ZONE_UNION;
+    if self.names.text(name) == "intersection" { op = ZONE_INTERSECTION; }
+    else if self.names.text(name) == "difference" { op = ZONE_DIFFERENCE; }
+    if args.len() != 1usize || args[0].label != N_NONE {
+      self.failName(at, "a zone's pieces are one list: ", name, "([a, b]), not a pair or a labeled value");
+      return None;
+    }
+    match &args[0].value {
+      case let Items(list) {
+        if list.items.len() < 2usize {
+          self.failName(list.at, "", name, " takes at least two pieces in its list");
+          return None;
+        }
+        var ok = true;
+        var acc = 0usize;
+        var k = 0usize;
+        while k < list.items.len() {
+          match self.zoneTree(&list.items[k], scale, slot, nodes) {
+            case let Some(i) {
+              if k == 0usize { acc = i; }
+              else if ok {
+                var n = newZoneNode(op);
+                n.a = acc; n.b = i;
+                nodes.push(n);
+                acc = nodes.len() - 1usize;
+                zoneBox(nodes, acc);
+              }
+            }
+            case is None { ok = false; }
+          }
+          k = k + 1usize;
+        }
+        if !ok { return None; }
+        return Some[usize](acc);
+      }
+      else {
+        self.failName(args[0].value.spot(), "a zone's pieces are one list: ", name, "([a, b])");
+        return None;
+      }
+    }
+  }
+
+  // move(piece, by: (x, y, z)), turn(piece, by: angle, about: direction, origin: point) or scale(piece, by: n, origin: point) inside
+  // a zone's space: the piece placed, as a ZONE_PLACE node whose child is the piece.
+  fn zonePiece(self: &uni, name: u32, at: Spot, args: &List[Arg], scale: f64, slot: usize, nodes: &uni List[ZoneNode]) Option[usize] {
+    let word = self.names.text(name);
+    if args.len() < 2usize || args[0].label != N_NONE {
+      self.failName(at, "", name, "(piece, by: ...) places a piece of a zone: the piece first, then by:");
+      return None;
+    }
+    var ok = true;
+    var by = 0.;                                // an angle or a scale
+    var bx = 0.; var byy = 0.; var bz = 0.;     // a move's offset
+    var ax = 0.; var ay = 1.; var az = 0.;      // a turn's axis
+    var ox = 0.; var oy = 0.; var oz = 0.;      // the point a turn or a scale is about
+    var haveBy = false;
+    var k = 1usize;
+    while k < args.len() {
+      let label = args[k].label;
+      let e = &args[k].value;
+      if label == N_BY {
+        haveBy = true;
+        if word == "move" {
+          match self.value(e, Ty.Point, slot) {
+            case let Some(v) {
+              match &v {
+                case let Tuple(items) {
+                  if allNums(items) { bx = numOf(&items[0]); byy = numOf(&items[1]); bz = numOf(&items[2]); }
+                  else { ok = false; self.fail(e.spot(), "a zone's move is written out, for now: by: (0, 1, 0)", "", ""); }
+                }
+                else { ok = false; self.fail(e.spot(), "a zone's move is written out, for now: by: (0, 1, 0)", "", ""); }
+              }
+            }
+            case is None { ok = false; }
+          }
+        } else {
+          match self.value(e, if word == "turn" { Ty.Angle } else { Ty.Pure }, slot) {
+            case let Some(v) {
+              if isNum(&v) { by = numOf(&v); }
+              else { ok = false; self.fail(e.spot(), "a zone's turn or scale is written out, for now: by: 90 deg, by: 2", "", ""); }
+            }
+            case is None { ok = false; }
+          }
         }
       }
-      case is None {}
+      else if label == N_ABOUT && word == "turn" {
+        match self.value(e, Ty.Direction, slot) {
+          case let Some(v) {
+            match &v {
+              case let Tuple(items) {
+                if allNums(items) { ax = numOf(&items[0]); ay = numOf(&items[1]); az = numOf(&items[2]); }
+                else { ok = false; self.fail(e.spot(), "a zone's turn is written out, for now: about: up", "", ""); }
+              }
+              else { ok = false; self.fail(e.spot(), "a zone's turn is written out, for now: about: up", "", ""); }
+            }
+          }
+          case is None { ok = false; }
+        }
+      }
+      else if label == N_ORIGIN && word != "move" {
+        match self.value(e, Ty.Point, slot) {
+          case let Some(v) {
+            match &v {
+              case let Tuple(items) {
+                if allNums(items) { ox = numOf(&items[0]) * scale; oy = numOf(&items[1]) * scale; oz = numOf(&items[2]) * scale; }
+                else { ok = false; self.fail(e.spot(), "a zone's origin is written out, for now: origin: (0, 1, 0)", "", ""); }
+              }
+              else { ok = false; self.fail(e.spot(), "a zone's origin is written out, for now: origin: (0, 1, 0)", "", ""); }
+            }
+          }
+          case is None { ok = false; }
+        }
+      }
+      else {
+        ok = false;
+        if word == "move" { self.fail(e.spot(), "move(piece, by: (x, y, z)) takes the piece and by:", "", ""); }
+        else if word == "turn" { self.fail(e.spot(), "turn(piece, by: angle, about: direction, origin: point) takes the piece, by:, about: and origin:", "", ""); }
+        else { self.fail(e.spot(), "scale(piece, by: n, origin: point) takes the piece, by: and origin:", "", ""); }
+      }
+      k = k + 1usize;
+    }
+    if !haveBy && ok { self.failName(at, "", name, "(piece, by: ...) needs by:"); ok = false; }
+    var place = newZoneNode(ZONE_PLACE);
+    if ok && word == "move" {
+      place.tx = bx * scale; place.ty = byy * scale; place.tz = bz * scale;
+    } else if ok && word == "turn" {
+      let len = mathApply(OP_F64_POW, ax * ax + ay * ay + az * az, 0.5);
+      if len > 0. {
+        let half = by * 0.5;
+        let s = mathApply(OP_F64_SIN, half, 0.) / len;
+        place.qx = ax * s; place.qy = ay * s; place.qz = az * s; place.qw = mathApply(OP_F64_COS, half, 0.);
+        // about the point o: p' = turn^-1(p - t) with t = o - turn(o)
+        place.tx = ox - turnX(place.qx, place.qy, place.qz, place.qw, ox, oy, oz);
+        place.ty = oy - turnY(place.qx, place.qy, place.qz, place.qw, ox, oy, oz);
+        place.tz = oz - turnZ(place.qx, place.qy, place.qz, place.qw, ox, oy, oz);
+      } else { ok = false; self.fail(at, "a turn's about: needs a direction that is not zero", "", ""); }
+    } else if ok {
+      if by > 0. {
+        place.s = by;
+        place.tx = ox - by * ox; place.ty = oy - by * oy; place.tz = oz - by * oz;
+      } else { ok = false; self.fail(at, "scale(piece, by: n) takes a plain number above 0", "", ""); }
+    }
+    match self.zoneTree(&args[0].value, scale, slot, nodes) {
+      case let Some(i) {
+        if !ok { return None; }
+        place.a = i;
+        nodes.push(place);
+        zoneBox(nodes, nodes.len() - 1usize);
+        return Some[usize](nodes.len() - 1usize);
+      }
+      case is None { return None; }
     }
   }
 
@@ -6241,6 +6476,8 @@ pub fn showUnderstood(w: &Understood) {
       print <- "box "; print <- w.areas[i].width; print <- " wide, "; print <- w.areas[i].height; print <- " high, "; print <- w.areas[i].depth; print <- " deep";
     } else if w.areas[i].kind == AREA_CYLINDER {
       print <- "cylinder radius "; print <- w.areas[i].radius; print <- ", "; print <- w.areas[i].height; print <- " high";
+    } else if w.areas[i].kind == AREA_TREE {
+      print <- "tree of "; print <- w.areas[i].nodes.len(); print <- " nodes";
     } else { print <- "radius "; print <- w.areas[i].radius; }
     print <- " at (";print <- w.areas[i].cx; print <- ", "; print <- w.areas[i].cy; print <- ", "; print <- w.areas[i].cz; print <- ")";
     if !w.areas[i].live { print <- " LEFT OUT"; }
