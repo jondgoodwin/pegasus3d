@@ -737,6 +737,10 @@ def rule_1_blocks(doc):
         t.ending = ''
         if t.word in ('}', 'fn', 'each') or t.term is not None:       # a thing already in the new form has its ending
             continue
+        if bracket_delta(text_of([k for k in t.toks if k.kind != 'comment'])) > 0:
+            # a bracket that is never closed (a mistake world's fixture, to the end of the file): there is no end to put a ';' after
+            doc.note(t, 'a bracket that is never closed, left as it was')
+            continue
         t.ending = '{' if t.children else ';'
         if t.children and not opens_block(t):
             doc.note(t, 'holds others, but what ends its line cannot be followed by a brace')
