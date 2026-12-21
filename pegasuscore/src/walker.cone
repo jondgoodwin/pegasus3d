@@ -1,0 +1,189 @@
+// The body (W517): a visitor walks and flies as a capsule in Sim's one physics world, not as a point.
+//
+// THE DESIGN is `solidity-design-2026-12-20.md` (3D Web's WI folder), job 2 of 4: the land is a static heightfield body in the
+// world, each visitor is a `rigiddynamics.Character` held beside its row (the server's `ClientRow`, the client's `Predictor`,
+// the whole role's Sim), and the one body rule here (`Walker.step`) is what the server runs and the client replays.
+// Characters are not bodies in the world: visitors pass through each other until W521. Parts are not solid until job 3.
+//
+// Until the land is baked, and in a world that has none, nothing in the world is solid: the walker then follows the point
+// rule (`applyPointBody`, netplay.cone), the level it started on.
+
+/// The layer the land is on in the physics world.
+pub const LAYER_GROUND = 4u32;
+/// The layer a solid part will be on (job 3).
+pub const LAYER_PART = 1u32;
+/// The layers a walking body meets: the land and the solid parts. It is what the island's walker uses.
+pub const LAYER_WALK = 5u32;
+
+/// Sim's physics world, one for a scene in every role: the land when it is baked, and what a body may meet.
+pub struct Physics {
+  /// The world the land and, later, the solid parts live in. Nothing is stepped in it: the bodies in it do not move.
+  pub world: rigiddynamics.World;
+  /// The land's body in `world`, or none while the land is not baked.
+  pub landBody: rigiddynamics.BodyId;
+  /// The land as the wading limit and the flight ceiling read it; none while the land is not baked.
+  pub ground: Ground;
+  /// Whether there is anything solid: true once the land is baked.
+  pub solid: bool;
+  /// The eye height above the feet that bodies are sized for, in metres.
+  pub eye: f32;
+
+  /// Gives a world with nothing in it.
+  pub fn none() Physics { Physics(rigiddynamics.World.make(), rigiddynamics.BodyId.none(), Ground.none(), false, EYE_HEIGHT) }
+
+  /// Puts the land `isl` into the world as a static zigzag heightfield with its origin at the island's sample (0, 0), the cut the island draws.
+  pub fn addLand(self: &uni, isl: Island) {
+    let heights = heightGrid(&isl);
+    let n = u32.from(ISLAND_N);
+    let prim = rigidcollide.Prim.heightfieldZigzag(heights, n, n, ISLAND_CELL, ISLAND_CELL, Vec3(0. - ISLAND_HALF, 0., 0. - ISLAND_HALF));
+    let shape = world.addShape(rigidcollide.Shape.single(prim));
+    var def = rigiddynamics.BodyDef.staticAt(shape, Vec3(0., 0., 0.));
+    def.layer = LAYER_GROUND;
+    def.userData = NO_PART;
+    landBody = world.createBody(def);
+    ground = Ground.of(isl);
+    solid = true;
+  }
+}
+
+/// The eye height that bodies are sized for in a scene whose arrival says `startEye` (0 when it says none).
+pub fn bodyEye(startEye: f32) f32 { if eyeSaid(startEye) { startEye } else { EYE_HEIGHT } }
+
+/// What the next update of a body reads of the last: all that is sent to the client with each acknowledgement, and all a replay starts from.
+pub struct BodyAck {
+  /// The point under the feet.
+  pub pos: Vec3;
+  /// The facing in radians.
+  pub yaw: f32;
+  /// The velocity.
+  pub vel: Vec3;
+  /// Whether it stands on ground it can walk on.
+  pub grounded: bool;
+  /// Whether it touches ground too steep to stand on.
+  pub onSteep: bool;
+  /// The normal of the ground under it.
+  pub groundNormal: Vec3;
+  /// The normal of the steep ground it touches.
+  pub steepNormal: Vec3;
+  /// The point of contact with the ground.
+  pub groundPoint: Vec3;
+  /// The part it stands on; `NO_PART` for the land.
+  pub standsOn: u32;
+
+  /// Gives an acknowledgement of a body standing still at `pos` on nothing.
+  pub fn at(pos: Vec3, yaw: f32) BodyAck {
+    BodyAck(pos, yaw, Vec3(0., 0., 0.), false, false, Vec3(0., 1., 0.), Vec3(0., 1., 0.), pos, NO_PART)
+  }
+}
+
+/// A visitor's body: a capsule `Character` with the visitor's facing and the feet it is shown at.
+pub struct Walker {
+  /// The character in the physics world.
+  pub ch: rigiddynamics.Character;
+  /// The eye height the character is sized for.
+  pub eye: f32;
+  /// The facing in radians.
+  pub yaw: f32;
+  /// Where the feet are shown and sent: on the ground, where a short ray down from the capsule's middle meets what it stands on; in the air, the character's `pos`.
+  pub feet: Vec3;
+  /// The part it stands on; `NO_PART` for the land.
+  pub standsOn: u32;
+
+  /// Gives the settings of a body for eyes `eye` above the feet: the island's walker (a person 0.12 m taller than the eye, 0.15 of that round), meeting the land and the solid parts.
+  fn settingsFor(eye: f32) rigiddynamics.CharacterSettings {
+    let h = eye + 0.12;
+    var s = rigiddynamics.CharacterSettings.person(0.15 * h, h);
+    s.mask = LAYER_WALK;
+    s.skin = 0.004;
+    s.pushStrength = 0.;
+    s
+  }
+
+  /// Gives a body with its feet at `feet`, for eyes `eye` above them.
+  pub fn make(feet: Vec3, eye: f32) Walker {
+    Walker(rigiddynamics.Character.make(Walker.settingsFor(eye), feet), eye, 0., feet, NO_PART)
+  }
+
+  /// Makes the character again for eyes `eye` above the feet, carrying its state over.
+  fn resize(self: &uni, eye: f32) {
+    var n = rigiddynamics.Character.make(Walker.settingsFor(eye), ch.pos);
+    n.vel = ch.vel; n.grounded = ch.grounded; n.groundBody = ch.groundBody; n.groundNormal = ch.groundNormal;
+    n.groundPoint = ch.groundPoint; n.groundVelocity = ch.groundVelocity; n.onSteep = ch.onSteep; n.steepNormal = ch.steepNormal;
+    ch = n;
+    self.eye = eye;
+  }
+
+  /// Puts the feet at `p` at once and stops the body.
+  pub fn place(self: &uni, p: Vec3) {
+    ch.teleport(p);
+    feet = p;
+    standsOn = NO_PART;
+  }
+
+  /// When the land is baked and the body is under it, lifts the body to stand on it; a body over the land is left to fall onto it.
+  pub fn settle(self: &uni, phys: &uni Physics) {
+    if !phys.solid { return; }
+    let floor = groundHeight(&phys.ground.island, ch.pos.x, ch.pos.z);
+    if ch.pos.y < floor { self.place(Vec3(ch.pos.x, floor + 0.01, ch.pos.z)); }
+  }
+
+  /// Gives where the feet are shown: on the ground, where a short ray down from the capsule's middle meets what the body stands on; in the air, its `pos`.
+  fn shownFeet(self: &uni, phys: &uni Physics) Vec3 {
+    if !ch.grounded || !phys.solid { return ch.pos; }
+    let reach = ch.s.halfHeight + ch.s.radius;
+    let hit = phys.world.castRay(ch.center(), Vec3(0., -1., 0.), reach + 0.3, rigiddynamics.QueryFilter(ch.s.mask, rigiddynamics.BodyId.none(), false));
+    if hit.hit { Vec3(ch.pos.x, hit.point.y, ch.pos.z) } else { ch.pos }
+  }
+
+  /// Moves the body one step by the body rule, the one code the server runs and the client replays. `forward` and `strafe` are wishes from -1 to 1, `yaw` the facing in radians. With `fly` set the body climbs by `rise` (-1 to 1) of `FLY_SPEED`, and never to more than `FLY_CEILING` over the land. The land stops the walk at the wading limit and a flier does not pass through it (the mutant `fly-below-ground` lets it). With nothing solid yet, the body follows the point rule.
+  pub fn step(self: &uni, phys: &uni Physics, forward: f32, strafe: f32, yaw: f32, fly: bool, rise: f32) {
+    self.yaw = yaw;
+    standsOn = NO_PART;
+    if !phys.solid {
+      var p = PersonState(ch.pos, yaw);
+      applyPointBody(&uni p, forward, strafe, yaw, fly, rise);
+      ch.pos = p.feet; ch.vel = Vec3(0., 0., 0.); ch.grounded = false; ch.onSteep = false;
+      ch.groundBody = rigiddynamics.BodyId.none();
+      feet = ch.pos;
+      return;
+    }
+    if phys.eye != eye { self.resize(phys.eye); }
+    let from = ch.pos;
+    let to = constrain(&phys.ground.island, from, from + walkDelta(yaw, forward, strafe));
+    let wish = Vec3((to.x - from.x) / STEP_SECONDS, 0., (to.z - from.z) / STEP_SECONDS);
+    if !fly {
+      rigiddynamics.updateCharacter(&uni phys.world, &uni ch, wish, 0., STEP_SECONDS);
+    } else {
+      // flight goes through the same character: no gravity, the climb as the vertical speed, the slope it touches no wall
+      let climb = clampUnit(rise) * FLY_SPEED;
+      let gravity = ch.s.gravity;
+      let mask = ch.s.mask;
+      ch.s.gravity = 0.;
+      if mutantIs("fly-below-ground") { ch.s.mask = LAYER_WALK - LAYER_GROUND; }
+      ch.onSteep = false;
+      if !ch.grounded { ch.vel.y = climb; }
+      rigiddynamics.updateCharacter(&uni phys.world, &uni ch, wish, if ch.grounded && climb > 0. { climb } else { 0. }, STEP_SECONDS);
+      ch.s.gravity = gravity;
+      ch.s.mask = mask;
+      let top = groundHeight(&phys.ground.island, ch.pos.x, ch.pos.z) + FLY_CEILING;
+      if ch.pos.y > top { ch.pos.y = top; ch.vel.y = 0.; }
+    }
+    if ch.grounded { standsOn = phys.world.userDataOf(ch.groundBody); }
+    feet = self.shownFeet(phys);
+  }
+
+  /// Gives what the next update reads of the body.
+  pub fn ack(self: &) BodyAck {
+    BodyAck(ch.pos, yaw, ch.vel, ch.grounded, ch.onSteep, ch.groundNormal, ch.steepNormal, ch.groundPoint, standsOn)
+  }
+
+  /// Puts the body as `a` says, which the server or a replay started from.
+  pub fn restore(self: &uni, a: &BodyAck, phys: &uni Physics) {
+    ch.pos = a.pos; ch.vel = a.vel; ch.grounded = a.grounded; ch.onSteep = a.onSteep;
+    ch.groundNormal = a.groundNormal; ch.steepNormal = a.steepNormal; ch.groundPoint = a.groundPoint;
+    ch.groundBody = if a.grounded && a.standsOn == NO_PART { phys.landBody } else { rigiddynamics.BodyId.none() };
+    yaw = a.yaw;
+    standsOn = a.standsOn;
+    feet = self.shownFeet(phys);
+  }
+}
