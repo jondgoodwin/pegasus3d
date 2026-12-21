@@ -61,14 +61,14 @@ try {
   # W206: five cards to five worlds, each pointed at in turn: three are held prepared, the oldest gives way (and says so), and the first,
   # which gave way, is still crossed into by a press. (The long session of crossings is card-server-test.ps1's part 3.)
   $hub = Get-Content (Join-Path $worlds 'cardshub.ddd') -Raw
-  $cut = $hub.IndexOf('  part cardDesert'); $end = $hub.IndexOf('  part sun:')
+  $cut = $hub.IndexOf('  part cardDesert'); $end = $hub.IndexOf('  light sun:')
   $cards = ''
-  $at = '(-0.45, 1.12, -1.0)', '(0, 1.12, -1.0)', '(0.45, 1.12, -1.0)', '(-0.25, 1.45, -1.0)', '(0.25, 1.45, -1.0)'
+  $at = '(-0.45, 0.97, -1.0)', '(0, 0.97, -1.0)', '(0.45, 0.97, -1.0)', '(-0.25, 1.3, -1.0)', '(0.25, 1.3, -1.0)'   # (the old boxes' centres, less half their height: a box stands on its bottom)
   for ($n = 0; $n -lt 5; $n++) {
-    $cards += "  part card${n}: box(x: -0.21 ..= 0.21, y: -0.15 ..= 0.15, z: -0.012 ..= 0.012), material: materials.frame, at: $($at[$n])`n    portal(self, to: cardsm${n}, as: card, title: `"World $n`", preview: `"cardsb.preview.png`")`n"
-    Set-Content "$tmp\w\cardsm${n}.ddd" ((Get-Content (Join-Path $worlds 'cardsb.ddd') -Raw) -replace '(?m)^part cardsb\b', "part cardsm${n}") -NoNewline
+    $cards += "  part card${n}: box(width: 0.42, height: 0.3, depth: 0.024), material: materials.frame, at: $($at[$n]) {`n    portal(self, to: cardsm${n}, as: card, title: `"World $n`", preview: `"cardsb.preview.png`");`n  }`n"
+    Set-Content "$tmp\w\cardsm${n}.ddd" ((Get-Content (Join-Path $worlds 'cardsb.ddd') -Raw) -replace '(?m)^world cardsb\b', "world cardsm${n}") -NoNewline
   }
-  Set-Content "$tmp\w\cardsmany.ddd" (($hub.Substring(0, $cut) + $cards + $hub.Substring($end)) -replace '(?m)^part cardshub\b', 'part cardsmany') -NoNewline
+  Set-Content "$tmp\w\cardsmany.ddd" (($hub.Substring(0, $cut) + $cards + $hub.Substring($end)) -replace '(?m)^world cardshub\b', 'world cardsmany') -NoNewline
   Remove-Item -Recurse -Force $env:PEGASUS_MESH_CACHE -ErrorAction SilentlyContinue
   $o = & $Exe --no-audio --world "$base/cardsmany.ddd" --steps 1800 --stand --card-press '100,0,0' --card-press '200,0,1' --card-press '300,0,2' --card-press '400,0,3' --card-press '500,0,4' --card-press '700,50,0' 2>&1 | Out-String
   $code = $LASTEXITCODE

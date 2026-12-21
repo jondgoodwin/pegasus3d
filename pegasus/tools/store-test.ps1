@@ -105,9 +105,9 @@ try {
   $dir = Join-Path $tmp 'w'
   New-Item -ItemType Directory -Force $dir | Out-Null
   $udp = Free-Udp
-  $a = (Get-Content (Join-Path $worlds 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: chessg' -replace '(?m)^part portala\b', 'part chessa' -replace 'at: \(16, 0, 5\.6\)', 'at: (3, 0, 5.6)'
+  $a = (Get-Content (Join-Path $worlds 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: chessg' -replace '(?m)^world portala\b', 'world chessa' -replace 'at: \(16, 0, 5\.6\)', 'at: (3, 0, 5.6)'
   Set-Content -Path (Join-Path $dir 'chessa.ddd') -Value $a -NoNewline
-  $g = (Get-Content (Join-Path $worlds 'chess.ddd') -Raw) -replace '(?m)^part chess\b', 'part chessg' -replace 'worldState\(file: "chess\.state\.ddd"\)', "worldState(server: `"localhost:$udp`")"
+  $g = (Get-Content (Join-Path $worlds 'chess.ddd') -Raw) -replace '(?m)^world chess\b', 'world chessg' -replace 'worldState\(file: "chess\.state\.ddd"\)', "worldState(server: `"localhost:$udp`")"
   $g = $g -replace 'eye: 3\.2 m', 'eye: 24 m'
   Set-Content -Path (Join-Path $dir 'chessg.ddd') -Value $g -NoNewline
   Copy-Item (Join-Path $worlds 'chess.state.ddd') (Join-Path $dir 'chessg.state.ddd')

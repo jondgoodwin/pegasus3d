@@ -120,13 +120,13 @@ try {
   $a0 = Get-Content (Join-Path $pg "worlds\portala.ddd") -Raw
   $b0 = Get-Content (Join-Path $pg "worlds\portalb.ddd") -Raw
   function Make-Far($name, $udp, $backTo) {   # a served world: its rendering file names its server
-    $b = $b0 -replace '(?m)^part portalb\b', "part $name" -replace 'to: portala\b', "to: $backTo"
+    $b = $b0 -replace '(?m)^world portalb\b', "world $name" -replace 'to: portala\b', "to: $backTo"
     $b = $b -replace "(?m)^(part $name[^\r\n]*)", "`$1`n  worldState(server: `"127.0.0.1:$udp`")"
     Set-Content -Path (Join-Path $wdir "$name.ddd") -Value $b -NoNewline
     Set-Content -Path (Join-Path $wdir "$name.state.ddd") -Value "// state`nfield held: part = None, mutable: true`neach p in pillars.parts {`n  on(clicked(p), set(held, p))`n}`n"
   }
   function Make-Door($name, $to) {            # a static world whose door leads to $to
-    $a = $a0 -replace 'to: portalb\b', "to: $to" -replace '(?m)^part portala\b', "part $name"
+    $a = $a0 -replace 'to: portalb\b', "to: $to" -replace '(?m)^world portala\b', "world $name"
     Set-Content -Path (Join-Path $wdir "$name.ddd") -Value $a -NoNewline
   }
   Make-Door "osa" "osb"; Make-Door "osx" "xsx"; Make-Far "osb" $udpB "osa"; Make-Far "xsx" $udpX "osa"

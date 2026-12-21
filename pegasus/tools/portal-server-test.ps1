@@ -64,9 +64,9 @@ function Figure($text, $pat) { $m = [regex]::Match($text, $pat); if ($m.Success)
 
 # The worlds: A's door leads to portalsb; B's rendering file names its server
 function Make-Worlds($serverPort, $dirOut) {
-  $a = (Get-Content (Join-Path $worlds 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: portalsb' -replace '(?m)^part portala\b', 'part portalsa'
+  $a = (Get-Content (Join-Path $worlds 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: portalsb' -replace '(?m)^world portala\b', 'world portalsa'
   Set-Content -Path (Join-Path $dirOut 'portalsa.ddd') -Value $a -NoNewline
-  $b = (Get-Content (Join-Path $worlds 'portalb.ddd') -Raw) -replace '(?m)^part portalb\b', 'part portalsb' -replace 'to: portala\b', 'to: portalsa'
+  $b = (Get-Content (Join-Path $worlds 'portalb.ddd') -Raw) -replace '(?m)^world portalb\b', 'world portalsb' -replace 'to: portala\b', 'to: portalsa'
   $b = $b -replace '(?m)^(part portalsb[^\r\n]*)', "`$1`n  worldState(server: `"${ServerHost}:$serverPort`")"
   Set-Content -Path (Join-Path $dirOut 'portalsb.ddd') -Value $b -NoNewline
   Set-Content -Path (Join-Path $dirOut 'portalsb.state.ddd') -Value "// portalsb's state (W161): what only its server may know`nfield held: part = None, mutable: true`neach p in pillars.parts {`n  on(clicked(p), set(held, p))`n}`n"
@@ -116,7 +116,7 @@ try {
   Copy-Item -Recurse $dir $dir2
   $port2 = Free-Udp
   Make-Worlds $port2 $dir2
-  Add-Content -Path (Join-Path $dir2 'portalsb.ddd') -Value "  part extraLamp: pointLight(reach: 4 m, color: color(1, 0.8, 0.5), intensity: 100 candela, source: 0.03 m), at: (0, 1, 0)"
+  $p = Join-Path $dir2 'portalsb.ddd'; $w = (Get-Content $p -Raw).TrimEnd(); Set-Content -Path $p -Value ($w.Substring(0, $w.Length - 1) + "  light extraLamp: pointLight(reach: 4 m, color: color(1, 0.8, 0.5), intensity: 100 candela, source: 0.03 m), at: (0, 1, 0);`n}`n") -NoNewline   # (a light, put before the world's closing brace)
   # the client fetches $dir's portalsb (with port $udp): the server listens there, reading the changed copy
   $s2 = Start-Server $dir2 $udp 'two'
   Check 'the second server is up' (Wait-Text $s2.out "Serving on UDP port $udp" 60)

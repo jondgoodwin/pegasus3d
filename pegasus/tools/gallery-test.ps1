@@ -45,11 +45,11 @@ function Free-Udp { $u = New-Object System.Net.Sockets.UdpClient 0; $p = $u.Clie
 function Make-Worlds($dir, $port, $waitS) {
   New-Item -ItemType Directory -Force $dir | Out-Null
   # (the door 3 m along the script's walk, so the crossing is over in about 200 of the hub's steps and later presses land in the gallery)
-  $a = (Get-Content (Join-Path $worlds 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: galleryg' -replace '(?m)^part portala\b', 'part gallerya' -replace 'at: \(16, 0, 5\.6\)', 'at: (3, 0, 5.6)'
+  $a = (Get-Content (Join-Path $worlds 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: galleryg' -replace '(?m)^world portala\b', 'world gallerya' -replace 'at: \(16, 0, 5\.6\)', 'at: (3, 0, 5.6)'
   Set-Content -Path (Join-Path $dir 'gallerya.ddd') -Value $a -NoNewline
-  $door = "  part door: box(x: -0.6 ..= 0.6, y: 0 ..= 2.2, z: -0.1 ..= 0.1), material: materials.board, at: (0, 0, 8.4)`n    portal(self, to: gallerya, arrival: start, arrive: instant, mouth: 0.9 m, near: 2 m)`n"
-  $g = (Get-Content (Join-Path $worlds 'gallery.ddd') -Raw) -replace '(?m)^part gallery\b', 'part galleryg' -replace 'worldState\(file: "gallery\.state\.ddd"\)', "worldState(server: `"localhost:$port`")"
-  $g = $g -replace '(?m)^  part sun:', ($door + '  part sun:')
+  $door = "  part door: box(width: 1.2, height: 2.2, depth: 0.2), material: materials.board, at: (0, 0, 8.4) {`n    portal(self, to: gallerya, arrival: start, arrive: instant, mouth: 0.9 m, near: 2 m);`n  }`n"
+  $g = (Get-Content (Join-Path $worlds 'gallery.ddd') -Raw) -replace '(?m)^world gallery\b', 'world galleryg' -replace 'worldState\(file: "gallery\.state\.ddd"\)', "worldState(server: `"localhost:$port`")"
+  $g = $g -replace '(?m)^  light sun:', ($door + '  light sun:')
   Set-Content -Path (Join-Path $dir 'galleryg.ddd') -Value $g -NoNewline
   $s = (Get-Content (Join-Path $worlds 'gallery.state.ddd') -Raw) -replace 'let wait = 300;', "let wait = $waitS;"
   Set-Content -Path (Join-Path $dir 'galleryg.state.ddd') -Value $s -NoNewline

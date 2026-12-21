@@ -64,7 +64,7 @@ try {
   }
   $port2 = [int](Select-String -Path "$tmp\s2.out" -Pattern 'Serving on UDP port (\d+)' | Select-Object -First 1).Matches[0].Groups[1].Value
   $before = (Select-String -Path "$tmp\s2.out" -Pattern 'sim: world .*, (\d+) parts' | Select-Object -First 1)
-  Add-Content -Path (Join-Path $copy $name) -Value "  part extraLamp: pointLight(reach: 4 m, color: color(1, 0.8, 0.5), intensity: 100 candela, source: 0.03 m), at: (0, 1, 0)"
+  $p = Join-Path $copy $name; $w = (Get-Content $p -Raw).TrimEnd(); Set-Content -Path $p -Value ($w.Substring(0, $w.Length - 1) + "  light extraLamp: pointLight(reach: 4 m, color: color(1, 0.8, 0.5), intensity: 100 candela, source: 0.03 m), at: (0, 1, 0);`n}`n") -NoNewline   # (a light, put before the world's closing brace)
   Check 'changing folder: a new instance starts from the changed file' (Wait-Text "$tmp\s2.out" 'instance 1 starts from it' 20)
   # instance 1 is up when its own world line and its own "Serving" line are in the log (a machine under load takes its time)
   $end = (Get-Date).AddSeconds(60)

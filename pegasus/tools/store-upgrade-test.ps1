@@ -94,7 +94,7 @@ try {
   Check "(d) a field's type changed: the server refuses, naming the field, and copies nothing" (($t -match "pegasus-server: store .*'tally'") -and ($t -match 'no store, no service') -and (Copies $db).Count -eq 0)
 
   # (f)
-  $other = Make-World 'other' $three { param($w) $w -replace '(?m)^part gallery\b', 'part elsewhere' }
+  $other = Make-World 'other' $three { param($w) $w -replace '(?m)^world gallery\b', 'world elsewhere' }
   $db = Fresh 'f'; $t = Run $other $db; Says $t | ForEach-Object { "   (f) $_" }
   Check '(f) a store of another world refuses' (($t -match "of the world 'gallery'") -and ($t -match 'no store, no service'))
 

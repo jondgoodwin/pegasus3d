@@ -44,7 +44,7 @@ function Make-Worlds($dir, $port, $base) {
   foreach ($f in 'cardsb.ddd', 'cardsb.preview.png', 'pamela.ddd', 'pamela.preview.png') { Copy-Item (Join-Path $worlds $f) $dir -Force }
   $h = (Get-Content (Join-Path $worlds 'cardshub.ddd') -Raw) -replace 'https://localhost:@PORT@/cardsb\.ddd', "$base/galleryg.ddd"
   Set-Content -Path (Join-Path $dir 'hub.ddd') -Value $h -NoNewline
-  $g = (Get-Content (Join-Path $worlds 'gallery.ddd') -Raw) -replace '(?m)^part gallery\b', 'part galleryg' -replace 'worldState\(file: "gallery\.state\.ddd"\)', "worldState(server: `"localhost:$port`")"
+  $g = (Get-Content (Join-Path $worlds 'gallery.ddd') -Raw) -replace '(?m)^world gallery\b', 'world galleryg' -replace 'worldState\(file: "gallery\.state\.ddd"\)', "worldState(server: `"localhost:$port`")"
   $one = "    part b0: bird(velocity: (0, 0, 0)), at: (0, 3.5, 0)`n"
   $g2 = [regex]::Replace($g, '(?s)    each i in 0 \.\.< 50 \{.*?\r?\n    \}\r?\n', $one)
   if ($g2 -eq $g) { Write-Output 'FAIL: the gallery text did not have the bird loop'; exit 1 }

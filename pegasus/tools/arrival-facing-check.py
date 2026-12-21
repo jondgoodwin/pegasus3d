@@ -37,7 +37,7 @@ def main():
     ok = True
     for name, things in ATTRACTIONS.items():
         text = open(os.path.join(world_dir, name), encoding='utf-8').read()
-        m = re.search(r'part start, at: \(([^)]*)\), facing: \(([^)]*)\), eye: ([0-9.]+) m', text)
+        m = re.search(r'(?:part|arrival) start, at: \(([^)]*)\), facing: \(([^)]*)\), eye: ([0-9.]+) m', text)
         if not m:
             print('check arrival facing: %s: no start arrival with a facing: FAILED' % name); ok = False; continue
         at, facing, eye = vec(m.group(1)), vec(m.group(2)), float(m.group(3))
