@@ -1,44 +1,79 @@
-// The store actor: one actor owns the operations and, through them, the engine and its database connection. Every operation is one
-// of its behaviours, so they run one at a time, on the actor, never on a caller's: a caller sends and awaits. Nothing outside the
-// package can run an operation any other way. (Each behaviour is accounts.cone's operation of the same name.)
+// The store actor: one actor owns the opened accounts and sends each operation to the database's thread. Every operation is one of its
+// behaviours: the whole operation (every read and write of it) is ONE closure that the database runs, in submit order and one at a time,
+// and the await is around that whole closure, never inside it. So no other behaviour of the store can run between a read of an
+// operation and the writes that follow it. (Each behaviour is accounts.cone's operation of the same name.)
 
-/// The account operations over an engine, as an actor: open an [`Accounts`], configure it, then give it to one of these.
-/// Each behaviour is one operation; they run one at a time and a caller awaits the answer. Times are seconds since 1970.
-pub actor AccountStore[E: Engine] {
-  accounts: Accounts[E];
+/// Opens the accounts database file, as an actor so that the open can be awaited: the open makes the tables and the keys on the database's thread.
+pub actor AccountsOpener {
+  /// Opens the SQLite database file `path` (":memory:" for one in memory), making it on first use, and gives the [`Accounts`] over it.
+  pub async fn open(self, path: String) Result[Accounts, AnyError] {
+    let db = match await Database.open(path.view()) {
+      case let Ok(d) { d }
+      case let Err(e) { return dbFailure[Accounts](&e); }
+    };
+    // the tables, the secret and the signing seed: one transaction, so a first start makes all or none of them
+    let made = await db.transact[Opened](Work[Opened](fn(c: &Conn) Result[Opened, SqliteError] {
+      _ = createTables(c)?;
+      let secret = metaBlob(c, "secret")?;
+      let seed = metaBlob(c, "signing-seed")?;
+      Ok[Opened, SqliteError](Opened(secret, seed))
+    }));
+    match made {
+      case let Err(e) { dbFailure[Accounts](&e) }
+      case let Ok(o) {
+        let key = match SigningKey.fromSeed(o.seed.view()) { case let Some(k) { k } case is None[SigningKey] { return refusal[Accounts]("the signing seed is unreadable"); } };
+        let ops = Ops(o.secret.clone(), key.publicKey(), DEFAULT_MAIL_CAP, List[String](), LOCK_LOG_N, false, String(), None[SqliteError], false);
+        Ok[Accounts, AnyError](Accounts(Some[Database](db), key, ops, false, false))
+      }
+    }
+  }
+}
+
+/// The account operations as an actor: open an [`Accounts`], configure it, then give it to one of these.
+/// Each behaviour is one operation; each runs whole on the database's thread and a caller awaits the answer. Times are seconds since 1970.
+pub actor AccountStore {
+  accounts: Accounts;
 
   /// Makes the store over `accounts`, which it owns from then on.
-  pub fn init(self: &new, accounts: Accounts[E]) { *self = Self(accounts: accounts); }
+  pub fn init(self: &new, accounts: Accounts) { *self = Self(accounts: accounts); }
 
   /// Gives a new 6-digit code for `email`, to be given to the person (mailed; by the service's stand-in, printed). It is refused when the
   /// address is not one, or when too many codes were asked for in the last minute or hour for the address or the client address `clientAddr`,
   /// or in the last day for all addresses. An earlier unanswered code stops working.
   pub async fn requestCode(self, email: String, clientAddr: String, now: i64) Result[String, AnyError] {
-    accounts.requestCode(email.view(), clientAddr.view(), now)
+    let r = await accounts.txn[String](Op[String](fn(c: &Conn, o: &uni Ops) [var pEmail = email, var pClientAddr = clientAddr, var pNow = now] Result[String, AnyError] { o.requestCode(c, pEmail.view(), pClientAddr.view(), pNow) }));
+    accounts.take[String](r)
   }
 
   /// Gives a code for a person registering in one step: `name` and `birth` (YYYY-MM-DD) are kept with it, for a new account only.
   /// Otherwise it behaves as [`AccountStore.requestCode`].
   pub async fn requestCodeFor(self, email: String, name: String, birth: String, clientAddr: String, now: i64) Result[String, AnyError] {
-    accounts.requestCodeFor(email.view(), name.view(), birth.view(), clientAddr.view(), now)
+    let r = await accounts.txn[String](Op[String](fn(c: &Conn, o: &uni Ops) [var pEmail = email, var pName = name, var pBirth = birth, var pClientAddr = clientAddr, var pNow = now] Result[String, AnyError] { o.requestCodeFor(c, pEmail.view(), pName.view(), pBirth.view(), pClientAddr.view(), pNow) }));
+    accounts.take[String](r)
   }
 
   /// Answers a code: on the right one for a live code, it makes the account if it is new and gives a [`Session`]. A wrong answer counts
   /// against the code, and the fifth locks it.
   pub async fn verify(self, email: String, code: String, now: i64) Result[Session, AnyError] {
-    accounts.verify(email.view(), code.view(), now)
+    let r = await accounts.txn[Made](Op[Made](fn(c: &Conn, o: &uni Ops) [var pEmail = email, var pCode = code, var pNow = now] Result[Made, AnyError] { o.verify(c, pEmail.view(), pCode.view(), pNow) }));
+    let taken = accounts.take[Made](r);
+    accounts.signSession(taken)
   }
 
   /// Trades the refresh token `token` for a new [`Session`]; the token is spent. A token that was already spent revokes its whole family.
   pub async fn refresh(self, token: String, now: i64) Result[Session, AnyError] {
-    accounts.refresh(token.view(), now)
+    let r = await accounts.cal[Made](Op[Made](fn(c: &Conn, o: &uni Ops) [var pToken = token, var pNow = now] Result[Made, AnyError] { o.refresh(c, pToken.view(), pNow) }));
+    let taken = accounts.take[Made](r);
+    accounts.signSession(taken)
   }
 
   /// Gives a world's statement of a profile, as signed text: for the world `world`, carrying `nonce` (the server's challenge), the profile's
   /// id for that world, its alias and its age band. `profile` empty means the profile the token is of, or else the holder's own.
   /// `code` is the holder's profile code, needed to speak as the holder once one is set.
   pub async fn statementFor(self, access: String, profile: String, world: String, nonce: String, code: String, now: i64) Result[String, AnyError] {
-    accounts.statementFor(access.view(), profile.view(), world.view(), nonce.view(), code.view(), now)
+    let r = await accounts.cal[StmtFacts](Op[StmtFacts](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pProfile = profile, var pWorld = world, var pNonce = nonce, var pCode = code, var pNow = now] Result[StmtFacts, AnyError] { o.statementFor(c, pAccess.view(), pProfile.view(), pWorld.view(), pNonce.view(), pCode.view(), pNow) }));
+    let taken = accounts.take[StmtFacts](r);
+    accounts.signStatement(taken)
   }
 
   /// Tells whether `world` is one of our own worlds, one the first-party list names.
@@ -46,136 +81,174 @@ pub actor AccountStore[E: Engine] {
 
   /// Gives the account (its id's bytes) that the holder's access token names; a token of one profile only is refused.
   pub async fn holderOf(self, access: String, now: i64) Result[List[u8], AnyError] {
-    accounts.holderOf(access.view(), now)
+    let r = await accounts.cal[List[u8]](Op[List[u8]](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pNow = now] Result[List[u8], AnyError] { o.holderOf(c, pAccess.view(), pNow) }));
+    accounts.take[List[u8]](r)
   }
 
   /// Gives the profiles of the account that the access token names, the holder's own first.
   pub async fn profiles(self, access: String, now: i64) Result[Profiles, AnyError] {
-    accounts.profiles(access.view(), now)
+    let r = await accounts.cal[Profiles](Op[Profiles](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pNow = now] Result[Profiles, AnyError] { o.profiles(c, pAccess.view(), pNow) }));
+    accounts.take[Profiles](r)
   }
 
   /// Adds a profile with the alias `aliasName` and the age band `ageBand` to the holder's account, and gives it. `code` is the profile code, if one is set.
   pub async fn addProfile(self, access: String, aliasName: String, ageBand: String, code: String, now: i64) Result[Profile, AnyError] {
-    accounts.addProfile(access.view(), aliasName.view(), ageBand.view(), code.view(), now)
+    let r = await accounts.cal[Profile](Op[Profile](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pAliasName = aliasName, var pAgeBand = ageBand, var pCode = code, var pNow = now] Result[Profile, AnyError] { o.addProfile(c, pAccess.view(), pAliasName.view(), pAgeBand.view(), pCode.view(), pNow) }));
+    accounts.take[Profile](r)
   }
 
   /// Changes a profile of the holder's account; an empty alias or age band leaves that one as it is. `code` is the profile code, if one is set.
   pub async fn updateProfile(self, access: String, profile: String, aliasName: String, ageBand: String, code: String, now: i64) Result[bool, AnyError] {
-    accounts.updateProfile(access.view(), profile.view(), aliasName.view(), ageBand.view(), code.view(), now)
+    let r = await accounts.cal[bool](Op[bool](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pProfile = profile, var pAliasName = aliasName, var pAgeBand = ageBand, var pCode = code, var pNow = now] Result[bool, AnyError] { o.updateProfile(c, pAccess.view(), pProfile.view(), pAliasName.view(), pAgeBand.view(), pCode.view(), pNow) }));
+    accounts.take[bool](r)
   }
 
   /// Sets the holder's profile code to `code`; changing one that is set needs the old one in `old`.
   pub async fn setLock(self, access: String, code: String, old: String, now: i64) Result[bool, AnyError] {
-    accounts.setLock(access.view(), code.view(), old.view(), now)
+    let hashed = accounts.lockHash(code.view());
+    let r = await accounts.cal[bool](Op[bool](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pCode = code, var pOld = old, var pNow = now, var pHashed = hashed] Result[bool, AnyError] { o.setLock(c, pAccess.view(), pCode.view(), pOld.view(), pHashed.view(), pNow) }));
+    accounts.take[bool](r)
   }
 
   /// Gives a new one-use invitation token, good for `days`; the profile it makes, of the age band `ageBand`, freezes at the same time.
   /// The holder needs a profile code to make one.
   pub async fn makeInvite(self, access: String, days: i64, ageBand: String, code: String, now: i64) Result[String, AnyError] {
-    accounts.makeInvite(access.view(), days, ageBand.view(), code.view(), now)
+    let r = await accounts.cal[String](Op[String](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pDays = days, var pAgeBand = ageBand, var pCode = code, var pNow = now] Result[String, AnyError] { o.makeInvite(c, pAccess.view(), pDays, pAgeBand.view(), pCode.view(), pNow) }));
+    accounts.take[String](r)
   }
 
   /// Opens an invitation: makes its profile, named `aliasName`, and gives a [`Session`] of that profile alone.
   pub async fn openInvite(self, token: String, aliasName: String, now: i64) Result[Session, AnyError] {
-    accounts.openInvite(token.view(), aliasName.view(), now)
+    let r = await accounts.txn[Made](Op[Made](fn(c: &Conn, o: &uni Ops) [var pToken = token, var pAliasName = aliasName, var pNow = now] Result[Made, AnyError] { o.openInvite(c, pToken.view(), pAliasName.view(), pNow) }));
+    let taken = accounts.take[Made](r);
+    accounts.signSession(taken)
   }
 
   /// Sets or clears the holder's profile code without the old one, for a sign-in by email made in the last 10 minutes. An empty `code` clears it,
   /// which also ends every scoped sign-in of the holder's own profile. Answers true when a code is now set.
   pub async fn resetLock(self, access: String, code: String, now: i64) Result[bool, AnyError] {
-    accounts.resetLock(access.view(), code.view(), now)
+    let hashed = accounts.lockHash(code.view());
+    let r = await accounts.txn[bool](Op[bool](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pCode = code, var pNow = now, var pHashed = hashed] Result[bool, AnyError] { o.resetLock(c, pAccess.view(), pCode.view(), pHashed.view(), pNow) }));
+    accounts.take[bool](r)
   }
 
   /// Gives what an invitation's link may show: who invited, the profile's age band and when it lapses. A token that is not known, has lapsed
   /// or was used gets the same refusal, so a link says nothing about itself once it is no use.
   pub async fn aboutInvite(self, token: String, now: i64) Result[InviteInfo, AnyError] {
-    accounts.aboutInvite(token.view(), now)
+    let r = await accounts.cal[InviteInfo](Op[InviteInfo](fn(c: &Conn, o: &uni Ops) [var pToken = token, var pNow = now] Result[InviteInfo, AnyError] { o.aboutInvite(c, pToken.view(), pNow) }));
+    accounts.take[InviteInfo](r)
   }
 
   /// Begins a device grant for a device that calls itself `kind` and asks from the address `client`. It gives the codes: the one the device
   /// keeps and the one it shows for its holder to type.
   pub async fn startDevice(self, kind: String, client: String, now: i64) Result[DeviceStart, AnyError] {
-    accounts.startDevice(kind.view(), client.view(), now)
+    let r = await accounts.txn[DeviceStart](Op[DeviceStart](fn(c: &Conn, o: &uni Ops) [var pKind = kind, var pClient = client, var pNow = now] Result[DeviceStart, AnyError] { o.startDevice(c, pKind.view(), pClient.view(), pNow) }));
+    accounts.take[DeviceStart](r)
   }
 
   /// Gives what the holder is shown about a device's code before confirming it. It needs a signed-in holder, and a wrong code counts as a miss
   /// like any wrong answer, so the page cannot be used to hunt for codes.
   pub async fn lookDevice(self, access: String, userCode: String, client: String, now: i64) Result[DeviceInfo, AnyError] {
-    accounts.lookDevice(access.view(), userCode.view(), client.view(), now)
+    let r = await accounts.cal[DeviceInfo](Op[DeviceInfo](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pUserCode = userCode, var pClient = client, var pNow = now] Result[DeviceInfo, AnyError] { o.lookDevice(c, pAccess.view(), pUserCode.view(), pClient.view(), pNow) }));
+    accounts.take[DeviceInfo](r)
   }
 
   /// Records the holder's answer to a device's code: approves it for one profile (`approve` true) or refuses it. Five wrong codes from one client
   /// address in 10 minutes stop that address trying more. A profile that is the holder's own needs the profile code once there is one.
   pub async fn answerDevice(self, access: String, userCode: String, profile: String, code: String, approve: bool, client: String, now: i64) Result[bool, AnyError] {
-    accounts.answerDevice(access.view(), userCode.view(), profile.view(), code.view(), approve, client.view(), now)
+    let r = await accounts.cal[bool](Op[bool](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pUserCode = userCode, var pProfile = profile, var pCode = code, var pApprove = approve, var pClient = client, var pNow = now] Result[bool, AnyError] { o.answerDevice(c, pAccess.view(), pUserCode.view(), pProfile.view(), pCode.view(), pApprove, pClient.view(), pNow) }));
+    accounts.take[bool](r)
   }
 
   /// Asks whether the device was approved: gives a [`Session`] of the approved profile once it was. The answers that are not tokens are
   /// RFC 8628's own words, as the refusal's text.
   pub async fn pollDevice(self, deviceCode: String, now: i64) Result[Session, AnyError] {
-    accounts.pollDevice(deviceCode.view(), now)
+    let r = await accounts.txn[Made](Op[Made](fn(c: &Conn, o: &uni Ops) [var pDeviceCode = deviceCode, var pNow = now] Result[Made, AnyError] { o.pollDevice(c, pDeviceCode.view(), pNow) }));
+    let taken = accounts.take[Made](r);
+    accounts.signSession(taken)
   }
 
   /// Gives a one-use token by which another account may take the profile `profile`.
   pub async fn makeTransfer(self, access: String, profile: String, code: String, now: i64) Result[String, AnyError] {
-    accounts.makeTransfer(access.view(), profile.view(), code.view(), now)
+    let r = await accounts.cal[String](Op[String](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pProfile = profile, var pCode = code, var pNow = now] Result[String, AnyError] { o.makeTransfer(c, pAccess.view(), pProfile.view(), pCode.view(), pNow) }));
+    accounts.take[String](r)
   }
 
   /// Takes the profile that the transfer `token` offers into the receiving holder's account, and gives it. Its id stays, so every world's id of it does.
   pub async fn acceptTransfer(self, access: String, token: String, code: String, now: i64) Result[Profile, AnyError] {
-    accounts.acceptTransfer(access.view(), token.view(), code.view(), now)
+    let r = await accounts.txn[Profile](Op[Profile](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pToken = token, var pCode = code, var pNow = now] Result[Profile, AnyError] { o.acceptTransfer(c, pAccess.view(), pToken.view(), pCode.view(), pNow) }));
+    accounts.take[Profile](r)
   }
 
   /// Records a ban of the profile `profile`; of an invited one, also a strike on the account that invited it, and then it answers true.
   /// No route reaches this yet: whoever runs a ban calls it.
   pub async fn recordBan(self, profile: String, now: i64) Result[bool, AnyError] {
-    accounts.recordBan(profile.view(), now)
+    let r = await accounts.txn[bool](Op[bool](fn(c: &Conn, o: &uni Ops) [var pProfile = profile, var pNow = now] Result[bool, AnyError] { o.recordBan(c, pProfile.view(), pNow) }));
+    accounts.take[bool](r)
   }
 
   /// Gives how many strikes the holder's account has.
   pub async fn strikes(self, access: String, now: i64) Result[i64, AnyError] {
-    accounts.strikes(access.view(), now)
+    let r = await accounts.cal[i64](Op[i64](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pNow = now] Result[i64, AnyError] { o.strikes(c, pAccess.view(), pNow) }));
+    accounts.take[i64](r)
   }
 
   /// Gives the owner's page: the token its buttons carry and the accounts that wait. Anyone but the owner is refused.
-  pub async fn adminView(self, access: String, now: i64) Result[AdminView, AnyError] { accounts.adminView(access.view(), now) }
+  pub async fn adminView(self, access: String, now: i64) Result[AdminView, AnyError] {
+    let r = await accounts.cal[AdminView](Op[AdminView](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pNow = now] Result[AdminView, AnyError] { o.adminView(c, pAccess.view(), pNow) }));
+    accounts.take[AdminView](r)
+  }
 
   /// Gives the page token of any session, for a test (see [`Accounts.csrfFor`]); a service has no use for it.
   pub async fn csrfFor(self, access: String) String { accounts.csrfFor(access.view()) }
 
   /// Handles the owner's button: approves (`approve` true) or refuses the account `email`. It needs the owner's session and the page's token `csrf`.
   pub async fn adminAnswer(self, access: String, csrf: String, email: String, approve: bool, now: i64) Result[bool, AnyError] {
-    accounts.adminAnswer(access.view(), csrf.view(), email.view(), approve, now)
+    let r = await accounts.txn[bool](Op[bool](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pCsrf = csrf, var pEmail = email, var pApprove = approve, var pNow = now] Result[bool, AnyError] { o.adminAnswer(c, pAccess.view(), pCsrf.view(), pEmail.view(), pApprove, pNow) }));
+    accounts.take[bool](r)
   }
 
   /// Closes the door so that only the owner's account (`ownerEmail`) and approved accounts are given statements. Answers how many accounts had no answer.
-  pub async fn setApprovedOnly(self, ownerEmail: String, now: i64) Result[usize, AnyError] { accounts.setApprovedOnly(ownerEmail.view(), now) }
+  pub async fn setApprovedOnly(self, ownerEmail: String, now: i64) Result[usize, AnyError] {
+    accounts.closeDoor(ownerEmail.view());
+    let r = await accounts.txn[usize](Op[usize](fn(c: &Conn, o: &uni Ops) [var pOwnerEmail = ownerEmail, var pNow = now] Result[usize, AnyError] { o.setApprovedOnly(c, pOwnerEmail.view(), pNow) }));
+    accounts.take[usize](r)
+  }
 
   /// Gives the mails to send now (see [`Accounts.takeNotices`]).
-  pub async fn takeNotices(self, now: i64) Result[Notices, AnyError] { accounts.takeNotices(now) }
+  pub async fn takeNotices(self, now: i64) Result[Notices, AnyError] {
+    let r = await accounts.txn[Notices](Op[Notices](fn(c: &Conn, o: &uni Ops) [var pNow = now] Result[Notices, AnyError] { o.takeNotices(c, pNow) }));
+    accounts.take[Notices](r)
+  }
 
   /// Tells what became of a mail that `takeNotices` gave out: `kind`, `rows` and `took` are the notice's own, and `sent` is whether it was sent.
   pub async fn noticeDone(self, kind: String, rows: List[i64], took: i64, sent: bool) Result[bool, AnyError] {
-    let n = Notice(kind, String(), 0i64, 0i64, String(), rows, took);
-    accounts.noticeDone(&n, sent)
+    let r = await accounts.txn[bool](Op[bool](fn(c: &Conn, o: &uni Ops) [var pKind = kind, var pRows = rows, var pTook = took, var pSent = sent] Result[bool, AnyError] { let n = Notice(pKind.clone(), String(), 0i64, 0i64, String(), pRows.clone(), pTook); o.noticeDone(c, &n, pSent) }));
+    accounts.take[bool](r)
   }
 
   /// Signs out the holder's other devices: every refresh token of the account but `mine` is revoked.
   pub async fn signOutOthers(self, access: String, mine: String, now: i64) Result[bool, AnyError] {
-    accounts.signOutOthers(access.view(), mine.view(), now)
+    let r = await accounts.cal[bool](Op[bool](fn(c: &Conn, o: &uni Ops) [var pAccess = access, var pMine = mine, var pNow = now] Result[bool, AnyError] { o.signOutOthers(c, pAccess.view(), pMine.view(), pNow) }));
+    accounts.take[bool](r)
   }
 
   /// Signs this device out: the refresh token `mine` alone is ended.
   pub async fn signOut(self, mine: String, now: i64) Result[bool, AnyError] {
-    accounts.signOut(mine.view(), now)
+    let r = await accounts.cal[bool](Op[bool](fn(c: &Conn, o: &uni Ops) [var pMine = mine, var pNow = now] Result[bool, AnyError] { o.signOut(c, pMine.view(), pNow) }));
+    accounts.take[bool](r)
   }
 
   /// Gives the accounts that have an answer from the owner; with `onlyPending` true, only those still waiting.
-  pub async fn approvalsList(self, onlyPending: bool) Result[Pendings, AnyError] { accounts.approvalsList(onlyPending) }
+  pub async fn approvalsList(self, onlyPending: bool) Result[Pendings, AnyError] {
+    let r = await accounts.cal[Pendings](Op[Pendings](fn(c: &Conn, o: &uni Ops) [var pOnlyPending = onlyPending] Result[Pendings, AnyError] { o.approvalsList(c, pOnlyPending) }));
+    accounts.take[Pendings](r)
+  }
 
   /// Records the owner's answer for the account `email`: `state` is "approved" or "refused". Answers true when it changed the account's state.
   pub async fn setApproval(self, email: String, state: String, answerer: String, now: i64) Result[bool, AnyError] {
-    accounts.setApproval(email.view(), state.view(), answerer.view(), now)
+    let r = await accounts.txn[bool](Op[bool](fn(c: &Conn, o: &uni Ops) [var pEmail = email, var pState = state, var pAnswerer = answerer, var pNow = now] Result[bool, AnyError] { o.setApproval(c, pEmail.view(), pState.view(), pAnswerer.view(), pNow) }));
+    accounts.take[bool](r)
   }
 
   /// Takes the first-party list's text (see [`Accounts.setFirstParty`]) and answers how many prefixes were taken.
@@ -187,14 +260,14 @@ pub actor AccountStore[E: Engine] {
   /// Tells, once, whether the daily cap has refused a request since this was last asked, so the service logs that one line.
   pub async fn takeCapNotice(self) bool { accounts.takeCapNotice() }
 
-  /// Closes the engine; the store takes no more operations.
-  pub async fn close(self) bool { accounts.close(); true }
-}
+  /// Closes the database (after the operations already sent to it) and frees the key; the store takes no more operations.
+  pub async fn close(self) bool {
+    accounts.close();
+    match accounts.takeDb() {
+      case var Some(d) { _ = await d.close(); }
+      case is None[Database] {}
+    }
+    true
+  }
 
-/// The store the service runs: an [`AccountStore`] over [`SqliteEngine`].
-pub alias SqliteStore = AccountStore[SqliteEngine];
-
-/// Opens the SQLite database file `path`, making it on first use, and gives the [`Accounts`] over it for a store.
-pub fn openSqlite(path: &str) Result[Accounts[SqliteEngine], AnyError] {
-  Accounts[SqliteEngine].open(SqliteEngine.open(path)?)
 }
