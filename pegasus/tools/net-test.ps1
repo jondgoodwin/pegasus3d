@@ -65,6 +65,7 @@ switch ($Scenario) {
   "glideloss" { $srvArgs += @("--steps", "1800", "--until-empty", "--impair", "50", "20", "10") }
   "rejoin" { $srvArgs += @("--steps", "900") }
   "solid" { $srvArgs += @("--steps", "1200", "--until-empty") }
+  "crowd" { $srvArgs += @("--steps", "1800", "--until-empty") }   # W518: eight clients walk at once (the server's step time with 8 walkers)
   "fly" { $srvArgs += @("--steps", "1500", "--until-empty") }  # W200: A flies (PEGASUS_FLY_AT) and lands; B stands and watches
   "refuse" { $srvArgs += @("--steps", "400") }
 }
@@ -110,6 +111,13 @@ if ($Scenario -eq "glide" -or $Scenario -eq "glideloss") {
   $a = Start-P "clientA" ($cl + @("--steps", "800", "--stand"))
   Remove-Item Env:PEGASUS_FLY_AT -ErrorAction SilentlyContinue
   Wait-Exit $a 90; Wait-Exit $b 90; Wait-Exit $srv 90
+} elseif ($Scenario -eq "crowd") {
+  # eight clients each walk forward from the start (they do not collide with each other); the server's summary line gives its step time
+  $cs = @(); foreach ($n in "A", "B", "C", "D", "E", "F", "G", "H") { $cs += Start-P "client$n" ($cl + @("--steps", "420")); Start-Sleep -Milliseconds 400 }
+  $peak = 0L; $end = (Get-Date).AddSeconds(240)
+  while (-not $srv.HasExited -and (Get-Date) -lt $end) { try { $srv.Refresh(); $peak = [Math]::Max($peak, $srv.PeakWorkingSet64) } catch { }; Start-Sleep -Milliseconds 200 }
+  foreach ($c in $cs) { Wait-Exit $c 120 }; Wait-Exit $srv 30
+  Write-Host ("MEMORY server peak working set: {0:N1} MB" -f ($peak / 1MB))
 } elseif ($Scenario -eq "solid") {
   $a = Start-P "clientA" ($cl + @("--steps", "520"))
   Wait-Exit $a 90; Wait-Exit $srv 90
