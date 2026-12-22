@@ -35,7 +35,7 @@ BALLOON='''
         loftAlong(profiles: [o, o], spine: spine.line(from: (ax, ay, az), to: (bx, by, bz)))
       }
       fn bx(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) shape {
-        box(width: x1 - x0, height: y1 - y0, depth: z1 - z0, at: ((x0 + x1) / 2, y0, (z0 + z1) / 2))
+        move(box(width: x1 - x0, height: y1 - y0, depth: z1 - z0), by: ((x0 + x1) / 2, y0, (z0 + z1) / 2))
       }
       // The burner frame: the ring, four uprights from the basket's rim corners, four spokes, the can, the launch button's mount
       part frame: join([bar(0.55, -2.71, 0.55, 0.55, -2.71, -0.55, 0.03), bar(0.55, -2.71, -0.55, -0.55, -2.71, -0.55, 0.03),

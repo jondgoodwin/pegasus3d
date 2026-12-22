@@ -2,7 +2,7 @@ import sys, math
 # rook, ball, pots, rocking chair, lanterns: printed as designs (p_misc.txt), plus m_misc.txt materials and pl_misc.txt placements
 def f(v): return ('%.4f' % v).rstrip('0').rstrip('.') if '.' in ('%.4f' % v) else '%.4f' % v
 def bx(x0, x1, y0, y1, z0, z1, mat):
-    return 'part b%d: box(width: %s, height: %s, depth: %s, at: (%s, %s, %s)), material: materials.%s;' % (
+    return 'part b%d: box(width: %s, height: %s, depth: %s), at: (%s, %s, %s), material: materials.%s;' % (
         bx.n, f(x1 - x0), f(y1 - y0), f(z1 - z0), f((x0 + x1) / 2), f(y0), f((z0 + z1) / 2), mat)
 def boxes(lst):
     out = []
@@ -11,7 +11,7 @@ def boxes(lst):
         out.append('      ' + bx(*(a if len(a) == 7 else a + ('wood',))))
     return '\n'.join(out)
 def bxs(x0, x1, y0, y1, z0, z1):  # a box as a shape expression
-    return 'box(width: %s, height: %s, depth: %s, at: (%s, %s, %s))' % (f(x1 - x0), f(y1 - y0), f(z1 - z0), f((x0 + x1) / 2), f(y0), f((z0 + z1) / 2))
+    return 'move(box(width: %s, height: %s, depth: %s), by: (%s, %s, %s))' % (f(x1 - x0), f(y1 - y0), f(z1 - z0), f((x0 + x1) / 2), f(y0), f((z0 + z1) / 2))
 
 o = []
 # ---- rook and ball (sculptures.cone 18-45, ball 0.5 radius)
@@ -89,7 +89,7 @@ def head():
     B(-0.004, 0.004, 0.30, 0.37, -0.004, 0.004, 'bulb')
     return L
 def hb(L):
-    return '\n'.join('      part h%d: box(width: %s, height: %s, depth: %s, at: (%s, %s, %s)), material: materials.%s;' % (
+    return '\n'.join('      part h%d: box(width: %s, height: %s, depth: %s), at: (%s, %s, %s), material: materials.%s;' % (
         i, f(b[1] - b[0]), f(b[3] - b[2]), f(b[5] - b[4]), f((b[0] + b[1]) / 2), f(b[2]), f((b[4] + b[5]) / 2), b[6]) for i, b in enumerate(L))
 roof = 'part roof: loftAlong(profiles: [outline.rectangle(width: 0.19, height: 0.19), outline.rectangle(width: 0.28, height: 0.28), outline.rectangle(width: 0.104, height: 0.104)], spine: spine.through(points: [(0, 0.388, 0), (0, 0.402, 0), (0, 0.438, 0)], segments: 2)), material: materials.bronze;'
 o.append('''
@@ -102,8 +102,8 @@ o.append('''
       part lantern: designs.lanternHead();
     }
     part wallLantern, inWorld: false {                   // after cottage.cone's wall lantern: the head at 0.7 hung from a bracket (z = 0 is the wall; the top of the head is at y = 0)
-      part plate: box(width: 0.08, height: 0.14, depth: 0.015, at: (0, -0.07, 0.0075)), material: materials.bronze;
-      part arm: box(width: 0.03, height: 0.03, depth: 0.155, at: (0, -0.03, 0.0925)), material: materials.bronze;
+      part plate: box(width: 0.08, height: 0.14, depth: 0.015), at: (0, -0.07, 0.0075), material: materials.bronze;
+      part arm: box(width: 0.03, height: 0.03, depth: 0.155), at: (0, -0.03, 0.0925), material: materials.bronze;
       part lantern: move(scale(designs.lanternHead(), by: 0.7), by: (0, -0.3234, 0.17));
     }
 ''' % (hb(head()), roof))
