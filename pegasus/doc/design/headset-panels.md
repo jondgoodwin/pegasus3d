@@ -97,6 +97,7 @@ picture, with one it draws it once, round. Proof: `pegasus --panel-proof menu --
 
 A panel's picture can be the texture of any part's surface, and a beam at that surface finds the panel's control, so a panel can
 stand in the world and be pointed at (`panelworld.cone`; `--panel-proof surface` shows one on a flat part and one on a cylinder's side).
+A window or the desktop can be that texture too: `pegasus --panel-proof capture` (`panelcapture.cone`; env `PEGASUS_CAPTURE` = a window's title text or `desktop`, `PEGASUS_CAPTURE_SIZE` = WxH) captures it through the `screencapture` package, whose README carries the capture design.
 
 - **The picture is the panel's own texture, not a copy.** `KitSurface.sampledTexture()` names the texture the panel is sampled from
   (its mip chain when it has one), and `WorldPanel.sync` registers it with the render package (`Renderer.addGpuTexture`: a borrowed
