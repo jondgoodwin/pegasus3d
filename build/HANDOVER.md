@@ -1,20 +1,29 @@
-# HANDOVER lane 5505 (W527 pegasus half) - head 1de2ae5c7381ab777db292aa08ae0d651a60a02d
-Worktree C:\src\pegasus3d-wt-5505, branch lane-5505-capturing-a-window-or-the-desk (from origin/master a6a16ba9). Lane folder C:\src\zz-lanes\5505.
-## Done
-- pegasus/src/panelcapture.cone (CapProof): `pegasus --panel-proof capture` (panelProof=10; wired in renderactor.cone, pegasus.cone incl. `import screencapture`). Env: PEGASUS_CAPTURE (title text|desktop), PEGASUS_CAPTURE_SIZE (WxH), PEGASUS_CAPTURE_VERIFY=1 (reads texture back, decodes counter barcode). Shared GPU path (Capture.startShared+blitTo), mips regenerated, unlit panel pipeline on panelQuad. Prints "capture-seen: N at UNIXMS X cost-ms" per frame and a mean every 50 frames.
-- pegasus/tools/capture-counter.ps1 (console changing every 100 ms, text + red/white/black barcode), pegasus/tools/capture-test.ps1 (runs window 40 s at 1600x1000 verify, then desktop 1280x720 12 s; both shots; stats). Run (dot-sources testenv): 
-  set PEGASUS_BROWSER_FILE=C:\src\zz-lanes\5505\browser.txt; pwsh -NoProfile -File C:\src\factory\tools\loaded-run.ps1 -LrBuild -LrLane 5505 -LrCores 2 pwsh -NoProfile -File pegasus\tools\capture-test.ps1 -Shots C:\src\zz-lanes\5505   (foreground, ~3 min; DON'T add & inside; wait in loops < 4 min)
-- Build: first needed `pwsh sqlitesync\build-lib.ps1` (via loaded-run; done in this worktree). Build: loaded-run ... pwsh -NoProfile -File pegasus\build.ps1.
-## Measured (run 1, before the placement change; log C:\src\zz-lanes\5505\test1.log)
-Window: shared GPU memory, 748 captured frames in 40 s, count decoded from all 748; texture count vs time console drew it: median 39 ms behind, 90th 122, worst 150; 573 frames showed the newest count, 175 one behind, 0 more. Cost poll->GPU finish (+mips, submit, waitIdle): mean 3.925 ms (700 frames), worst 19.2 ms, 5841 frames drawn. Desktop 1280x720: shared, 250 frames mean 3.579 ms, worst 18.5.
-## Left (steps in order)
-1. Placement fix just committed (panel at eye+ahead*1.6, 1.2 m wide) because the first shot showed the panel's top cut off above the frame (camera looks down). Rebuild, rerun capture-test, convert shots with PowerShell System.Drawing to PNG (Read can't open BMP) and look ONCE at the window shot: text must be readable; adjust size/distance if not. (First run numbers above stay valid evidence of latency/cost only if rerun gives same; use the rerun's numbers in the report.)
-2. Copy shots to C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\ (capture-window-w527.bmp, capture-desktop-w527.bmp; or PNG). Desktop shot includes Jon's screen: fine, brief asks for it.
-3. Doc: one line in the Pegasus panel note (pegasus/doc/design/headset-panels.md near line 99, where --panel-proof surface is mentioned): "--panel-proof capture ... (panelcapture.cone; screencapture package README carries the design)". 
-4. `pegasus.exe --checks` (through loaded-run -LrCores 2, PEGASUS_BROWSER_FILE set) must pass; also run pegasus\tools\window-away-check.ps1 (capture-test dot-sources testenv).
-5. quality-pass.md (C:\Users\jondg\.claude\scripts\quality-pass.md), commit, then result.json (outcome report, report file in C:\src\zz-lanes\5505, branch, head, worktree, checks rows, tests: [{"cmd":"pwsh -NoProfile -File pegasus\tools\capture-test.ps1","cores":2}] hmm that test opens a console window and screen capture: say so), left: [] ; "merge-checks: left to the merge".
-## Notes / judgement calls
-- No design agent step: small (one new file + wiring, brief gives design). Test-mode names are env vars (not world-builder words). New public names: CapProof, capPut, capRead, decodeCounter, parseSize (internal to pegasus), --panel-proof capture.
-- Capture is a verify-path read-back each frame only with PEGASUS_CAPTURE_VERIFY; cost number excludes read-back. Cost includes waitIdle (poll to GPU finish), as the package example's number.
-- Windows may draw a yellow border; the counter console opens visibly on Jon's screen for ~80 s during the test (brief requires a window one opens oneself).
-- Process cleanup: capture-test kills its conhost counter in finally. Check no pegasus.exe/conhost of mine left (ids not recorded; counter conhost command line has capture-counter.ps1).
+# HANDOVER: fix-converter-rest (lane 9202), worktree C:\src\pegasus3d-wt-fixconvert, branch fix-converter-rest
+Brief: the original prompt (steps 1-7, acceptance 1-5). Do not edit conescript/, pegasuscore/, pegasus/src. No push/merge.
+
+## Done (committed in the WIP commit)
+- pegasus/tools/convert-world.py rewritten in parts: no looks_new fast path (every rule is idempotent on new form); a Thing keeps
+  the ';'/'{' it already ends with (Thing.term, a Tok) out of sig() so rules edit before it; Doc.read treats a kind-word header
+  ending '{' as a block opener (bracket_delta); rule_1 skips things with term; wrap_if removed and replaced by rule_6_bare_if
+  (unwraps the old `(if ...)` workaround); rule_4_box rewritten (expressions via Ex/add/sub/span, common-prefix pair `s-0.25 ..= s+0.25`
+  -> width 0.5 centred on s, constants folded exactly, rotation: handled by rotate_centre when on-axis or quarter turns,
+  card exception removed, backward constant range / bound with unit / unreadable ranges left old with a note); LEAVE_OLD removed.
+- convert-world.py --all run over every .ddd (incl. broken, misbehaved, unchecked, halfbroken); `--check --all` exits 0 (idempotent).
+  pamela-night.ddd regenerated by make-pamela-night.py (identical to the converted one; --check ok).
+- Changed worlds: guidebrowser board, home (block at (0,0.4,0), rotation kept), broken, misbehaved, unchecked; pegasus cardsb, cardshub (cards:
+  at y 1.12 -> 0.97, NEED reader branch), chess, first, portala, (bare `if`, `, at:` after it: NEED reader branch), pamela, pamela-night, halfbroken.
+## Left to do
+1. Tests in pegasus/tools/convert-world-test.py: replace test_rule_4_card_keeps_box (now converts: cardsb.ddd:30 cardHome at (0,0.97,2.5)); add tests on
+   real lines: chess.ddd:125-127 (squares -> box(width: 0.5, height: 0.08, depth: 0.5) ... at: (0.5 * file, 0, -0.5 * rank), bare if);
+   pamela.ddd:290 ridge (width 0.24 height 0.12 depth 6.6 at (0,5,0)); home.ddd:7 rotation (at (0,0.4,0)); an expression non-constant case (`0 ..= n`
+   -> ranges as expression); rotation not exact -> stays old with note; idempotence test: run convert twice over every `git ls-files *.ddd`, no change
+   (also state files; the old test's NEW/OLD whole world still holds, check it). Run: python pegasus/tools/convert-world-test.py.
+   Also update the docstring (rules list, "run again changes nothing").
+2. Build guidebrowser (loaded-run.ps1 -LrBuild -LrLane 9202 -LrCores 2; see how pegasus3d builds guidebrowser: guidebrowser/ build script) and regenerate
+   `python tools/checkworlds.py --update` and `python tools/checkhashes.py --update` + tools/mesh-hashes-pegasus (see fa1ee0cb); READ the diffs of
+   broken/misbehaved/unchecked/halfbroken .txt: every mistake in the old expected files must still be reported (note: unchecked f/g/j/k/l/m kept old boxes;
+   e (backward range) kept old; broken noColon/trailing/good4 kept old). Report which mesh hashes changed (boxes converted: expected only for those).
+3. W512 world comparison (meshhash --dump before/after) old (origin/master) vs new for each changed world; list worlds needing reader branch.
+4. grep acceptance 3: `git ls-files '*.ddd' | xargs grep -n "box(x:"` -> remaining are nested boxes inside shapes (let/fn/join/union/move, board, incubator, pamela walls etc.,
+   cannot take at:) and mistake-world boxes; list per file in the report.
+5. pegasus build + pegasus.exe --checks (through loaded-run.ps1), then commit, write build\REPORT-fix-converter.md, final report, SubagentHandback.
