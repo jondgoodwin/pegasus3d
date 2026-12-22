@@ -1,9 +1,9 @@
 # W324 mutant: a transfer that gives the profile a NEW id (a copy under the receiver) must FAIL the accounts tests, since every
-# world's id of the profile would change. Run on a copy of the accounts package. Needs sqlite3.lib on LIB (sqlite\build-lib.ps1).
+# world's id of the profile would change. Run on a copy of the accounts package. Needs sqlite3.lib on LIB (sqlitesync\build-lib.ps1).
 # usage: mutant-w324.ps1
 . "$PSScriptRoot\mutant-lib.ps1"
 $snap = "C:\src\cone"
-$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl;$PSScriptRoot\sqlite\c\out"
+$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl;$PSScriptRoot\sqlitesync\c\out"
 $env:PATH = "$env:PATH;C:\src\cone\deps\openssl"
 $env:CONGO_HOME = "$PSScriptRoot\tools\congo-home"
 $env:CONEC = "$snap\build\x64-release\conec.exe"

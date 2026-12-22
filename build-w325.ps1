@@ -1,5 +1,5 @@
 # Build, test or run a package against the Cone PR #2093 tree (W325), at below-normal priority.
-# usage: build-w325.ps1 PACKAGE [congo args...]   (default args: test)   e.g.  build-w325.ps1 sqlite test
+# usage: build-w325.ps1 PACKAGE [congo args...]   (default args: test)   e.g.  build-w325.ps1 sqlitesync test
 # Set W325_SNAP to build against another Cone tree.
 $snap = "C:\src\cone-wt-3225"
 if ($env:W325_SNAP) { $snap = $env:W325_SNAP }

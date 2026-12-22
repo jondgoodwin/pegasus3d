@@ -2,11 +2,11 @@
 # grant, the device's shown details), and the accounts tests must FAIL on it, on a check named here. Run on a copy of the package.
 # A mutant is "caught" only if it compiled, the run failed within the time allowed, and a named check is among the failures
 # (mutant-lib.ps1): otherwise it is reported as did not compile / timed out / survived / failed but no named check.
-# Needs sqlite3.lib on LIB (sqlite\build-lib.ps1).
+# Needs sqlite3.lib on LIB (sqlitesync\build-lib.ps1).
 # usage: mutant-w336.ps1 [name ...]     (default: every mutant)
 . "$PSScriptRoot\mutant-lib.ps1"
 $snap = "C:\src\cone"
-$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl;$PSScriptRoot\sqlite\c\out"
+$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl;$PSScriptRoot\sqlitesync\c\out"
 $env:PATH = "$env:PATH;C:\src\cone\deps\openssl"
 $env:CONGO_HOME = "$PSScriptRoot\tools\congo-home"
 $env:CONEC = "$snap\build\x64-release\conec.exe"

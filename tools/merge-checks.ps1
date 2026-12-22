@@ -44,7 +44,7 @@ $script:n = 0
 # Run one step: a precondition (a file that must exist, or ''), the program and its arguments, the folder to run in.
 function Step([string]$Name, [string]$Needs, [string]$Prog, [string[]]$ArgList, [string]$Cwd) {
   $script:n++
-  $lim = if ($Name -like 'build-*' -or $Name -eq 'sqlite') { $buildMin } else { $limitMin }
+  $lim = if ($Name -like 'build-*' -or $Name -eq 'sqlitesync') { $buildMin } else { $limitMin }
   $log = Join-Path $LogDir ('{0:D2}-{1}.log' -f $script:n, $Name)
   $sw = [Diagnostics.Stopwatch]::StartNew()
   $rc = 1
@@ -64,8 +64,8 @@ function Step([string]$Name, [string]$Needs, [string]$Prog, [string[]]$ArgList, 
 }
 
 # 1. builds (the build scripts' own settings; congo's exit code is the step's; no hub refresh)
-if (-not (Test-Path "$tree\sqlite\c\out\sqlite3.lib")) {
-  Step 'sqlite' '' $pwsh @('-NoProfile', '-File', "$tree\sqlite\build-lib.ps1") $tree
+if (-not (Test-Path "$tree\sqlitesync\c\out\sqlite3.lib")) {
+  Step 'sqlitesync' '' $pwsh @('-NoProfile', '-File', "$tree\sqlitesync\build-lib.ps1") $tree
 }
 Step 'build-pegasus' $congo $py @($congo, 'build', '--release') "$tree\pegasus"
 if (Test-Path $xrLoader) { Copy-Item $xrLoader "$tree\pegasus\build\release\" -Force }   # beside the exe, as pegasus\build.ps1 does
