@@ -32,7 +32,7 @@ Each row is a per-structure decision `[design choice]`. Parts are Sim's and mesh
 | Draw meshes | Render | Moved in from the Loader as bulk under the upload budget; an edit sends Render a copy |
 | Textures, from worlds and from surfaces | Render | Loader bulk, or a surface's latest value |
 | Materials | Render | Moved in from the Loader |
-| Collision and pick shapes | Sim | The Loader builds each once and moves it; immutable, so physics, navigation and picking share it inside Sim |
+| Collision and pick shapes | Sim | The Loader builds each once and moves it (a collision mesh's level-0 triangles, W518); Sim makes its physics shape from them, once for each key and scale. Immutable, so physics, navigation and picking share it inside Sim. Still none: checked |
 | Navigation mesh | Sim | Built by the Loader and moved |
 | Physics world: bodies, contacts | A scene's Sim | Inner to the step |
 | Beings: bodies, intents, the predicted body and its history | The client Sim (predicted), the server Sim (authority) | The step and reconciliation; others see them through the snapshot |
