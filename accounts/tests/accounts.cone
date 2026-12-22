@@ -4,8 +4,9 @@
 // against the published key set. Our first-party worlds share one id; profiles are the holder's alone, carry an age band, and an
 // under13 one says "young"; an alias that looks like an email address, a phone number or a web address is refused.
 //
-// Every check runs twice, through the store actor: over SqliteEngine, and over MemEngine below, a TEST-ONLY engine in memory that
-// implements the same Engine trait (so the boundary is real). The service never uses MemEngine.
+// Every check runs through the store actor, over the package's own database: the main ones twice, on a file and in memory
+// (":memory:"). Many requests are in flight at once (the askers, and "two at once" below): each operation is one closure on the
+// database's thread, so they stay serial.
 
 mod accountstest;
 
@@ -15,8 +16,9 @@ import fs;
 import stdio use *;
 import jose use *;
 import cryptohash use *;
-import sqlitesync use *;
+import sqlite use *;
 import actors;
+import sync use Oneshot, OneshotSender, OneshotReceiver;
 import accounts use *;
 
 fn failed[T](r: Result[T, AnyError]) bool { match r { case let Ok(v) { false } case let Err(e) { true } } }
@@ -54,73 +56,8 @@ fn claims(st: &str) String {
   out
 }
 
-// TEST ONLY: an engine that keeps the tables in memory, one list of rows each. A row's rowid is its index + 1 (nothing is deleted).
-const M_META = 0usize;     // name, value
-const M_ACCOUNTS = 1usize; // id, email, display name, created
-const M_CODES = 2usize;    // email, hash, created, expires, attempts, used, name, birth
-const M_ASKS = 3usize;     // email, client, created
-const M_REFRESH = 4usize;  // token hash, account, expires, revoked
-const M_PROFILES = 5usize; // id, account, alias, age band, created, own
-const M_SCOPES = 6usize;   // token hash, profile
-const M_LOCKS = 7usize;    // account, code hash, tries, until
-const M_INVITES = 8usize;  // token hash, account, age band, expires, used, closed, profile
-const M_INVITED = 9usize;  // profile (0: dropped), inviting account, expires
-const M_TRANSFERS = 10usize; // token hash, profile, from, expires, used
-const M_BANS = 11usize;    // profile, created
-const M_STRIKES = 12usize; // account, count
-const M_DEVICES = 13usize; // device hash, user code, created, expires, interval, last poll, state, account, profile
-const M_MISSES = 14usize;  // client, created
-const M_APPROVALS = 15usize; // account, state, at, by
-const M_NOTES = 16usize;   // kind, address, at, state (rowid = index + 1)
-const M_MAILS = 17usize;   // at, kind
-const M_TABLES = 18usize;
 
-alias MemTables = List[Rows];
-
-fn copyOf(v: &Value) Value {
-  if v.isInt() { Value.int(v.asInt()) } else if v.isText() { Value.text(v.asText().view()) } else { Value.blob(v.asBlob().view()) }
-}
-
-fn rowOf(from: &Values) Values {
-  var out = List[Value]();
-  var i = 0usize;
-  while i < from.len() { out.push(copyOf(&from[i])); i = i + 1usize; }
-  out
-}
-
-// A row of two of another's columns
-fn pick2(r: &Values, a: usize, b: usize) Values { var v = List[Value](); v.push(copyOf(&r[a])); v.push(copyOf(&r[b])); v }
-
-fn copyTables(from: &MemTables) MemTables {
-  var out = List[Rows]();
-  var t = 0usize;
-  while t < from.len() {
-    var rows = List[Values]();
-    var i = 0usize;
-    while i < from[t].len() { rows.push(rowOf(&from[t][i])); i = i + 1usize; }
-    out.push(rows);
-    t = t + 1usize;
-  }
-  out
-}
-
-fn noTables() MemTables {
-  var out = List[Rows]();
-  var t = 0usize;
-  while t < M_TABLES { out.push(List[Values]()); t = t + 1usize; }
-  out
-}
-
-fn same(a: &Value, b: &Value) bool {
-  if a.isInt() { return b.isInt() && a.asInt() == b.asInt(); }
-  if b.isInt() { return false; }
-  let x = a.asBlob();
-  let y = b.asBlob();
-  if x.len() != y.len() { return false; }
-  var i = 0usize;
-  while i < x.len() { if x[i] != y[i] { return false; } i = i + 1usize; }
-  true
-}
+fn own(t: &str) String { String.from(t) }
 
 fn lower(t: &str) String {
   var out = String();
@@ -129,392 +66,6 @@ fn lower(t: &str) String {
   out
 }
 
-fn one(rows: &uni Rows, v: Value) { var r = List[Value](); r.push(v); rows.push(r); }
-
-pub struct MemEngine is Engine {
-  tables: MemTables;
-  saved: MemTables;
-
-  pub fn open() MemEngine { MemEngine(noTables(), List[Rows]()) }
-
-  // count and oldest 'created' (column 'at') of the rows whose column 'key' is args[0] and that were created after args[1]
-  fn counted(self: &, t: usize, key: usize, at: usize, args: &Values) Rows {
-    var n = 0i64;
-    var oldest = 0i64;
-    var i = 0usize;
-    while i < tables[t].len() {
-      let made = tables[t][i][at].asInt();
-      if same(&tables[t][i][key], &args[0usize]) && made > args[1usize].asInt() {
-        if n == 0i64 || made < oldest { oldest = made; }
-        n = n + 1i64;
-      }
-      i = i + 1usize;
-    }
-    var r = List[Value]();
-    r.push(Value.int(n));
-    r.push(Value.int(oldest));
-    var out = List[Values]();
-    out.push(r);
-    out
-  }
-
-  // Of each row of table 't' whose column 'key' is 'want', the columns 'from' to before 'to'
-  fn found(self: &, t: usize, key: usize, want: &Value, from: usize, to: usize) Rows {
-    var out = List[Values]();
-    var i = 0usize;
-    while i < tables[t].len() {
-      if same(&tables[t][i][key], want) {
-        var r = List[Value]();
-        var c = from;
-        while c < to { r.push(copyOf(&tables[t][i][c])); c = c + 1usize; }
-        out.push(r);
-      }
-      i = i + 1usize;
-    }
-    out
-  }
-
-  // Sets column 'at' of every row of table 't' whose column 'key' is 'want'
-  fn set(self: &uni, t: usize, key: usize, want: &Value, at: usize, to: &Value) {
-    var i = 0usize;
-    while i < tables[t].len() {
-      if same(&tables[t][i][key], want) { tables[t][i][at] = copyOf(to); }
-      i = i + 1usize;
-    }
-  }
-
-  fn isScoped(self: &, hash: &Value) bool { self.found(M_SCOPES, 0usize, hash, 0usize, 1usize).len() > 0usize }
-
-  pub fn run(self: &uni, q: Query, args: &Values) Result[Rows, AnyError] {
-    var out = List[Values]();
-    match q {
-      case is MetaGet {
-        var i = 0usize;
-        while i < tables[M_META].len() { if same(&tables[M_META][i][0usize], &args[0usize]) { one(&uni out, copyOf(&tables[M_META][i][1usize])); } i = i + 1usize; }
-      }
-      case is MetaPut { tables[M_META].push(rowOf(args)); }
-      case is CodesSince { out = self.counted(M_CODES, 0usize, 2usize, args); }
-      case is AsksForEmailSince { out = self.counted(M_ASKS, 0usize, 2usize, args); }
-      case is AsksForClientSince { out = self.counted(M_ASKS, 1usize, 2usize, args); }
-      case is AsksSince {
-        var n = 0i64;
-        var i = 0usize;
-        while i < tables[M_ASKS].len() { if tables[M_ASKS][i][2usize].asInt() > args[0usize].asInt() { n = n + 1i64; } i = i + 1usize; }
-        one(&uni out, Value.int(n));
-      }
-      case is CodesEnd {
-        var i = 0usize;
-        while i < tables[M_CODES].len() {
-          if same(&tables[M_CODES][i][0usize], &args[0usize]) {
-            tables[M_CODES][i][5usize] = Value.int(1i64);
-            tables[M_CODES][i][6usize] = Value.text("");
-            tables[M_CODES][i][7usize] = Value.text("");
-          }
-          i = i + 1usize;
-        }
-      }
-      case is CodeInsert {
-        var r = List[Value]();
-        var k = 0usize;
-        while k < 4usize { r.push(copyOf(&args[k])); k = k + 1usize; }
-        r.push(Value.int(0i64)); r.push(Value.int(0i64));
-        r.push(copyOf(&args[4usize])); r.push(copyOf(&args[5usize]));
-        tables[M_CODES].push(r);
-      }
-      case is AskInsert { tables[M_ASKS].push(rowOf(args)); }
-      case is CodeLive {
-        var i = tables[M_CODES].len();
-        while i > 0usize && out.len() == 0usize {
-          i = i - 1usize;
-          if same(&tables[M_CODES][i][0usize], &args[0usize]) && tables[M_CODES][i][5usize].asInt() == 0i64 {
-            var r = List[Value]();
-            r.push(Value.int(i64.from(i) + 1i64));
-            r.push(copyOf(&tables[M_CODES][i][1usize]));
-            r.push(copyOf(&tables[M_CODES][i][4usize]));
-            r.push(copyOf(&tables[M_CODES][i][3usize]));
-            r.push(copyOf(&tables[M_CODES][i][6usize]));
-            r.push(copyOf(&tables[M_CODES][i][7usize]));
-            out.push(r);
-          }
-        }
-      }
-      case is CodeBump {
-        let i = usize.from(args[0usize].asInt() - 1i64);
-        let n = tables[M_CODES][i][4usize].asInt();
-        tables[M_CODES][i][4usize] = Value.int(n + 1i64);
-      }
-      case is CodeSpend {
-        let at = usize.from(args[0usize].asInt() - 1i64);
-        tables[M_CODES][at][5usize] = Value.int(1i64);
-        tables[M_CODES][at][6usize] = Value.text("");
-        tables[M_CODES][at][7usize] = Value.text("");
-      }
-      case is AccountByEmail {
-        var i = 0usize;
-        while i < tables[M_ACCOUNTS].len() { if same(&tables[M_ACCOUNTS][i][1usize], &args[0usize]) { one(&uni out, copyOf(&tables[M_ACCOUNTS][i][0usize])); } i = i + 1usize; }
-      }
-      case is AccountInsert { tables[M_ACCOUNTS].push(rowOf(args)); }
-      case is WayInInsert { }
-      case is NameOf {
-        var i = 0usize;
-        while i < tables[M_ACCOUNTS].len() { if same(&tables[M_ACCOUNTS][i][0usize], &args[0usize]) { one(&uni out, copyOf(&tables[M_ACCOUNTS][i][2usize])); } i = i + 1usize; }
-      }
-      case is ProfileInsert { tables[M_PROFILES].push(rowOf(args)); }
-      case is OwnProfile {
-        var i = 0usize;
-        while i < tables[M_PROFILES].len() { if same(&tables[M_PROFILES][i][1usize], &args[0usize]) && tables[M_PROFILES][i][5usize].asInt() == 1i64 { one(&uni out, copyOf(&tables[M_PROFILES][i][0usize])); } i = i + 1usize; }
-      }
-      case is ProfileRow {
-        var i = 0usize;
-        while i < tables[M_PROFILES].len() { if same(&tables[M_PROFILES][i][0usize], &args[0usize]) { var r = pick2(&tables[M_PROFILES][i], 2usize, 3usize); r.push(copyOf(&tables[M_PROFILES][i][6usize])); out.push(r); } i = i + 1usize; }
-      }
-      case is ProfileOwned {
-        var i = 0usize;
-        while i < tables[M_PROFILES].len() { if same(&tables[M_PROFILES][i][0usize], &args[0usize]) && same(&tables[M_PROFILES][i][1usize], &args[1usize]) { one(&uni out, Value.int(1i64)); } i = i + 1usize; }
-      }
-      case is AliasTaken {
-        let want = lower(args[1usize].asText().view());
-        var i = 0usize;
-        while i < tables[M_PROFILES].len() {
-          if same(&tables[M_PROFILES][i][1usize], &args[0usize]) && lower(tables[M_PROFILES][i][2usize].asText().view()) == want && !same(&tables[M_PROFILES][i][0usize], &args[2usize]) { one(&uni out, Value.int(1i64)); }
-          i = i + 1usize;
-        }
-      }
-      case is ProfilesOf {
-        var own = 1i64;
-        while own >= 0i64 {
-          var i = 0usize;
-          while i < tables[M_PROFILES].len() {
-            if same(&tables[M_PROFILES][i][1usize], &args[0usize]) && tables[M_PROFILES][i][5usize].asInt() == own {
-              var r = pick2(&tables[M_PROFILES][i], 0usize, 2usize);
-              r.push(copyOf(&tables[M_PROFILES][i][3usize]));
-              r.push(Value.int(own));
-              r.push(copyOf(&tables[M_PROFILES][i][6usize]));
-              out.push(r);
-            }
-            i = i + 1usize;
-          }
-          own = own - 1i64;
-        }
-      }
-      case is ProfileUpdate {
-        var i = 0usize;
-        while i < tables[M_PROFILES].len() {
-          if same(&tables[M_PROFILES][i][0usize], &args[2usize]) {
-            tables[M_PROFILES][i][2usize] = copyOf(&args[0usize]);
-            tables[M_PROFILES][i][3usize] = copyOf(&args[1usize]);
-          }
-          i = i + 1usize;
-        }
-      }
-      case is RefreshInsert { var r = rowOf(args); r.push(Value.int(0i64)); tables[M_REFRESH].push(r); }
-      case is RefreshFind {
-        var i = 0usize;
-        while i < tables[M_REFRESH].len() {
-          if same(&tables[M_REFRESH][i][0usize], &args[0usize]) {
-            var r = pick2(&tables[M_REFRESH][i], 1usize, 2usize);
-            r.push(copyOf(&tables[M_REFRESH][i][3usize]));
-            out.push(r);
-          }
-          i = i + 1usize;
-        }
-      }
-      case is RefreshSpend {
-        var i = 0usize;
-        while i < tables[M_REFRESH].len() { if same(&tables[M_REFRESH][i][0usize], &args[0usize]) { tables[M_REFRESH][i][3usize] = Value.int(1i64); } i = i + 1usize; }
-      }
-      case is RefreshRevokeHolder {
-        var i = 0usize;
-        while i < tables[M_REFRESH].len() { if same(&tables[M_REFRESH][i][1usize], &args[0usize]) && !self.isScoped(&tables[M_REFRESH][i][0usize]) { tables[M_REFRESH][i][3usize] = Value.int(1i64); } i = i + 1usize; }
-      }
-      case is RefreshRevokeScope {
-        let hashes = self.found(M_SCOPES, 1usize, &args[0usize], 0usize, 1usize);
-        var i = 0usize;
-        while i < hashes.len() { let v = Value.int(1i64); self.set(M_REFRESH, 0usize, &hashes[i][0usize], 3usize, &v); i = i + 1usize; }
-      }
-      case is RefreshMove {
-        let hashes = self.found(M_SCOPES, 1usize, &args[1usize], 0usize, 1usize);
-        var i = 0usize;
-        while i < hashes.len() { self.set(M_REFRESH, 0usize, &hashes[i][0usize], 1usize, &args[0usize]); i = i + 1usize; }
-      }
-      case is ScopeInsert { tables[M_SCOPES].push(rowOf(args)); }
-      case is ScopeFind { out = self.found(M_SCOPES, 0usize, &args[0usize], 1usize, 2usize); }
-      case is LockGet { out = self.found(M_LOCKS, 0usize, &args[0usize], 1usize, 4usize); }
-      case is LockPut {
-        if self.found(M_LOCKS, 0usize, &args[0usize], 0usize, 1usize).len() == 0usize { tables[M_LOCKS].push(rowOf(args)); }
-        else {
-          self.set(M_LOCKS, 0usize, &args[0usize], 1usize, &args[1usize]);
-          self.set(M_LOCKS, 0usize, &args[0usize], 2usize, &args[2usize]);
-          self.set(M_LOCKS, 0usize, &args[0usize], 3usize, &args[3usize]);
-        }
-      }
-      case is InviteInsert { var r = rowOf(args); r.push(Value.int(0i64)); r.push(Value.int(0i64)); r.push(Value.int(0i64)); tables[M_INVITES].push(r); }
-      case is InviteFind { out = self.found(M_INVITES, 0usize, &args[0usize], 1usize, 5usize); }
-      case is InviteUse {
-        let v = Value.int(1i64);
-        self.set(M_INVITES, 0usize, &args[1usize], 4usize, &v);
-        self.set(M_INVITES, 0usize, &args[1usize], 6usize, &args[0usize]);
-      }
-      case is InviteClose { let v = Value.int(1i64); self.set(M_INVITES, 6usize, &args[0usize], 5usize, &v); }
-      case is InvitesOpen {
-        var n = 0i64;
-        var i = 0usize;
-        while i < tables[M_INVITES].len() {
-          if same(&tables[M_INVITES][i][1usize], &args[0usize]) && tables[M_INVITES][i][3usize].asInt() > args[1usize].asInt() && tables[M_INVITES][i][5usize].asInt() == 0i64 { n = n + 1i64; }
-          i = i + 1usize;
-        }
-        one(&uni out, Value.int(n));
-      }
-      case is InvitedInsert { tables[M_INVITED].push(rowOf(args)); }
-      case is InvitedOf { out = self.found(M_INVITED, 0usize, &args[0usize], 1usize, 3usize); }
-      case is InvitedDrop { let v = Value.int(0i64); self.set(M_INVITED, 0usize, &args[0usize], 0usize, &v); }
-      case is ProfileMove { self.set(M_PROFILES, 0usize, &args[1usize], 1usize, &args[0usize]); }
-      case is TransferInsert { var r = rowOf(args); r.push(Value.int(0i64)); tables[M_TRANSFERS].push(r); }
-      case is TransferFind { out = self.found(M_TRANSFERS, 0usize, &args[0usize], 1usize, 5usize); }
-      case is TransfersEnd { let v = Value.int(1i64); self.set(M_TRANSFERS, 1usize, &args[0usize], 4usize, &v); }
-      case is BanInsert { tables[M_BANS].push(rowOf(args)); }
-      case is StrikeAdd {
-        let had = self.found(M_STRIKES, 0usize, &args[0usize], 1usize, 2usize);
-        if had.len() == 0usize { var r = rowOf(args); r.push(Value.int(1i64)); tables[M_STRIKES].push(r); }
-        else { let v = Value.int(had[0usize][0usize].asInt() + 1i64); self.set(M_STRIKES, 0usize, &args[0usize], 1usize, &v); }
-      }
-      case is StrikesOf { out = self.found(M_STRIKES, 0usize, &args[0usize], 1usize, 2usize); }
-      case is LockDrop {
-        var keep = List[Values]();
-        var i = 0usize;
-        while i < tables[M_LOCKS].len() { if !same(&tables[M_LOCKS][i][0usize], &args[0usize]) { keep.push(rowOf(&tables[M_LOCKS][i])); } i = i + 1usize; }
-        tables[M_LOCKS] = keep;
-      }
-      case is DeviceInsert {
-        var r = List[Value]();
-        var k = 0usize;
-        while k < 5usize { r.push(copyOf(&args[k])); k = k + 1usize; }
-        r.push(Value.int(0i64)); r.push(Value.int(0i64));
-        r.push(Value.blob(List[u8]().view())); r.push(Value.blob(List[u8]().view()));
-        r.push(copyOf(&args[5usize])); r.push(copyOf(&args[6usize]));
-        tables[M_DEVICES].push(r);
-      }
-      case is DevicesPurge {
-        var keep = List[Values]();
-        var i = 0usize;
-        while i < tables[M_DEVICES].len() { if tables[M_DEVICES][i][3usize].asInt() >= args[0usize].asInt() { keep.push(rowOf(&tables[M_DEVICES][i])); } i = i + 1usize; }
-        tables[M_DEVICES] = keep;
-      }
-      case is DeviceByUser {
-        var i = 0usize;
-        while i < tables[M_DEVICES].len() {
-          if same(&tables[M_DEVICES][i][1usize], &args[0usize]) {
-            var r = List[Value]();
-            r.push(copyOf(&tables[M_DEVICES][i][0usize])); r.push(copyOf(&tables[M_DEVICES][i][3usize])); r.push(copyOf(&tables[M_DEVICES][i][6usize]));
-            out.push(r);
-          }
-          i = i + 1usize;
-        }
-      }
-      case is DeviceShow {
-        var i = 0usize;
-        while i < tables[M_DEVICES].len() {
-          if same(&tables[M_DEVICES][i][1usize], &args[0usize]) {
-            var r = List[Value]();
-            r.push(copyOf(&tables[M_DEVICES][i][9usize])); r.push(copyOf(&tables[M_DEVICES][i][10usize])); r.push(copyOf(&tables[M_DEVICES][i][2usize]));
-            r.push(copyOf(&tables[M_DEVICES][i][3usize])); r.push(copyOf(&tables[M_DEVICES][i][6usize]));
-            out.push(r);
-          }
-          i = i + 1usize;
-        }
-      }
-      case is DeviceByHash {
-        var i = 0usize;
-        while i < tables[M_DEVICES].len() {
-          if same(&tables[M_DEVICES][i][0usize], &args[0usize]) {
-            var r = List[Value]();
-            r.push(copyOf(&tables[M_DEVICES][i][3usize])); r.push(copyOf(&tables[M_DEVICES][i][6usize])); r.push(copyOf(&tables[M_DEVICES][i][5usize]));
-            r.push(copyOf(&tables[M_DEVICES][i][4usize])); r.push(copyOf(&tables[M_DEVICES][i][7usize])); r.push(copyOf(&tables[M_DEVICES][i][8usize]));
-            out.push(r);
-          }
-          i = i + 1usize;
-        }
-      }
-      case is DevicePoll {
-        self.set(M_DEVICES, 0usize, &args[0usize], 5usize, &args[1usize]);
-        self.set(M_DEVICES, 0usize, &args[0usize], 4usize, &args[2usize]);
-      }
-      case is DeviceAnswer {
-        self.set(M_DEVICES, 0usize, &args[0usize], 6usize, &args[1usize]);
-        self.set(M_DEVICES, 0usize, &args[0usize], 7usize, &args[2usize]);
-        self.set(M_DEVICES, 0usize, &args[0usize], 8usize, &args[3usize]);
-      }
-      case is DeviceSpend { let v = Value.int(3i64); self.set(M_DEVICES, 0usize, &args[0usize], 6usize, &v); }
-      case is MissInsert { tables[M_MISSES].push(rowOf(args)); }
-      case is MissesSince { out = self.counted(M_MISSES, 0usize, 1usize, args); }
-      case is ApprovalGet { out = self.found(M_APPROVALS, 0usize, &args[0usize], 1usize, 2usize); }
-      case is ApprovalPut {
-        var at = 0usize;
-        var hit = false;
-        while at < tables[M_APPROVALS].len() { if same(&tables[M_APPROVALS][at][0usize], &args[0usize]) { hit = true; break; } at = at + 1usize; }
-        if hit { tables[M_APPROVALS][at] = rowOf(args); } else { tables[M_APPROVALS].push(rowOf(args)); }
-      }
-      case is ApprovalsAll {
-        var i = 0usize;
-        while i < tables[M_APPROVALS].len() { out.push(rowOf(&tables[M_APPROVALS][i])); i = i + 1usize; }
-      }
-      case is AccountEmail { out = self.found(M_ACCOUNTS, 0usize, &args[0usize], 1usize, 2usize); }
-      case is AccountsAll {
-        var i = 0usize;
-        while i < tables[M_ACCOUNTS].len() { out.push(pick2(&tables[M_ACCOUNTS][i], 0usize, 1usize)); i = i + 1usize; }
-      }
-      case is NoteInsert { tables[M_NOTES].push(rowOf(args)); }
-      case is NotesIn {
-        var i = 0usize;
-        while i < tables[M_NOTES].len() {
-          if same(&tables[M_NOTES][i][3usize], &args[0usize]) {
-            var r = List[Value]();
-            r.push(Value.int(i64.from(i) + 1i64)); r.push(copyOf(&tables[M_NOTES][i][0usize])); r.push(copyOf(&tables[M_NOTES][i][1usize])); r.push(copyOf(&tables[M_NOTES][i][2usize]));
-            out.push(r);
-          }
-          i = i + 1usize;
-        }
-      }
-      case is NoteSet { tables[M_NOTES][usize.from(args[0usize].asInt() - 1i64)][3usize] = copyOf(&args[1usize]); }
-      case is MailInsert { tables[M_MAILS].push(rowOf(args)); }
-      case is MailDrop {
-        var keep = List[List[Value]]();
-        var gone = false;
-        var i = 0usize;
-        while i < tables[M_MAILS].len() {
-          if !gone && same(&tables[M_MAILS][i][0usize], &args[0usize]) && same(&tables[M_MAILS][i][1usize], &args[1usize]) { gone = true; }
-          else { keep.push(rowOf(&tables[M_MAILS][i])); }
-          i = i + 1usize;
-        }
-        tables[M_MAILS] = keep;
-      }
-      case is MailsSince { out = self.counted(M_MAILS, 1usize, 0usize, args); }
-      case is RefreshRevokeOne {
-        var i = 0usize;
-        while i < tables[M_REFRESH].len() {
-          if same(&tables[M_REFRESH][i][0usize], &args[0usize]) && tables[M_REFRESH][i][3usize].asInt() == 0i64 { tables[M_REFRESH][i][3usize] = Value.int(2i64); }
-          i = i + 1usize;
-        }
-      }
-      case is RefreshRevokeOthers {
-        var i = 0usize;
-        while i < tables[M_REFRESH].len() {
-          if same(&tables[M_REFRESH][i][1usize], &args[0usize]) && !same(&tables[M_REFRESH][i][0usize], &args[1usize]) && tables[M_REFRESH][i][3usize].asInt() == 0i64 { tables[M_REFRESH][i][3usize] = Value.int(2i64); }
-          i = i + 1usize;
-        }
-      }
-    }
-    Ok[Rows, AnyError](out)
-  }
-
-  pub fn begin(self: &uni) Result[void, AnyError] { saved = copyTables(&tables); Ok[void, AnyError](nil) }
-  pub fn commit(self: &uni) Result[void, AnyError] { saved = List[Rows](); Ok[void, AnyError](nil) }
-  pub fn rollback(self: &uni) Result[void, AnyError] { tables = copyTables(&saved); saved = List[Rows](); Ok[void, AnyError](nil) }
-  pub fn close(self: &uni) { }
-}
-
-fn own(t: &str) String { String.from(t) }
-
 // The id a profile has in a world, from its checked statement
 fn idOf(r: Result[String, AnyError], keys: &Keyset, world: &str, now: i64) String {
   let st = r.unwrap();
@@ -522,8 +73,8 @@ fn idOf(r: Result[String, AnyError], keys: &Keyset, world: &str, now: i64) Strin
 }
 
 // One request on its own actor, so many can be in flight at once: the code given, or "" when refused
-actor Asker[E: Engine] {
-  store: AccountStore[E];
+actor Asker {
+  store: AccountStore;
 
   pub async fn ask(self, email: String, client: String, now: i64) String {
     match await store.requestCode(email, client, now) { case let Ok(code) { code } case let Err(e) { String() } }
@@ -531,10 +82,10 @@ actor Asker[E: Engine] {
 }
 
 // 'n' askers, all made before any is sent, so their requests go out together
-fn askers[E: Engine](n: usize, svc: AccountStore[E]) List[Asker[E]] {
-  var made = List[Asker[E]]();
+fn askers(n: usize, svc: AccountStore) List[Asker] {
+  var made = List[Asker]();
   var i = 0usize;
-  while i < n { made.push(Asker[E](svc)); i = i + 1usize; }
+  while i < n { made.push(Asker(svc)); i = i + 1usize; }
   made
 }
 
@@ -546,20 +97,9 @@ fn numbered(prefix: &str, n: usize) String {
   who
 }
 
-// Rows of 'codes' in the database file whose address starts "many", and how many addresses they are of
-fn storedCodes(file: &str) (i64, i64) {
-  var db = Db.open(file).unwrap();
-  var s = db.prepare("select count(*), count(distinct email) from codes where email like 'many%'").unwrap();
-  _ = s.step().unwrap();
-  let out = (s.colInt(0i32), s.colInt(1i32));
-  s.close();
-  db.close();
-  out
-}
-
-// All the checks, over one engine. 'file' is the database file when the engine has one, else "". 'cap' has a daily cap of 3.
-actor Checker[E: Engine] {
-  pub async fn run(self, svc: AccountStore[E], cap: AccountStore[E], file: String) {
+// All the checks, over one store. 'file' is the database file when it has one, else "". 'cap' has a daily cap of 3.
+actor Checker {
+  pub async fn run(self, svc: AccountStore, cap: AccountStore, file: String) bool {
     let t0 = 1000000i64;
   beginCase("codes");
   let c1 = (await svc.requestCode(own("Ada@Example.org "), own("10.0.0.1"), t0)).unwrap();
@@ -733,7 +273,7 @@ actor Checker[E: Engine] {
   endCase();
   beginCase("twenty at once");
   var many = List[actors.Future[String]]();
-  var manyAskers = askers[E](20usize, svc);
+  var manyAskers = askers(20usize, svc);
   var q = 0usize;
   while q < 20usize {
     var client = String.from("10.7.0.");
@@ -754,16 +294,24 @@ actor Checker[E: Engine] {
   expectInt(given, 20i64, "twenty addresses asking at once are all given a code");
   expectInt(good, 20i64, "and each code signs its own address in");
   if file.len() > 0usize {
-    let stored = storedCodes(file.view());
-    expectInt(stored.0, 20i64, "twenty codes are stored");
-    expectInt(stored.1, 20i64, "one for each address");
+    // a second connection to the file reads what the store's connection wrote
+    let second = match await Database.open(file.view()) { case let Ok(d) { d } case let Err(e) { return false; } };
+    var stored = 0i64;
+    var storedFor = 0i64;
+    match await second.query("select count(*), count(distinct email) from codes where email like 'many%'", Values()) {
+      case let Ok(rows) { stored = rows[0usize][0usize].asInt(); storedFor = rows[0usize][1usize].asInt(); }
+      case let Err(e) {}
+    }
+    _ = await second.close();
+    expectInt(stored, 20i64, "twenty codes are stored");
+    expectInt(storedFor, 20i64, "one for each address");
   }
   endCase();
 
   beginCase("six at once for one address");
   var burst = List[actors.Future[String]]();
   var j = 0usize;
-  var burstAskers = askers[E](6usize, svc);
+  var burstAskers = askers(6usize, svc);
   while j < 6usize { burst.push(burstAskers.pop().unwrap().ask(own("six@example.org"), own("10.8.0.1"), t0 + 20000i64)); j = j + 1usize; }
   var burstGiven = 0i64;
   while burst.len() > 0usize { let code = await burst.pop().unwrap(); if code.len() > 0usize { burstGiven = burstGiven + 1i64; } }
@@ -772,21 +320,22 @@ actor Checker[E: Engine] {
   while early < 3i64 { _ = (await svc.requestCode(own("late@example.org"), own("10.8.0.2"), t0 + 30000i64 + early * 100i64)).unwrap(); early = early + 1i64; }
   var late = List[actors.Future[String]]();
   var m = 0usize;
-  var lateAskers = askers[E](6usize, svc);
+  var lateAskers = askers(6usize, svc);
   while m < 6usize { late.push(lateAskers.pop().unwrap().ask(own("late@example.org"), own("10.8.0.2"), t0 + 30300i64)); m = m + 1usize; }
   var lateGiven = 0i64;
   while late.len() > 0usize { let code = await late.pop().unwrap(); if code.len() > 0usize { lateGiven = lateGiven + 1i64; } }
   expectInt(lateGiven, 2i64, "the hourly rule holds: after three, two of six (five in the hour)");
   endCase();
 
-    _ = await Holders[E]().run(svc, cap, file);
+    _ = await Holders().run(svc, cap, file);
+    true
   }
 }
 
 // The checks of the holder's lock, invitations and transfers, then the closing ones. A behaviour of its own: all in one overflowed
 // the test's stack.
-actor Holders[E: Engine] {
-  pub async fn run(self, svc: AccountStore[E], cap: AccountStore[E], file: String) bool {
+actor Holders {
+  pub async fn run(self, svc: AccountStore, cap: AccountStore, file: String) bool {
   let t0 = 1000000i64;
   var keys = Keyset.empty();
   _ = keys.addFromJwks((await svc.jwks()).view()).unwrap();
@@ -940,7 +489,7 @@ actor Holders[E: Engine] {
   let d3 = (await svc.verify(own("dana@example.org"), cd3, late1)).unwrap();
   expect(has(reason(await svc.acceptTransfer(d3.access.clone(), old, own("8765"), late1)).view(), "too long"), "90 days after it froze, it cannot be claimed");
   endCase();
-  _ = await Grants[E]().run(svc);
+  _ = await Grants().run(svc);
   _ = await svc.close();
 
   beginCase("daily cap");
@@ -957,7 +506,7 @@ actor Holders[E: Engine] {
   _ = await cap.close();
   endCase();
 
-    print <- "all checks ran over "; print <- (if file.len() > 0usize { "SqliteEngine" } else { "MemEngine" }); print <- "\n";
+    print <- "all checks ran over "; print <- (if file.len() > 0usize { "a file" } else { "memory" }); print <- "\n";
     true
   }
 }
@@ -998,67 +547,65 @@ fn scryptChecks() {
   endCase();
 }
 
-// TEST ONLY: an engine that keeps the first profile code it is given the old way (SHA-256 of "4321"), and refuses any later write
-// of an old-form hash: so a code that is not rehashed at its next right entry is caught by the write
-pub struct OldFirst[E: Engine] is Engine {
-  inner: E;
-  puts: i64;
-
-  pub fn make(inner: E) OldFirst[E] { OldFirst[E](inner, 0i64) }
-
-  pub fn run(self: &uni, q: Query, args: &Values) Result[Rows, AnyError] {
-    if q == Query.LockPut {
-      puts = puts + 1i64;
-      if puts == 1i64 {
-        var changed = rowOf(args);
-        changed[1usize] = Value.blob(oldHashOf("4321").view());
-        return inner.run(q, &changed);
-      }
-      if args[1usize].asBlob().len() == 32usize { return Err[Rows, AnyError](AnyError.msg("an old-form hash was written again")); }
-    }
-    inner.run(q, args)
-  }
-
-  pub fn begin(self: &uni) Result[void, AnyError] { inner.begin() }
-  pub fn commit(self: &uni) Result[void, AnyError] { inner.commit() }
-  pub fn rollback(self: &uni) Result[void, AnyError] { inner.rollback() }
-  pub fn close(self: &uni) { inner.close(); }
-}
-
-actor Rehash[E: Engine] {
-  pub async fn run(self, svc: AccountStore[E]) bool {
+// An old hash is rehashed at the next right entry: the code is set (kept as scrypt), then a second connection to the file puts back
+// the old form (SHA-256 of "4321", no salt), as a database made before scrypt had it. The next right entry must write it again as
+// scrypt, which the second connection reads back (its length is that of a scrypt hash, 52, and not of a SHA-256, 32).
+actor Rehash {
+  pub async fn run(self, svc: AccountStore, file: String) bool {
     beginCase("an old hash is rehashed at the next right entry");
     let t = 8000000i64;
     let w = "test-world";
+    let second = match await Database.open(file.view()) { case let Ok(d) { d } case let Err(e) { return false; } };
     let code = (await svc.requestCode(own("old@example.org"), own("10.6.0.1"), t)).unwrap();
     let s = (await svc.verify(own("old@example.org"), code, t)).unwrap();
-    expect(!failed(await svc.setLock(s.access.clone(), own("4321"), own(""), t)), "a code is set (kept the old way by this engine)");
+    expect(!failed(await svc.setLock(s.access.clone(), own("4321"), own(""), t)), "a code is set");
+    expectInt(firstInt(await lockLength(&second)), 52i64, "it is kept as scrypt");
+    var args = Values();
+    args.push(Value.blob(oldHashOf("4321").view()));
+    var changed = -1i64;
+    match await second.execute("update locks set code_hash = ?1", args) { case let Ok(n) { changed = n; } case let Err(e) {} }
+    expectInt(changed, 1i64, "the old form is put back, as a database made before scrypt had it");
+    expectInt(firstInt(await lockLength(&second)), 32i64, "and kept so");
     expect(failed(await svc.statementFor(s.access.clone(), own(""), own(w), own("n"), own(""), t)), "it is needed");
+    expectInt(firstInt(await lockLength(&second)), 32i64, "a refused entry leaves it as it was");
     expect(!failed(await svc.statementFor(s.access.clone(), own(""), own(w), own("n"), own("4321"), t)), "the old hash verifies, and is written again as scrypt");
+    expectInt(firstInt(await lockLength(&second)), 52i64, "the write is the scrypt hash, not the old one");
     expect(!failed(await svc.statementFor(s.access.clone(), own(""), own(w), own("n"), own("4321"), t)), "and verifies so");
     expect(has(reason(await svc.statementFor(s.access.clone(), own(""), own(w), own("n"), own("0000"), t)).view(), "wrong"), "a wrong code is refused");
     expect(!failed(await svc.statementFor(s.access.clone(), own(""), own(w), own("n"), own("4321"), t)), "the right one still works");
     endCase();
+    _ = await second.close();
     _ = await svc.close();
     true
   }
 }
 
+// The length of the stored profile code hash (the file holds one), asked of a connection
+fn lockLength(db: &Database) actors.Awaitable[Result[Rows, SqliteError]] { db.query("select length(code_hash) from locks", Values()) }
+
+// The first number of the first row, or -1
+fn firstInt(r: Result[Rows, SqliteError]) i64 {
+  match r {
+    case let Ok(rows) { if rows.len() > 0usize { rows[0usize][0usize].asInt() } else { -1i64 } }
+    case let Err(e) { -1i64 }
+  }
+}
+
 // Resetting a forgotten code, invitation links and the device grant
-actor Grants[E: Engine] {
-  pub async fn signIn(self, svc: AccountStore[E], email: String, client: String, now: i64) Session {
+actor Grants {
+  pub async fn signIn(self, svc: AccountStore, email: String, client: String, now: i64) Session {
     let code = (await svc.requestCode(email.clone(), client, now)).unwrap();
     (await svc.verify(email, code, now)).unwrap()
   }
 
-  pub async fn run(self, svc: AccountStore[E]) bool {
+  pub async fn run(self, svc: AccountStore) bool {
     _ = await self.reset(svc);
     _ = await self.links(svc);
     _ = await self.device(svc);
     true
   }
 
-  pub async fn reset(self, svc: AccountStore[E]) bool {
+  pub async fn reset(self, svc: AccountStore) bool {
   let w = "test-world";
 
   beginCase("resetting a forgotten profile code");
@@ -1094,7 +641,7 @@ actor Grants[E: Engine] {
   true
   }
 
-  pub async fn links(self, svc: AccountStore[E]) bool {
+  pub async fn links(self, svc: AccountStore) bool {
   beginCase("invitation links");
   let l0 = 6000000i64;
   let h = await self.signIn(svc, own("linker@example.org"), own("10.5.1.1"), l0);
@@ -1115,7 +662,7 @@ actor Grants[E: Engine] {
   true
   }
 
-  pub async fn device(self, svc: AccountStore[E]) bool {
+  pub async fn device(self, svc: AccountStore) bool {
   let w = "test-world";
   beginCase("device grant");
   let d0 = 7000000i64;
@@ -1194,13 +741,13 @@ actor Grants[E: Engine] {
 }
 
 // The closed door (W396): only the owner's account and approved accounts are given statements
-actor Door[E: Engine] {
-  pub async fn signIn(self, svc: AccountStore[E], email: String, client: String, now: i64) Session {
+actor Door {
+  pub async fn signIn(self, svc: AccountStore, email: String, client: String, now: i64) Session {
     let code = (await svc.requestCode(email.clone(), client, now)).unwrap();
     (await svc.verify(email, code, now)).unwrap()
   }
 
-  pub async fn run(self, svc: AccountStore[E]) bool {
+  pub async fn run(self, svc: AccountStore) bool {
   let w = "test-world";
   let ownerMail = "owner@example.org";
   let d0 = 9000000i64;
@@ -1331,8 +878,8 @@ actor Door[E: Engine] {
 }
 
 // W421: registering in one step, with a name and a date of birth kept with the code. A store of its own (the door stays open here).
-actor OneStep[E: Engine] {
-  pub async fn run(self, svc: AccountStore[E]) bool {
+actor OneStep {
+  pub async fn run(self, svc: AccountStore) bool {
   let w2 = "test-world";
   // 2030-06-15 12:00 UTC is 'g0'; a day is 86400.
   beginCase("one-step registration");
@@ -1401,47 +948,106 @@ actor OneStep[E: Engine] {
   }
 }
 
-fn store[E: Engine](engine: E, mailCap: i64) AccountStore[E] {
-  var accounts = Accounts[E].open(engine).unwrap();
-  accounts.setLockCost(4u8);
-  if mailCap > 0i64 { accounts.setMailCap(mailCap); }
-  AccountStore[E](accounts)
+// Opens the database 'path' as a store for the tests: scrypt made cheap, and a daily cap of 'mailCap' codes when that is above 0
+actor Maker {
+  pub async fn make(self, path: String, mailCap: i64) AccountStore {
+    var accounts = (await AccountsOpener().open(path)).unwrap();
+    accounts.setLockCost(4u8);
+    if mailCap > 0i64 { accounts.setMailCap(mailCap); }
+    AccountStore(accounts)
+  }
+}
+
+// Two requests for one address, both sent before either is answered. Each operation is one closure on the database's thread, so
+// they run one after the other: the second sees what the first wrote. Had the store awaited between an operation's read and its
+// writes (the count of codes asked for, then the new code), the second would have run its read before the first's write: both would
+// have passed the daily cap, and both codes would have stayed live.
+actor Together {
+  pub async fn run(self, capped: AccountStore, free: AccountStore) bool {
+    beginCase("two at once for one address");
+    let t = 9000000i64;
+    // a daily cap of 1: the second request is counted against the first's code
+    let f1 = capped.requestCode(own("two@example.org"), own("10.4.0.1"), t);
+    let f2 = capped.requestCode(own("two@example.org"), own("10.4.0.1"), t);
+    var first = String();
+    match await f1 { case let Ok(c) { first = c; } case let Err(e) {} }
+    let second = reason(await f2);
+    expectInt(i64.from(first.len()), 6i64, "the first is given a code");
+    expect(has(second.view(), "try later"), "the second is refused: the daily cap counted the first's code");
+    expect(!failed(await capped.verify(own("two@example.org"), first.clone(), t + 1i64)), "and the first's code is whole and works");
+    // no cap in the way: the second code replaces the first, and only it is live
+    let g1 = free.requestCode(own("pair@example.org"), own("10.4.0.2"), t);
+    let g2 = free.requestCode(own("pair@example.org"), own("10.4.0.2"), t);
+    let c1 = (await g1).unwrap();
+    let c2 = (await g2).unwrap();
+    expect(failed(await free.verify(own("pair@example.org"), c1.clone(), t + 1i64)), "the first of two codes asked at once is replaced by the second");
+    expect(!failed(await free.verify(own("pair@example.org"), c2.clone(), t + 2i64)), "and the second works");
+    // four at once for one address: the burst guard (3 a minute) counts each against the ones before it, so the fourth is refused
+    let h1 = free.requestCode(own("burst@example.org"), own("10.4.0.3"), t);
+    let h2 = free.requestCode(own("burst@example.org"), own("10.4.0.3"), t);
+    let h3 = free.requestCode(own("burst@example.org"), own("10.4.0.3"), t);
+    let h4 = free.requestCode(own("burst@example.org"), own("10.4.0.3"), t);
+    var given = 0i64;
+    if !failed(await h1) { given = given + 1i64; }
+    if !failed(await h2) { given = given + 1i64; }
+    if !failed(await h3) { given = given + 1i64; }
+    let fourth = reason(await h4);
+    expectInt(given, 3i64, "the first three of four at once are given codes");
+    expect(has(fourth.view(), "wait a minute"), "the fourth is refused: the burst guard counted the three before it");
+    endCase();
+    true
+  }
+}
+
+fn under(root: &str, name: &str) String {
+  var path = String.from(root);
+  path.append("/");
+  path.append(name);
+  path
+}
+
+// All of it, on actors: opening a database is awaited
+actor Suite {
+  pub async fn run(self, root: String, done: OneshotSender[u64]) {
+    let maker = Maker();
+    let fileA = under(root.view(), "a.db");
+    let svcA = await maker.make(under(root.view(), "a.db"), 0i64);
+    let capA = await maker.make(under(root.view(), "b.db"), 3i64);
+    _ = await Checker().run(svcA, capA, fileA);
+
+    let svcM = await maker.make(String.from(":memory:"), 0i64);
+    let capM = await maker.make(String.from(":memory:"), 3i64);
+    _ = await Checker().run(svcM, capM, String());
+
+    let doorF = await maker.make(under(root.view(), "c.db"), 0i64);
+    _ = await Door().run(doorF);
+    let doorM = await maker.make(String.from(":memory:"), 0i64);
+    _ = await Door().run(doorM);
+    let oneF = await maker.make(under(root.view(), "d.db"), 0i64);
+    _ = await OneStep().run(oneF);
+    let oneM = await maker.make(String.from(":memory:"), 0i64);
+    _ = await OneStep().run(oneM);
+
+    scryptChecks();
+
+    let reh = await maker.make(under(root.view(), "e.db"), 0i64);
+    _ = await Rehash().run(reh, under(root.view(), "e.db"));
+    let capOne = await maker.make(under(root.view(), "f.db"), 1i64);
+    let free = await maker.make(under(root.view(), "g.db"), 0i64);
+    _ = await Together().run(capOne, free);
+    var dn = done;
+    dn.send(1u64);
+  }
 }
 
 fn main() i32 {
   let dir = fs.tempDir().unwrap();
   let root = dir.path().join("db");
   fs.makeDirAll(&root).unwrap();
-  let file = String.from(root.join("a.db").view());
-  let file2 = String.from(root.join("b.db").view());
-
-  let onSqlite = Checker[SqliteEngine]();
-  onSqlite.run(store[SqliteEngine](SqliteEngine.open(file.view()).unwrap(), 0i64), store[SqliteEngine](SqliteEngine.open(file2.view()).unwrap(), 3i64), String.from(file.view()));
-  actors.waitQuiet();
-
-  let inMemory = Checker[MemEngine]();
-  inMemory.run(store[MemEngine](MemEngine.open(), 0i64), store[MemEngine](MemEngine.open(), 3i64), String());
-  actors.waitQuiet();
-
-  let doorSqlite = Door[SqliteEngine]();
-  doorSqlite.run(store[SqliteEngine](SqliteEngine.open(String.from(root.join("c.db").view()).view()).unwrap(), 0i64));
-  actors.waitQuiet();
-  let doorMem = Door[MemEngine]();
-  doorMem.run(store[MemEngine](MemEngine.open(), 0i64));
-  actors.waitQuiet();
-
-  let oneSqlite = OneStep[SqliteEngine]();
-  oneSqlite.run(store[SqliteEngine](SqliteEngine.open(String.from(root.join("d.db").view()).view()).unwrap(), 0i64));
-  actors.waitQuiet();
-  let oneMem = OneStep[MemEngine]();
-  oneMem.run(store[MemEngine](MemEngine.open(), 0i64));
-  actors.waitQuiet();
-
-  scryptChecks();
-
-  let rehash = Rehash[OldFirst[MemEngine]]();
-  rehash.run(store[OldFirst[MemEngine]](OldFirst[MemEngine].make(MemEngine.open()), 0i64));
-  actors.waitQuiet();
-
+  var tx: OneshotSender[u64];
+  var rx: OneshotReceiver[u64];
+  tx, rx = Oneshot[u64].make();
+  { let s = Suite(); s.run(String.from(root.view()), tx); }
+  _ = rx.recv();
   done()
 }
