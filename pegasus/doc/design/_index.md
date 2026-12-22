@@ -115,6 +115,7 @@ could have gone the other way.
 | [The person](person.md) | Player acts for the human; the avatar is the world's part and the person's choice | a name at join in the island; no identity in the studio |
 | [Actions and triggers](actions-and-triggers.md) | One reactive currency from device to world | five encodings of an action across the two programs |
 | [Parts and imports](parts-and-imports.md) | Worlds are built of parts, their own and imported | no import in either program |
+| [Headset panels](headset-panels.md) | Panels are sized by angle; texture density follows the display's pixels per degree and is mipmapped | text on a Quest panel soft and flickering next to the desktop |
 | [Live editing](live-editing.md) | Worlds change while they run; a code change reloads | the studio reloads on a file change; the island creates nothing after start-up |
 | [The content language](content-language.md) | The seam with the ConeScript manual | the studio interprets a subset; the island uses none |
 
