@@ -114,10 +114,28 @@ pub fn loadFaces() Option[Faces] {
 // ---- the KitSurface ----
 
 struct SurfaceGpu {
-  tex: Texture;
-  group: BindGroup;
+  tex: Texture;                        // what the vector renderers draw to (the whole picture, when the Kit has no mips)
+  group: BindGroup;                    // what a pass that draws the surface binds: `tex`, or the whole of `chain`
   w: u32;
   h: u32;
+  chain: Option[Texture];              // W523: the mip chain of a mipped Kit (its level 0 is `tex` copied, the rest made from the level above)
+  steps: List[BindGroup];              // W523: step k reads level k - 1 of the chain (step 0 reads `tex`) and draws level k
+  levels: u32;                         // W523: the chain's levels (1: no chain)
+}
+
+// W523: the levels of a full mip chain of a 'w' by 'h' texture: halving the larger side down to 1
+pub fn mipLevels(w: u32, h: u32) u32 {
+  var n = 1u32;
+  var m = if w > h { w } else { h };
+  while m > 1u32 { m = m >> 1u32; n = n + 1u32; }
+  n
+}
+
+// W523: the sampler of the headset panels' textures: trilinear (linear within and between levels), anisotropic as far as the device allows
+pub fn panelSampler(maxAnisotropy: f32) SamplerDescriptor {
+  let aniso = if maxAnisotropy >= 16. { 16u32 } else if maxAnisotropy >= 2. { u32.from(maxAnisotropy) } else { 1u32 };
+  SamplerDescriptor(magFilter: FILTER_MODE_LINEAR, minFilter: FILTER_MODE_LINEAR, addressModeU: ADDRESS_MODE_CLAMP_TO_EDGE,
+    addressModeV: ADDRESS_MODE_CLAMP_TO_EDGE, addressModeW: ADDRESS_MODE_CLAMP_TO_EDGE, mipmapFilter: FILTER_MODE_LINEAR, maxAnisotropy: aniso)
 }
 
 pub struct KitSurface {
@@ -287,6 +305,34 @@ pub struct KitSurface {
     else { ui.text(s, x * scale, cy * scale, 1., 0.5, pt * scale, self.col(rgb, 1.)); }
   }
 
+  // W523: the levels of its texture (0: not recorded yet)
+  pub fn textureLevels(self: &) u32 {
+    match &gpu {
+      case let Some(g) { g.levels }
+      else { 0u32 }
+    }
+  }
+
+  // W523: the bytes its texture holds: the recorded picture, and a mipped one's chain (level 0 beside it, then the halves)
+  pub fn textureBytes(self: &) u64 {
+    match &gpu {
+      case let Some(g) {
+        var b = if g.levels > 1u32 { u64.from(g.w) * u64.from(g.h) * 4u64 } else { 0u64 };   // the recorded picture beside the chain
+        var l = 0u32;
+        var w = g.w;
+        var h = g.h;
+        while l < g.levels {
+          b = b + u64.from(w) * u64.from(h) * 4u64;
+          w = if w > 1u32 { w >> 1u32 } else { 1u32 };
+          h = if h > 1u32 { h >> 1u32 } else { 1u32 };
+          l = l + 1u32;
+        }
+        b
+      }
+      else { 0u64 }
+    }
+  }
+
   // W428: whether it has been recorded to a texture (the headset panels draw it as a plane)
   pub fn hasTexture(self: &) bool {
     match &gpu {
@@ -323,11 +369,16 @@ pub struct Kit {
   pipelineLayout: PipelineLayout;
   pipeline: RenderPipeline;
   sampler: Sampler;
+  mipPipeline: Option[RenderPipeline]; // W523: a mipped Kit's pass that draws one level from the one above (no blend, the texture's own format)
+  pub mipped: bool;                    // W523: its surfaces' textures have a mip chain, made again after each recording, and are sampled trilinearly
   pub targetFormat: u32;
   pub srgb: bool;                      // the surfaces' textures are sRGB (the target is): colours are made linear
 
   // A kit for targets of 'format'. Check `isValid`.
-  pub fn make(device: &uni Device, faces: Faces, format: u32) Kit {
+  pub fn make(device: &uni Device, faces: Faces, format: u32) Kit { Kit.makeWith(device, faces, format, false) }
+
+  // W523: as `make`; 'mipped': the surfaces' textures get a full mip chain and the Kit's sampler is trilinear and anisotropic (the headset panels)
+  pub fn makeWith(device: &uni Device, faces: Faces, format: u32, mipped: bool) Kit {
     let srgb = format == TEXTURE_FORMAT_RGBA8_UNORM_SRGB || format == TEXTURE_FORMAT_BGRA8_UNORM_SRGB;
     let tf = if srgb { TEXTURE_FORMAT_RGBA8_UNORM_SRGB } else { TEXTURE_FORMAT_RGBA8_UNORM };
     var f = faces;
@@ -349,11 +400,24 @@ pub struct Kit {
     var pipeline = device.createRenderPipeline(&desc);
     let sd = SamplerDescriptor(addressModeU: ADDRESS_MODE_CLAMP_TO_EDGE, addressModeV: ADDRESS_MODE_CLAMP_TO_EDGE,
       addressModeW: ADDRESS_MODE_CLAMP_TO_EDGE);
-    var sampler = device.createSampler(&sd);
-    Kit(f, rr, rs, shader, layout, pipelineLayout, pipeline, sampler, format, srgb)
+    let pd = panelSampler(device.maxAnisotropy);
+    var sampler = device.createSampler(if mipped { &pd } else { &sd });
+    var mipPipeline = None[RenderPipeline];
+    if mipped {
+      let md = RenderPipelineDescriptor(layout: &pipelineLayout, vertexModule: &shader, vertexEntryPoint: "vertexMain",
+        buffers: &buffers[..<0], fragmentModule: &shader, fragmentEntryPoint: "fragmentMain", colorFormat: tf);
+      mipPipeline = Some[RenderPipeline](device.createRenderPipeline(&md));
+    }
+    Kit(f, rr, rs, shader, layout, pipelineLayout, pipeline, sampler, mipPipeline, mipped, format, srgb)
   }
 
-  pub fn isValid(self: &) bool { rr.isValid() && rs.isValid() && pipeline.isValid() }
+  pub fn isValid(self: &) bool {
+    let mipOk = match &mipPipeline {
+      case let Some(m) { m.isValid() }
+      else { true }
+    };
+    rr.isValid() && rs.isValid() && pipeline.isValid() && mipOk
+  }
 
   // A new KitSurface of 'w' by 'h' pixels at 'scale' that this kit draws (its colours made for this kit's textures)
   pub fn surface(self: &, w: u32, h: u32, scale: f32) KitSurface {
@@ -373,19 +437,71 @@ pub struct Kit {
       let tf = if srgb { TEXTURE_FORMAT_RGBA8_UNORM_SRGB } else { TEXTURE_FORMAT_RGBA8_UNORM };
       let d = TextureDescriptor(s.width, s.height, tf, TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_TEXTURE_BINDING);
       var tex = device.createTexture(&d);
-      let group = kitGroupOf(device, &layout, &sampler, &tex);
-      s.gpu = Some[SurfaceGpu](SurfaceGpu(tex, group, s.width, s.height));
+      if mipped {
+        let levels = mipLevels(s.width, s.height);
+        let cd = TextureDescriptor(s.width, s.height, tf, TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_TEXTURE_BINDING, mipLevelCount: levels);
+        var chain = device.createTexture(&cd);
+        let group = kitGroupOf(device, &layout, &sampler, &chain);
+        var steps = List[BindGroup]();
+        steps.push(kitGroupOf(device, &layout, &sampler, &tex));
+        var k = 1u32;
+        while k < levels {
+          let vd = TextureViewDescriptor(baseMipLevel: k - 1u32, mipLevelCount: 1u32);
+          let v = chain.createViewWith(&vd);
+          let entries = [BindGroupEntry.texture(0u32, &v), BindGroupEntry.sampler(1u32, &sampler)];
+          steps.push(device.createBindGroup(&layout, &entries));
+          k = k + 1u32;
+        }
+        s.gpu = Some[SurfaceGpu](SurfaceGpu(tex, group, s.width, s.height, Some[Texture](chain), steps, levels));
+      } else {
+        let group = kitGroupOf(device, &layout, &sampler, &tex);
+        s.gpu = Some[SurfaceGpu](SurfaceGpu(tex, group, s.width, s.height, None[Texture], List[BindGroup](), 1u32));
+      }
     }
     match &s.gpu {
       case let Some(g) {
         rr.render(device, encoder, &g.tex, &s.ui, &faces.regular, &uni faces.atlasR, true, Color(0., 0., 0., 0.));
         rs.render(device, encoder, &g.tex, &s.semi, &faces.semi, &uni faces.atlasS, false, Color(0., 0., 0., 0.));
+        self.makeMips(g, encoder);
       }
       else {}
     }
     s.dirty = false;
     s.renders = s.renders + 1u32;
     true
+  }
+
+  // W523: the chain of a mipped Kit's surface, after a recording: level 0 is the recorded texture, level k the one above it halved by a
+  // linear sample (a box filter while the sides halve exactly), so what trilinear sampling blends is what the surface looks like smaller
+  fn makeMips(self: &, g: &SurfaceGpu, encoder: &uni CommandEncoder) {
+    match &g.chain {
+      case let Some(chain) {
+        match &mipPipeline {
+          case let Some(mp) {
+            var k = 0u32;
+            var w = g.w;
+            var h = g.h;
+            while k < g.levels {
+              let vd = TextureViewDescriptor(baseMipLevel: k, mipLevelCount: 1u32);
+              let attachment = RenderPassColorAttachment(view: chain.createViewWith(&vd), loadOp: LOAD_OP_CLEAR, clearValue: Color(0., 0., 0., 0.));
+              var pass = encoder.beginRenderPass(&attachment);
+              pass.setPipeline(mp);
+              var whole = Fade(1., 0., 0., 0.);
+              pass.setImmediates(0u32, &whole as *u8, 16u32);
+              pass.setViewport(0., 0., f32.from(w), f32.from(h), 0., 1.);
+              pass.setBindGroup(0u32, &g.steps[usize.from(k)]);
+              pass.draw(3u32, 1u32, 0u32, 0u32);
+              pass.end();
+              w = if w > 1u32 { w >> 1u32 } else { 1u32 };
+              h = if h > 1u32 { h >> 1u32 } else { 1u32 };
+              k = k + 1u32;
+            }
+          }
+          else {}
+        }
+      }
+      else {}
+    }
   }
 
   // Put the KitSurface on 'target' with its top left at (x, y) of the target's pixels, over what is there
