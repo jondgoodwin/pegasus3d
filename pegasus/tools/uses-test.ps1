@@ -99,12 +99,12 @@ try {
 
   # One run of the world at $name: headless, or with -AsShot a shot (no --shot-after: the shot itself waits for the world).
   # $counted: the one-file form's key count is checked (not for a world that is meant to lose its copies)
-  function Open-World($name, $run, [switch]$AsShot, [switch]$counted) {
+  function Open-World($name, $run, [switch]$AsShot, [switch]$counted, [int]$ShotAfter = 0) {
     $before = (Get-Content $errLog -ErrorAction SilentlyContinue | Measure-Object).Count
     $arg = @('--world', "https://127.0.0.1:$port/$name", '--no-audio')
     if ($counted) { $arg += @('--keys-from', (Join-Path $served 'one.ddd')) }
     $bmp = Join-Path $dir "$run.bmp"
-    if ($AsShot) { $arg += @('--shot', $bmp) } else { $arg += @('--steps', '900') }
+    if ($AsShot) { $arg += @('--shot', $bmp); if ($ShotAfter -gt 0) { $arg += @('--shot-after', $ShotAfter) } } else { $arg += @('--steps', '900') }
     $env:PEGASUS_MESH_HASHES = '1'
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $out = & $exe @arg 2>&1 | Out-String
@@ -170,7 +170,8 @@ try {
     else { $script:without = $r }
     Check "${tag}: lib.ddd fetched $fetches time(s)" (@($r.fetched | Where-Object { $_ -eq 'lib.ddd' }).Count -eq $fetches)
     if ($Shot) {
-      $s = Open-World $name "$tag-shot" -AsShot
+      # a world read with problems shows a toast naming it for 15 s (WORLD_TOAST_NS, W442): the shot is taken 1200 steps on, after it is gone
+      $s = Open-World $name "$tag-shot" -AsShot -ShotAfter 1200
       if (-not $script:withoutPicture) { $script:withoutPicture = $s.bmp }
       Check "${tag}: a shot is taken of the rest, the same each way, and says a part is left out (exit $($s.code))" ($s.bmp -and $s.bmp -eq $script:withoutPicture -and $s.bmp -ne $onePicture -and $s.code -eq 1)
     }
