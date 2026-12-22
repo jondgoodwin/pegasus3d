@@ -70,6 +70,8 @@ import cryptohash use *;
 import sqlite use *;
 import jose use *;
 import actors;
+import libc;
+import stdio use printStr;
 
 const CODE_LIFE = 600i64;               // a code is good for 10 minutes
 const CODE_TRIES = 5i64;
@@ -262,6 +264,17 @@ fn userCodeOf(text: &str) Option[String] {
 }
 
 fn refusal[T](why: &str) Result[T, AnyError] { Err[T, AnyError](AnyError.msg(why)) }
+
+// The ONE conversion of a database error to an AnyError (its message), used by every call that meets one, until SqliteError is an
+// Error (Cone row 1659) and `?` does it: then this function and its callers' match arms go.
+fn dbFailure[T](e: &SqliteError) Result[T, AnyError] { Err[T, AnyError](AnyError.msg(e.message.view())) }
+
+// An operation asked of a store that has been closed: the program's own mistake (a SqliteError cannot be made here to answer with),
+// so it ends the program with a line, as a use of a freed key would.
+fn usedAfterClose() Never {
+  printStr("accounts: an operation was asked of a closed store\n");
+  libc.exit(70i32)
+}
 
 fn hashOf(text: &str) List[u8] {
   let b: &Array[u8] = text;
@@ -603,9 +616,9 @@ struct Ops is Sendable {
     match c.query(sqlOf(q), args) {
       case let Ok(r) { Ok[Rows, AnyError](r) }
       case let Err(e) {
-        let text = e.message.clone();
+        let out = dbFailure[Rows](&e);
         failed = Some[SqliteError](e);
-        Err[Rows, AnyError](AnyError.msg(text.view()))
+        out
       }
     }
   }
@@ -1506,7 +1519,7 @@ struct Opened is Sendable {
 /// The account service's state: its database, the signing key, the secret for per-world ids and the settings. A program opens one
 /// with an [`AccountsOpener`], configures it, then gives it to an [`AccountStore`], whose behaviours are the operations.
 pub struct Accounts is Sendable {
-  db: Database;
+  db: Option[Database];      // None once the store is closed
   key: SigningKey;
   ops: Ops;
   capPending: bool;
@@ -1577,17 +1590,31 @@ pub struct Accounts is Sendable {
   // One operation as ONE transaction on the database's thread: it commits when the closure answers Ok and rolls back on a database
   // error. The await is the caller's, around the whole operation, so no other behaviour of the store runs between its statements.
   fn txn[T: Sendable](self: &, op: Op[T]) actors.Awaitable[Result[Done[T], SqliteError]] {
-    db.transact[Done[T]](work[T](ops.copy(), op))
+    match db {
+      case let Some(d) { d.transact[Done[T]](work[T](ops.copy(), op)) }
+      case is None[Database] { usedAfterClose() }
+    }
   }
 
   // One operation as ONE closure on the database's thread, with no transaction (each statement lands as it runs, as before): for an
   // operation that never had a bracket.
   fn cal[T: Sendable](self: &, op: Op[T]) actors.Awaitable[Result[Done[T], SqliteError]] {
-    db.call[Done[T]](work[T](ops.copy(), op))
+    match db {
+      case let Some(d) { d.call[Done[T]](work[T](ops.copy(), op)) }
+      case is None[Database] { usedAfterClose() }
+    }
+  }
+
+  // The database, taken out so that the caller can close it (a Database is closed by consuming it): None from then on, and any
+  // operation after that is a bug of the program that closed it.
+  fn takeDb(self: &uni) Option[Database] {
+    var out = None[Database];
+    out <-> db;
+    out
   }
 
   // What the store gives back of an awaited operation: the answer or refusal; the cap flag is noted here, on the actor. A database
-  // error (the connection's, or one that rolled a transaction back) becomes the AnyError text.
+  // error (the connection's, or one that rolled a transaction back) becomes an AnyError by [`dbFailure`].
   fn take[T: Sendable](self: &uni, r: Result[Done[T], SqliteError]) Result[T, AnyError] {
     match r {
       case var Ok(d) {
@@ -1596,7 +1623,7 @@ pub struct Accounts is Sendable {
         out <-> d.answer;
         out
       }
-      case let Err(e) { Err[T, AnyError](AnyError.msg(e.message.view())) }
+      case let Err(e) { dbFailure[T](&e) }
     }
   }
 
