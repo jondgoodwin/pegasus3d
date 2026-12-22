@@ -1,5 +1,6 @@
 // W526: a panel's picture (a KitSurface's texture, or any GPU image) drawn on a part's surface by its UVs, unlit: the screen glows, so the
-// colour is the texel (linear light) times the exposure, with no light or shadow on it. The part's mesh gives the UVs (v runs down the
+// colour is the texel (linear light) times the brightness, with no light or shadow on it and no exposure (the exposure scales scene lux, and
+// a screen is shown as drawn; the exposure would turn it black). The part's mesh gives the UVs (v runs down the
 // picture, as the picture's rows do); `brightness` scales it (1: the picture as it was drawn). The texture is the material's one
 // texture, read with the renderer's own sampler (trilinear, anisotropic), so the picture's mips keep it steady at a distance.
 
@@ -37,5 +38,5 @@ VertexOutput vertexMain(VertexInput input, uint id : SV_VulkanInstanceID) {
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target {
     float4 t = picture.Sample(picSampler, input.uv);
-    return float4(t.rgb * (params.look.x * frame.exposure.x), t.a);
+    return float4(t.rgb * params.look.x, t.a);
 }
