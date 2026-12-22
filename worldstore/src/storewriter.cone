@@ -65,6 +65,7 @@ pub actor StoreWriter {
   newest: u64;                      // the newest step in 'pending'
   first: u64;                       // the step at which the queue became non-empty (0: empty)
   committing: bool;                 // a `submit` is working through what arrived
+  inFlight: bool;                   // a commit is handed to the store and not yet answered (one at a time, so answers come in step order)
   closed: bool;
   floor: u64;                       // --commit-every: a commit waits for this many steps (at least 1)
   slowMs: u64;                      // test only (PEGASUS_STORE_SLOW_MS): each commit takes this much longer
@@ -77,7 +78,7 @@ pub actor StoreWriter {
   /// longer, which is for tests only. `timing` makes the writer print what its commits cost: 0 for never, 1 for every 600
   /// commits, or any larger number for that many commits.
   pub fn init(self: &new, kept: WorldStore[SqliteEngine], done: LatestWriter, floor: u64, slowMs: u64, timing: u64) {
-    *self = Self(kept, done, List[Change](), List[Applied](), List[PlayerChange](), 0u64, 0u64, false, false, if floor == 0u64 { 1u64 } else { floor }, slowMs, timing, List[u64](), 0u64);
+    *self = Self(kept, done, List[Change](), List[Applied](), List[PlayerChange](), 0u64, 0u64, false, false, false, if floor == 0u64 { 1u64 } else { floor }, slowMs, timing, List[u64](), 0u64);
   }
 
   /// Gives the writer the changes of step `step`, the presses it applied and the players' changes, and returns at once. The
@@ -101,22 +102,29 @@ pub actor StoreWriter {
     while go {
       // let what arrived meanwhile join this commit
       _ = await aio.sleepUntil(Instant.now());
-      if first == 0u64 || newest + 1u64 < first + floor { go = false; } else { self.commitNow(); }
+      if first == 0u64 || newest + 1u64 < first + floor { go = false; } else { await self.commitNow(); }
     }
     committing = false;
   }
 
   /// Commits what is queued now, though the group of steps is not full: it is for when the world is about to rest.
   pub async fn flush(self) {
-    if !closed && first != 0u64 { self.commitNow(); }
+    if !closed { await self.commitNow(); }
   }
 
   /// Commits everything queued, closes the store, and answers the number of commits the writer has made. It is asked once,
   /// at a clean stop, and the writer takes no more steps afterwards.
   pub async fn close(self) u64 {
     if !closed {
-      if first != 0u64 { self.commitNow(); }
-      kept.close();
+      await self.commitNow();
+      let r = await kept.close();
+      match r {
+        case let Ok(u) {}
+        case let Err(e) {
+          print <- "pegasus-server: the store did not close ("; printStr(e.message.view()); print <- "); the server stops\n";
+          libc.exit(1i32);
+        }
+      }
       closed = true;
     }
     commits
@@ -170,8 +178,13 @@ pub actor StoreWriter {
     }
   }
 
-  // One transaction of everything queued, then 'done' says its newest step
-  fn commitNow(self: &uni) {
+  // One transaction of everything queued, then 'done' says its newest step. Only one commit is in flight: a second ask (from
+  // flush or close, while submit is mid-group) waits for the first, so that 'done' never tells step N+1 before step N. The
+  // wait is a short sleep (no worker is held), and the answer is awaited (no worker waits on the disk).
+  async fn commitNow(self) {
+    while inFlight { _ = await aio.sleep(Duration.fromMillis(1i64)); }
+    if closed || first == 0u64 { return; }
+    inFlight = true;
     let t0 = Instant.now().nanos();
     let step = newest;
     var changes = List[Change]();
@@ -182,17 +195,18 @@ pub actor StoreWriter {
     mine <-> players;
     first = 0u64;
     if slowMs != 0u64 { busyMs(slowMs); }
-    match kept.endStepAll(&changes, &applied, &mine) {
+    let r = await kept.endStepAll(&changes, &applied, &mine);
+    match r {
       case let Ok(u) {}
       case let Err(e) {
-        var why = String(); why <- e;
-        print <- "pegasus-server: the store failed ("; printStr(why.view()); print <- "); the server stops\n";
+        print <- "pegasus-server: the store failed ("; printStr(e.message.view()); print <- "); the server stops\n";
         libc.exit(1i32);
       }
     }
     commits = commits + 1u64;
     var told = step;
     _ = done.put(mem.sliceFromParts(&told as *u64 as *u8, 8usize));
+    inFlight = false;
     if timing != 0u64 { self.cost(u64.from((Instant.now().nanos() - t0) / 1000i64)); }
   }
 
