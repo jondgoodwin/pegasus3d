@@ -36,6 +36,18 @@ function Wait-Line($file, $pattern, $secs) {
 function Wait-Exit($p, $secs) { if (-not $p.WaitForExit($secs * 1000)) { Write-Host "TIMEOUT: pid $($p.Id) did not exit in $secs s"; Stop-Process -Id $p.Id -Force } }
 
 $port = 47117
+if ($Scenario -eq "solid") {
+  # W518: A walks straight ahead (-z) at one solid part and is stopped by it, on the server and in A's own prediction. -Tag names the kind of
+  # solid: box, sphere, cylinder (a stand-in each), mesh (no stand-in: the part's own triangles) or free (no part). $env:SOLID_Y is the beach's height there.
+  $stand = switch ($Tag) { "box" { "solid: box(width: 1.5, height: 2, depth: 0.6)" } "sphere" { "solid: sphere(radius: 0.8)" } "cylinder" { "solid: cylinder(radius: 0.5, height: 2)" } default { "" } }
+  if (-not $env:SOLID_Y) { $env:SOLID_Y = "0.5" }
+  # the island's land (a world with none has no solid physics: its body walks the plane it started on) and its beach arrival, the part 1.5 m ahead of it
+  $blocker = if ($Tag -eq "free") { "" } else { "  part blocker: box(width: 1.5, height: 3, depth: 0.6), material: materials.stone, at: (-22, $(if ($Tag -eq 'sphere') { [double]$env:SOLID_Y + 0.5 } else { $env:SOLID_Y }), 497.5)$(if ($stand) { ", $stand" });`n" }
+  $worldText = "world solidwalk {`n  folder materials { material stone: physical(color: srgb(150, 140, 130), roughness: 0.8); }`n  part land: islandLand();`n  part sea: islandSea(), solid: false;`n  folder arrivals { arrival start, at: (-22, 0, 499), facing: (0, 0, -1); }`n$blocker}`n"
+  $World = "$out\solid.ddd"
+  [IO.File]::WriteAllText($World, $worldText)
+  $port = Get-Random -Minimum 47200 -Maximum 48900
+}
 if ($Scenario -eq "lamp") {
   $World = "worlds\lamp.ddd"                                  # the scenario's own world, whatever the argument says (W145)
   $port = Get-Random -Minimum 47200 -Maximum 48900            # not the port another lane's server may hold
@@ -52,7 +64,9 @@ switch ($Scenario) {
   "avatar" { $srvArgs += @("--steps", "1800", "--until-empty") }
   "glideloss" { $srvArgs += @("--steps", "1800", "--until-empty", "--impair", "50", "20", "10") }
   "rejoin" { $srvArgs += @("--steps", "900") }
-  "fly" { $srvArgs += @("--steps", "1500", "--until-empty") }   # W200: A flies (PEGASUS_FLY_AT) and lands; B stands and watches
+  "solid" { $srvArgs += @("--steps", "1200", "--until-empty") }
+  "crowd" { $srvArgs += @("--steps", "1800", "--until-empty") }   # W518: eight clients walk at once (the server's step time with 8 walkers)
+  "fly" { $srvArgs += @("--steps", "1500", "--until-empty") }  # W200: A flies (PEGASUS_FLY_AT) and lands; B stands and watches
   "refuse" { $srvArgs += @("--steps", "400") }
 }
 $srv = Start-P "server" $srvArgs
@@ -97,6 +111,16 @@ if ($Scenario -eq "glide" -or $Scenario -eq "glideloss") {
   $a = Start-P "clientA" ($cl + @("--steps", "800", "--stand"))
   Remove-Item Env:PEGASUS_FLY_AT -ErrorAction SilentlyContinue
   Wait-Exit $a 90; Wait-Exit $b 90; Wait-Exit $srv 90
+} elseif ($Scenario -eq "crowd") {
+  # eight clients each walk forward from the start (they do not collide with each other); the server's summary line gives its step time
+  $cs = @(); foreach ($n in "A", "B", "C", "D", "E", "F", "G", "H") { $cs += Start-P "client$n" ($cl + @("--steps", "420")); Start-Sleep -Milliseconds 400 }
+  $peak = 0L; $end = (Get-Date).AddSeconds(240)
+  while (-not $srv.HasExited -and (Get-Date) -lt $end) { try { $srv.Refresh(); $peak = [Math]::Max($peak, $srv.PeakWorkingSet64) } catch { }; Start-Sleep -Milliseconds 200 }
+  foreach ($c in $cs) { Wait-Exit $c 120 }; Wait-Exit $srv 30
+  Write-Host ("MEMORY server peak working set: {0:N1} MB" -f ($peak / 1MB))
+} elseif ($Scenario -eq "solid") {
+  $a = Start-P "clientA" ($cl + @("--steps", "520"))
+  Wait-Exit $a 90; Wait-Exit $srv 90
 } elseif ($Scenario -eq "rejoin") {
   $a1 = Start-P "clientA1" ($cl + @("--steps", "200"))
   Wait-Exit $a1 40
@@ -139,6 +163,13 @@ if ($Scenario -eq "light") {
 # of the glass's tint for its own visitor and the server runs none and sends none. Client A walks into the lantern's area and B stands
 # away: A's lamp is lit (400 cd) and B's is not (0 cd, the tint 0 its derive wrote at the start), while the server's lamp is as the
 # world defined it (400 cd, no tint change, no look change). The shared part hashes still match, as the tint is on no shared state.
+if ($Scenario -eq "solid") {
+  # the client's body and the server's end at the same feet, and the part stopped it (a free walk ends at z -2.8; the part's near face is at -2.2 or less)
+  $sf = [regex]::Match((Get-Content "$out\server.log" | Select-String -Pattern "person 1 left: .* feet (\([^)]*\))").Line, "feet (\([^)]*\))").Groups[1].Value
+  $cf = [regex]::Match((Get-Content "$out\clientA.log" | Select-String -Pattern "final feet (\([^)]*\))").Line, "final feet (\([^)]*\))").Groups[1].Value
+  $z = [double](($sf.Trim("()") -split ",")[2])
+  Write-Host "SOLID-CHECK $Tag server feet $sf, client feet $cf, stopped by the part (a free walk ends at z 496.2, the part's face is at 497.8): $(if (($sf -eq $cf) -and (($Tag -eq 'free') -or ($z -gt 497.8))) { 'MATCH' } else { 'DIFFER' })"
+}
 if ($Scenario -eq "lamp") {
   $srvLamp = (Get-Content "$out\server.log" | Select-String -Pattern "^sim: light: .*?(\d+) lamps \(first ([\d.]+) cd\)").Matches | Select-Object -First 1
   $cd = $srvLamp.Groups[2].Value
