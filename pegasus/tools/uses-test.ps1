@@ -28,24 +28,29 @@ function Line($name, $path) {
 
 # the used file: a design with a part of its own, and a shape
 $lib = @'
-part shelf
-  part crate
-    field size: number = 1
-    part body: box(x: -size ..= size, y: 0 ..= size * 2, z: -size ..= size), material: plain(color(0.6, 0.4, 0.2))
-    part lid: box(x: -size ..= size, y: size * 2 ..= size * 2.2, z: -size ..= size), material: plain(color(0.8, 0.2, 0.2))
-  part post: box(x: -0.2 ..= 0.2, y: 0 ..= 3, z: -0.2 ..= 0.2), material: plain(color(0.2, 0.3, 0.8))
+world shelf {
+  part crate {
+    field size: number = 1;
+    part body: box(width: size - (-size), height: size * 2, depth: size - (-size)), material: matte(color(0.6, 0.4, 0.2)), at: ((-size + size) / 2, 0, (-size + size) / 2);
+    part lid: box(width: size - (-size), height: size * 2.2 - size * 2, depth: size - (-size)), material: matte(color(0.8, 0.2, 0.2)), at: ((-size + size) / 2, size * 2, (-size + size) / 2);
+  }
+  part post: box(width: 0.4, height: 3, depth: 0.4), material: matte(color(0.2, 0.3, 0.8));
+}
 '@
 # the world, cut into files at part boundaries: parts before the first copy, copies, and parts after them
 $pieces = [ordered]@{
   'a.ddd' = @'
-part w
-  worldUses(file: "lib.ddd")
-  part floor: box(x: -8 ..= 8, y: -0.2 ..= 0, z: -12 ..= 2), material: plain(color(0.4, 0.5, 0.4))
+world w {
+  worldUses(file: "lib.ddd");
+  part floor: box(width: 16, height: 0.2, depth: 14), material: matte(color(0.4, 0.5, 0.4)), at: (0, -0.2, -5);
 '@
-  'b.ddd' = '  part near: lib.shelf.crate, at: (-2, 0, -6)'
-  'c.ddd' = '  part big: lib.shelf.crate(size: 1.5), at: (2.5, 0, -8)'
-  'd.ddd' = '  part post: lib.shelf.post, at: (0, 0, -7)'
-  'e.ddd' = '  part end: box(x: -1 ..= 1, y: 0 ..= 0.5, z: -1 ..= 1), material: plain(color(0.9, 0.9, 0.2)), at: (0, 0, -4)'
+  'b.ddd' = '  part near: lib.shelf.crate, at: (-2, 0, -6);'
+  'c.ddd' = '  part big: lib.shelf.crate(size: 1.5), at: (2.5, 0, -8);'
+  'd.ddd' = '  part post: lib.shelf.post, at: (0, 0, -7);'
+  'e.ddd' = @'
+  part end: box(width: 2, height: 0.5, depth: 2), material: matte(color(0.9, 0.9, 0.2)), at: (0, 0, -4);
+}
+'@
 }
 $paths = @{ 'a.ddd' = 'w'; 'b.ddd' = 'w.near'; 'c.ddd' = 'w.big'; 'd.ddd' = 'w.post'; 'e.ddd' = 'w.end' }
 Save 'lib.ddd' $lib
