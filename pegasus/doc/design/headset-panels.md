@@ -30,7 +30,7 @@ scale is 1. `PEGASUS_PANEL_SCALE_PCT` (190 is 1.9) sets the scale for `--panel-p
 Each panel texture has a full mip chain, rebuilt after every re-render of the panel (`Kit.makeMips`, surface.cone), and is
 sampled with a trilinear sampler, anisotropic as far as the device allows (`panelSampler`). Text seen smaller or at an angle
 is filtered from the right level instead of being sampled sparsely, so it does not flicker. A panel holds two textures: the one
-the vector renderers draw into, and the chain (its copy with the levels below, a third more); the sizes are are printed once per panel (`xrpanel: <name>
+the vector renderers draw into, and the chain (its copy with the levels below, a third more). Each panel prints one line once (`xrpanel: <name>
 texture W x H at scale S, L levels, B bytes`).
 
 Checks: `checkXrPanels` (the scale from a view configuration and the clamp's ends, body text's texture pixels against its
