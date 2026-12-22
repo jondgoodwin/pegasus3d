@@ -1,0 +1,2 @@
+param([string]$Name, [string]$View, [string]$Exe = 'C:\src\pegasus3d-wt-5577-master\pegasus\build\release\pegasus.exe', [string]$World = 'C:\src\pegasus3d-wt-5608\pegasus\worlds\island-things.ddd')
+pwsh -NoProfile -File C:\src\factory\tools\loaded-run.ps1 -LrBuild -LrLane 5624 -LrCores 2 pwsh -NoProfile -File C:\src\zz-lanes\5624\shot.ps1 $World "C:\src\zz-island-things\$Name.bmp" $View $Exe *> "C:\src\zz-lanes\5624\run-$Name.log"
