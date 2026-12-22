@@ -92,3 +92,25 @@ Checks (`checkXrScreens`): every hit rectangle of the menu, as a guest and signe
 least one unit to its edge, none overlaps another, each is at least 4 degrees across; every margin and gap is a multiple of 8; the
 initial of a name, the same name giving the same colour and different names not all one colour; with no picture file the menu draws no
 picture, with one it draws it once, round. Proof: `pegasus --panel-proof menu --shot FILE` (the sample world "Pegasus Hub").
+
+## A panel on a part's surface (W526)
+
+A panel's picture can be the texture of any part's surface, and a beam at that surface finds the panel's control, so a panel can
+stand in the world and be pointed at (`panelworld.cone`; `--panel-proof surface` shows one on a flat part and one on a cylinder's side).
+
+- **The picture is the panel's own texture, not a copy.** `KitSurface.sampledTexture()` names the texture the panel is sampled from
+  (its mip chain when it has one), and `WorldPanel.sync` registers it with the render package (`Renderer.addGpuTexture`: a borrowed
+  name, no copy, ended with `removeTexture`). A Kit panel draws its own chain at every record, so the picture and its mips are current
+  the frame after the panel re-renders (a hover); a texture that draws only its first level calls `Renderer.regenerateMips` after it
+  changes. The panel is registered again when the Kit remakes the texture at another size.
+- **Unlit by default:** a screen glows. `panel.slang` shows the texel times a brightness (1: as drawn) and does not use the exposure,
+  which scales scene lux and would turn a picture black. `PEGASUS_PANEL_LIT=1` puts the picture on `Material.textured` instead (lit,
+  shadowed).
+- **UV (0, 0) is the picture's top-left and v runs down**, as the picture's rows do, so the part's mesh must give its UVs that way
+  (`panelQuad`, `panelCylinderSide`).
+- **Pointing:** `meshRayUv` intersects a ray with the part's triangles (in the part's own space) and gives the hit's UV from the
+  triangle's vertex UVs; `panelPixel` turns it into the panel's pixel, and `KitSurface.hitAt` gives the control, from the same
+  rectangles the panel drew.
+
+Checks: `checkPanelWorld` (a beam at each control's middle lands on it, flat and curved; a beam past the part hits nothing; mutant
+`panel-uv-flip`).
