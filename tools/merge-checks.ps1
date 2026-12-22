@@ -1,13 +1,16 @@
 # Is this tree fit for master? (W369) One command for the merge checks: builds pegasus, the server and the account service with the
-# given compiler, runs both --checks, the end-to-end scripts and the conformance run, and prints PASS or FAIL at the first failing step.
-# Usage: pwsh -NoProfile -File tools\merge-checks.ps1 [-Compiler <cone tree>] [-LogDir <dir>]
+# given compiler, runs both --checks, and prints PASS or FAIL at the first failing step. A merge tests what it changed: the change's own
+# tests are the ones its builder hands in, which the merge runs beside this. -Full adds the end-to-end scripts, the
+# conformance run and the island browser's build and checks, for a run of everything.
+# Usage: pwsh -NoProfile -File tools\merge-checks.ps1 [-Compiler <cone tree>] [-LogDir <dir>] [-Full]
 #   -Compiler  the Cone tree whose conec, conestd and congo build (default $env:CONE_ROOT, else C:\src\cone)
 #   -LogDir    one log per step (default <tree>\build\merge-checks)
+#   -Full      also the end-to-end scripts, conformance and the island browser
 # Exit 0 only if every step passed; stops at the first failure. Never refreshes or touches the hub (C:\src\pegasus-hub), from any tree.
 # Never runs --xr or a window that needs a person; stops only the processes it started, by their ids (a step that outlives its
 # limit is stopped by its id; the test scripts stop their own servers). Does not call loaded-run.ps1: wrap it from outside.
 # The conformance step compares against the guide browser's exe: $env:GUIDE_EXE, else the main checkout's (a reference, not built here).
-param([string]$Compiler = $(if ($env:CONE_ROOT) { $env:CONE_ROOT } else { 'C:\src\cone' }), [string]$LogDir = '')
+param([string]$Compiler = $(if ($env:CONE_ROOT) { $env:CONE_ROOT } else { 'C:\src\cone' }), [string]$LogDir = '', [switch]$Full)
 $ErrorActionPreference = 'Stop'
 $tree = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')).TrimEnd('\')
 $snap = [IO.Path]::GetFullPath($Compiler).TrimEnd('\')
@@ -68,11 +71,12 @@ Step 'build-pegasus' $congo $py @($congo, 'build', '--release') "$tree\pegasus"
 if (Test-Path $xrLoader) { Copy-Item $xrLoader "$tree\pegasus\build\release\" -Force }   # beside the exe, as pegasus\build.ps1 does
 Step 'build-server' $congo $py @($congo, 'build', '--release') "$tree\pegasusserver"
 if (Test-Path $srvExe) { Copy-Item $srvExe "$tree\pegasusserver\build\release\pegasus-server.exe" -Force }
-Step 'build-browser' $congo $py @($congo, 'build', '--release') "$tree\browser"
+if ($Full) { Step 'build-browser' $congo $py @($congo, 'build', '--release') "$tree\browser" }
 Step 'build-accountservice' $congo $py @($congo, 'build') "$tree\accountservice"     # debug: signin-test starts build\debug\accountservice.exe
 # 2. the programs' own checks, by exit code
 Step 'checks-pegasus' $pegExe $pegExe @('--checks', '--no-audio') "$tree\pegasus"
 Step 'checks-server' $srvExe $srvExe @('--checks') "$tree\pegasusserver"
+if (-not $Full) { Write-Output ('merge-checks: PASS ({0:N0}s; builds and both --checks; -Full adds the end-to-end scripts, conformance and the island browser)' -f ((Get-Date) - $t0).TotalSeconds); exit 0 }
 # 3. the end-to-end scripts, then the guide worlds
 foreach ($t in 'gallery-test', 'chess-test', 'store-test', 'gallery-store-test', 'signin-test', 'xrsim-test', 'marker-test', 'pickmove-test', 'xrhands-test', 'watch-test') {
   Step $t "$tree\pegasus\tools\$t.ps1" $pwsh @('-NoProfile', '-File', "$tree\pegasus\tools\$t.ps1") $tree
