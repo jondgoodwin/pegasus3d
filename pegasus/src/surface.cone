@@ -138,6 +138,18 @@ pub fn panelSampler(maxAnisotropy: f32) SamplerDescriptor {
     addressModeV: ADDRESS_MODE_CLAMP_TO_EDGE, addressModeW: ADDRESS_MODE_CLAMP_TO_EDGE, mipmapFilter: FILTER_MODE_LINEAR, maxAnisotropy: aniso)
 }
 
+// W524: a picture the KitSurface was told to draw, in its pixels: the file it is read from (or the key a check gave it), whether it is cropped
+// round, and the fade the KitSurface had then
+pub struct PicDraw {
+  pub path: String;
+  pub x: f32;
+  pub y: f32;
+  pub w: f32;
+  pub h: f32;
+  pub round: bool;
+  pub alpha: f32;
+}
+
 pub struct KitSurface {
   pub width: u32;                      // pixels
   pub height: u32;
@@ -147,6 +159,7 @@ pub struct KitSurface {
   pub hits: List[Hit];                 // what a click reads
   pub drawn: List[Hit];                // what the helpers painted: the checks hold `hits` to it
   pub labels: List[Label];
+  pub pics: List[PicDraw];             // W524: the pictures, drawn after the shapes and Regular text and under the SemiBold text
   pub dirty: bool;
   pub renders: u32;                    // times it was recorded to its texture
   pub linear: bool;                    // colours go through themeLinear (the texture is sRGB)
@@ -157,7 +170,7 @@ pub struct KitSurface {
   // A KitSurface 'w' by 'h' pixels at 'scale'. 'mutant': the hit rectangles are shifted from the drawn ones (a check must catch it)
   pub fn make(w: u32, h: u32, scale: f32, mutant: bool) KitSurface {
     KitSurface(w, h, scale, Canvas.make(f32.from(w), f32.from(h)), Canvas.make(f32.from(w), f32.from(h)), List[Hit](), List[Hit](),
-      List[Label](), true, 0u32, false, 1., if mutant { 7. } else { 0. }, None[SurfaceGpu])
+      List[Label](), List[PicDraw](), true, 0u32, false, 1., if mutant { 7. } else { 0. }, None[SurfaceGpu])
   }
 
   // Points to pixels
@@ -176,6 +189,7 @@ pub struct KitSurface {
     hits.clear();
     drawn.clear();
     labels.clear();
+    pics.clear();
     dirty = true;
   }
 
@@ -214,6 +228,12 @@ pub struct KitSurface {
   // A rounded rectangle, no hit
   pub fn roundRect(self: &uni, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u32, alpha: f32) {
     ui.fillRoundRect(x * scale, y * scale, w * scale, h * scale, radius * scale, &Paint.solid(self.col(rgb, alpha)));
+  }
+
+  // W524: the picture in the file 'pic' in the rectangle (x, y, w, h) in points: its middle square, or its inscribed circle with a smooth
+  // edge when 'round'. It is decoded and uploaded once, whatever the number of draws and re-records (Kit.render). No hit.
+  pub fn image(self: &uni, pic: &str, x: f32, y: f32, w: f32, h: f32, round: bool) {
+    pics.push(PicDraw(String.from(pic), x * scale, y * scale, w * scale, h * scale, round, fade));
   }
 
   // A rounded outline of 'line' points
@@ -360,6 +380,14 @@ pub fn fitText(faces: &uni Faces, text: &str, pt: f32, weight: u32, maxPt: f32) 
 
 // ---- the GPU: renderers, the compose pass ----
 
+// W524: a picture's texture on the GPU (None: it could not be read or decoded; not tried again)
+struct PicGpu {
+  key: String;
+  round: bool;
+  tex: Option[Texture];
+  group: Option[BindGroup];
+}
+
 pub struct Kit {
   pub faces: Faces;
   rr: VectorRenderer;                  // Regular
@@ -373,6 +401,11 @@ pub struct Kit {
   pub mipped: bool;                    // W523: its surfaces' textures have a mip chain, made again after each recording, and are sampled trilinearly
   pub targetFormat: u32;
   pub srgb: bool;                      // the surfaces' textures are sRGB (the target is): colours are made linear
+  picPipeline: RenderPipeline;         // W524: draws a picture's texture onto a surface's texture (premultiplied, over what is there)
+  picSampler: Sampler;                 // W524: trilinear, anisotropic: a picture drawn smaller than it is read from its mips
+  pub sources: PictureSources;         // W524: the pictures decoded, by path
+  pictures: List[PicGpu];              // W524: the pictures uploaded, by path and roundness
+  pub uploads: u32;                    // W524: textures made for pictures (a second draw of a picture adds none)
 
   // A kit for targets of 'format'. Check `isValid`.
   pub fn make(device: &uni Device, faces: Faces, format: u32) Kit { Kit.makeWith(device, faces, format, false) }
@@ -408,7 +441,14 @@ pub struct Kit {
         buffers: &buffers[..<0], fragmentModule: &shader, fragmentEntryPoint: "fragmentMain", colorFormat: tf);
       mipPipeline = Some[RenderPipeline](device.createRenderPipeline(&md));
     }
-    Kit(f, rr, rs, shader, layout, pipelineLayout, pipeline, sampler, mipPipeline, mipped, format, srgb)
+    let pd2 = RenderPipelineDescriptor(layout: &pipelineLayout, vertexModule: &shader, vertexEntryPoint: "vertexMain",
+      buffers: &buffers[..<0], fragmentModule: &shader, fragmentEntryPoint: "fragmentMain", colorFormat: tf,
+      blendEnabled: true, colorSrcFactor: BLEND_FACTOR_ONE, colorDstFactor: BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+      alphaSrcFactor: BLEND_FACTOR_ONE, alphaDstFactor: BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+    let picPipeline = device.createRenderPipeline(&pd2);
+    let picSampler = device.createSampler(&pd);
+    Kit(f, rr, rs, shader, layout, pipelineLayout, pipeline, sampler, mipPipeline, mipped, format, srgb, picPipeline, picSampler,
+      PictureSources.make(), List[PicGpu](), 0u32)
   }
 
   pub fn isValid(self: &) bool {
@@ -416,7 +456,7 @@ pub struct Kit {
       case let Some(m) { m.isValid() }
       else { true }
     };
-    rr.isValid() && rs.isValid() && pipeline.isValid() && mipOk
+    rr.isValid() && rs.isValid() && pipeline.isValid() && mipOk && picPipeline.isValid()
   }
 
   // A new KitSurface of 'w' by 'h' pixels at 'scale' that this kit draws (its colours made for this kit's textures)
@@ -461,6 +501,7 @@ pub struct Kit {
     match &s.gpu {
       case let Some(g) {
         rr.render(device, encoder, &g.tex, &s.ui, &faces.regular, &uni faces.atlasR, true, Color(0., 0., 0., 0.));
+        self.drawPictures(&s.pics, g, device, encoder);
         rs.render(device, encoder, &g.tex, &s.semi, &faces.semi, &uni faces.atlasS, false, Color(0., 0., 0., 0.));
         self.makeMips(g, encoder);
       }
@@ -469,6 +510,71 @@ pub struct Kit {
     s.dirty = false;
     s.renders = s.renders + 1u32;
     true
+  }
+
+  // W524: whether the picture at 'path' can be drawn (read and decoded: once, then remembered). A caller that gets false draws its fallback.
+  pub fn hasPicture(self: &uni, path: &str) bool {
+    match self.sources.ensure(path) {
+      case let Some(i) { true }
+      else { false }
+    }
+  }
+
+  // W524: the index in `pictures` of the picture for 'path' and 'round', made and uploaded the first time it is wanted;
+  // `pictures.len()` when the picture cannot be had
+  fn prepare(self: &uni, device: &uni Device, path: &str, round: bool) usize {
+    var i = 0usize;
+    while i < pictures.len() {
+      if pictures[i].round == round && pictures[i].key.view() == path { return i; }
+      i = i + 1usize;
+    }
+    var group = None[BindGroup];
+    var texture = None[Texture];
+    match self.sources.ensure(path) {
+      case let Some(si) {
+        match pictureTexels(&sources.items[si].raster, round) {
+          case let Some(t) {
+            let tf = if srgb { TEXTURE_FORMAT_RGBA8_UNORM_SRGB } else { TEXTURE_FORMAT_RGBA8_UNORM };
+            let d = TextureDescriptor(t.side, t.side, tf, TEXTURE_USAGE_TEXTURE_BINDING | TEXTURE_USAGE_COPY_DST, mipLevelCount: t.levels);
+            var tex = device.createTexture(&d);
+            device.queue.writeTextureLevels(&tex, &t.data[0usize] as *u8);
+            uploads = uploads + 1u32;
+            group = Some[BindGroup](kitGroupOf(device, &layout, &picSampler, &tex));
+            texture = Some[Texture](tex);
+          }
+          else {}
+        }
+      }
+      else {}
+    }
+    pictures.push(PicGpu(String.from(path), round, texture, group));
+    pictures.len() - 1usize
+  }
+
+  // W524: the surface's pictures onto its texture, over what the shapes drew
+  fn drawPictures(self: &uni, pics: &List[PicDraw], g: &SurfaceGpu, device: &uni Device, encoder: &uni CommandEncoder) {
+    var i = 0usize;
+    while i < pics.len() {
+      let p = &pics[i];
+      let k = self.prepare(device, p.path.view(), p.round);
+      if k < pictures.len() {
+        match &pictures[k].group {
+          case let Some(bg) {
+            let attachment = RenderPassColorAttachment(view: g.tex.createView(), loadOp: LOAD_OP_LOAD, clearValue: Color(0., 0., 0., 0.));
+            var pass = encoder.beginRenderPass(&attachment);
+            pass.setPipeline(&picPipeline);
+            var whole = Fade(p.alpha, 0., 0., 0.);
+            pass.setImmediates(0u32, &whole as *u8, 16u32);
+            pass.setViewport(p.x, p.y, p.w, p.h, 0., 1.);
+            pass.setBindGroup(0u32, bg);
+            pass.draw(3u32, 1u32, 0u32, 0u32);
+            pass.end();
+          }
+          else {}
+        }
+      }
+      i = i + 1usize;
+    }
   }
 
   // W523: the chain of a mipped Kit's surface, after a recording: level 0 is the recorded texture, level k the one above it halved by a
