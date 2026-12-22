@@ -1,0 +1,233 @@
+// A captured window or the desktop on a part's surface (W527): `pegasus --panel-proof capture` captures PEGASUS_CAPTURE (a window whose title
+// holds the text, either case; "desktop": the primary monitor, the default) at PEGASUS_CAPTURE_SIZE (WxH, default 1600x1000) with the
+// `screencapture` package, names the picture's GPU texture to the renderer (`Renderer.addGpuTexture`, as panelworld.cone does for a panel)
+// and shows it on a flat part 1.6 m ahead of the eye, unlit (a screen glows). By shared GPU memory when the package gets it (the frame is
+// blitted into the texture on the GPU), else the CPU copy; the log says which. Each captured frame is polled, put into the texture, its
+// mip chain remade, submitted and waited for; the cost of that (poll to the GPU's finishing) is printed, and its mean every 50 frames.
+//
+// PEGASUS_CAPTURE_VERIFY=1 also reads the texture back after each frame and decodes the counter that `tools\capture-counter.ps1` draws
+// (a row of coloured cells: two red, then 16 bits white or black, most significant first, then a red one), and prints it with the time
+// (Unix ms) the frame was in the texture: `tools\capture-test.ps1` sets that against the time the counter printed the same value.
+// The read-back is not in the cost.
+
+const CAP_PANEL_DIST: f32 = 1.6;          // metres from the eye
+const CAP_PANEL_WIDTH: f32 = 1.6;         // metres; the height follows the picture's shape
+
+// 'WxH' as two numbers (false: not that shape)
+fn parseSize(text: &str, w: &uni u32, h: &uni u32) bool {
+  var x = 0usize;
+  var found = false;
+  var i = 0usize;
+  while i < text.len() {
+    if text[i] == 'x' as u8 || text[i] == 'X' as u8 { x = i; found = true; break; }
+    i = i + 1usize;
+  }
+  if !found { return false; }
+  match u32.parse(text[..<x]) {
+    case let Ok(a) {
+      match u32.parse(text[(x + 1usize)..]) {
+        case let Ok(b) { *w = a; *h = b; a > 0u32 && b > 0u32 }
+        case is Err { false }
+      }
+    }
+    case is Err { false }
+  }
+}
+
+fn isRedCell(p: *u8, i: usize) bool {
+  let b = i32.from(*(p + i));
+  let g = i32.from(*(p + i + 1usize));
+  let r = i32.from(*(p + i + 2usize));
+  r > 140 && g < 90 && b < 90
+}
+
+// The counter drawn by capture-counter.ps1, read from a B, G, R, A picture of 'w' x 'h' pixels: the first run of red cells two cells wide
+// (as found at the top of the red), then 16 bit cells and a closing red one, each the run's half in width. -1: not found or not whole.
+fn decodeCounter(p: *u8, w: u32, h: u32) i64 {
+  let wi = usize.from(w);
+  let hi = usize.from(h);
+  var y = 0usize;
+  while y < hi {
+    var x = 0usize;
+    while x < wi {
+      if isRedCell(p, (y * wi + x) * 4usize) {
+        var e = x;
+        while e < wi && isRedCell(p, (y * wi + e) * 4usize) { e = e + 1usize; }
+        let run = e - x;
+        if run >= 8usize {
+          // the run's middle row, then the 16 bits and the closing cell
+          var ye = y;
+          while ye < hi && isRedCell(p, (ye * wi + x + run / 2usize) * 4usize) { ye = ye + 1usize; }
+          let row = (y + ye) / 2usize;
+          let cell = f32.from(run) * 0.5;
+          var value = 0i64;
+          var bit = 0usize;
+          var whole = true;
+          while bit < 16usize {
+            let cx = usize.from(f32.from(e) + cell * (f32.from(bit) + 0.5));
+            if cx >= wi { whole = false; break; }
+            let i = (row * wi + cx) * 4usize;
+            let lum = (i32.from(*(p + i)) + i32.from(*(p + i + 1usize)) + i32.from(*(p + i + 2usize))) / 3i32;
+            value = value * 2i64 + if lum > 128i32 { 1i64 } else { 0i64 };
+            bit = bit + 1usize;
+          }
+          let ex = usize.from(f32.from(e) + cell * 16.5);
+          if whole && ex < wi && isRedCell(p, (row * wi + ex) * 4usize) { return value; }
+        }
+        x = e;
+      }
+      x = x + 1usize;
+    }
+    y = y + 2usize;
+  }
+  0i64 - 1i64
+}
+
+struct CapProof {
+  wanted: bool;
+  verify: bool;
+  tried: bool;
+  ok: bool;                            // the capture runs
+  target: String;
+  w: u32;
+  h: u32;
+  cap: Option[Capture];
+  texture: Option[Texture];
+  readback: Option[Buffer];
+  mesh: MeshHandle;
+  handle: TextureHandle;
+  material: MaterialHandle;
+  eye: Vec3;
+  ahead: Vec3;
+  drawn: u32;                          // frames Pegasus drew
+  taken: u32;                          // captured frames put into the texture
+  spentNs: u64;                        // their cost, summed (poll to the GPU's finishing), without the first
+  worstNs: u64;
+  lastSeen: i64;                       // the counter the texture showed last
+
+  pub fn make(wanted: bool) CapProof {
+    var w = 1600u32;
+    var h = 1000u32;
+    let size = libc.getenv("PEGASUS_CAPTURE_SIZE");
+    if (size as usize) != 0usize {
+      let s = String.fromCStr(cstr.fromPtr(size));
+      if !parseSize(s.view(), &uni w, &uni h) { w = 1600u32; h = 1000u32; }
+    }
+    var target = String.from("desktop");
+    let t = libc.getenv("PEGASUS_CAPTURE");
+    if (t as usize) != 0usize { target = String.fromCStr(cstr.fromPtr(t)); }
+    CapProof(wanted, (libc.getenv("PEGASUS_CAPTURE_VERIFY") as usize) != 0usize, false, false, target, w, h, None[Capture], None[Texture],
+      None[Buffer], MeshHandle.none(), TextureHandle.none(), MaterialHandle.none(), Vec3(0., 0., 0.), Vec3(0., 0., 1.), 0u32, 0u32, 0u64, 0u64,
+      0i64 - 1i64)
+  }
+
+  pub fn setEye(self: &uni, e: Vec3, a: Vec3) { eye = e; ahead = a; }
+
+  // What to capture: the primary monitor, or the first window whose title holds the text
+  fn pick(self: &) Option[Target] {
+    if self.target.view() == "desktop" {
+      let monitors = listMonitors();
+      if monitors.len() == 0usize { return None[Target]; }
+      return Some[Target](monitors[0usize].clone());
+    }
+    findWindow(self.target.view())
+  }
+
+  // The capture, the texture (with its mip chain), the part: made on the first frame it is wanted
+  fn start(self: &uni, g: &uni Gfx) {
+    match self.pick() {
+      case let Some(target) {
+        match Capture.startShared(&uni g.device, &target, w, h) {
+          case var Ok(c) {
+            var desc = TextureDescriptor(w, h, TEXTURE_FORMAT_BGRA8_UNORM_SRGB,
+              TEXTURE_USAGE_TEXTURE_BINDING | TEXTURE_USAGE_COPY_DST | TEXTURE_USAGE_COPY_SRC, mipLevelCount(w, h));
+            let tex = g.device.createTexture(&desc);
+            handle = g.renderer.addGpuTexture(&tex);
+            let pipeline = makePanelPipeline(&uni g.renderer, &uni g.device);
+            let look = [1.0f32, 0.0f32, 0.0f32, 0.0f32];
+            let maps = [handle];
+            material = g.renderer.addCustomMaterial(&uni g.device, pipeline, &look, &maps);
+            var m = panelQuad(CAP_PANEL_WIDTH, CAP_PANEL_WIDTH * f32.from(h) / f32.from(w), false);
+            mesh = g.renderer.addMesh(&uni g.device, &m);
+            print <- "capture-proof: capturing "; printStr(target.title.view()); print <- " ("; print <- if target.kind == TargetKind.Monitor { "monitor" } else { "window" };
+            print <- ", source "; print <- u64.from(c.sourceWidth); print <- " x "; print <- u64.from(c.sourceHeight); print <- ") at ";
+            print <- u64.from(w); print <- " x "; print <- u64.from(h); print <- " by ";
+            print <- if c.isShared() { "shared GPU memory" } else { "the CPU copy" }; print <- "\n";
+            if verify { readback = Some[Buffer](g.device.createBuffer(u64.from(w) * u64.from(h) * 4u64, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST)); }
+            texture = Some[Texture](tex);
+            cap = Some[Capture](c);
+            ok = true;
+          }
+          case let Err(why) { print <- "capture-proof: the capture did not start: "; printStr(why.view()); print <- "\n"; }
+        }
+      }
+      case is None { print <- "capture-proof: nothing to capture is called '"; printStr(target.view()); print <- "'\n"; }
+    }
+  }
+
+  // After the frame's poll took a frame: it is in 'tex' by the GPU (blit) or the queue (CPU path); remake the mips and wait for the GPU
+  fn put(self: &uni, g: &uni Gfx, c: &uni Capture, tex: &Texture) bool {
+    var encoder = g.device.createCommandEncoder();
+    var took = false;
+    if c.isShared() { took = c.blitTo(&uni g.device, &uni encoder, tex); } else { c.uploadTo(&uni g.device, tex); took = true; }
+    if !took { return false; }
+    _ = g.renderer.regenerateMips(&uni encoder, handle);
+    g.device.queue.submit(encoder.finish());
+    g.device.waitIdle();
+    true
+  }
+
+  // The frame's work: take a new captured frame if there is one, and put the part in the draw list. Before the world is drawn.
+  pub fn frame(self: &uni, g: &uni Gfx, encoder: &uni CommandEncoder) {
+    if !wanted { return; }
+    if !tried { tried = true; self.start(g); }
+    if !ok { return; }
+    drawn = drawn + 1u32;
+    let began = Instant.now();
+    match &uni cap {
+      case var &uni Some(c) {
+        match &uni texture {
+          case var &uni Some(tex) {
+            if c.poll() && self.put(g, c, tex) {
+              let took = u64.from((Instant.now() - began).nanos());
+              let at = Timestamp.now().unixNanos() / 1000000i64;
+              taken = taken + 1u32;
+              if taken > 1u32 { spentNs = spentNs + took; if took > worstNs { worstNs = took; } }
+              if verify { self.readCounter(g, tex, at, took); }
+              if taken % 50u32 == 0u32 && taken > 1u32 {
+                print <- "capture-proof: "; print <- u64.from(taken); print <- " captured frames, mean "; printF(f32.from(spentNs / u64.from(taken - 1u32)) / 1000000.);
+                print <- " ms a frame (poll to the GPU's finish, the first excluded), worst "; printF(f32.from(worstNs) / 1000000.); print <- " ms, "; print <- u64.from(drawn);
+                print <- " frames drawn\n";
+              }
+            }
+          }
+          else {}
+        }
+      }
+      else {}
+    }
+    if !handle.isNone() {
+      var face = Vec3(0. - ahead.x, 0., 0. - ahead.z);
+      let fl = libc.sqrtf(face.x * face.x + face.z * face.z);
+      if fl > 0.000001 { face = Vec3(face.x / fl, 0., face.z / fl); } else { face = Vec3(0., 0., 1.); }
+      let mid = Vec3(eye.x, eye.y - 0.1, eye.z) + Vec3(0. - face.x, 0., 0. - face.z) * CAP_PANEL_DIST;
+      g.list.add(mesh, material, panelPlace(mid, face, false));
+    }
+  }
+
+  // The counter the texture shows now, printed with the time (Unix ms) it was in the texture and the frame's cost
+  fn readCounter(self: &uni, g: &uni Gfx, tex: &Texture, at: i64, took: u64) {
+    match &uni readback {
+      case var &uni Some(rb) {
+        var encoder = g.device.createCommandEncoder();
+        encoder.copyTextureToBuffer(tex, rb);
+        g.device.queue.submit(encoder.finish());
+        g.device.waitIdle();
+        let seen = decodeCounter(rb.mappedRange() as *u8, w, h);
+        print <- "capture-seen: "; print <- seen; print <- " at "; print <- at; print <- " ms "; printF(f32.from(took) / 1000000.); print <- " cost-ms\n";
+        lastSeen = seen;
+      }
+      else {}
+    }
+  }
+}
