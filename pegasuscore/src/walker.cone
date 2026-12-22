@@ -31,6 +31,12 @@ pub struct Physics {
   pub partShapes: List[PartShape];
   /// The body of each part, by part id; none for a part that has none (yet).
   pub partBodies: List[rigiddynamics.BodyId];
+  /// Whether each part's body is kinematic (driven each step by `movePart`), by part id; a part with no body, or a static one, is false.
+  pub partMoves: List[bool];
+  /// Where each part's body was last put, by part id: a static body is checked against it, to see a part move that the rules did not say could.
+  pub partAt: List[Mat4];
+  /// How many static bodies were made kinematic after the fact, because their part moved though no rule was known to move it.
+  pub late: u64;
   /// What the physics has cost, for the end-of-run line `summary` prints: nanoseconds spent making bodies, triangles in the mesh shapes, nanoseconds
   /// spent moving the clients' bodies on a server, the longest such step, and the number of such steps.
   pub buildNs: i64;
@@ -40,7 +46,7 @@ pub struct Physics {
   pub walkSteps: u64;
 
   /// Gives a world with nothing in it.
-  pub fn none() Physics { Physics(rigiddynamics.World.make(), rigiddynamics.BodyId.none(), Ground.none(), false, EYE_HEIGHT, List[PartShape](), List[rigiddynamics.BodyId](), 0i64, 0u64, 0i64, 0i64, 0u64) }
+  pub fn none() Physics { Physics(rigiddynamics.World.make(), rigiddynamics.BodyId.none(), Ground.none(), false, EYE_HEIGHT, List[PartShape](), List[rigiddynamics.BodyId](), List[bool](), List[Mat4](), 0u64, 0i64, 0u64, 0i64, 0i64, 0u64) }
 
   /// Notes that one step of the clients' bodies took `ns` nanoseconds.
   pub fn noteWalk(self: &uni, ns: i64) {
@@ -53,7 +59,9 @@ pub struct Physics {
   pub fn summary(self: &) {
     var bodies = 0u64;
     each b in &partBodies { if !b.isNone() { bodies = bodies + 1u64; } }
-    print <- "sim: solid parts: "; print <- bodies; print <- " bodies, "; print <- u64.from(partShapes.len()); print <- " shapes, "; print <- triangles;
+    var movers = 0u64;
+    each m in &partMoves { if *m { movers = movers + 1u64; } }
+    print <- "sim: solid parts: "; print <- bodies; print <- " bodies ("; print <- movers; print <- " kinematic, "; print <- late; print <- " made so late), "; print <- u64.from(partShapes.len()); print <- " shapes, "; print <- triangles;
     print <- " triangles, made in "; printF(f32.from(buildNs) / 1000000.); print <- " ms; ";
     print <- walkSteps; print <- " steps of the clients' bodies, average ";
     printF(if walkSteps > 0u64 { f32.from(walkNs) / f32.from(walkSteps) / 1000000. } else { 0. });
@@ -68,9 +76,9 @@ pub struct Physics {
 
   /// Gives part `id` a static body in the world if it is solid, and says whether it did. `spec` is what it is solid as, `key` its level 0's mesh
   /// key, `placement` where it stands in the world (a rotation and one scale), and `mesh` its level-0 triangles, which a part solid in its own
-  /// shape needs and a stand-in does not. The shape is shared by every part with the same stand-in, or the same mesh at the same scale; the scale
+  /// shape needs and a stand-in does not. `kinematic` makes the body one that `movePart` drives, for a part a rule or a glide can move; the others are static. The shape is shared by every part with the same stand-in, or the same mesh at the same scale; the scale
   /// goes into the shape, and a negative scale turns the triangles inside out, so their winding is turned back.
-  pub fn addPart(self: &uni, id: PartId, spec: &SolidSpec, key: ContentKey, placement: Mat4, mesh: &MeshShape) bool {
+  pub fn addPart(self: &uni, id: PartId, spec: &SolidSpec, key: ContentKey, placement: Mat4, mesh: &MeshShape, kinematic: bool) bool {
     if spec.kind == SOLID_NONE || self.hasPart(id) { return false; }
     if spec.needsMesh() && mesh.indices.len() < 3usize { return false; }
     let c0 = Vec3(placement.m[0usize], placement.m[1usize], placement.m[2usize]);
@@ -85,13 +93,61 @@ pub struct Physics {
     let unit = 1. / (sign * len);
     let turn = quatOfAxes(c0 * unit, c1 * unit, c2 * unit);
     let shape = self.shapeFor(spec, key, scaleBits, s, mesh);
-    var def = rigiddynamics.BodyDef.staticAt(shape, placement.translation());
+    var def = if kinematic { rigiddynamics.BodyDef.kinematicAt(shape, placement.translation()) } else { rigiddynamics.BodyDef.staticAt(shape, placement.translation()) };
     def.rot = turn;
     def.layer = LAYER_PART;
     def.userData = id;
-    while partBodies.len() <= usize.from(id) { partBodies.push(rigiddynamics.BodyId.none()); }
+    while partBodies.len() <= usize.from(id) { partBodies.push(rigiddynamics.BodyId.none()); partMoves.push(false); partAt.push(placement); }
     partBodies.set(usize.from(id), world.createBody(def));
+    partMoves.set(usize.from(id), kinematic);
+    partAt.set(usize.from(id), placement);
     true
+  }
+
+  /// Whether part `id` has a kinematic body.
+  pub fn moves(self: &, id: PartId) bool { usize.from(id) < partMoves.len() && *partMoves[usize.from(id)] }
+
+  /// Whether part `id` has a static body and `placement` is not where it was put: its part has moved though no rule was known to move it.
+  pub fn movedStatic(self: &, id: PartId, placement: &Mat4) bool {
+    let i = usize.from(id);
+    if i >= partBodies.len() || partBodies[i].isNone() || *partMoves[i] { return false; }
+    let was = &partAt[i];
+    var k = 0usize;
+    while k < 16usize { if (placement.m[k] - was.m[k]).abs() > 0.00001 { return true; } k = k + 1usize; }
+    false
+  }
+
+  /// Takes part `id`'s body out of the world, for `addPart` to make again.
+  pub fn dropPart(self: &uni, id: PartId) {
+    let i = usize.from(id);
+    if i >= partBodies.len() || partBodies[i].isNone() { return; }
+    world.destroyBody(*partBodies[i]);
+    partBodies.set(i, rigiddynamics.BodyId.none());
+    partMoves.set(i, false);
+  }
+
+  /// Drives part `id`'s kinematic body to the pose `placement` over `dt` seconds, so that what stands on it is carried. A part whose scale changed keeps the shape it had: only the position and the turn are taken.
+  pub fn movePart(self: &uni, id: PartId, placement: Mat4, dt: f32) {
+    let i = usize.from(id);
+    if i >= partBodies.len() || !*partMoves[i] { return; }
+    let c0 = Vec3(placement.m[0usize], placement.m[1usize], placement.m[2usize]);
+    let c1 = Vec3(placement.m[4usize], placement.m[5usize], placement.m[6usize]);
+    let c2 = Vec3(placement.m[8usize], placement.m[9usize], placement.m[10usize]);
+    let len = c0.length();
+    if len < 0.00001 { return; }
+    let sign = if c0.dot(c1.cross(c2)) < 0. { -1.f } else { 1.f };
+    let unit = 1. / (sign * len);
+    world.moveKinematic(*partBodies[i], placement.translation(), quatOfAxes(c0 * unit, c1 * unit, c2 * unit), dt);
+    partAt.set(i, placement);
+  }
+
+  /// Advances the world one step of `dt` seconds, so that the kinematic bodies arrive where `movePart` drove them.
+  pub fn stepWorld(self: &uni, dt: f32) { world.step(dt); }
+
+  /// The body of part `id`, or none.
+  pub fn bodyOf(self: &, id: PartId) rigiddynamics.BodyId {
+    let i = usize.from(id);
+    if i < partBodies.len() { *partBodies[i] } else { rigiddynamics.BodyId.none() }
   }
 
   // The shape of a stand-in or a mesh at a scale, made the first time it is asked for.
@@ -332,7 +388,7 @@ pub struct Walker {
     // the mutant `body-restore-lossy` forgets the velocity and the steep contact the server's body had
     if !mutantIs("body-restore-lossy") { ch.vel = a.vel; ch.onSteep = a.onSteep; } else { ch.vel = Vec3(0., 0., 0.); ch.onSteep = false; }
     ch.groundNormal = a.groundNormal; ch.steepNormal = a.steepNormal; ch.groundPoint = a.groundPoint;
-    ch.groundBody = if a.grounded && a.standsOn == NO_PART { phys.landBody } else { rigiddynamics.BodyId.none() };
+    ch.groundBody = if !a.grounded { rigiddynamics.BodyId.none() } else if a.standsOn == NO_PART { phys.landBody } else { phys.bodyOf(a.standsOn) };
     yaw = a.yaw;
     standsOn = a.standsOn;
     feet = self.shownFeet(phys);
