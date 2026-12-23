@@ -37,7 +37,7 @@ function Run-Case($tag, $steps, $mutant) {
   $env:PEGASUS_XR_SIM = $sc
   $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "marker-cache-$PID"
   if ($mutant) { $env:PEGASUS_MUTANT = $mutant }
-  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', 'worlds\first.ddd') -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
+  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', 'tools\fixtures\first.ddd') -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   Remove-Item Env:PEGASUS_XR_SIM
   if ($mutant) { Remove-Item Env:PEGASUS_MUTANT }
   if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; Write-Host "TIMEOUT: $tag" }

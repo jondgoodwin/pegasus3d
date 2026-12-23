@@ -15,11 +15,11 @@ $null = & (Join-Path $here 'selfsigned.ps1') $certs
 # a fresh person file: the key hint shows on the first entry
 $env:PEGASUS_BROWSER_FILE = Join-Path $out 'person.txt'
 Remove-Item $env:PEGASUS_BROWSER_FILE -ErrorAction SilentlyContinue
-$p = Start-Process $exe -ArgumentList @('--no-audio', '--world', 'worlds\first.ddd', '--drive', (Join-Path $here 'drive\w429-shots.drive'), '--drive-log', (Join-Path $out 'shots.log'), '--drive-dir', $out) -WorkingDirectory $pg `
+$p = Start-Process $exe -ArgumentList @('--no-audio', '--world', 'tools\fixtures\first.ddd', '--drive', (Join-Path $here 'drive\w429-shots.drive'), '--drive-log', (Join-Path $out 'shots.log'), '--drive-dir', $out) -WorkingDirectory $pg `
   -RedirectStandardOutput (Join-Path $out 'shots.log') -RedirectStandardError (Join-Path $out 'shots.log.err') -PassThru -WindowStyle Hidden
 if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue; Write-Output 'FAIL: shots drive timed out' }
 $sOut = Join-Path $out 's.out'
-$server = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), (Join-Path $pg 'worlds'), '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
+$server = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), (Join-Path $pg 'tools\fixtures'), '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
   -RedirectStandardOutput $sOut -RedirectStandardError (Join-Path $out 's.err') -PassThru -WindowStyle Hidden
 try {
   $port = $null

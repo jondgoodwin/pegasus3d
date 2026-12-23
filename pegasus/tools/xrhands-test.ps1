@@ -41,8 +41,9 @@ function Count($log, $pattern) { if (Test-Path -LiteralPath $log) { @(Select-Str
 
 function Make-Worlds($dir, $port, $base) {
   New-Item -ItemType Directory -Force $dir | Out-Null
-  foreach ($f in 'cardsb.ddd', 'cardsb.preview.png', 'pamela.ddd', 'pamela.preview.png') { Copy-Item (Join-Path $worlds $f) $dir -Force }
-  $h = (Get-Content (Join-Path $worlds 'cardshub.ddd') -Raw) -replace 'https://localhost:@PORT@/cardsb\.ddd', "$base/galleryg.ddd"
+  foreach ($f in 'cardsb.ddd', 'cardsb.preview.png') { Copy-Item (Join-Path $pg 'tools\fixtures\' + $f) $dir -Force }
+  foreach ($f in 'pamela.ddd', 'pamela.preview.png') { Copy-Item (Join-Path $worlds $f) $dir -Force }
+  $h = (Get-Content (Join-Path $pg 'tools\fixtures\cardshub.ddd') -Raw) -replace 'https://localhost:@PORT@/cardsb\.ddd', "$base/galleryg.ddd"
   Set-Content -Path (Join-Path $dir 'hub.ddd') -Value $h -NoNewline
   $g = (Get-Content (Join-Path $worlds 'gallery.ddd') -Raw) -replace '(?m)^world gallery\b', 'world galleryg' -replace 'worldState\(file: "gallery\.state\.ddd"\)', "worldState(server: `"localhost:$port`")"
   $one = "    part b0: bird(velocity: (0, 0, 0)), at: (0, 3.5, 0);`n"

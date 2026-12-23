@@ -10,10 +10,11 @@ $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 if (-not $Exe) { $Exe = Join-Path $here '..\build\release\pegasus.exe' }
 $worlds = Join-Path $here '..\worlds'
+$fixtures = Join-Path $worlds '..\tools\fixtures'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $tmp = Join-Path $env:TEMP "card-test-$PID"
 New-Item -ItemType Directory -Force "$tmp\w" | Out-Null
-foreach ($f in 'cardshub.ddd', 'cardsb.ddd', 'cardshub.preview.png', 'cardsb.preview.png') { Copy-Item (Join-Path $worlds $f) "$tmp\w\$f" }
+foreach ($f in 'cardshub.ddd', 'cardsb.ddd', 'cardshub.preview.png', 'cardsb.preview.png') { Copy-Item (Join-Path $fixtures $f) "$tmp\w\$f" }
 $server = $null; $fails = 0
 function Expect($name, $ok, $detail) { if ($ok) { Write-Output "  ok   $name" } else { Write-Output "  FAIL $name  $detail"; $script:fails++ } }
 try {
@@ -60,13 +61,13 @@ try {
   Expect 'the runs exit cleanly' ($o -notmatch 'FAILED') ''
   # W206: five cards to five worlds, each pointed at in turn: three are held prepared, the oldest gives way (and says so), and the first,
   # which gave way, is still crossed into by a press. (The long session of crossings is card-server-test.ps1's part 3.)
-  $hub = Get-Content (Join-Path $worlds 'cardshub.ddd') -Raw
+  $hub = Get-Content (Join-Path $fixtures 'cardshub.ddd') -Raw
   $cut = $hub.IndexOf('  part cardDesert'); $end = $hub.IndexOf('  light sun:')
   $cards = ''
   $at = '(-0.45, 0.97, -1.0)', '(0, 0.97, -1.0)', '(0.45, 0.97, -1.0)', '(-0.25, 1.3, -1.0)', '(0.25, 1.3, -1.0)'   # (the old boxes' centres, less half their height: a box stands on its bottom)
   for ($n = 0; $n -lt 5; $n++) {
     $cards += "  part card${n}: box(width: 0.42, height: 0.3, depth: 0.024), material: materials.frame, at: $($at[$n]) {`n    portal(self, to: cardsm${n}, as: card, title: `"World $n`", preview: `"cardsb.preview.png`");`n  }`n"
-    Set-Content "$tmp\w\cardsm${n}.ddd" ((Get-Content (Join-Path $worlds 'cardsb.ddd') -Raw) -replace '(?m)^world cardsb\b', "world cardsm${n}") -NoNewline
+    Set-Content "$tmp\w\cardsm${n}.ddd" ((Get-Content (Join-Path $fixtures 'cardsb.ddd') -Raw) -replace '(?m)^world cardsb\b', "world cardsm${n}") -NoNewline
   }
   Set-Content "$tmp\w\cardsmany.ddd" (($hub.Substring(0, $cut) + $cards + $hub.Substring($end)) -replace '(?m)^world cardshub\b', 'world cardsmany') -NoNewline
   Remove-Item -Recurse -Force $env:PEGASUS_MESH_CACHE -ErrorAction SilentlyContinue

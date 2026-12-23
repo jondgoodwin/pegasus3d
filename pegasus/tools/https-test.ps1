@@ -16,17 +16,17 @@ $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
 if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }
 
-# The split world is cut here, from worlds\first.ddd, into a folder of this test's own under the build folder (the pieces are not
+# The split world is cut here, from tools\fixtures\first.ddd, into a folder of this test's own under the build folder (the pieces are not
 # checked in; splitworld.py writes the sizes and hashes of the bytes it cuts). That folder is served as the worlds folder: first.ddd
 # and its state file beside split\first.world.
 $worlds = Join-Path $here '..\build\tests\https-test-worlds'
 Remove-Item -Recurse -Force $worlds -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $worlds | Out-Null
-foreach ($f in 'first.ddd', 'first.state.ddd') { Copy-Item (Join-Path $here "..\worlds\$f") $worlds }
+foreach ($f in 'first.ddd', 'first.state.ddd') { Copy-Item (Join-Path $here "..\tools\fixtures\$f") $worlds }
 python (Join-Path $here 'splitworld.py') (Join-Path $worlds 'first.ddd') (Join-Path $worlds 'split') first | Out-Null
-if ($LASTEXITCODE -ne 0) { Write-Output 'FAIL: splitworld.py could not cut worlds\first.ddd'; exit 1 }
+if ($LASTEXITCODE -ne 0) { Write-Output 'FAIL: splitworld.py could not cut tools\fixtures\first.ddd'; exit 1 }
 $firstFiles = @(Get-Content (Join-Path $worlds 'split\first.world') | Where-Object { $_ -match '^\S+ \d+ ' }).Count
-Write-Output "cut worlds\first.ddd into $firstFiles files in $((Resolve-Path (Join-Path $worlds 'split')).Path)"
+Write-Output "cut tools\fixtures\first.ddd into $firstFiles files in $((Resolve-Path (Join-Path $worlds 'split')).Path)"
 
 $tmp = Join-Path $env:TEMP "https-test-$PID"
 $certs = Join-Path $tmp 'certs'
