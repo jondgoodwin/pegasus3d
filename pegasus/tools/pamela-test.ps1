@@ -22,8 +22,8 @@ function Run-Pegasus($name, $cwd, [string[]]$argv) {
   if (-not $p.WaitForExit(150000)) { Stop-Process -Id $p.Id -Force; Write-Host "TIMEOUT: $name" }
   $log
 }
-$first = Join-Path $pg 'worlds\first.ddd'
-$hub = Join-Path $pg 'worlds\cardshub.ddd'
+$first = Join-Path $pg 'tools\fixtures\first.ddd'
+$hub = Join-Path $pg 'tools\fixtures\cardshub.ddd'
 foreach ($dir in $Folders) {
   $tag = ($dir -replace '[^A-Za-z0-9]', '_')
   $l = Run-Pegasus "pamela-find$tag" $dir @('--no-audio', '--launch', $Launch, '--world', $first, '--drive', (Join-Path $here 'drive\pamela-find.drive'), '--drive-log', "$out\pamela-find$tag.log", '--drive-dir', $out)

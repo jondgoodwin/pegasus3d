@@ -8,6 +8,7 @@ $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'
 if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
+$fixtures = Join-Path $worlds '..\tools\fixtures'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $tmp = Join-Path $env:TEMP "card-server-test-$PID"
 $dir = Join-Path $tmp 'w'
@@ -24,13 +25,13 @@ function Wait-Text($file, $pattern, $secs) {
   $false
 }
 $udp = (New-Object System.Net.Sockets.UdpClient 0); $port = $udp.Client.LocalEndPoint.Port; $udp.Close()
-$a = (Get-Content (Join-Path $worlds 'cardshub.ddd') -Raw) -replace '(?m)^world cardshub\b', 'world cardsa' -replace 'to: cardsb\b', 'to: cardsserver' -replace 'to: "https://localhost:@PORT@/cardsb.ddd"', 'to: cardsserver'
+$a = (Get-Content (Join-Path $fixtures 'cardshub.ddd') -Raw) -replace '(?m)^world cardshub\b', 'world cardsa' -replace 'to: cardsb\b', 'to: cardsserver' -replace 'to: "https://localhost:@PORT@/cardsb.ddd"', 'to: cardsserver'
 Set-Content (Join-Path $dir 'cardsa.ddd') $a -NoNewline
-$b = (Get-Content (Join-Path $worlds 'cardsb.ddd') -Raw) -replace '(?m)^world cardsb\b', 'world cardsserver' -replace 'to: cardshub\b', 'to: cardsa' -replace 'at: \(0, 0.97, 2.5\)', 'at: (0, 0.97, 5.0)' -replace 'at: \(0, 0, 2.4\)', 'at: (0, 0, 4.9)'
+$b = (Get-Content (Join-Path $fixtures 'cardsb.ddd') -Raw) -replace '(?m)^world cardsb\b', 'world cardsserver' -replace 'to: cardshub\b', 'to: cardsa' -replace 'at: \(0, 0.97, 2.5\)', 'at: (0, 0.97, 5.0)' -replace 'at: \(0, 0, 2.4\)', 'at: (0, 0, 4.9)'
 $b = $b -replace '(?m)^(world cardsserver[^\r\n]*)', "`$1`n  worldState(server: `"localhost:$port`");"
 Set-Content (Join-Path $dir 'cardsserver.ddd') $b -NoNewline
 Set-Content (Join-Path $dir 'cardsserver.state.ddd') "// state: what only the server may know`nfield held: part = None, mutable: true;`neach p in pillars.parts {`n  on(clicked(p), set(held, p));`n}`n"
-foreach ($f in 'cardshub.preview.png', 'cardsb.preview.png') { Copy-Item (Join-Path $worlds $f) $dir }
+foreach ($f in 'cardshub.preview.png', 'cardsb.preview.png') { Copy-Item (Join-Path $fixtures $f) $dir }
 $procs = @()
 try {
   $out = Join-Path $tmp 'f.out'
@@ -76,10 +77,10 @@ try {
   # PEGASUS_MUTANT=zone-starts-spent never gets a start back after the session's first three: the same run must then fail.
   # (--cross-back-at never fires; it gives each later zone 900 steps, 15 s, in place of 300: the card to the missing world must reach
   # the 10 s crossing limit before that world's zone, which never gets a world to hold at, ends the headless run.)
-  $m =(Get-Content (Join-Path $worlds 'cardshub.ddd') -Raw) -replace '(?m)^world cardshub\b', 'world cardsa' -replace 'to: cardsb, as: card, title: "Desert"', 'to: cardsd, as: card, title: "Desert"' `
+  $m =(Get-Content (Join-Path $fixtures 'cardshub.ddd') -Raw) -replace '(?m)^world cardshub\b', 'world cardsa' -replace 'to: cardsb, as: card, title: "Desert"', 'to: cardsd, as: card, title: "Desert"' `
     -replace 'to: "https://localhost:@PORT@/cardsb.ddd"', 'to: cardsserver' -replace 'to: cardsb, as: card, title: "Far card"', 'to: nowhere, as: card, title: "Nowhere"' -replace 'at: \(0, 0.97, -4.5\)', 'at: (0, 1.15, -1.0)'   # the card's middle stays at 1.3: a Guide 1 box stands on its origin
   Set-Content (Join-Path $dir 'cardsa.ddd') $m -NoNewline
-  $d = (Get-Content (Join-Path $worlds 'cardsb.ddd') -Raw) -replace '(?m)^world cardsb\b', 'world cardsd' -replace 'to: cardshub\b', 'to: cardsa' -replace 'at: \(0, 0.97, 2.5\)', 'at: (0, 0.97, 5.0)' -replace 'at: \(0, 0, 2.4\)', 'at: (0, 0, 4.9)'
+  $d = (Get-Content (Join-Path $fixtures 'cardsb.ddd') -Raw) -replace '(?m)^world cardsb\b', 'world cardsd' -replace 'to: cardshub\b', 'to: cardsa' -replace 'at: \(0, 0.97, 2.5\)', 'at: (0, 0.97, 5.0)' -replace 'at: \(0, 0, 2.4\)', 'at: (0, 0, 4.9)'
   Set-Content (Join-Path $dir 'cardsd.ddd') $d -NoNewline
   $plan = @('100,0,1', '600,50,2', '700,50,0', '1,50,0', '1,50,1', '1,50,0', '1,50,0', '1,50,0', '1,50,1', '1,50,0')
   $flags = @($plan | ForEach-Object { '--card-press'; $_ })

@@ -1,4 +1,4 @@
-# W490: Home is the island, from any world, whatever the person's file holds. From worlds\first.ddd the menu's Home row (tools\drive\home.drive)
+# W490: Home is the island, from any world, whatever the person's file holds. From tools\fixtures\first.ddd the menu's Home row (tools\drive\home.drive)
 # must take the person to worlds\island.ddd, and the island must be let in (ready) though nothing is built within 30 m of the beach where the
 # person arrives. Run twice: with an empty person file, and with a file full of other history. Then once more with the mutants:
 # `home-is-history` (Home is the oldest line of the history) must go elsewhere, `far-never-ready` (a world with nothing near its arrival is never
@@ -20,7 +20,7 @@ function Run-Home($name, $lines, $mutant, $wait) {
   $env:PEGASUS_BROWSER_FILE = Join-Path $out "$name-person.txt"
   if ($lines.Count -gt 0) { Set-Content $env:PEGASUS_BROWSER_FILE $lines } else { Remove-Item $env:PEGASUS_BROWSER_FILE -ErrorAction SilentlyContinue }
   if ($mutant) { $env:PEGASUS_MUTANT = $mutant } else { Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue }
-  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', 'worlds\first.ddd', '--drive', (Join-Path $here 'drive\home.drive'), '--drive-log', $log, '--drive-dir', $out) `
+  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', 'tools\fixtures\first.ddd', '--drive', (Join-Path $here 'drive\home.drive'), '--drive-log', $log, '--drive-dir', $out) `
     -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   if (-not $p.WaitForExit($wait)) { Stop-Process -Id $p.Id -Force; $timedOut = $true } else { $timedOut = $false }
   Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
@@ -32,7 +32,7 @@ function Run-Home($name, $lines, $mutant, $wait) {
 function Lines($log, $pat) { @(Select-String -Path $log -Pattern $pat | ForEach-Object { $_.Line }) }
 $island = 'player: crossing to [^ ]*island\.ddd'
 $ready = 'loader: the builds within .* of the arrival are delivered'
-$other = @('history worlds/filler3.ddd', 'history worlds/filler2.ddd', 'history worlds/portalb.ddd', 'bookmark worlds/portala.ddd', 'place 3000 0 2000 0 worlds/portalb.ddd')
+$other = @('history worlds/filler3.ddd', 'history worlds/filler2.ddd', 'history tools/fixtures/portalb.ddd', 'bookmark tools/fixtures/portala.ddd', 'place 3000 0 2000 0 tools/fixtures/portalb.ddd')
 
 foreach ($case in @(@('empty', @()), @('full', $other))) {
   $r = Run-Home "home-$($case[0])" $case[1] '' 180000

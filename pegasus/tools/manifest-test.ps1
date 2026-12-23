@@ -27,7 +27,7 @@ $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 if (-not $World) {
-  # the world is cut from worlds\first.ddd as the test starts, into a folder of this test's own under the build folder
+  # the world is cut from tools\fixtures\first.ddd as the test starts, into a folder of this test's own under the build folder
   $cutDir = Join-Path $here '..\build\tests\manifest-test-cut'
   Remove-Item -Recurse -Force $cutDir -ErrorAction SilentlyContinue
   # A manifest world carries no state file, and test 8 needs rules in the world's own text. So the text cut is first.ddd with its
@@ -36,16 +36,16 @@ if (-not $World) {
   $inlineDir = Join-Path $here '..\build\tests\manifest-test-inline'
   Remove-Item -Recurse -Force $inlineDir -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force $inlineDir | Out-Null
-  $stateLines = @(Get-Content (Join-Path $here '..\worlds\first.state.ddd') | ForEach-Object { if ($_.Trim()) { '  ' + $_ } else { $_ } })
-  $firstLines = @(Get-Content (Join-Path $here '..\worlds\first.ddd') | Where-Object { $_ -notmatch '^\s*worldState\(file:' })
+  $stateLines = @(Get-Content (Join-Path $here 'fixtures\first.state.ddd') | ForEach-Object { if ($_.Trim()) { '  ' + $_ } else { $_ } })
+  $firstLines = @(Get-Content (Join-Path $here 'fixtures\first.ddd') | Where-Object { $_ -notmatch '^\s*worldState\(file:' })
   # (W514: the world is a block now, so the state lines go in before its closing brace)
   $last = $firstLines.Count - 1
   while ($last -ge 0 -and $firstLines[$last] -notmatch '^\}') { $last-- }
   Set-Content -Path (Join-Path $inlineDir 'first.ddd') -Value (@($firstLines[0..($last - 1)]) + $stateLines + @($firstLines[$last..($firstLines.Count - 1)])) -Encoding ascii
   python (Join-Path $here 'splitworld.py') (Join-Path $inlineDir 'first.ddd') $cutDir first | Out-Null
-  if ($LASTEXITCODE -ne 0) { Write-Output 'FAIL: splitworld.py could not cut worlds\first.ddd'; exit 1 }
+  if ($LASTEXITCODE -ne 0) { Write-Output 'FAIL: splitworld.py could not cut tools\fixtures\first.ddd'; exit 1 }
   $World = Join-Path $cutDir 'first.world'
-  Write-Output "cut worlds\first.ddd into $(@(Get-Content $World | Where-Object { $_ -match '^\S+ \d+ ' }).Count) files in $((Resolve-Path $cutDir).Path)"
+  Write-Output "cut tools\fixtures\first.ddd into $(@(Get-Content $World | Where-Object { $_ -match '^\S+ \d+ ' }).Count) files in $((Resolve-Path $cutDir).Path)"
 }
 $src = Split-Path -Parent (Resolve-Path $World).Path
 $name = Split-Path -Leaf $World
@@ -165,7 +165,7 @@ try {
   # 7. a world cut deeper (files of a part's children follow the file that opens the part): the file that opens a parent is left out
   $deep = Join-Path $tmp 'deep'
   $deepLocal = Join-Path $tmp 'deeplocal'
-  python (Join-Path $here 'splitworld.py') (Join-Path $here '..\worlds\first.ddd') $deep first --max-indent 4 | Out-Null
+  python (Join-Path $here 'splitworld.py') (Join-Path $here 'fixtures\first.ddd') $deep first --max-indent 4 | Out-Null
   Copy-Item $deep $deepLocal -Recurse
   $dl = @(Get-Content (Join-Path $deep 'first.world') | Where-Object { $_ -notmatch '^//' -and $_.Trim() })
   $victim = ''

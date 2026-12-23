@@ -22,7 +22,7 @@ function Run-Script($name, $world, $extra) {
 }
 function Lines($log, $pat) { @(Select-String -Path $log -Pattern $pat | ForEach-Object { $_.Line }) }
 
-$l = Run-Script 'fullview' 'worlds\first.ddd' @()
+$l = Run-Script 'fullview' 'tools\fixtures\first.ddd' @()
 Check 'fullview: shot 0 is 1280x720' ((Lines $l 'fullview-0-normal.bmp \(1280x720\)').Count -eq 1)
 Check 'fullview: F11 went to full view' ((Lines $l 'shell: full view on').Count -eq 1)
 Check 'fullview: Esc left full view' ((Lines $l 'shell: esc does [34]') -join ',' -match 'does 4')
@@ -37,7 +37,7 @@ function Box-Sum($file) {
 $a = Box-Sum (Join-Path $out 'fullview-1-line.bmp'); $b2 = Box-Sum (Join-Path $out 'fullview-2-faded.bmp')
 Check 'fullview: the line is drawn, then gone after its fade' ($a -ne $b2)
 
-$l = Run-Script 'esc' 'worlds\first.ddd' @()
+$l = Run-Script 'esc' 'tools\fixtures\first.ddd' @()
 Check 'esc: the menu opens, then closes (in that order)' ((Lines $l 'shell: (menu open|menu shut)') -join ',' -match 'menu open.*menu shut')
 Check 'esc: the first Esc is 5 (open), the second 2 (close)' ((Lines $l 'shell: esc does') -join ',' -match 'does 5.*does 2')
 # W407: the mouse stays free. Motion with no button held does not turn (the yaw in the step lines stays 0 up to "look on"); a right-drag does, and the release gives it back.
@@ -47,14 +47,14 @@ function Yaws($log, $stopAt) {
   foreach ($line in (Get-Content $log)) { if ($stopAt -and $line -match $stopAt) { break }; if ($line -match '^step \d+ feet .* yaw (-?[\d.]+)') { $y += [double]$Matches[1] } }
   $y
 }
-$l = Run-Script 'look' 'worlds\first.ddd' @()
+$l = Run-Script 'look' 'tools\fixtures\first.ddd' @()
 $free = @(Yaws $l 'shell: look on')
 Check 'look: free motion did not turn the view (yaw 0 until the look began)' ($free.Count -ge 2 -and @($free | Where-Object { $_ -ne 0 }).Count -eq 0)
 Check 'look: the right-drag turned it' (@(Yaws $l $null | Where-Object { $_ -ne 0 }).Count -ge 1)
 Check 'look: the look began and ended' ((Lines $l 'shell: look (on|off)') -join ',' -match 'look on.*look off')
 $env:PEGASUS_MUTANT = 'pointer-captured'
 $keep = $fail
-$l = Run-Script 'look' 'worlds\first.ddd' @()      # (its wait-log for "look on" gives up: the run's own checks are not the test's)
+$l = Run-Script 'look' 'tools\fixtures\first.ddd' @()      # (its wait-log for "look on" gives up: the run's own checks are not the test's)
 $fail = $keep
 Remove-Item Env:PEGASUS_MUTANT
 Check 'look MUTANT pointer-captured: free motion turned the view, and the test sees it' (@(Yaws $l $null | Where-Object { $_ -ne 0 }).Count -ge 1)
@@ -68,12 +68,12 @@ $l = Run-Script 'click' $clicks @()      # (its wait-log gives up after 60 s and
 $fail = $keep
 Remove-Item Env:PEGASUS_MUTANT
 Check 'click MUTANT pick-centre: the run does not press the boxes (the test sees it)' ((Lines $l '^sim: step .*lift by').Count -eq 0)
-$l = Run-Script 'back' 'worlds\portala.ddd' @()
+$l = Run-Script 'back' 'tools\fixtures\portala.ddd' @()
 Check 'back: the person crossed to portalb' ((Lines $l 'player: crossing to').Count -ge 1)
 Check 'back: the click on the strip went to Back (button 1)' ((Lines $l 'shell: strip button 1').Count -ge 1)
 Check 'back: and the person came back to portala' ((Lines $l 'player: crossing to') -join ',' -match 'portalb.*portala')
 $env:PEGASUS_INPUT_WORLD = 'key.escape=world.x;key.f11=world.x;primary=world.jump'
-$l = Run-Script 'reserved' 'worlds\first.ddd' @()
+$l = Run-Script 'reserved' 'tools\fixtures\first.ddd' @()
 Remove-Item Env:PEGASUS_INPUT_WORLD
 Check 'reserved: the world was refused Esc' ((Lines $l 'input: refused: key.escape is a reserved input').Count -eq 1)
 Check 'reserved: and F11 (not a slot)' ((Lines $l 'input: refused: key.f11').Count -eq 1)
@@ -82,22 +82,22 @@ Check 'reserved: Esc and F11 still did the shell''s' ((Lines $l 'shell: (esc doe
 
 # The portal page: bookmarks (portalb first, then 13 more so the list scrolls), the wheel, a row, the doorway
 $env:PEGASUS_BROWSER_FILE = Join-Path $out 'portal-person.txt'
-Set-Content $env:PEGASUS_BROWSER_FILE (@('bookmark worlds/portalb.ddd', 'place 3000 0 2000 0 worlds/portalb.ddd') + (1..13 | ForEach-Object { "bookmark worlds/filler$_.ddd" }))
-$l = Run-Script 'portal' 'worlds\portala.ddd' @()
+Set-Content $env:PEGASUS_BROWSER_FILE (@('bookmark tools/fixtures/portalb.ddd', 'place 3000 0 2000 0 tools/fixtures/portalb.ddd') + (1..13 | ForEach-Object { "bookmark worlds/filler$_.ddd" }))
+$l = Run-Script 'portal' 'tools\fixtures\portala.ddd' @()
 $env:PEGASUS_BROWSER_FILE = $testPerson
-Check 'portal: a doorway opened to portalb' ((Lines $l 'a doorway opens to worlds/portalb.ddd').Count -ge 1)
+Check 'portal: a doorway opened to portalb' ((Lines $l 'a doorway opens to tools/fixtures/portalb.ddd').Count -ge 1)
 Check 'portal: the person stepped into it and went through' ((Lines $l 'through the doorway').Count -ge 1)
 
 # W427: the menu and the portal by the mouse and the keys; the mutant menu-shortcut-dead (Ctrl+L ignored) must fail the same script
 $env:PEGASUS_BROWSER_FILE = Join-Path $out 'menu-person.txt'
 Set-Content $env:PEGASUS_BROWSER_FILE @('bookmark worlds/filler1.ddd')
-$l = Run-Script 'menu' 'worlds\first.ddd' @()
+$l = Run-Script 'menu' 'tools\fixtures\first.ddd' @()
 Check 'menu: the menu opened under Esc and the click on Go to a world opened the portal' ((Lines $l 'browser: portal opened').Count -ge 4)
 Check 'menu: Ctrl+D bookmarked the world' ((Lines $l 'browser: bookmarked').Count -eq 1)
 Check 'menu: a click off the card shut the menu' ((Lines $l 'shell: menu shut').Count -ge 4)
 $env:PEGASUS_MUTANT = 'menu-shortcut-dead'
 $mlog = Join-Path $out 'menu-mutant.log'
-$p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', 'worlds\first.ddd', '--drive', (Join-Path $here 'drive\menu.drive'), '--drive-log', $mlog, '--drive-dir', $out) `
+$p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', 'tools\fixtures\first.ddd', '--drive', (Join-Path $here 'drive\menu.drive'), '--drive-log', $mlog, '--drive-dir', $out) `
   -WorkingDirectory $pg -RedirectStandardOutput $mlog -RedirectStandardError "$mlog.err" -PassThru
 if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force }
 Remove-Item Env:PEGASUS_MUTANT

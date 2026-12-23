@@ -133,10 +133,10 @@ try {
   # token, and the service then ends every sign-in of the account.)
   [IO.File]::WriteAllText("$out\dirA\refresh.txt", $token)
   Remove-Item "$out\dirA\refresh.sec"
-  $srv0 = Start-P "server0" $srvExe @("--port", "0", "--loopback", "--world", "worlds\first.ddd", "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "900")
+  $srv0 = Start-P "server0" $srvExe @("--port", "0", "--loopback", "--world", "tools\fixtures\first.ddd", "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "900")
   $port0 = Bound-Port $srv0 "$out\server0.log" "Serving on UDP port "
   if ($port0 -eq 0) { Write-Host "first server did not start"; exit 1 }
-  $m = Start-P "clientM" $exe @("--no-audio", "--join", "127.0.0.1:$port0", "--world", "worlds\first.ddd", "--steps", "200", "--stand", "--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA", "--lock", "4321")
+  $m = Start-P "clientM" $exe @("--no-audio", "--join", "127.0.0.1:$port0", "--world", "tools\fixtures\first.ddd", "--steps", "200", "--stand", "--world-id", "test-world", "--account-url", $url, "--signin-dir", "$out\dirA", "--lock", "4321")
   Wait-Exit $m 120
   Wait-Exit $srv0 120
   Check "a refresh.txt signs in by refresh" ((Has "$out\clientM.log" "answering the server as the signed-in person") -and (Has "$out\server0.log" "joined.*signed in as \S+ \([^,]+\)\s*$"))
@@ -144,7 +144,7 @@ try {
   $next = Read-Token "$out\dirA"
   Check "the store holds the rotated token" ($next.Length -gt 20 -and $next -ne $token)
   if ($Mutant -ne "") { $env:PEGASUS_MUTANT = $Mutant }
-  $world = "worlds\first.ddd"
+  $world = "tools\fixtures\first.ddd"
   $srv = Start-P "server" $srvExe @("--port", "0", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--steps", "4200", $(if ($Mutant -eq "allow-guests") { "--allow-guests" }))
   Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
   $port = Bound-Port $srv "$out\server.log" "Serving on UDP port "

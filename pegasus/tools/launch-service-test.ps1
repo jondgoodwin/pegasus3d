@@ -27,7 +27,7 @@ $launch = "$out\test.launch"
 $lines = @(
   "log $out\logs", "path C:\libs\SDL3-3.4.16\lib\x64",
   "certificate $out\certs `"C:\Program Files\Git\usr\bin\openssl.exe`"",
-  "worlds $pg\worlds", "fileserver python -u $pg\tools\worldserve.py",
+  "worlds $pg\tools\fixtures", "fileserver python -u $pg\tools\worldserve.py",
   "server $srv port=17788 world=portala.ddd host=localhost --loopback --dev-names --allow-guests",
   "service $acc port=$Port log=account $Port $out\accounts.db",
   "browser --no-audio --world https://127.0.0.1:@FILEPORT@/portala.ddd")

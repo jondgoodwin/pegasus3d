@@ -26,7 +26,7 @@ function Run-Proof($tag, $target, $size, $secs, $verify, $shot) {
   $env:PEGASUS_CAPTURE_SIZE = $size
   if ($verify) { $env:PEGASUS_CAPTURE_VERIFY = '1' }
   $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "capture-cache-$PID"
-  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--panel-proof', 'capture', '--world', 'worlds\first.ddd') -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
+  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--panel-proof', 'capture', '--world', 'tools\fixtures\first.ddd') -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   Remove-Item Env:PEGASUS_XR_SIM, Env:PEGASUS_CAPTURE, Env:PEGASUS_CAPTURE_SIZE -ErrorAction SilentlyContinue
   Remove-Item Env:PEGASUS_CAPTURE_VERIFY -ErrorAction SilentlyContinue
   if (-not $p.WaitForExit(($secs + 90) * 1000)) { Stop-Process -Id $p.Id -Force; Write-Host "TIMEOUT: $tag" }
