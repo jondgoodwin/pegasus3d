@@ -15,6 +15,7 @@ $here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
+$fixtures = Join-Path $worlds '..\tools\fixtures'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 
 $tmp = Join-Path $env:TEMP "press-once-test-$PID"
@@ -117,7 +118,7 @@ try {
   $dir = Join-Path $tmp 'w'
   New-Item -ItemType Directory -Force $dir | Out-Null
   $udp = Free-Udp
-  $a = (Get-Content (Join-Path $worlds 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: chessg' -replace '(?m)^world portala\b', 'world chessa' -replace 'at: \(16, 0, 5\.6\)', 'at: (3, 0, 5.6)'
+  $a = (Get-Content (Join-Path $fixtures 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: chessg' -replace '(?m)^world portala\b', 'world chessa' -replace 'at: \(16, 0, 5\.6\)', 'at: (3, 0, 5.6)'
   Set-Content -Path (Join-Path $dir 'chessa.ddd') -Value $a -NoNewline
   $g = (Get-Content (Join-Path $worlds 'chess.ddd') -Raw) -replace '(?m)^world chess\b', 'world chessg' -replace 'worldState\(file: "chess\.state\.ddd"\)', "worldState(server: `"localhost:$udp`")"
   $g = $g -replace 'eye: 3\.2 m', 'eye: 24 m'

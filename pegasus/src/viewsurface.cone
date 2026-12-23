@@ -1,0 +1,454 @@
+// View surfaces (W528): a part's surface that shows the scene drawn again from another camera. Two kinds so far, a MIRROR (the viewer's
+// eye reflected about the surface's plane) and a CAMERA SCREEN (a fixed camera, a place and a direction: a security camera). The portal's
+// camera rule is not here, but it is the same piece with a moved camera. Ported from the island browser's viewsurface.cone, its general
+// part only; the render package owns the views (RenderView), the reflected camera (Camera.reflectedAbout) and the screen's material
+// (ViewMaterials.screenMaterial); Pegasus owns which part is a view surface. The piece is three steps, and only the first differs by kind:
+//
+//   1. WHICH CAMERA. A mirror's is the viewer's own reflected about the surface's plane (an oblique near plane: nothing behind the
+//      plane is drawn); a screen's is its own, fixed, whoever looks.
+//   2. DRAW THE SCENE AGAIN from it into the surface's own texture (one RenderView a surface, or one an eye for a mirror in the headset),
+//      before the frame's own draw: the picture is the size the surface's window on the screen needs (`wantedSize`, `windowOf`), and the
+//      view draws every layer but the surface's own, so a surface is not in its own picture.
+//   3. SHOW THE PICTURE. A mirror reads it at the fragment's own place in the frame (viewsurface.slang: the render package's mirror
+//      material, with a window crop it has not, so the picture is the size of the pane and not of the frame); a screen reads it at the
+//      quad's uv through the render package's `screenMaterial` (the quad's uvs are ours, v up: W526's `addGpuTexture` is for the kit's
+//      textures, whose v runs down).
+//
+// THE HEADSET. A mirror reads its picture at the pixel it draws, so each eye needs its own picture from its own eye: a mirror has a view
+// and a material for each eye, each eye's quad on a layer of its own (the render package's stereoviews test shows this), and `selectEye`
+// leaves the other eye's quad out of the eye's draw. A screen is one picture for both eyes: one view, one quad.
+//
+// LAYERS. Everything the world draws is on layer bit 0. A surface's items are on layers of their own (`surfaceLayer`: bits 1 and up, two
+// for each surface, one an eye), and a surface's views draw everything but its own layers.
+//
+// The surface is a unit plane (x and z from -1 to 1, facing +y: its normal, the pane's front) placed by a model matrix: `viewModel` turns
+// it to stand on a wall, facing a horizontal direction.
+
+const VIEW_WINDOW_MARGIN: f32 = 0.03;        // how far past the surface's screen rectangle the window reaches (frame clip space)
+const VIEW_PICTURE_MIN: u32 = 32u32;         // the smallest and largest side of a picture, texels
+const VIEW_PICTURE_MAX: u32 = 4096u32;
+const VIEW_PICTURE_SLACK: u32 = 4u32;        // how much bigger than wanted a picture may stay before it is remade smaller
+const VIEW_PICTURE_SKIP_PIXELS: f32 = 10.;   // a window smaller than this on both sides is given no new picture
+const VIEW_MAX_SURFACES: usize = 15usize;    // two layers each, above layer bit 0
+const VIEW_NO_ITEM: usize = 0xffffffffusize;
+
+pub const VIEW_MIRROR = 1u32;
+pub const VIEW_SCREEN = 2u32;
+
+// One picture of a surface: a mirror's for one eye, or a screen's one
+struct EyeView {
+  view: RenderView;
+  shows: MaterialHandle;       // the material showing the picture
+  window: Vec4;                // the picture's window on the frame: middle x, y and half sizes, clip space
+  fresh: bool;                 // 'plan' has found a window for this frame
+  item: usize;                 // its item in the frame's draw list
+}
+
+struct ViewRow {
+  kind: u32;
+  tint: Color;
+  model: Mat4;                 // the quad's world matrix
+  aim: Camera;                 // a screen's own camera
+  aspect: f32;                 // a screen's picture: its width over its height
+  pictures: List[EyeView];
+  drawn: u64;                  // pictures drawn, ever
+}
+
+// The layer bit of the surface 'row''s item for 'eye'
+pub fn surfaceLayer(row: usize, eye: u32) u32 { 1u32 << (1u32 + 2u32 * u32.from(row) + eye) }
+
+// Both layers of the surface 'row'
+pub fn surfaceLayers(row: usize) u32 { 3u32 << (1u32 + 2u32 * u32.from(row)) }
+
+// The surfaces in Pegasus, and the pictures they draw
+pub struct ViewSurfaces {
+  eyes: u32;                   // 1 on the desktop, 2 in the headset (a mirror has a picture each)
+  pipeline: PipelineHandle;    // the mirror's
+  materials: ViewMaterials;    // the screen's
+  ready: bool;
+  mesh: MeshHandle;
+  meshMade: bool;
+  rows: List[ViewRow];
+  pub pictures: u32 = 0u32;    // pictures drawn at the last frame
+  pub scale: f32 = 1.;         // a picture's sharpness against the frame's
+  // PEGASUS_VIEW_TIMING=1: each picture is timed on the GPU (timestamps round its pass), the device waited idle after it, which slows the
+  // frame: for measuring a picture's cost, not for playing
+  pub timing: bool = false;
+  pub gpuNs: f64 = 0.0;        // the GPU time of the pictures timed, and how many
+  pub gpuPictures: u64 = 0u64;
+  pub lastTexels: u64 = 0u64;  // the texels of the pictures drawn at the last frame
+
+  pub fn make(eyes: u32) ViewSurfaces {
+    var s = ViewSurfaces(eyes, PipelineHandle.none(), ViewMaterials(PipelineHandle.none(), PipelineHandle.none()), false, MeshHandle.none(), false, List[ViewRow]());
+    let e = libc.getenv("PEGASUS_VIEW_TIMING");
+    if (e as usize) != 0usize { s.timing = libc.strcmp(cstr.fromPtr(e), "1") == 0i32; }
+    s
+  }
+
+  pub fn count(self: &) usize { rows.len() }
+
+  // PEGASUS_VIEW_TIMING=1: the GPU time of the pictures timed (the mean of each kind is told by the proof's own runs: one surface each)
+  pub fn report(self: &) {
+    if !timing || gpuPictures == 0u64 { return; }
+    print <- "views: "; print <- gpuPictures; print <- " pictures timed on the GPU, "; print <- f32.from(gpuNs / f64.from(gpuPictures) * 1.0e-6);
+    print <- " ms each (last picture "; print <- lastTexels; print <- " texels)\n";
+  }
+
+  fn prepare(self: &uni, renderer: &uni Renderer, device: &uni Device) {
+    if ready { return; }
+    let textures = [TEXTURE_SAMPLE_TYPE_FLOAT];
+    let desc = CustomPipeline(spirv: &VIEWSURFACE_SPIRV, fragmentEntryPoint: "mirrorFragment", textures: &textures, streams: 1u32, paramBytes: 64u64);
+    pipeline = renderer.addPipeline(device, &desc);
+    materials = ViewMaterials.create(renderer, device);
+    var m = viewPlane();
+    mesh = renderer.addMesh(device, &m);
+    ready = true;
+  }
+
+  // A surface of 'kind' placed by 'model', tinted 'tint', its pictures made small now and sized by 'plan' when it is seen. A screen is given
+  // its camera 'aim' and its picture's shape 'aspect'. Its row (at most VIEW_MAX_SURFACES), or the count if there is no room.
+  fn define(self: &uni, renderer: &uni Renderer, device: &uni Device, kind: u32, model: Mat4, tint: Color, aim: Camera, aspect: f32) usize {
+    if rows.len() >= VIEW_MAX_SURFACES { return VIEW_MAX_SURFACES; }
+    self.prepare(renderer, device);
+    var row = ViewRow(kind, tint, model, aim, aspect, List[EyeView](), 0u64);
+    let n = if kind == VIEW_MIRROR { eyes } else { 1u32 };
+    var e = 0u32;
+    while e < n {
+      let w = if kind == VIEW_MIRROR { VIEW_PICTURE_MIN } else { pictureWidth(VIEW_PICTURE_MIN, aspect) };
+      let view = surfaceView(timing, renderer, device, w, VIEW_PICTURE_MIN, surfaceLayers(rows.len()));
+      let shows = self.materialFor(kind, renderer, device, view.color, tint, Vec4(0., 0., 1., 1.));
+      row.pictures.push(EyeView(view, shows, Vec4(0., 0., 1., 1.), false, VIEW_NO_ITEM));
+      e = e + 1u32;
+    }
+    rows.push(row);
+    rows.len() - 1usize
+  }
+
+  pub fn addMirror(self: &uni, renderer: &uni Renderer, device: &uni Device, model: Mat4, tint: Color) usize {
+    self.define(renderer, device, VIEW_MIRROR, model, tint, Camera.make(), 1.)
+  }
+
+  // A screen showing the scene from 'from' toward 'target' (field of view 'fov', radians, vertical), its width over its height 'aspect'
+  pub fn addScreen(self: &uni, renderer: &uni Renderer, device: &uni Device, model: Mat4, tint: Color, from: Vec3, target: Vec3, fov: f32, aspect: f32) usize {
+    var cam = Camera.make();
+    cam.fov = fov;
+    cam.near = 0.1;
+    cam.far = 500.;
+    cam.lookAt(from, target, Vec3(0., 1., 0.));
+    self.define(renderer, device, VIEW_SCREEN, model, tint, cam, aspect)
+  }
+
+  fn materialFor(self: &, kind: u32, renderer: &uni Renderer, device: &uni Device, picture: TextureHandle, tint: Color, window: Vec4) MaterialHandle {
+    viewMaterial(kind, pipeline, &materials, renderer, device, picture, tint, window)
+  }
+
+  // Put each surface's items in the draw list (after the list was cleared and the world added): a mirror's for each eye, a screen's one,
+  // each on its own layer. Their places in the list are kept for 'selectEye' and 'draw'.
+  pub fn addItems(self: &uni, list: &uni DrawList) {
+    var r = 0usize;
+    while r < rows.len() {
+      let row = &uni rows.viewUni()[r];
+      var e = 0usize;
+      while e < row.pictures.len() {
+        let p = &uni row.pictures.viewUni()[e];
+        list.add(mesh, p.shows, row.model);
+        p.item = list.len() - 1usize;
+        var it = *list.items[p.item];
+        it.layers = surfaceLayer(r, u32.from(e));
+        list.items.set(p.item, it);
+        e = e + 1usize;
+      }
+      r = r + 1usize;
+    }
+  }
+
+  // The draw list is for 'eye': a mirror's quad of another eye is left out (made a point, which draws nothing)
+  pub fn selectEye(self: &uni, list: &uni DrawList, eye: u32) {
+    var r = 0usize;
+    while r < rows.len() {
+      let row = &rows.viewUni()[r];
+      var e = 0usize;
+      while e < row.pictures.len() {
+        let p = &row.pictures[e];
+        if p.item < list.len() {
+          var it = *list.items[p.item];
+          it.model = if u32.from(e) == eye || row.kind == VIEW_SCREEN { row.model } else { hiddenModel(&row.model) };
+          list.items.set(p.item, it);
+        }
+        e = e + 1usize;
+      }
+      r = r + 1usize;
+    }
+  }
+
+  // Before the draw list is drawn, once a frame (and for each eye in a headset): the pictures this frame's 'camera' needs, drawn from the
+  // cameras their surfaces give, of 'list'. 'eye' is the eye 'camera' is (0 on the desktop); a screen's picture is drawn once, for the first
+  // eye. 'width' and 'height' are the frame's. How many pictures were drawn. The materials the pictures were remade with are put in 'list'.
+  pub fn draw(self: &uni, renderer: &uni Renderer, device: &uni Device, camera: &Camera, eye: u32, light: &Light, list: &uni DrawList,
+      width: u32, height: u32) u32 {
+    var drawn = 0u32;
+    var texels = 0u64;
+    let mirrorPipeline = pipeline;     // (copies: 'rows' is borrowed whole below)
+    let screens = materials;
+    let eyePos = camera.position();
+    let aspect = f32.from(width) / f32.from(height);
+    let viewProjection = camera.projectionMatrix(aspect) * camera.viewMatrix();
+    // (screens first: a mirror may show a screen)
+    var pass = 0u32;
+    while pass < 2u32 {
+      let kind = if pass == 0u32 { VIEW_SCREEN } else { VIEW_MIRROR };
+      pass = pass + 1u32;
+      var r = 0usize;
+      while r < rows.len() {
+        let row = &uni rows.viewUni()[r];
+        let at = if kind == VIEW_MIRROR { usize.from(eye) } else { 0usize };
+        if row.kind != kind || at >= row.pictures.len() || (kind == VIEW_SCREEN && eye != 0u32) { r = r + 1usize; continue; }
+        let p = &uni row.pictures.viewUni()[at];
+        p.fresh = false;
+        if !viewWanted(&row.model, eyePos, &viewProjection) { r = r + 1usize; continue; }
+        let window = windowOf(&viewProjection, &row.model);
+        if window.z * f32.from(width) < VIEW_PICTURE_SKIP_PIXELS && window.w * f32.from(height) < VIEW_PICTURE_SKIP_PIXELS { r = r + 1usize; continue; }
+        // The picture the window needs, remade when the old one does not fit
+        let wantH = wantedSize(scale, window.w, height);
+        let wantW = if kind == VIEW_MIRROR { wantedSize(scale, window.z, width) } else { pictureWidth(wantH, row.aspect) };
+        let vw = p.view.width;
+        let vh = p.view.height;
+        var tw = vw;
+        var th = vh;
+        if wantW > vw || wantW * VIEW_PICTURE_SLACK <= vw { tw = wantW; }
+        if wantH > vh || wantH * VIEW_PICTURE_SLACK <= vh { th = wantH; }
+        if tw != vw || th != vh {
+          device.waitIdle();       // (the picture let go may be in use by the frame before)
+          renderer.removeMaterial(device, p.shows);
+          p.view.release(renderer, device);
+          p.view = surfaceView(timing, renderer, device, tw, th, surfaceLayers(r));
+          p.shows = viewMaterial(row.kind, mirrorPipeline, &screens, renderer, device, p.view.color, row.tint, window);
+          if p.item < list.len() {
+            var it = *list.items[p.item];
+            it.material = p.shows;
+            list.items.set(p.item, it);
+          }
+        }
+        // The camera of the picture
+        var other = if kind == VIEW_SCREEN { row.aim } else { cameraThrough(&row.model, camera) };
+        if kind == VIEW_MIRROR {
+          other.far = camera.far;
+          p.window = Vec4(window.x, window.y, f32.from(tw) / (f32.from(width) * scale), f32.from(th) / (f32.from(height) * scale));
+          fitWindow(&uni other, camera.fov, p.window, false, 0., 0.);
+          let params = [row.tint.red, row.tint.green, row.tint.blue, 1.,  p.window.x, p.window.y, 1. / p.window.z, 1. / p.window.w,
+            0., 0., 0., 0.,  0., 0., 0., 0.];
+          renderer.setCustomParams(device, p.shows, &params);
+        }
+        p.fresh = true;
+        p.view.render(renderer, device, &other, light, list, DEFAULT_MAX_NEST);
+        if timing {
+          device.waitIdle();
+          gpuNs = gpuNs + p.view.gpuNanoseconds(device);
+          gpuPictures = gpuPictures + 1u64;
+        }
+        row.drawn = row.drawn + 1u64;
+        texels = texels + u64.from(p.view.width) * u64.from(p.view.height);
+        drawn = drawn + 1u32;
+        r = r + 1usize;
+      }
+    }
+    pictures = drawn;
+    lastTexels = texels;
+    drawn
+  }
+}
+
+// The material of a surface of 'kind' showing 'picture': a screen's the render package's, a mirror's ours
+fn viewMaterial(kind: u32, pipeline: PipelineHandle, screens: &ViewMaterials, renderer: &uni Renderer, device: &uni Device, picture: TextureHandle,
+    tint: Color, window: Vec4) MaterialHandle {
+  if kind == VIEW_SCREEN { return screens.screenMaterial(renderer, device, picture, tint); }
+  mirrorMaterial(pipeline, renderer, device, picture, tint, window)
+}
+
+// The mirror's material: the picture, tinted, read at the 'window' (viewsurface.slang)
+fn mirrorMaterial(pipeline: PipelineHandle, renderer: &uni Renderer, device: &uni Device, picture: TextureHandle, tint: Color, window: Vec4) MaterialHandle {
+  let params = [tint.red, tint.green, tint.blue, 1.,  window.x, window.y, 1. / window.z, 1. / window.w,  0., 0., 0., 0.,  0., 0., 0., 0.];
+  let maps = [picture];
+  renderer.addCustomMaterial(device, pipeline, &params, &maps)
+}
+
+fn surfaceView(timing: bool, renderer: &uni Renderer, device: &uni Device, w: u32, h: u32, own: u32) RenderView {
+  var view = RenderView.create(renderer, device, w, h);
+  view.layerMask = viewMask(own);
+  if timing { view.enableTiming(device); }
+  view
+}
+
+// What a surface's views draw: every layer but its own 'own', so a surface is not in its own picture
+// (PEGASUS_MUTANT=view-own-layer keeps its own: the check must fail)
+fn viewMask(own: u32) u32 {
+  if mutantIs("view-own-layer") { return 0xffffffffu32; }
+  0xffffffffu32 & ~own
+}
+
+// Whether the surface placed by 'model' needs a picture for the eye at 'eyePos' whose frame is 'viewProjection': it faces the eye (a
+// mirror's back is never seen) and is in the frame (PEGASUS_MUTANT=view-back-drawn ignores which way it faces: the check must fail)
+fn viewWanted(model: &Mat4, eyePos: Vec3, viewProjection: &Mat4) bool {
+  (facesEye(model, eyePos) || mutantIs("view-back-drawn")) && inFrustum(viewProjection, model)
+}
+
+// The width of a picture 'h' tall of the shape 'aspect' (width over height)
+fn pictureWidth(h: u32, aspect: f32) u32 {
+  let w = u32.from((f32.from(h) * aspect + 0.5).floor());
+  if w < VIEW_PICTURE_MIN { VIEW_PICTURE_MIN } else { w }
+}
+
+// The size of a picture wanted for a window of half size 'half' (clip space) on a frame 'frame' pixels across: a power of two, so it is
+// remade seldom
+fn wantedSize(scale: f32, half: f32, frame: u32) u32 {
+  let texels = half * f32.from(frame) * scale;
+  var n = VIEW_PICTURE_MIN;
+  while f32.from(n) < texels && n < VIEW_PICTURE_MAX { n = n * 2u32; }
+  n
+}
+
+// ---- the quad ----
+
+// The unit plane of a surface: x and z from -1 to 1, facing +y, and its uvs as a screen on it is read from the front (a surface
+// placed by 'viewModel': u grows to the right of the viewer, v up)
+fn viewPlane() Mesh {
+  var m = Mesh();
+  m.positions.push(Vec3(-1., 0., 1.));
+  m.positions.push(Vec3(1., 0., 1.));
+  m.positions.push(Vec3(1., 0., -1.));
+  m.positions.push(Vec3(-1., 0., -1.));
+  var i = 0;
+  while i < 4 { m.normals.push(Vec3(0., 1., 0.)); i = i + 1; }
+  m.uvs.push(Vec2(1., 1.));
+  m.uvs.push(Vec2(0., 1.));
+  m.uvs.push(Vec2(0., 0.));
+  m.uvs.push(Vec2(1., 0.));
+  m.indices.push(0u32); m.indices.push(1u32); m.indices.push(2u32);
+  m.indices.push(0u32); m.indices.push(2u32); m.indices.push(3u32);
+  m
+}
+
+// The model of a surface with its middle at 'at', half width 'hw' and half height 'hh', standing upright, its front toward 'face' (a
+// horizontal direction): the plane turned about x by -90 degrees (up its z, its front toward -z), then about y to face
+pub fn viewModel(at: Vec3, face: Vec3, hw: f32, hh: f32) Mat4 {
+  let yaw = atan2(0. - face.x, 0. - face.z);
+  let turn = Quat.fromEulerYxz(Vec3(0., yaw, 0.)) * Quat.angleAxis(0. - 1.5707963, Vec3(1., 0., 0.));
+  Mat4.fromTrs(at, turn, Vec3(hw, 1., hh))
+}
+
+// The same quad drawn as nothing: the middle, scaled to a point
+fn hiddenModel(model: &Mat4) Mat4 {
+  Mat4.fromTrs(Vec3(model.m[12], model.m[13], model.m[14]), Quat.identity(), Vec3(0., 0., 0.))
+}
+
+// ---- Step 1: which camera ----
+
+// The plane of a surface placed by 'model': through its place, facing its +y (the plane mesh's front), turned to face 'eye': (n, d) with
+// n.p + d = 0 on the plane and the eye on the positive side
+fn surfacePlane(model: &Mat4, eye: Vec3) Vec4 {
+  let point = Vec3(model.m[12], model.m[13], model.m[14]);
+  let normal = Vec3(model.m[4], model.m[5], model.m[6]);
+  mirrorPlane(point, normal, eye)
+}
+
+// Whether the surface placed by 'model' faces 'eye' (its back is never seen: the item is culled, and no picture is drawn for it)
+fn facesEye(model: &Mat4, eye: Vec3) bool {
+  let point = Vec3(model.m[12], model.m[13], model.m[14]);
+  let normal = Vec3(model.m[4], model.m[5], model.m[6]).normalize();
+  normal.dot(eye - point) > 0.
+}
+
+// The camera whose picture a mirror placed by 'model' shows, for a viewer seeing it through 'camera'
+fn cameraThrough(model: &Mat4, camera: &Camera) Camera {
+  camera.reflectedAbout(surfacePlane(model, camera.position()))
+}
+
+// ---- Seen or not ----
+
+fn clipOf(m: &Mat4, p: Vec3) Vec4 {
+  Vec4(m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z + m.m[12], m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z + m.m[13],
+    m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z + m.m[14], m.m[3] * p.x + m.m[7] * p.y + m.m[11] * p.z + m.m[15])
+}
+
+// Whether any part of the surface's quad (-1 to 1 in x and z of its frame) is inside the frustum of the viewer matrix 'viewProjection'
+// (conservative: false only if all four corners lie past one plane)
+fn inFrustum(viewProjection: &Mat4, model: &Mat4) bool {
+  var all = 0xffu32;
+  var c = 0u32;
+  while c < 4u32 {
+    let sx = if (c & 1u32) == 0u32 { -1.f } else { 1. };
+    let sz = if (c & 2u32) == 0u32 { -1.f } else { 1. };
+    let world = clipOf(model, Vec3(sx, 0., sz));
+    let p = clipOf(viewProjection, Vec3(world.x, world.y, world.z));
+    var code = 0u32;
+    if p.x < 0. - p.w { code = code | 1u32; }
+    if p.x > p.w { code = code | 2u32; }
+    if p.y < 0. - p.w { code = code | 4u32; }
+    if p.y > p.w { code = code | 8u32; }
+    if p.z < 0. && p.w <= 0.0001 { code = code | 16u32; }
+    if p.z > p.w { code = code | 32u32; }
+    all = all & code;
+    c = c + 1u32;
+  }
+  all == 0u32
+}
+
+fn viewAtLeast(v: f32, lo: f32) f32 { if v < lo { lo } else { v } }
+
+// The window of the surface placed by 'model' on the frame of 'viewProjection': the rectangle of its four corners (and a margin) in clip
+// space, as its middle and half sizes; the whole frame if a corner is behind the eye or too near it
+fn windowOf(viewProjection: &Mat4, model: &Mat4) Vec4 {
+  var x0 = 1000.f;
+  var x1 = -1000.f;
+  var y0 = 1000.f;
+  var y1 = -1000.f;
+  var c = 0u32;
+  while c < 4u32 {
+    let sx = if (c & 1u32) == 0u32 { -1.f } else { 1. };
+    let sz = if (c & 2u32) == 0u32 { -1.f } else { 1. };
+    let world = clipOf(model, Vec3(sx, 0., sz));
+    let p = clipOf(viewProjection, Vec3(world.x, world.y, world.z));
+    if p.w < 0.05 { return Vec4(0., 0., 1., 1.); }
+    let nx = p.x / p.w;
+    let ny = p.y / p.w;
+    if nx < x0 { x0 = nx; }
+    if nx > x1 { x1 = nx; }
+    if ny < y0 { y0 = ny; }
+    if ny > y1 { y1 = ny; }
+    c = c + 1u32;
+  }
+  x0 = viewAtLeast(x0 - VIEW_WINDOW_MARGIN, -1.);
+  y0 = viewAtLeast(y0 - VIEW_WINDOW_MARGIN, -1.);
+  x1 = 1. - viewAtLeast(1. - (x1 + VIEW_WINDOW_MARGIN), 0.);
+  y1 = 1. - viewAtLeast(1. - (y1 + VIEW_WINDOW_MARGIN), 0.);
+  let hx = viewAtLeast((x1 - x0) * 0.5, 0.01);
+  let hy = viewAtLeast((y1 - y0) * 0.5, 0.01);
+  Vec4((x0 + x1) * 0.5, (y0 + y1) * 0.5, hx, hy)
+}
+
+// The camera of a mirror's picture cut to the window 'win' of the frame (middle x, y and half sizes, clip space; the frame's field of view
+// 'fov'): the field of view narrowed to the window's height, its middle brought to the middle of the picture by the camera's jitter. A
+// headset eye's off-axis frustum (four tangents) is cut to the window's sub-range of tangents instead (Camera.fov is not read by an
+// off-axis projection). The picture's own aspect is the window's (its texture's size is made to be); viewsurface.slang reads it back.
+fn fitWindow(other: &uni Camera, fov: f32, win: Vec4, portal: bool, jitterX: f32, jitterY: f32) {
+  let sx = if portal { 1.f } else { -1. };
+  if other.offAxis {
+    let l = other.tanLeft;
+    let r = other.tanRight;
+    let b = other.tanDown;
+    let t = other.tanUp;
+    other.tanLeft = l + (win.x - win.z + 1.) * 0.5 * (r - l);
+    other.tanRight = l + (win.x + win.z + 1.) * 0.5 * (r - l);
+    other.tanDown = b + (win.y - win.w + 1.) * 0.5 * (t - b);
+    other.tanUp = b + (win.y + win.w + 1.) * 0.5 * (t - b);
+    let reach = if other.tanUp > 0. - other.tanDown { other.tanUp } else { 0. - other.tanDown };
+    other.fov = 2. * reach.atan();
+    other.jitterX = sx * jitterX / win.z;
+    other.jitterY = jitterY / win.w;
+    return;
+  }
+  let half = tan(fov * 0.5);
+  other.fov = 2. * (win.w * half).atan2(1.);
+  other.jitterX = (sx * jitterX - (if portal { win.x } else { 0. - win.x })) / win.z;
+  other.jitterY = (jitterY - win.y) / win.w;
+}

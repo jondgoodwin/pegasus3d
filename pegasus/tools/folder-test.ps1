@@ -1,5 +1,5 @@
 # A server that reads its world from a folder (W160), end to end on loopback. Run from anywhere:  pwsh tools\folder-test.ps1 [-Url ADDRESS]
-# The folder is pegasus\worlds; clients fetch the world from -Url (default: the folder itself, served on loopback), over https:
+# The folder is pegasus\tools\fixtures; clients fetch the world from -Url (default: the folder itself, served on loopback), over https:
 # 1. the folder-served server: a client with no copy of the world (--world-from-server) is told the address, fetches from there,
 #    and joins; its checks pass and `check part hashes` reports 0 differences;
 # 2. a file of the folder changes (a copy of the folder is used for this): a NEW instance starts from it on the next port, the running
@@ -7,13 +7,13 @@
 # 3. a client with the old definition (from the address, which the copy no longer matches) is refused by the new instance, with the
 #    reason said on the server's side and on the client's.
 # Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
-param([string]$Url = '')   # left out: this tree's own first.ddd over loopback https; give Jon's server (https://ddd.jondgoodwin.com/pegasus/worlds/first.ddd) to test the published copy
+param([string]$Url = '')   # left out: this tree's own first.ddd over loopback https; give Jon's server (https://ddd.jondgoodwin.com/pegasus/tools/fixtures/first.ddd) to test the published copy
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'
 if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
-$worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
+$worlds = (Resolve-Path (Join-Path $here 'fixtures')).Path
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
 if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }

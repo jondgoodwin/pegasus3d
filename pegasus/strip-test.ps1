@@ -12,7 +12,7 @@ $bad = 0
 function Invoke-Case($name, $vars, $more) {
   Remove-Item $env:PEGASUS_BROWSER_FILE -ErrorAction SilentlyContinue
   foreach ($k in $vars.Keys) { Set-Item "env:$k" $vars[$k] }
-  try { $text = & .\build\release\pegasus.exe --world worlds/portala.ddd --cross-at 60 --steps 900 @more 2>&1 | Out-String }
+  try { $text = & .\build\release\pegasus.exe --world tools/fixtures/portala.ddd --cross-at 60 --steps 900 @more 2>&1 | Out-String }
   finally { foreach ($k in $vars.Keys) { Remove-Item "env:$k" } }
   Set-Content (Join-Path $out "$name.log") $text
   $text
@@ -40,6 +40,6 @@ $slow = @{ PEGASUS_HOLD_ADMIT = '1'; PEGASUS_STOP_AT = '730'; PEGASUS_HOLD_FAR_B
 Confirm-Case 'stop, far builds held: the retired world delivers nothing' (Test-Stayed (Invoke-Case 'retired' $slow @('--no-proximity')))
 Confirm-Case 'mutant retired-world-delivers fails it' (-not (Test-Stayed (Invoke-Case 'mut-retired' ($slow + @{ PEGASUS_MUTANT = 'retired-world-delivers' }) @('--no-proximity'))))
 $back = Invoke-Case 'back' @{ PEGASUS_BACK_AT = '120' } @()
-Confirm-Case 'back crosses to the first world, where the person left it' ($back -match 'back to where the person left' -and $back -match 'travels to worlds/portala\.ddd' -and $back -match 'inhabits zone 2')
+Confirm-Case 'back crosses to the first world, where the person left it' ($back -match 'back to where the person left' -and $back -match 'travels to tools/fixtures/portala\.ddd' -and $back -match 'inhabits zone 2')
 "logs in $out"
 exit $bad

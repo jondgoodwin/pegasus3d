@@ -52,7 +52,7 @@ try {
   $end = (Get-Date).AddSeconds(60)
   do { Start-Sleep -Milliseconds 500; try { Invoke-WebRequest "$url/jwks.json" -OutFile "$out\jwks.json" -UseBasicParsing } catch {} }
   until ((Test-Path "$out\jwks.json") -or (Get-Date) -gt $end)
-  $world = "worlds\first.ddd"
+  $world = "tools\fixtures\first.ddd"
   $srv = Start-P "server" $srvExe @("--port", "0", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--allow-guests", "--steps", "9000")
   $port = Bound-Port $srv "$out\server.log" "Serving on UDP port "
   if ($port -eq 0) { throw "the server did not start" }

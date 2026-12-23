@@ -54,7 +54,7 @@ function Start-Stack($tag, $approvedOnly) {
   $url = "http://127.0.0.1:$aport"
   $end = (Get-Date).AddSeconds(60)
   do { Start-Sleep -Milliseconds 500; try { Invoke-WebRequest "$url/jwks.json" -OutFile "$st\jwks.json" -UseBasicParsing } catch {} } until ((Test-Path "$st\jwks.json") -or (Get-Date) -gt $end)
-  $srv = Start-P $st 'server' $srvExe @('--port', '0', '--loopback', '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-keys', "$st\jwks.json", '--allow-guests', '--steps', '9000')
+  $srv = Start-P $st 'server' $srvExe @('--port', '0', '--loopback', '--world', 'tools\fixtures\first.ddd', '--world-id', 'test-world', '--account-keys', "$st\jwks.json", '--allow-guests', '--steps', '9000')
   $port = Wait-Port $srv "$st\server.log" 'Serving on UDP port (\d+)'
   if ($port -eq 0) { throw 'the server did not start' }
   @{ st = $st; url = $url; port = $port }
@@ -72,7 +72,7 @@ function Run-Flow($stk, $drive, $moreName, $how, $mutant, [bool]$noCode = $false
   $script = Join-Path $out "$drive-run.drive"
   $signX = [int]($w - 85 * $sc); $circX = [int]($w - 60 * $sc); $yy = [int](22 * $sc)
   (Get-Content (Join-Path $here "drive\$drive.drive")) -replace '^click 1200 22$', "click $signX $yy" -replace '^click 1220 22$', "click $circX $yy" | Set-Content $script
-  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$($stk.port)", '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-url', $stk.url, '--signin-dir', "$st\dir", '--drive', $script, '--drive-log', $log, '--drive-dir', $out) `
+  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$($stk.port)", '--world', 'tools\fixtures\first.ddd', '--world-id', 'test-world', '--account-url', $stk.url, '--signin-dir', "$st\dir", '--drive', $script, '--drive-log', $log, '--drive-dir', $out) `
     -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   $script:procs += $p
   if ($mutant) { Remove-Item Env:PEGASUS_MUTANT }
