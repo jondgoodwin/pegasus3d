@@ -44,7 +44,7 @@ $script:n = 0
 # Run one step: a precondition (a file that must exist, or ''), the program and its arguments, the folder to run in.
 function Step([string]$Name, [string]$Needs, [string]$Prog, [string[]]$ArgList, [string]$Cwd) {
   $script:n++
-  $lim = if ($Name -like 'build-*' -or $Name -eq 'sqlite') { $buildMin } else { $limitMin }
+  $lim = if ($Name -like 'build-*') { $buildMin } else { $limitMin }
   $log = Join-Path $LogDir ('{0:D2}-{1}.log' -f $script:n, $Name)
   $sw = [Diagnostics.Stopwatch]::StartNew()
   $rc = 1
@@ -64,9 +64,6 @@ function Step([string]$Name, [string]$Needs, [string]$Prog, [string[]]$ArgList, 
 }
 
 # 1. builds (the build scripts' own settings; congo's exit code is the step's; no hub refresh)
-if (-not (Test-Path "$tree\sqlite\c\out\sqlite3.lib")) {
-  Step 'sqlite' '' $pwsh @('-NoProfile', '-File', "$tree\sqlite\build-lib.ps1") $tree
-}
 Step 'build-pegasus' $congo $py @($congo, 'build', '--release') "$tree\pegasus"
 if (Test-Path $xrLoader) { Copy-Item $xrLoader "$tree\pegasus\build\release\" -Force }   # beside the exe, as pegasus\build.ps1 does
 Step 'build-server' $congo $py @($congo, 'build', '--release') "$tree\pegasusserver"
@@ -82,10 +79,9 @@ foreach ($t in 'gallery-test', 'chess-test', 'store-test', 'gallery-store-test',
   Step $t "$tree\pegasus\tools\$t.ps1" $pwsh @('-NoProfile', '-File', "$tree\pegasus\tools\$t.ps1") $tree
 }
 Step 'conformance' $guideExe $py @('-I', "$tree\pegasus\tools\conformance.py", '--pegasus', $pegExe, '--guide', $guideExe) $tree
-# 4. last: the island browser's own checks. One line is red on master (W389: ragdoll landing, browser\src\checks.cone:715): reported as
-# known, not a failure, only while it is the one and only NO line; any other NO line, a timeout or a missing exe fails.
+# 4. last: the island browser's own checks, by exit code: any NO line, a timeout or a missing exe fails (the W389 ragdoll-landing
+# exception is gone: the line passes on master, W535).
 $brExe = "$tree\browser\build\release\browser.exe"
-$known = 'set down on the landing beach'
 $script:n++
 $log = Join-Path $LogDir ('{0:D2}-checks-browser.log' -f $script:n)
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -99,10 +95,7 @@ else {
   if (Test-Path "$log.err") { $e = Get-Content "$log.err" -Raw; if ($e) { "--- stderr ---`n$e" | Add-Content $log }; Remove-Item "$log.err" -Force }
   if ($null -eq $rc) { $rc = 1 }
 }
-$noLines = @(Get-Content $log | Where-Object { $_ -match ': NO\s*$' })
-$other = @($noLines | Where-Object { $_ -notlike "*$known*" })
-$knownRed = ($rc -ne 0 -and $rc -ne 124 -and $noLines.Count -eq 1 -and $other.Count -eq 0)
-Write-Output ('{0,-22} exit {1,-4} {2,6:N1}s  {3}{4}' -f 'checks-browser', $rc, $sw.Elapsed.TotalSeconds, $log, $(if ($knownRed) { '  (known red: W389, one line)' } else { '' }))
-if ($rc -ne 0 -and -not $knownRed) { Write-Output 'merge-checks: FAIL at checks-browser'; exit 1 }
+Write-Output ('{0,-22} exit {1,-4} {2,6:N1}s  {3}' -f 'checks-browser', $rc, $sw.Elapsed.TotalSeconds, $log)
+if ($rc -ne 0) { Write-Output 'merge-checks: FAIL at checks-browser'; exit 1 }
 Write-Output ('merge-checks: PASS ({0:N0}s)' -f ((Get-Date) - $t0).TotalSeconds)
 exit 0

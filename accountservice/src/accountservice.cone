@@ -45,8 +45,8 @@ import json use Json;
 import actors;
 import actorhttp use Server, ServerConfig, HttpRoutes, HttpHandler, HttpRequest, HttpResponse;
 import http use ResponseHead;
-import accounts use AccountStore, SqliteStore, SqliteEngine, openSqlite, Session, Profile, InviteInfo, DeviceStart, DeviceInfo, AdminView;
-import sync use Mutex, Arc;
+import accounts use AccountStore, AccountsOpener, Session, Profile, InviteInfo, DeviceStart, DeviceInfo, AdminView;
+import sync use Mutex, Arc, Oneshot, OneshotSender, OneshotReceiver;
 import jose use nowSeconds;
 import mailsend use Mailer, MailConfig;
 import fs;
@@ -390,7 +390,7 @@ fn clockText(secs: i64) String {
 // Sends the door's mails: each registration to the owner, a digest, "you can come in" to the person approved. With no --smtp they are
 // printed (development). Called after each sign-in and every 20 seconds by main.
 actor Notifier {
-  store: SqliteStore;
+  store: AccountStore;
   mailer: Mailer;
   cfg: Option[MailConfig];
   publicUrl: String;
@@ -464,12 +464,12 @@ actor Notifier {
 }
 
 // The one store of the service: main opens it before the server listens, and every connection's Answerer holds a handle to it
-let gStore: Arc[Mutex, Option[SqliteStore]];
+let gStore: Arc[Mutex, Option[AccountStore]];
 
-fn @initpure init() { gStore = Arc[Mutex, Option[SqliteStore]](None[SqliteStore]); }
+fn @initpure init() { gStore = Arc[Mutex, Option[AccountStore]](None[AccountStore]); }
 
 actor Answerer is HttpHandler {
-  store: SqliteStore;
+  store: AccountStore;
   mailer: Mailer;
   cfg: Option[MailConfig];
   publicUrl: String;
@@ -781,46 +781,57 @@ actor Answerer is HttpHandler {
   }
 }
 
-// Opens the database and configures the operations, once, and starts the store actor over them
-fn openStore() SqliteStore {
-  let file = dbFile();
-  var svc = match openSqlite(file.view()) {
-    case let Ok(s) { s }
-    case let Err(e) {
-      printStr("account-service: cannot open the database: ");
-      print <- e;
-      printStr("\n");
-      libc.exit(1i32)
-    }
-  };
-  let capText = flagValue("--mail-cap");
-  if capText.len() > 0usize {
-    match u64.parse(capText.view()) {
-      case let Ok(n) { svc.setMailCap(i64.from(n)); }
-      case is Err { printStr("account-service: --mail-cap needs a number\n"); libc.exit(2i32); }
-    }
-  }
-  let ours = flagValue("--first-party");
-  if ours.len() > 0usize {
-    match fs.readFile(&Path.from(ours.view())) {
-      case let Ok(text) {
-        match svc.setFirstParty(text.view()) {
-          case let Ok(n) { printStr("account-service: first-party world prefixes: "); printUInt(u64.from(n)); printStr("\n"); }
-          case let Err(e) { printStr("account-service: the --first-party file is not usable: "); print <- e; printStr("\n"); libc.exit(2i32); }
-        }
+// Opens the database and configures the operations, once, and makes the store actor over them. It runs in an actor because the open awaits
+// the database's thread: main starts it and waits for its answer on a Oneshot (the sqlite package's examples\tour.cone does the same).
+actor Starter {
+  // Opens the store into gStore and answers 0, or answers the exit status the service stops with
+  pub async fn open(self, done: OneshotSender[i64]) {
+    var dn = done;
+    let file = dbFile();
+    var svc = match await AccountsOpener().open(String.from(file.view())) {
+      case let Ok(s) { s }
+      case let Err(e) {
+        printStr("account-service: cannot open the database: ");
+        print <- e;
+        printStr("\n");
+        dn.send(1i64);
+        return;
       }
-      case let Err(e) { printStr("account-service: the --first-party file could not be read\n"); libc.exit(2i32); }
+    };
+    let capText = flagValue("--mail-cap");
+    if capText.len() > 0usize {
+      match u64.parse(capText.view()) {
+        case let Ok(n) { svc.setMailCap(i64.from(n)); }
+        case is Err { printStr("account-service: --mail-cap needs a number\n"); dn.send(2i64); return; }
+      }
     }
-  }
-  if hasFlag("--approved-only") {
-    let ownerMail = flagValue("--owner");
-    if ownerMail.len() == 0usize { printStr("account-service: --approved-only needs --owner EMAIL\n"); libc.exit(2i32); }
-    match svc.setApprovedOnly(ownerMail.view(), nowSeconds()) {
-      case let Ok(n) { printStr("account-service: only approved accounts are given statements; accounts left pending: "); printUInt(u64.from(n)); printStr("\n"); }
-      case let Err(e) { printStr("account-service: --owner is not usable: "); print <- e; printStr("\n"); libc.exit(2i32); }
+    let ours = flagValue("--first-party");
+    if ours.len() > 0usize {
+      match fs.readFile(&Path.from(ours.view())) {
+        case let Ok(text) {
+          match svc.setFirstParty(text.view()) {
+            case let Ok(n) { printStr("account-service: first-party world prefixes: "); printUInt(u64.from(n)); printStr("\n"); }
+            case let Err(e) { printStr("account-service: the --first-party file is not usable: "); print <- e; printStr("\n"); dn.send(2i64); return; }
+          }
+        }
+        case let Err(e) { printStr("account-service: the --first-party file could not be read\n"); dn.send(2i64); return; }
+      }
     }
+    let store = AccountStore(svc);
+    if hasFlag("--approved-only") {
+      let ownerMail = flagValue("--owner");
+      if ownerMail.len() == 0usize { printStr("account-service: --approved-only needs --owner EMAIL\n"); dn.send(2i64); return; }
+      match await store.setApprovedOnly(String.from(ownerMail.view()), nowSeconds()) {
+        case let Ok(n) { printStr("account-service: only approved accounts are given statements; accounts left pending: "); printUInt(u64.from(n)); printStr("\n"); }
+        case let Err(e) { printStr("account-service: --owner is not usable: "); print <- e; printStr("\n"); dn.send(2i64); return; }
+      }
+    }
+    {
+      let g = &uni *gStore;
+      *g = Some[AccountStore](store);
+    }
+    dn.send(0i64);
   }
-  AccountStore[SqliteEngine](svc)
 }
 
 fn hasFlag(name: &str) bool {
@@ -830,7 +841,41 @@ fn hasFlag(name: &str) bool {
   false
 }
 
-// accountservice approvals list|approve EMAIL|refuse EMAIL [database file]: the owner's command, run on the server
+// accountservice approvals list|approve EMAIL|refuse EMAIL [database file]: the owner's command, run on the server. Like Starter, it
+// runs in an actor (the store's calls are awaited) and answers main the exit status.
+actor Approvals {
+  pub async fn run(self, sub: String, email: String, file: String, done: OneshotSender[i64]) {
+    var dn = done;
+    var svc = match await AccountsOpener().open(String.from(file.view())) {
+      case let Ok(s) { s }
+      case let Err(e) { printStr("account-service: cannot open the database: "); print <- e; printStr("\n"); dn.send(1i64); return; }
+    };
+    let store = AccountStore(svc);
+    var status = 0i64;
+    if sub.view() == "list" {
+      match await store.approvalsList(false) {
+        case let Ok(list) {
+          var i = 0usize;
+          while i < list.len() {
+            printStr(list[i].state.view()); printStr("\t"); printStr(dateText(list[i].at).view()); printStr("\t"); printStr(list[i].email.view()); printStr("\n");
+            i = i + 1usize;
+          }
+        }
+        case let Err(e) { printStr("account-service: "); print <- e; printStr("\n"); status = 1i64; }
+      }
+    } else {
+      let state = if sub.view() == "approve" { "approved" } else { "refused" };
+      match await store.setApproval(email, String.from(state), String.from("command"), nowSeconds()) {
+        case let Ok(changed) { printStr(if changed { "done\n" } else { "no change\n" }); }
+        case let Err(e) { printStr("account-service: "); print <- e; printStr("\n"); status = 1i64; }
+      }
+    }
+    // the database is closed (after its last operation) before main is told, so that it is not left to the exit
+    _ = await store.close();
+    dn.send(status);
+  }
+}
+
 fn approvalsCommand() i32 {
   let args = positionals();
   let sub = if args.len() >= 3usize { String.from(args[2usize].view()) } else { String() };
@@ -839,28 +884,13 @@ fn approvalsCommand() i32 {
   let fileAt = if needsEmail { 4usize } else { 3usize };
   if needsEmail && args.len() < 4usize { printStr("usage: accountservice approvals approve|refuse EMAIL [database file]\n"); return 2i32; }
   let file = if args.len() > fileAt { String.from(args[fileAt].view()) } else { String.from("accounts.db") };
-  var svc = match openSqlite(file.view()) {
-    case let Ok(s) { s }
-    case let Err(e) { printStr("account-service: cannot open the database: "); print <- e; printStr("\n"); return 1i32; }
-  };
-  if sub.view() == "list" {
-    match svc.approvalsList(false) {
-      case let Ok(list) {
-        var i = 0usize;
-        while i < list.len() {
-          printStr(list[i].state.view()); printStr("\t"); printStr(dateText(list[i].at).view()); printStr("\t"); printStr(list[i].email.view()); printStr("\n");
-          i = i + 1usize;
-        }
-        return 0i32;
-      }
-      case let Err(e) { printStr("account-service: "); print <- e; printStr("\n"); return 1i32; }
-    }
-  }
-  let state = if sub.view() == "approve" { "approved" } else { "refused" };
-  match svc.setApproval(args[3usize].view(), state, "command", nowSeconds()) {
-    case let Ok(changed) { printStr(if changed { "done\n" } else { "no change\n" }); 0i32 }
-    case let Err(e) { printStr("account-service: "); print <- e; printStr("\n"); 1i32 }
-  }
+  let email = if needsEmail { String.from(args[3usize].view()) } else { String() };
+  var tx: OneshotSender[i64];
+  var rx: OneshotReceiver[i64];
+  tx, rx = Oneshot[i64].make();
+  { let a = Approvals(); a.run(sub, email, file, tx); }
+  let status = rx.recv() || 1i64;
+  i32.from(status)
 }
 
 // The Notifier main ticks (the same store, mail settings and owner as the connections' own)
@@ -943,11 +973,12 @@ fn main() i32 {
       }
     }
   }
-  let store = openStore();
-  {
-    let g = &uni *gStore;
-    *g = Some[SqliteStore](store);
-  }
+  var tx: OneshotSender[i64];
+  var rx: OneshotReceiver[i64];
+  tx, rx = Oneshot[i64].make();
+  { let starter = Starter(); starter.open(tx); }
+  let started = rx.recv() || 1i64;
+  if started != 0i64 { return i32.from(started); }
   let front = Front(Server.none());
   front.run(port);
   // the door's mails: the command-line approvals queue a mail that only this service sends

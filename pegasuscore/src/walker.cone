@@ -15,6 +15,58 @@ pub const LAYER_PART = 1u32;
 /// The layers a walking body meets: the land and the solid parts. It is what the island's walker uses.
 pub const LAYER_WALK = 5u32;
 
+/// How many placements of a kinematic part's body are kept: one for each of the samples a `Predictor` holds unacknowledged, and some over.
+pub const PART_TRAIL = MOST_HELD_SAMPLES + 16usize;
+
+/// Where a kinematic part's body was after step `step` of the world, and how it was moving: what `movePart` gave it.
+pub struct PartPose {
+  pub step: u64;
+  pub pos: Vec3;
+  pub rot: Quat;
+  pub lin: Vec3;
+  pub ang: Vec3;
+}
+
+/// Whether `a` and `b` are the same in all but their step.
+fn samePose(a: &PartPose, b: &PartPose) bool {
+  a.pos.x == b.pos.x && a.pos.y == b.pos.y && a.pos.z == b.pos.z
+    && a.rot.x == b.rot.x && a.rot.y == b.rot.y && a.rot.z == b.rot.z && a.rot.w == b.rot.w
+    && a.lin.x == b.lin.x && a.lin.y == b.lin.y && a.lin.z == b.lin.z
+    && a.ang.x == b.ang.x && a.ang.y == b.ang.y && a.ang.z == b.ang.z
+}
+
+/// The last `PART_TRAIL` different placements of one kinematic part's body, a ring: `oldest` is where the oldest is, once the ring is full. A placement is kept only when it differs from the one before it, so a part that stands still keeps one.
+pub struct PartTrail {
+  pub poses: List[PartPose];
+  pub oldest: usize;
+
+  /// Gives a trail with nothing in it.
+  pub fn none() PartTrail { PartTrail(List[PartPose](), 0usize) }
+
+  /// Gives where in `poses` the placement at logical position `j` is, 0 the oldest.
+  fn slot(self: &, j: usize) usize { (oldest + j) % poses.len() }
+
+  /// Whether the trail reaches back to step `at`: its oldest placement is at or before it.
+  pub fn covers(self: &, at: u64) bool { poses.len() > 0usize && poses[self.slot(0usize)].step <= at }
+
+  /// Gives the placement that stood at step `at`: the newest one made at or before it, or the oldest kept when there is none (`covers` says which). The trail must not be empty.
+  pub fn at(self: &, at: u64) PartPose {
+    var j = poses.len();
+    while j > 0usize {
+      j = j - 1usize;
+      let p = &poses[self.slot(j)];
+      if p.step <= at { return *p; }
+    }
+    *poses[self.slot(0usize)]
+  }
+
+  /// Gives the newest placement. The trail must not be empty.
+  pub fn newest(self: &) PartPose { *poses[self.slot(poses.len() - 1usize)] }
+
+  /// Whether `p` is the same as the newest placement in all but its step.
+  pub fn isNewest(self: &, p: &PartPose) bool { poses.len() > 0usize && samePose(&poses[self.slot(poses.len() - 1usize)], p) }
+}
+
 /// Sim's physics world, one for a scene in every role: the land when it is baked, and what a body may meet.
 pub struct Physics {
   /// The world the land and, later, the solid parts live in. Nothing is stepped in it: the bodies in it do not move.
@@ -37,6 +89,12 @@ pub struct Physics {
   pub partAt: List[Mat4];
   /// How many static bodies were made kinematic after the fact, because their part moved though no rule was known to move it.
   pub late: u64;
+  /// Where each kinematic part's body has lately been, by part id (W533): `movePart` records it, `rewindParts` puts the bodies back to it for a replay.
+  pub partTrails: List[PartTrail];
+  /// How many times `stepWorld` has stepped the world: a placement is recorded at the step it brings the body to, and a sample is made at the step the count is at.
+  pub stepNo: u64;
+  /// How many times `rewindParts` had no placement for the step asked of a part and gave its oldest, a step older than the trail or before the part came.
+  pub oldestUsed: u64;
   /// What the physics has cost, for the end-of-run line `summary` prints: nanoseconds spent making bodies, triangles in the mesh shapes, nanoseconds
   /// spent moving the clients' bodies on a server, the longest such step, and the number of such steps.
   pub buildNs: i64;
@@ -46,7 +104,7 @@ pub struct Physics {
   pub walkSteps: u64;
 
   /// Gives a world with nothing in it.
-  pub fn none() Physics { Physics(rigiddynamics.World.make(), rigiddynamics.BodyId.none(), Ground.none(), false, EYE_HEIGHT, List[PartShape](), List[rigiddynamics.BodyId](), List[bool](), List[Mat4](), 0u64, 0i64, 0u64, 0i64, 0i64, 0u64) }
+  pub fn none() Physics { Physics(rigiddynamics.World.make(), rigiddynamics.BodyId.none(), Ground.none(), false, EYE_HEIGHT, List[PartShape](), List[rigiddynamics.BodyId](), List[bool](), List[Mat4](), 0u64, List[PartTrail](), 0u64, 0u64, 0i64, 0u64, 0i64, 0i64, 0u64) }
 
   /// Notes that one step of the clients' bodies took `ns` nanoseconds.
   pub fn noteWalk(self: &uni, ns: i64) {
@@ -97,10 +155,13 @@ pub struct Physics {
     def.rot = turn;
     def.layer = LAYER_PART;
     def.userData = id;
-    while partBodies.len() <= usize.from(id) { partBodies.push(rigiddynamics.BodyId.none()); partMoves.push(false); partAt.push(placement); }
+    while partBodies.len() <= usize.from(id) { partBodies.push(rigiddynamics.BodyId.none()); partMoves.push(false); partAt.push(placement); partTrails.push(PartTrail.none()); }
     partBodies.set(usize.from(id), world.createBody(def));
     partMoves.set(usize.from(id), kinematic);
     partAt.set(usize.from(id), placement);
+    if kinematic {
+      self.keepPose(usize.from(id), PartPose(stepNo, placement.translation(), turn, Vec3(0., 0., 0.), Vec3(0., 0., 0.)));
+    }
     true
   }
 
@@ -124,6 +185,7 @@ pub struct Physics {
     world.destroyBody(*partBodies[i]);
     partBodies.set(i, rigiddynamics.BodyId.none());
     partMoves.set(i, false);
+    partTrails.set(i, PartTrail.none());
   }
 
   /// Drives part `id`'s kinematic body to the pose `placement` over `dt` seconds, so that what stands on it is carried. A part whose scale changed keeps the shape it had: only the position and the turn are taken.
@@ -137,12 +199,58 @@ pub struct Physics {
     if len < 0.00001 { return; }
     let sign = if c0.dot(c1.cross(c2)) < 0. { -1.f } else { 1.f };
     let unit = 1. / (sign * len);
-    world.moveKinematic(*partBodies[i], placement.translation(), quatOfAxes(c0 * unit, c1 * unit, c2 * unit), dt);
+    let turn = quatOfAxes(c0 * unit, c1 * unit, c2 * unit);
+    let body = *partBodies[i];
+    world.moveKinematic(body, placement.translation(), turn, dt);
     partAt.set(i, placement);
+    // the body will stand here after the step `stepWorld` is about to take
+    let pose = PartPose(stepNo + 1u64, placement.translation(), turn, world.linearVelocity(body), world.angularVelocity(body));
+    self.keepPose(i, pose);
   }
 
   /// Advances the world one step of `dt` seconds, so that the kinematic bodies arrive where `movePart` drove them.
-  pub fn stepWorld(self: &uni, dt: f32) { world.step(dt); }
+  pub fn stepWorld(self: &uni, dt: f32) {
+    world.step(dt);
+    stepNo = stepNo + 1u64;
+  }
+
+  /// Puts each kinematic body where its part was at world step `at`, moving as it was then, for a replay of a sample made at that step (W533). The step before the oldest placement kept uses the oldest, and `oldestUsed` counts it. `restoreParts` puts the bodies back when the replay ends.
+  pub fn rewindParts(self: &uni, at: u64) {
+    var i = 0usize;
+    while i < partTrails.len() {
+      let trail = &partTrails[i];
+      if *partMoves[i] && trail.poses.len() > 0usize {
+        if !trail.covers(at) { oldestUsed = oldestUsed + 1u64; }
+        if trail.poses.len() > 1usize { self.putBody(*partBodies[i], trail.at(at)); }
+      }
+      i = i + 1usize;
+    }
+  }
+
+  /// Puts each kinematic body that `rewindParts` may have moved back where its part is now.
+  pub fn restoreParts(self: &uni) {
+    var i = 0usize;
+    while i < partTrails.len() {
+      let trail = &partTrails[i];
+      if *partMoves[i] && trail.poses.len() > 1usize { self.putBody(*partBodies[i], trail.newest()); }
+      i = i + 1usize;
+    }
+  }
+
+  // Keeps `p` as the newest placement of part number `i`'s body, unless it is the same as the one before it in all but its step; the oldest goes when the ring is full.
+  fn keepPose(self: &uni, i: usize, p: PartPose) {
+    let t = &uni partTrails[i];
+    if t.isNewest(&p) { return; }
+    if t.poses.len() < PART_TRAIL { t.poses.push(p); }
+    else { t.poses.set(t.oldest, p); t.oldest = (t.oldest + 1usize) % PART_TRAIL; }
+  }
+
+  // Puts a kinematic body at `p`, moving as `p` says.
+  fn putBody(self: &uni, body: rigiddynamics.BodyId, p: PartPose) {
+    world.setTransform(body, p.pos, p.rot);
+    world.setLinearVelocity(body, p.lin);
+    world.setAngularVelocity(body, p.ang);
+  }
 
   /// The body of part `id`, or none.
   pub fn bodyOf(self: &, id: PartId) rigiddynamics.BodyId {
@@ -198,8 +306,13 @@ pub struct Physics {
   /// Puts the land `isl` into the world as a static zigzag heightfield with its origin at the island's sample (0, 0), the cut the island draws.
   pub fn addLand(self: &uni, isl: Island) {
     let heights = heightGrid(&isl);
-    let n = u32.from(ISLAND_N);
-    let prim = rigidcollide.Prim.heightfieldZigzag(heights, n, n, ISLAND_CELL, ISLAND_CELL, Vec3(0. - ISLAND_HALF, 0., 0. - ISLAND_HALF));
+    if isl.nx < 2 || isl.nz < 2 || heights.len() == 0usize {
+      // no land (a heightfield that was refused): the feet walk the plane y = 0, as on an island that is not baked
+      ground = Ground.of(isl);
+      solid = true;
+      return;
+    }
+    let prim = rigidcollide.Prim.heightfieldZigzag(heights, u32.from(isl.nx), u32.from(isl.nz), isl.cell, isl.cell, Vec3(isl.ox, 0., isl.oz));
     let shape = world.addShape(rigidcollide.Shape.single(prim));
     var def = rigiddynamics.BodyDef.staticAt(shape, Vec3(0., 0., 0.));
     def.layer = LAYER_GROUND;

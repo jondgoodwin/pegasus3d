@@ -13,6 +13,11 @@ import fs;
 import stdio use *;
 import sqlite use *;
 import worldstore use *;
+import actors;
+import aio;
+import libc;
+import time use Duration;
+import sync use Oneshot, OneshotSender, OneshotReceiver, LatestWriter;
 
 // TEST ONLY: the tables in memory, one list of rows each, in the order of the numbers below
 const M_META = 0usize;
@@ -73,10 +78,9 @@ fn sameKey(a: &Values, b: &Values, n: usize) bool {
 
 pub struct MemEngine is Engine {
   pub tables: MemTables;
-  saved: MemTables;
   pub copies: usize;                // how many copies aside were asked for
 
-  pub fn open(var tables: MemTables) MemEngine { MemEngine(tables, List[Rows](), 0usize) }
+  pub fn open(var tables: MemTables) MemEngine { MemEngine(tables, 0usize) }
 
   // insert, or replace the row with the same first 'key' columns
   fn put(self: &uni, t: usize, args: &Values, key: usize) {
@@ -100,7 +104,8 @@ pub struct MemEngine is Engine {
     tables[t] = kept;
   }
 
-  pub fn run(self: &uni, q: Query, args: &Values) Result[Rows, AnyError] {
+  // One statement, now; the four members of the trait answer already-complete awaitables of what this gives
+  fn exec(self: &uni, q: Query, args: &Values) Rows {
     var out = List[Values]();
     match q {
       case is MetaGet {
@@ -132,14 +137,21 @@ pub struct MemEngine is Engine {
       case is PlayerDrop {}
       case is RetirePlayer {}
     }
-    Ok[Rows, AnyError](out)
+    out
   }
 
-  pub fn begin(self: &uni) Result[void, AnyError] { saved = copyTables(&tables); Ok[void, AnyError](nil) }
-  pub fn commit(self: &uni) Result[void, AnyError] { Ok[void, AnyError](nil) }
-  pub fn rollback(self: &uni) Result[void, AnyError] { tables = copyTables(&saved); Ok[void, AnyError](nil) }
-  pub fn copyAside(self: &uni, suffix: &str) Result[String, AnyError] { copies = copies + 1usize; Ok[String, AnyError](String.from(suffix)) }
-  pub fn close(self: &uni) {}
+  pub fn run(self: &uni, q: Query, args: Values) actors.Awaitable[Result[Rows, SqliteError]] {
+    ready[Result[Rows, SqliteError]](Ok[Rows, SqliteError](self.exec(q, &args)))
+  }
+  pub fn apply(self: &uni, batch: List[BatchWrite]) actors.Awaitable[Result[void, SqliteError]] {
+    each w in &batch { _ = self.exec(w.q, &w.args); }
+    ready[Result[void, SqliteError]](Ok[void, SqliteError](nil))
+  }
+  pub fn copyAside(self: &uni, suffix: &str) actors.Awaitable[Result[String, SqliteError]] {
+    copies = copies + 1usize;
+    ready[Result[String, SqliteError]](Ok[String, SqliteError](String.from(suffix)))
+  }
+  pub fn close(self: &uni) actors.Awaitable[Result[void, SqliteError]] { ready[Result[void, SqliteError]](Ok[void, SqliteError](nil)) }
 }
 
 // A world of fields (name:type, "-" before one that is not kept), place fields and parts, each list space separated
@@ -241,29 +253,54 @@ fn has(text: &str, part: &str) bool {
 // The first world, and the values written to it: score 7, flag 1, shot = the part "flock.b" (slot 2), a place word and an offset
 fn first() WorldShape { shapeOf("gallery", "score:number flag:truth shot:part -seen:number", "life", ". flock flock.b grave") }
 
-fn fill[E: Engine](store: &uni WorldStore[E]) {
-  var c = List[Change]();
-  c.push(Change.ofField(0usize, num(7.)));
-  c.push(Change.ofField(2usize, num(2.)));
-  c.push(Change.ofField(3usize, num(5.)));          // not kept
-  expect(store.endStep(&c) is Ok, "a step is kept");
-  var d = List[Change]();
-  d.push(Change.ofField(1usize, num(1.)));
-  d.push(Change.ofOffset(3usize, num(4.), num(5.), num(6.)));
-  d.push(Change.ofWord(2usize, 0usize, 2usize, num(9.)));
-  expect(store.checkpoint(&d) is Ok, "a checkpoint is kept");
-  var e = List[Change]();
-  e.push(Change.ofField(0usize, num(8.)));
-  expect(store.endStep(&e) is Ok, "and a later value replaces an earlier");
-  // W321: presses applied, kept with the step; the newest seq of a (who, epoch) replaces the older
-  var p = List[Applied]();
-  p.push(Applied(String.from("ann"), 3u64, 4u32));
-  p.push(Applied(String.from("bob"), 1u64, 9u32));
-  expect(store.endStepApplied(&List[Change](), &p) is Ok, "a step's applied presses are kept");
-  var q = List[Applied]();
-  q.push(Applied(String.from("ann"), 3u64, 6u32));
-  q.push(Applied(String.from("ann"), 4u64, 1u32));
-  expect(store.endStepApplied(&List[Change](), &q) is Ok, "and a later seq replaces an earlier, an epoch of its own");
+// The steps a case waits for: each store call answers when the engine has answered, and an await stands only in an actor
+// (W539), so what the cases share over both engines is this generic actor, which a case's actor asks.
+actor Steps[E: Engine] {
+  /// Writes the first world's values into `store`, one awaited call at a time, and gives the store back.
+  pub async fn fill(self, var store: WorldStore[E]) WorldStore[E] {
+    var c = List[Change]();
+    c.push(Change.ofField(0usize, num(7.)));
+    c.push(Change.ofField(2usize, num(2.)));
+    c.push(Change.ofField(3usize, num(5.)));          // not kept
+    let r1 = await store.endStep(&c);
+    expect(r1 is Ok, "a step is kept");
+    var d = List[Change]();
+    d.push(Change.ofField(1usize, num(1.)));
+    d.push(Change.ofOffset(3usize, num(4.), num(5.), num(6.)));
+    d.push(Change.ofWord(2usize, 0usize, 2usize, num(9.)));
+    let r2 = await store.checkpoint(&d);
+    expect(r2 is Ok, "a checkpoint is kept");
+    var e = List[Change]();
+    e.push(Change.ofField(0usize, num(8.)));
+    let r3 = await store.endStep(&e);
+    expect(r3 is Ok, "and a later value replaces an earlier");
+    // W321: presses applied, kept with the step; the newest seq of a (who, epoch) replaces the older
+    var p = List[Applied]();
+    p.push(Applied(String.from("ann"), 3u64, 4u32));
+    p.push(Applied(String.from("bob"), 1u64, 9u32));
+    let r4 = await store.endStepApplied(&List[Change](), &p);
+    expect(r4 is Ok, "a step's applied presses are kept");
+    var q = List[Applied]();
+    q.push(Applied(String.from("ann"), 3u64, 6u32));
+    q.push(Applied(String.from("ann"), 4u64, 1u32));
+    let r5 = await store.endStepApplied(&List[Change](), &q);
+    expect(r5 is Ok, "and a later seq replaces an earlier, an epoch of its own");
+    store
+  }
+
+  /// Opens `engine` for `shape` and gives the reason it refuses, or an empty text if it does not.
+  pub async fn refusal(self, engine: E, shape: WorldShape) String {
+    let got = await WorldStore[E].open(engine, shape);
+    var why = String();
+    match got { case let Ok(o) {} case let Err(e) { why <- e; } }
+    why
+  }
+
+  /// Opens `engine` for `shape` and gives what it found, which the case expects to be there.
+  pub async fn opened(self, engine: E, shape: WorldShape) Opened[E] {
+    let got = await WorldStore[E].open(engine, shape);
+    got.unwrap()
+  }
 }
 
 // What each case checks of the store reopened as 'shape'. 'which' names the case
@@ -311,72 +348,148 @@ fn changed(which: u32) WorldShape {
   else { first() }
 }
 
-fn refusalOf[E: Engine](var engine: E, shape: &WorldShape) String {
-  var rec = Loaded.empty();
-  var why = String();
-  match WorldStore[E].open(engine, shape, &uni rec) { case let Ok(s) {} case let Err(e) { why <- e; } }
-  why
-}
-
-fn sqliteCases(dir: &str) {
-  var which = 0u32;
-  while which < 5u32 {
-    beginCase("sqlite");
-    var file = String.from(dir);
-    file <- "/w", which, ".db";
-    var rec = Loaded.empty();
-    var s = WorldStore[SqliteEngine].open(SqliteEngine.open(file.view()).unwrap(), &first(), &uni rec).unwrap();
-    expect(rec.changes.len() == 0usize, "a new store holds nothing");
-    fill[SqliteEngine](&uni s);
-    s.close();
-    let shape = changed(which);
-    var back = Loaded.empty();
-    var t = WorldStore[SqliteEngine].open(SqliteEngine.open(file.view()).unwrap(), &shape, &uni back).unwrap();
-    check(which, &back);
-    t.close();
-    which = which + 1u32;
+// One case of a store of SQLite, then the case over memory, then the writer's: each is an actor behaviour, and the test ends when they have
+actor Suite {
+  // The engine over a file, awaited; a file that cannot be opened ends the test
+  async fn sqliteAt(self, file: String) SqliteEngine {
+    var got = None[SqliteEngine];
+    match await SqliteEngine.open(file.view()) {
+      case let Ok(e) { got = Some[SqliteEngine](e); }
+      case let Err(e) { printStr("cannot open "); printStr(file.view()); printStr(": "); printStr(e.message.view()); printStr("\n"); libc.exit(1i32); }
+    }
+    got.unwrap()
   }
-  beginCase("sqlite refusals");
-  var file = String.from(dir);
-  file <- "/w0.db";
-  expect(has(refusalOf[SqliteEngine](SqliteEngine.open(file.view()).unwrap(), &shapeOf("chess", "score:number", "", ".")).view(), "of the world 'gallery'"), "another world's store refuses");
-  expect(has(refusalOf[SqliteEngine](SqliteEngine.open(file.view()).unwrap(), &shapeOf("gallery", "score:truth flag:truth shot:part", "life", ". flock flock.b grave")).view(), "'score'"), "a changed type refuses, naming the field");
-  expect(has(refusalOf[SqliteEngine](SqliteEngine.open(file.view()).unwrap(), &shapeOf("gallery", "flag:truth shot:part life:number", "score", ". flock flock.b grave")).view(), "'score'"), "a field become a place field refuses");
-  var rec = Loaded.empty();
-  var s = WorldStore[SqliteEngine].open(SqliteEngine.open(file.view()).unwrap(), &first(), &uni rec).unwrap();
-  check(0u32, &rec);                 // the refusals changed nothing
-  s.close();
-}
 
-fn memCases() {
-  var which = 0u32;
-  while which < 5u32 {
-    beginCase("memory");
-    var rec = Loaded.empty();
-    var s = WorldStore[MemEngine].open(MemEngine.open(noTables()), &first(), &uni rec).unwrap();
-    expect(rec.changes.len() == 0usize, "a new store holds nothing");
-    fill[MemEngine](&uni s);
-    let kept = copyTables(&s.under().tables);
-    let shape = changed(which);
-    var back = Loaded.empty();
-    var t = WorldStore[MemEngine].open(MemEngine.open(kept), &shape, &uni back).unwrap();
-    check(which, &back);
-    expect((t.under().copies == 1usize) == (which != 0u32 && which != 2u32), "a copy is taken when the names changed, and only then");
-    which = which + 1u32;
+  pub async fn run(self, dir: String, done: OneshotSender[u64]) {
+    _ = await self.sqliteCases(dir.clone());
+    _ = await self.memCases();
+    _ = await self.writerCases(dir);
+    var dn = done;
+    dn.send(1u64);
   }
-  beginCase("memory refusals");
-  var rec = Loaded.empty();
-  var s = WorldStore[MemEngine].open(MemEngine.open(noTables()), &first(), &uni rec).unwrap();
-  fill[MemEngine](&uni s);
-  expect(has(refusalOf[MemEngine](MemEngine.open(copyTables(&s.under().tables)), &shapeOf("chess", "score:number", "", ".")).view(), "of the world 'gallery'"), "another world's store refuses");
-  expect(has(refusalOf[MemEngine](MemEngine.open(copyTables(&s.under().tables)), &shapeOf("gallery", "score:truth", "life", ".")).view(), "'score'"), "a changed type refuses, naming the field");
+
+  async fn sqliteCases(self, dir: String) bool {
+    let steps = Steps[SqliteEngine]();
+    var which = 0u32;
+    while which < 5u32 {
+      beginCase("sqlite");
+      var file = String.from(dir.view());
+      file <- "/w", which, ".db";
+      var o = await steps.opened(await self.sqliteAt(file.clone()), first());
+      expect(o.rec.changes.len() == 0usize, "a new store holds nothing");
+      var s = await steps.fill(o.takeStore());
+      _ = await s.close();
+      var back = await steps.opened(await self.sqliteAt(file.clone()), changed(which));
+      check(which, &back.rec);
+      var t = back.takeStore();
+      _ = await t.close();
+      which = which + 1u32;
+    }
+    beginCase("sqlite refusals");
+    var file = String.from(dir.view());
+    file <- "/w0.db";
+    let r1 = await steps.refusal(await self.sqliteAt(file.clone()), shapeOf("chess", "score:number", "", "."));
+    expect(has(r1.view(), "of the world 'gallery'"), "another world's store refuses");
+    let r2 = await steps.refusal(await self.sqliteAt(file.clone()), shapeOf("gallery", "score:truth flag:truth shot:part", "life", ". flock flock.b grave"));
+    expect(has(r2.view(), "'score'"), "a changed type refuses, naming the field");
+    let r3 = await steps.refusal(await self.sqliteAt(file.clone()), shapeOf("gallery", "flag:truth shot:part life:number", "score", ". flock flock.b grave"));
+    expect(has(r3.view(), "'score'"), "a field become a place field refuses");
+    var again = await steps.opened(await self.sqliteAt(file.clone()), first());
+    check(0u32, &again.rec);                 // the refusals changed nothing
+    var s = again.takeStore();
+    _ = await s.close();
+    true
+  }
+
+  async fn memCases(self) bool {
+    let steps = Steps[MemEngine]();
+    var which = 0u32;
+    while which < 5u32 {
+      beginCase("memory");
+      var o = await steps.opened(MemEngine.open(noTables()), first());
+      expect(o.rec.changes.len() == 0usize, "a new store holds nothing");
+      var s = await steps.fill(o.takeStore());
+      let kept = copyTables(&s.under().tables);
+      var back = await steps.opened(MemEngine.open(kept), changed(which));
+      check(which, &back.rec);
+      var t = back.takeStore();
+      expect((t.under().copies == 1usize) == (which != 0u32 && which != 2u32), "a copy is taken when the names changed, and only then");
+      which = which + 1u32;
+    }
+    beginCase("memory refusals");
+    var o = await steps.opened(MemEngine.open(noTables()), first());
+    var s = await steps.fill(o.takeStore());
+    let r1 = await steps.refusal(MemEngine.open(copyTables(&s.under().tables)), shapeOf("chess", "score:number", "", "."));
+    expect(has(r1.view(), "of the world 'gallery'"), "another world's store refuses");
+    let r2 = await steps.refusal(MemEngine.open(copyTables(&s.under().tables)), shapeOf("gallery", "score:truth", "life", "."));
+    expect(has(r2.view(), "'score'"), "a changed type refuses, naming the field");
+    true
+  }
+
+  // W539: the writer commits one group at a time, and tells no step before the disk has it. A flush asked while a submit is
+  // mid-commit waits for that commit and then commits what arrived meanwhile: the commits stay in order, and what `Committed`
+  // tells is never above what the store holds (read through a second connection).
+  async fn writerCases(self, dir: String) bool {
+    beginCase("writer, flush while a submit is mid-group");
+    var file = String.from(dir.view());
+    file <- "/writer.db";
+    let steps = Steps[SqliteEngine]();
+    var o = await steps.opened(await self.sqliteAt(file.clone()), first());
+    var doneW: LatestWriter;
+    var committed: Committed;
+    doneW, committed = committedCell();
+    let writer = StoreWriter(o.takeStore(), doneW, 1u64, 20u64, 0u64);   // each commit takes 20 ms longer, so the asks below arrive in the middle of one
+    var one = List[Change]();
+    one.push(Change.ofField(0usize, num(1.)));
+    writer.submit(1u64, one, List[Applied](), List[PlayerChange]());
+    var two = List[Change]();
+    two.push(Change.ofField(0usize, num(2.)));
+    writer.submit(2u64, two, List[Applied](), List[PlayerChange]());
+    writer.flush();
+    var three = List[Change]();
+    three.push(Change.ofField(0usize, num(3.)));
+    writer.submit(3u64, three, List[Applied](), List[PlayerChange]());
+    // watch: Committed climbs without a step back, and never above the value in the file
+    var reader = await self.sqliteAt(file.clone());
+    var last = 0u64;
+    var ahead = false;
+    var back = false;
+    var polls = 0u32;
+    while last < 3u64 && polls < 3000u32 {
+      let seen = committed.newest();
+      let stored = await reader.run(Query.FieldAll, Values());
+      var inFile = 0u64;
+      match stored { case let Ok(rows) { if rows.len() > 0usize { inFile = u64.from(rows[0usize][1usize].asInt()); } } case let Err(e) {} }
+      // the value in the file is the field's bits; step n wrote f64 n
+      let fileStep = if inFile == 0u64 { 0u64 } else { u64.from(f64.fromBits(inFile)) };
+      if seen > fileStep { ahead = true; }
+      if seen < last { back = true; }
+      last = seen;
+      _ = await aio.sleep(Duration.fromMillis(2i64));
+      polls = polls + 1u32;
+    }
+    expect(!ahead, "Committed is never above what the store holds");
+    expect(!back, "Committed never steps back");
+    expect(last == 3u64, "the three steps are all committed");
+    let n = await writer.close();
+    expect(n >= 1u64 && n <= 3u64, "the writer made at most one commit a step");
+    _ = await reader.close();
+    var after = await steps.opened(await self.sqliteAt(file.clone()), first());
+    expectFloat(field(&after.rec, 0usize), 3., 0., "the newest step's value is in the store");
+    var t = after.takeStore();
+    _ = await t.close();
+    true
+  }
 }
 
 fn main() i32 {
   let dir = fs.tempDir().unwrap();
   let root = dir.path().join("db");
   fs.makeDirAll(&root).unwrap();
-  sqliteCases(String.from(root.view()).view());
-  memCases();
+  var tx: OneshotSender[u64];
+  var rx: OneshotReceiver[u64];
+  tx, rx = Oneshot[u64].make();
+  { let suite = Suite(); suite.run(String.from(root.view()), tx); }
+  _ = rx.recv();
   done()
 }

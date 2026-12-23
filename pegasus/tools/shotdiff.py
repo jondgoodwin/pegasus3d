@@ -24,6 +24,7 @@ def scene(path):
         rows.append(b[off + sy * stride: off + sy * stride + w * bpp])
     return rows, w, bpp
 
+tol = int(sys.argv[sys.argv.index('--tol') + 1]) if '--tol' in sys.argv else 0   # W567: a pixel differs when a channel differs by more than tol (of 255)
 a, w, bpp = scene(sys.argv[1])
 b, _, _ = scene(sys.argv[2])
 differing = 0
@@ -31,6 +32,7 @@ for ra, rb in zip(a, b):
     if ra == rb:
         continue
     for x in range(w):
-        if ra[x * bpp:x * bpp + bpp] != rb[x * bpp:x * bpp + bpp]:
+        pa, pb = ra[x * bpp:x * bpp + bpp], rb[x * bpp:x * bpp + bpp]
+        if pa != pb and (tol == 0 or max(abs(p - q) for p, q in zip(pa, pb)) > tol):
             differing += 1
 print("differing=%d of %d" % (differing, len(a) * w))

@@ -22,7 +22,7 @@ OUT = HERE / "src" / "gen" / "vocabgen.cone"
 
 FIRST_EIGHT = ["box", "plain", "srgb", "color", "rotation", "sunLight", "physical", "sphere"]
 
-NUMBERS = {"Pure", "Length", "Angle", "Illuminance", "Duration", "Intensity", "Luminance"}
+NUMBERS = {"Pure", "Length", "Angle", "Illuminance", "Duration", "Intensity", "Luminance", "Temperature", "PerLength"}
 # Ty -> slots
 SLOTS = {"Truth": 1, "SimTime": 1, "Point": 3, "Direction": 3, "Point2": 2, "LengthRange": 2, "Color": 4, "Rotation": 4}
 # list and handle types: one slot, read through the handles
@@ -125,6 +125,14 @@ def rows():
             fn = re.fullmatch(r"Fn\((Pure(?:, *Pure)*)\) Pure", ty)
             if fn:
                 ty, arity = "Function", len(fn.group(1).split(","))
+            elif ty == "Fn(SurfacePoint) Pure":
+                # W546: the world writes one name, p => ...; the tool calls with six numbers (position, then normal).
+                # conescript's FN_SURFACE_POINT: the flag 0x100 and the six
+                ty, arity = "Function", 0x106
+            elif ty == "Fn(PlanPoint) Pure":
+                # W556: the world writes p => ... p.x ... p.z (or two names); the tool calls with two numbers (x, z).
+                # conescript's FN_PLAN_POINT: the flag 0x200 and the two
+                ty, arity = "Function", 0x202
             elif ty not in NUMBERS and ty not in SLOTS and ty not in HANDLES:
                 sys.exit(f"{where}: unknown parameter type {ty} for {pname}")
             plist.append({"name": pname, "ty": ty, "cast": cast, "arity": arity, "words": words,

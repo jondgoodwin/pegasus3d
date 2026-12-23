@@ -1,5 +1,5 @@
 # Build, test or run a package of this lane with the default Cone compiler (C:\src\cone), at below-normal priority.
-# usage: build-w274.ps1 PACKAGE [congo args...]   (default args: test)   e.g.  build-w274.ps1 sqlite test
+# usage: build-w274.ps1 PACKAGE [congo args...]   (default args: test)   e.g.  build-w274.ps1 worldstore test
 $snap = "C:\src\cone"
 $env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
 $env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"

@@ -16,9 +16,9 @@ pwsh -NoProfile -File tools\deploy\deploy.ps1 -Rollback [-What ...]  # point `cu
 1. Refuses a commit whose archive holds a key, a database, a store or the SMTP env file (`Find-SecretFiles` in `deploy-lib.ps1`).
 2. Stops if the box has under 5 GB free (`-MinFreeGB`). Each tree is about 300 MB.
 3. Takes the shared lock `3dweb-deploy-build` (`linuxlock.sh`, beside Cone's nightly); released at the end, also on failure.
-4. Sends `git archive H` to `~/pegasus/deploy/<7 digits>/src`, and runs `remote/build.sh` there under `nice -n 10`: sqlite library
-   (reused from an earlier tree when `sqlite3.c` is the same), `pegasusserver` and `accountservice` release, `pegasusserver --checks`, the
-   package tests (sqlite, jose, noiseprotocol, worldstore, accounts). Binaries go to `deploy/<tree>/bin/`. The Cone compiler is **reused**
+4. Sends `git archive H` to `~/pegasus/deploy/<7 digits>/src`, and runs `remote/build.sh` there under `nice -n 10`:
+   `pegasusserver` and `accountservice` release, `pegasusserver --checks`, the
+   package tests (jose, noiseprotocol, worldstore, accounts). Binaries go to `deploy/<tree>/bin/`. The Cone compiler is **reused**
    from `~/pegasus/cone-933246185` (`-Cone` names another); the script does not build a compiler.
 5. Only if all passed: switches the symlink `~/pegasus/current` to the new tree (writing the tree it replaced into `deploy/PREVIOUS`).
    On the first deploy the replaced "tree" is `~/pegasus/live`, whose `bin/` holds the hand-built binaries: that is the first rollback.

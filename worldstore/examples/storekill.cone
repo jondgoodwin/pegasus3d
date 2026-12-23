@@ -10,6 +10,7 @@
 
 mod storekill;
 
+import actors;
 import collections use *;
 import path use Path;
 import fs;
@@ -17,7 +18,7 @@ import env;
 import stdio use *;
 import sqlite use *;
 import time use Instant;
-import sync use LatestWriter;
+import sync use LatestWriter, Oneshot, OneshotSender, OneshotReceiver;
 import worldstore use *;
 
 fn shapeOf() WorldShape {
@@ -70,67 +71,86 @@ fn stepOf(rec: &Loaded) i64 {
   i64.from(step)
 }
 
-fn openStore(folderText: &str, rec: &uni Loaded) WorldStore[SqliteEngine] {
-  var text = String.from(folderText);
-  text <- "/kill.db";
-  let shape = shapeOf();
-  WorldStore[SqliteEngine].open(SqliteEngine.open(text.view()).unwrap(), &shape, rec).unwrap()
-}
+// The awaits live in an actor: a plain main starts it and receives its answer on a Oneshot
+actor Kill {
+  // Opens the store of <folder>: the engine, then the world store over it
+  async fn openStore(self, folder: String) Result[Opened[SqliteEngine], AnyError] {
+    var text = folder;
+    text <- "/kill.db";
+    let shape = shapeOf();
+    let engine = match await SqliteEngine.open(text.view()) {
+      case let Ok(e) { e }
+      case let Err(x) { return Err[Opened[SqliteEngine], AnyError](fromSqlite(x)); }
+    };
+    await WorldStore[SqliteEngine].open(engine, shape)
+  }
 
-fn runAppend(folderText: &str, late: bool, every: u64) i32 {
-  let folder = Path.from(folderText);
-  var rec = Loaded.empty();
-  var store = openStore(folderText, &uni rec);
-  let last = stepOf(&rec);
-  if last < 0i64 { printStr("FAIL on restart\n"); return 1i32; }
-  var s = u64.from(last);
-  var ack = fs.append(&folder.join("acked.bin")).unwrap();
-  // W386: the steps go to the StoreWriter, which commits them in groups; a step is acknowledged when `Committed` says it is
-  // kept. 'late' is now the mutant that acknowledges each step as it is sent, before its commit
-  var doneW: LatestWriter;
-  var committed: Committed;
-  doneW, committed = committedCell();
-  let writer = StoreWriter(store, doneW, every, 0u64, 0u64);
-  var acked = s;
-  while true {
-    s = s + 1u64;
-    var changes = List[Change]();
-    changes.push(Change.ofField(0usize, f64.from(s).bits()));
-    changes.push(Change.ofField(1usize, f64.from(s * 2u64).bits()));
-    writer.submit(s, changes, List[Applied](), List[PlayerChange]());
-    if late {
-      ack.write(ackBytes(s).view()).unwrap();
-    } else {
-      // (one step each 200 us, a plain wait: the Writer's commits are slower, so what it has not yet committed grows)
-      let upTo = committed.newest();
-      while acked < upTo { acked = acked + 1u64; ack.write(ackBytes(acked).view()).unwrap(); }
+  pub async fn append(self, folderText: String, late: bool, every: u64, done: OneshotSender[i32]) {
+    var finish = done;
+    let folder = Path.from(folderText.view());
+    var opened = match await self.openStore(String.from(folderText.view())) {
+      case let Ok(o) { o }
+      case let Err(e) { printStr("FAIL cannot open: "); var why = String(); why <- e; printStr(why.view()); printStr("\n"); finish.send(1i32); return; }
+    };
+    let last = stepOf(&opened.rec);
+    if last < 0i64 { printStr("FAIL on restart\n"); finish.send(1i32); return; }
+    var s = u64.from(last);
+    var ack = fs.append(&folder.join("acked.bin")).unwrap();
+    // W386: the steps go to the StoreWriter, which commits them in groups; a step is acknowledged when `Committed` says it is
+    // kept. 'late' is now the mutant that acknowledges each step as it is sent, before its commit
+    var doneW: LatestWriter;
+    var committed: Committed;
+    doneW, committed = committedCell();
+    let writer = StoreWriter(opened.takeStore(), doneW, every, 0u64, 0u64);
+    var acked = s;
+    while true {
+      s = s + 1u64;
+      var changes = List[Change]();
+      changes.push(Change.ofField(0usize, f64.from(s).bits()));
+      changes.push(Change.ofField(1usize, f64.from(s * 2u64).bits()));
+      writer.submit(s, changes, List[Applied](), List[PlayerChange]());
+      if late {
+        ack.write(ackBytes(s).view()).unwrap();
+      } else {
+        // (one step each 200 us, a plain wait: the Writer's commits are slower, so what it has not yet committed grows)
+        let upTo = committed.newest();
+        while acked < upTo { acked = acked + 1u64; ack.write(ackBytes(acked).view()).unwrap(); }
+      }
+      let end = Instant.now().nanos() + 200000i64;
+      while Instant.now().nanos() < end {}
     }
-    let end = Instant.now().nanos() + 200000i64;
-    while Instant.now().nanos() < end {}
   }
-  0i32
-}
 
-fn runVerify(folderText: &str) i32 {
-  let folder = Path.from(folderText);
-  var rec = Loaded.empty();
-  var store = openStore(folderText, &uni rec);
-  let last = stepOf(&rec);
-  let acked = lastAcked(&folder);
-  store.close();
-  if last < 0i64 { printStr("FAIL a step is partly there\n"); return 1i32; }
-  if u64.from(last) < acked {
-    printStr("FAIL an acknowledged step is missing: stored "); printStr(num(u64.from(last)).view());
-    printStr(" acked "); printStr(num(acked).view()); printStr("\n");
-    return 1i32;
+  pub async fn verify(self, folderText: String, done: OneshotSender[i32]) {
+    var finish = done;
+    let folder = Path.from(folderText.view());
+    var opened = match await self.openStore(String.from(folderText.view())) {
+      case let Ok(o) { o }
+      case let Err(e) { printStr("FAIL cannot open: "); var why = String(); why <- e; printStr(why.view()); printStr("\n"); finish.send(1i32); return; }
+    };
+    let last = stepOf(&opened.rec);
+    let acked = lastAcked(&folder);
+    var store = opened.takeStore();
+    let closed = await store.close();
+    if last < 0i64 { printStr("FAIL a step is partly there\n"); finish.send(1i32); return; }
+    if u64.from(last) < acked {
+      printStr("FAIL an acknowledged step is missing: stored "); printStr(num(u64.from(last)).view());
+      printStr(" acked "); printStr(num(acked).view()); printStr("\n");
+      finish.send(1i32);
+      return;
+    }
+    printStr("ok steps="); printStr(num(u64.from(last)).view()); printStr(" acked="); printStr(num(acked).view()); printStr("\n");
+    finish.send(0i32);
   }
-  printStr("ok steps="); printStr(num(u64.from(last)).view()); printStr(" acked="); printStr(num(acked).view()); printStr("\n");
-  0i32
 }
 
 fn main() i32 {
   let all = env.args();
   if all.len() < 3usize { printStr("usage: storekill append|verify <folder> [late]\n"); return 2i32; }
+  var tx: OneshotSender[i32];
+  var rx: OneshotReceiver[i32];
+  tx, rx = Oneshot[i32].make();
+  let kill = Kill();
   if all[1usize].view() == "append" {
     var late = false;
     var every = 1u64;
@@ -146,7 +166,9 @@ fn main() i32 {
       }
       k = k + 1usize;
     }
-    return runAppend(all[2usize].view(), late, every);
+    kill.append(String.from(all[2usize].view()), late, every, tx);
+  } else {
+    kill.verify(String.from(all[2usize].view()), tx);
   }
-  runVerify(all[2usize].view())
+  rx.recv() || 1i32
 }
