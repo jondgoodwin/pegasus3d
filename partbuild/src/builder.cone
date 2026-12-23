@@ -91,6 +91,24 @@ pub struct PartProducts {
   pub tiles: List[Mesh];
   /// For a land made by `heightfield(...)`, its grid of heights (`nx` of 0 for any other part). There is then no mesh here: the Loader draws the grid and Sim walks on it.
   pub land: LandGrid;
+  /// The file names of the material's image (`imageFile(...)`): the colour, the normal and the ORM file, "" for one the world did not name.
+  /// Empty for a material that has no image or whose file name is refused (`notes` says why; the part keeps its colour).
+  pub imageNames: List[String];
+}
+
+/// Whether a world's image file name may be fetched: a plain relative name, fetched only from the world's own address.
+pub fn imageNameOk(s: &str) bool {
+  let b: &Array[u8] = s;
+  if b.len == 0usize || b.len > 200usize { return false; }
+  if b[0usize] == 47u8 || b[0usize] == 92u8 { return false; }      // '/' or '\': not absolute
+  var i = 0usize;
+  while i < b.len {
+    let c = b[i];
+    if c == 58u8 || c == 92u8 || c < 32u8 { return false; }      // ':' (a scheme or a drive), '\', a control character
+    if c == 46u8 && i + 1usize < b.len && b[i + 1usize] == 46u8 { return false; }      // '..'
+    i = i + 1usize;
+  }
+  true
 }
 
 fn noLight() PartLight {
@@ -100,7 +118,7 @@ fn noLight() PartLight {
 
 fn emptyProducts() PartProducts {
   PartProducts(true, List[String](), Mesh(), Vec3(0., 0., 0.), Vec3(0., 0., 0.), Vec3(0., 0., 0.), greyMaterial(), noLight(),
-    Vec3(0., 0., 0.), Quat.identity(), Mat4.identity(), 1., Vec3(0., 0., 0.), 0., false, CameraRec(0.05, 0., 2., 0.), false, ISLAND_NONE, List[Mesh](), LandGrid.none())
+    Vec3(0., 0., 0.), Quat.identity(), Mat4.identity(), 1., Vec3(0., 0., 0.), 0., false, CameraRec(0.05, 0., 2., 0.), false, ISLAND_NONE, List[Mesh](), LandGrid.none(), List[String]())
 }
 
 // -------- the host's imports --------
@@ -262,6 +280,7 @@ pub struct PartBuilder {
   nat: List[NativeCode];        // PEGASUS_NATIVE=1: the code compiled natively (one element), else empty (the interpreter runs)
   nrun: NativeRunner;
   made: List[MaterialRec];      // the material parts' values, by slot
+  texts: List[String];          // every name the world was written with, by id (an image's file is found among them by its textHash)
   peak: usize;                  // the most handles one run held at its end (W154: a loop that reassigns a handle keeps each old one)
   /// For the `--checks` mutant "union keeps first": when true, a union a tool refuses keeps its first shape. Leave it false.
   pub keepsFirst: bool;
@@ -305,7 +324,10 @@ pub struct PartBuilder {
         // Native asked for (conescript's nativeRequested: the default on Windows, PEGASUS_NATIVE=0 turns it off): every unit runs
         // as machine code (conescript's native.cone); otherwise the interpreter
         let nat = if mode == 1u8 { nativeAlways(&v, "partbuild", opts) } else { List[NativeCode]() };
-        Ok[PartBuilder, List[CodeProblem]](PartBuilder(v, tables, hs, Interpreter.make(), nat, NativeRunner.make(), made, 0usize, false, FIXED_FUEL, false, List[PolyMesh](), landSlots, landNames, false))
+        var texts = List[String]();
+        var ni = 0u32;
+        while ni < w.names.len() { texts.push(String.from(w.names.text(ni))); ni = ni + 1u32; }
+        Ok[PartBuilder, List[CodeProblem]](PartBuilder(v, tables, hs, Interpreter.make(), nat, NativeRunner.make(), made, texts, 0usize, false, FIXED_FUEL, false, List[PolyMesh](), landSlots, landNames, false))
       }
       case let Err(ps) { Err[PartBuilder, List[CodeProblem]](ps) }
     }
@@ -510,6 +532,7 @@ pub struct PartBuilder {
     let s = u32.from(slot);
     var out = List[u64]();
     if kind == Kind.Material {
+      var raw = p.material;
       match self.unitFor(s, 0u32) {
         case let Some(u) {
           match self.run(u, &uni out) {
@@ -517,12 +540,14 @@ pub struct PartBuilder {
             case is None {
               p.material = readMaterial(&uni self.hs, *out[0usize]);
               if refused(&self.hs) { p.notes.push(self.hs.fail.clone()); p.material = greyMaterial(); }
+              raw = p.material;      // (a part that names this material resolves its image again, and says why if the name is refused)
+              self.resolveImage(&uni p);
             }
           }
         }
         case is None {}
       }
-      self.made.set(slot, p.material);
+      self.made.set(slot, raw);
     }
     else if kind == Kind.Shape {
       // its material: the one it names, or the one written in its line; one that refuses leaves it grey
@@ -533,6 +558,7 @@ pub struct PartBuilder {
             case is None {
               p.material = readMaterial(&uni self.hs, *out[0usize]);
               if refused(&self.hs) { p.notes.push(self.hs.fail.clone()); p.material = greyMaterial(); }
+              self.resolveImage(&uni p);
             }
           }
         }
@@ -608,6 +634,7 @@ pub struct PartBuilder {
           case is None {
             p.material = readMaterial(&uni self.hs, *out[0usize]);
             if refused(&self.hs) { p.notes.push(self.hs.fail.clone()); p.material = greyMaterial(); }
+            self.resolveImage(&uni p);
           }
         }
       }
@@ -615,6 +642,46 @@ pub struct PartBuilder {
     }
     self.hs.release(KEPT_HANDLES);
     p
+  }
+
+  // The file names of the material's image, found among the world's names by their textHash. A name that may not be fetched is
+  // said in the notes and the part keeps its colour.
+  fn resolveImage(self: &uni, p: &uni PartProducts) {
+    let t = p.material.texture;
+    if t.kind != TEX_IMAGE { return; }
+    var names = List[String]();
+    var which = 0u32;
+    var bad = false;
+    while which < 3u32 {
+      let want = if which == 0u32 { t.file } else if which == 1u32 { t.normal } else { t.orm };
+      var found = String();
+      if want != 0u32 {
+        var i = 0usize;
+        var named = String();
+        while i < self.texts.len() {
+          if textHash(self.texts[i].view()) == want {
+            named = self.texts[i].clone();
+            if imageNameOk(self.texts[i].view()) { found = self.texts[i].clone(); }
+          }
+          i = i + 1usize;
+        }
+        if found.len() == 0usize {
+          var note = String();
+          note <- "imageFile: ", named.view(), ": not a plain relative name (no folder up, drive or address): the part keeps its colour";
+          p.notes.push(note);
+          bad = true;
+        }
+      }
+      names.push(found);
+      which = which + 1u32;
+    }
+    if bad {
+      p.material.texture = noTexture();
+      p.material.surface.setKey = 0u64;
+      p.material.surface.tileMetres = 0.;
+    } else {
+      p.imageNames = names;
+    }
   }
 
   // A shape's pieces made one mesh: each piece triangulated, appended, then smoothed by angle (where faces meet at less
@@ -626,8 +693,16 @@ pub struct PartBuilder {
       case let Some(g) { p.land = g; return; }                // a heightfield: its grid, which the Loader draws and Sim walks on
       case is None[LandGrid] {}
     }
-    let pieces = readPieces(&uni self.hs, h);
+    var pieces = readShapePieces(&uni self.hs, h, false);
     if refused(&self.hs) { p.notes.push(self.hs.fail.clone()); p.made = false; return; }
+    // a uv projection the shape carries is laid with the material's tile size (metres); with no tile size the shape's uvs stand
+    let proj = readProjection(&uni self.hs, h);
+    if proj.kind != PROJ_NONE && p.material.surface.tileMetres > 0. {
+      var problems = List[String]();
+      pieces = applyProjection(&pieces, &proj, p.material.surface.tileMetres, &uni problems);
+      var q = 0usize;
+      while q < problems.len() { p.notes.push(problems[q].clone()); q = q + 1usize; }
+    }
     var mesh = Mesh();
     var i = 0usize;
     while i < pieces.len() {
