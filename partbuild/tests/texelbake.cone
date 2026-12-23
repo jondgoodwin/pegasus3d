@@ -6,9 +6,11 @@
 //    integer tape rule) and at 256 x 256 (24 gores do not divide 256, so the tape is written as a fraction of a gore in both);
 //    the picture of both goes to texelbake-chevron-*.bmp in the folder named by TEXELBAKE_PICTURES, when it is set;
 //  - a roughness function gives the ORM map's green channel, the others as set;
+//  - a bake of one field (bakeField) fills that field's map: metal, occlusion and alpha, each its own function, on a map that is
+//    not square; a roughness and a colour field bake give the values bakeTexels gives;
 //  - a smooth ramp keeps its values to 1e-6 in a height bake (unquantised);
-//  - each refusal is told: over the texel budget, a side over 4096, NaN, a colour out of range, a roughness out of range,
-//    a function that never ends (fuel), a bake over the time limit, a height that is not a number;
+//  - each refusal is told: over the texel budget, a side over 4096, NaN, a colour out of range, a roughness, metal or alpha out of
+//    range, a function that never ends (fuel), a bake over the time limit, a height that is not a number, a height map not square;
 //  - unitKey is the same for the same function and differs for another unit, for other captured values and for another world.
 
 mod texelbake;
@@ -28,7 +30,9 @@ import path use Path;
 
 // -------- the harness: a shim for heightPatch(..., height: f) that bakes f instead of pressing a patch --------
 
-var @threadlocal gKind: u32 = 0u32;          // 0 colour only, 1 colour (first call) and value (second call), 2 height
+var @threadlocal gKind: u32 = 0u32;          // 0 colour only, 1 colour (first call) and value (second call), 2 one field (gField)
+var @threadlocal gField: BakeField = BakeField.Height;
+var @threadlocal gMapHash: u64 = 0u64;         // the field bake's 8-bit map
 var @threadlocal gWidth: u32 = 0u32;
 var @threadlocal gHeight: u32 = 0u32;
 var @threadlocal gLimitMs: u64 = 5000u64;
@@ -75,19 +79,20 @@ fn bakeShim(handles: &mut ToolHandles, slots: &mut Array[u64]) bool {
   if gKind == 1u32 && gCalls == 1u32 {
     gStash = c.unit;
   } else if gKind == 2u32 {
-    let hb = bakeHeightMapWithin(handles, &c, gWidth, gLimitMs);
-    keep(&hb.stats);
-    gMade = hb.made;
-    if !hb.made { return false; }
-    gHeightHash = scalarMapHash(&hb.height);
+    let fb = bakeFieldWithin(handles, &c, gField, gWidth, gHeight, gLimitMs);
+    keep(&fb.stats);
+    gMade = fb.made;
+    if !fb.made { return false; }
+    gMapHash = mapHash(&fb.map);
+    gHeightHash = scalarMapHash(&fb.heights);
     if gRamp {
       var y = 0;
-      while y < hb.height.size {
+      while y < fb.heights.size {
         var x = 0;
-        while x < hb.height.size {
-          let u = (f64.from(x) + 0.5) / f64.from(hb.height.size);
-          let v = (f64.from(y) + 0.5) / f64.from(hb.height.size);
-          let d = f64.from(*hb.height.values[usize.from(y * hb.height.size + x)]) - (u * 0.0371 + v * 0.0113 + 0.00007);
+        while x < fb.heights.size {
+          let u = (f64.from(x) + 0.5) / f64.from(fb.heights.size);
+          let v = (f64.from(y) + 0.5) / f64.from(fb.heights.size);
+          let d = f64.from(*fb.heights.values[usize.from(y * fb.heights.size + x)]) - (u * 0.0371 + v * 0.0113 + 0.00007);
           let e = if d < 0.0 { 0.0 - d } else { d };
           if e > gWorst { gWorst = e; }
           x = x + 1;
@@ -128,6 +133,7 @@ struct Built {
   note: String;
   colourHash: u64; ormHash: u64; normalHash: u64;
   heightHash: u64; diff: u64; worst: f64;
+  mapHash: u64;
   texels: u64; native: u64; fell: u64; nanos: u64;
   key: u64;
 }
@@ -147,8 +153,8 @@ fn world(fns: &str, colour: &str, value: &str) String {
 fn bake(text: &String, kind: u32, width: u32, height: u32, limitMs: u64, mode: u8, cap: u64) Built {
   gKind = kind; gWidth = width; gHeight = height; gLimitMs = limitMs; gCalls = 0u32; gStash = 0u32; gUnit = 0u32; gMade = false;
   gColourHash = 0u64; gOrmHash = 0u64; gNormalHash = 0u64; gTexels = 0u64; gNative = 0u64; gFell = 0u64; gNanos = 0u64;
-  gHeightHash = 0u64; gDiff = 0u64; gWorst = 0.0;
-  let empty = Built(false, false, String(), 0u64, 0u64, 0u64, 0u64, 0u64, 0.0, 0u64, 0u64, 0u64, 0u64, 0u64);
+  gHeightHash = 0u64; gDiff = 0u64; gWorst = 0.0; gMapHash = 0u64;
+  let empty = Built(false, false, String(), 0u64, 0u64, 0u64, 0u64, 0u64, 0.0, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
   let reading = readWorld(text.view());
   if reading.problems.len() > 0usize {
     print <- "problem: "; printStr(reading.problems[0usize].message.view()); print <- "\n";
@@ -172,7 +178,7 @@ fn bake(text: &String, kind: u32, width: u32, height: u32, limitMs: u64, mode: u
         if w.names.text(w.nodes[slot].name) == "made" {
           let note = if p.notes.len() > 0usize { p.notes[0usize].clone() } else { String() };
           let key = unitKey(bld.lowered(), gUnit, &List[u64]());
-          return Built(p.made, gMade, note, gColourHash, gOrmHash, gNormalHash, gHeightHash, gDiff, gWorst,
+          return Built(p.made, gMade, note, gColourHash, gOrmHash, gNormalHash, gHeightHash, gDiff, gWorst, gMapHash,
                        gTexels, gNative, gFell, gNanos, key);
         }
         i = i + 1usize;
@@ -189,7 +195,32 @@ fn bakeW(fns: &str, colour: &str, value: &str, kind: u32, size: u32, limitMs: u6
   bake(&t, kind, size, size, limitMs, 0u8, cap)
 }
 
+// one field of the function named 'colour' in 'fns', baked
+fn bakeF(fns: &str, colour: &str, field: BakeField, width: u32, height: u32) Built {
+  gField = field;
+  let t = world(fns, colour, "");
+  bake(&t, 2u32, width, height, 5000u64, 0u8, 0u64)
+}
+
 fn told(b: &Built, words: &str) bool { !b.made && !b.baked && b.note.view().contains(words) }
+
+// the 1-channel map of a field whose value is u (kind 0), v (1) or (u + v) / 2 (2)
+fn unitMap(w: i32, h: i32, kind: i32) TexelMap {
+  var m = TexelMap.withCapacity(w, h, 1);
+  var y = 0;
+  while y < h {
+    var x = 0;
+    while x < w {
+      let u = (f64.from(x) + 0.5) / f64.from(w);
+      let v = (f64.from(y) + 0.5) / f64.from(h);
+      let value = if kind == 0 { u } else if kind == 1 { v } else { (u + v) / 2.0 };
+      m.pixels.push(unitByte(f32.from(value)));
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  m
+}
 
 // -------- the maps the tests expect --------
 
@@ -367,6 +398,19 @@ fn main() i32 {
   let r1 = bake(&rtext, 1u32, 32u32, 32u32, 5000u64, 0u8, 0u64);
   expect(r1.ormHash == r0.ormHash, "the roughness map is the same twice");
 
+  // ---- one field a bake ----
+  let metal = bakeF("", "(u, v) => u", BakeField.Metal, 32u32, 16u32);
+  expect(metal.made && metal.baked && metal.texels == 512u64, "a metal field bakes, one call a texel");
+  expect(metal.mapHash == mapHash(&unitMap(32, 16, 0)), "a metal function u gives the 1-channel map of u (32 across, 16 down)");
+  let occlusion = bakeF("", "(u, v) => v", BakeField.Occlusion, 32u32, 16u32);
+  expect(occlusion.baked && occlusion.mapHash == mapHash(&unitMap(32, 16, 1)), "an occlusion function v gives the map of v");
+  let alpha = bakeF("", "(u, v) => (u + v) / 2", BakeField.Alpha, 32u32, 16u32);
+  expect(alpha.baked && alpha.mapHash == mapHash(&unitMap(32, 16, 2)), "an alpha function (u + v) / 2 gives its map");
+  let rough = bakeF("", "(u, v) => v", BakeField.Roughness, 32u32, 32u32);
+  expect(rough.baked && rough.mapHash == mapHash(&unitMap(32, 32, 1)), "a roughness field bake gives the values of the ORM's green channel");
+  let colourField = bakeF(CHECKER, "checker", BakeField.Colour, 64u32, 64u32);
+  expect(colourField.baked && colourField.mapHash == want, "a colour field bake gives the colour map bakeTexels gives");
+
   // ---- the chevrons ----
   var shown = 0;
   while shown < 2 {
@@ -390,6 +434,7 @@ fn main() i32 {
   }
 
   // ---- a smooth height ----
+  gField = BakeField.Height;
   let htext = world("  fn ramp(u: number, v: number) number { u * 0.0371 + v * 0.0113 + 0.00007 }\n", "ramp", "");
   gRamp = true;
   let hb = bake(&htext, 2u32, 64u32, 64u32, 5000u64, 0u8, 0u64);
@@ -407,16 +452,25 @@ fn main() i32 {
   let bigHeight = bake(&htext, 2u32, 2049u32, 2049u32, 5000u64, 0u8, 0u64);
   expect(told(&bigHeight, "over 4194304 texels"), "a height over the budget refuses");
   let nan = bakeW("  fn nope(u: number, v: number) number { (u - u) / (u - u) }\n", "nope", "", 0u32, 8u32, 5000u64, 0u64);
-  expect(!nan.baked && !nan.made, "a function returning NaN refuses");
-  if nan.made || nan.baked || nan.note.len() == 0usize { print <- "NaN note: "; printStr(nan.note.view()); print <- "\n"; }
+  expect(told(&nan, "not a packed colour"), "a function returning NaN refuses, told");
+  if !told(&nan, "not a packed colour") { print <- "NaN note: "; printStr(nan.note.view()); print <- "\n"; }
   let neg = bakeW("  fn neg(u: number, v: number) number { 0 - 1 }\n", "neg", "", 0u32, 8u32, 5000u64, 0u64);
   expect(told(&neg, "not a packed colour"), "a colour below 0 refuses");
   let over = bakeW("  fn over(u: number, v: number) number { 4294967296 }\n", "over", "", 0u32, 8u32, 5000u64, 0u64);
   expect(told(&over, "not a packed colour"), "a colour at 2^32 refuses");
   let rough2 = bakeW(CHECKER, "checker", "(u, v) => 1.5", 1u32, 8u32, 5000u64, 0u64);
   expect(told(&rough2, "outside 0 to 1"), "a roughness out of range refuses");
-  let hnan = bakeW("  fn nope(u: number, v: number) number { (u - u) / (u - u) }\n", "nope", "", 2u32, 8u32, 5000u64, 0u64);
-  expect(!hnan.baked, "a height that is not a number refuses");
+  let hnan = bakeF("  fn nope(u: number, v: number) number { (u - u) / (u - u) }\n", "nope", BakeField.Height, 8u32, 8u32);
+  expect(told(&hnan, "the height function gave a value that is not a number"), "a height that is not a number refuses, told");
+  if !told(&hnan, "the height function gave a value that is not a number") { print <- "height NaN note: "; printStr(hnan.note.view()); print <- "\n"; }
+  let notSquare = bakeF("", "(u, v) => u", BakeField.Height, 8u32, 4u32);
+  expect(told(&notSquare, "must be square") && notSquare.texels == 0u64, "a height map that is not square refuses, before one call");
+  let metalOver = bakeF("", "(u, v) => 1.5", BakeField.Metal, 8u32, 8u32);
+  expect(told(&metalOver, "the metal function gave a value outside 0 to 1"), "a metal value above 1 refuses, told");
+  let alphaUnder = bakeF("", "(u, v) => 0 - 0.5", BakeField.Alpha, 8u32, 8u32);
+  expect(told(&alphaUnder, "the alpha function gave a value outside 0 to 1"), "an alpha value below 0 refuses, told");
+  let occNan = bakeF("  fn nope(u: number, v: number) number { (u - u) / (u - u) }\n", "nope", BakeField.Occlusion, 8u32, 8u32);
+  expect(told(&occNan, "the occlusion function gave a value outside 0 to 1"), "an occlusion that is not a number refuses, told");
   let forever = "  fn forever(u: number, v: number) number {\n    var i = 0;\n    while i >= 0 { i = i + 1; }\n    i\n  }\n";
   let fuel = bakeW(forever, "forever", "", 0u32, 8u32, 5000u64, 1000000u64);
   expect(!fuel.made && !fuel.baked && fuel.note.view().contains("out of fuel"), "a function that never ends runs out of fuel and refuses, told");
