@@ -5,6 +5,7 @@ usage: convert-world.py FILE.ddd ...          rewrite each file in place; print 
        convert-world.py --stdout FILE.ddd     print the converted text instead
        convert-world.py --all                 every .ddd world of the repository (git ls-files), in place
        convert-world.py --check FILE.ddd ...  change nothing; exit 1 if a file would change
+       --guide2 with any of these             also run the Guide 2 rules (RULES_GUIDE2), which no world has had yet
 
 The language's written form keeps changing while Jon goes through it. A change to the form is made HERE (a new rule, or an
 edit to one), then this is run over every world: worlds are never edited by hand for it. The rule is the manual's page for the form;
@@ -32,7 +33,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
 LIGHT_FALLBACK = {'sunLight', 'pointLight', 'spotLight'}
-MATERIAL_FALLBACK = {'physical', 'plain', 'matte', 'water', 'reflective', 'translucent', 'clearCoat', 'glowing'}
+MATERIAL_FALLBACK = {'physical', 'pbr','plain', 'matte', 'water', 'reflective', 'translucent', 'clearCoat', 'glowing'}
 NOT_SOLID_MATERIALS = ('glow', 'water', 'pondWater', 'sea', 'sky')      # rule 0: the materials of what is not solid
 NOT_SOLID_SHAPES = ('islandSea', 'water')                                # rule 0: and the shapes of it
 KIND_WORDS = {'world', 'part', 'folder', 'material', 'light', 'arrival', 'player'}   # the words a thing that holds others may begin with
@@ -887,6 +888,8 @@ def rule_1_blocks(doc):
         t.ending = ''
         if t.word in ('}', 'fn', 'each') or t.term is not None:       # a thing already in the new form has its ending
             continue
+        if t.word == 'on' and len(t.sig()) > 1 and t.toks[t.sig()[1]].kind == 'name':
+            continue                                                   # `on name(...) { }`, the new form of an event
         if bracket_delta(text_of([k for k in t.toks if k.kind != 'comment'])) > 0:
             # a bracket that is never closed (a mistake world's fixture, to the end of the file): there is no end to put a ';' after
             doc.note(t, 'a bracket that is never closed, left as it was')
@@ -929,6 +932,398 @@ def closes_at_end(toks, sig):
 
 
 RULES = [rule_5_solid, rule_7_zone, rule_4_box, rule_8_shape_at, rule_9_box_in_move, rule_10_boolean_lists, rule_0_not_solid, rule_3_matte, rule_2_kind_words, rule_1_blocks, rule_6_bare_if]
+
+
+# ---- Guide 2 rules (W588): run only with --guide2, until the row that moves the worlds over (G) makes them the default.
+# They work on a file that the RULES above have already rewritten. A rule that cannot convert a use exactly leaves it and lists it.
+
+CALC_TYPES = {'bool', 'number', 'fraction', 'length', 'angle', 'turnRate', 'speed', 'acceleration'}   # what a calc can have today
+TURN_SETTINGS = ('rotation', 'turn', 'facing')
+NUMBER = r'-?\d+(?:\.\d+)?'
+METRES = {None: Fraction(1), 'm': Fraction(1), 'cm': Fraction(1, 100), 'mm': Fraction(1, 1000)}
+LENGTH = re.compile(r'(%s)(?:\s*(m|cm|mm))?' % NUMBER)
+SECONDS = re.compile(r'(?:sim\(\s*(%s)\s*s\s*\)|(%s)\s*s)' % (NUMBER, NUMBER))
+TURN_KEY = re.compile(r'rotation\(\s*(%s)\s*deg\s*(?:,\s*about:\s*(\([^()]*\)))?\s*\)' % NUMBER)
+
+
+def code_toks(thing):
+    """The thing's code without its comments."""
+    return text_of(t for t in thing.toks if t.kind != 'comment')
+
+
+def raw(thing):
+    """The thing's code as written (spaces kept), without its ';' and comments."""
+    sig = thing.sig()
+    return text_of(t for t in thing.toks[sig[0]:sig[-1] + 1] if t.kind != 'comment')
+
+
+def call_args(text, name):
+    """The arguments of the text `name(a, b)` (all of it), or None."""
+    m = re.fullmatch(r'\s*%s\s*\((.*)\)\s*' % name, text, re.S)
+    if not m or split_top(m.group(1)) is None or bracket_delta(m.group(1)) != 0:
+        return None
+    return [a.strip() for a in split_top(m.group(1))]
+
+
+def in_each(thing):
+    while thing:
+        if thing.word == 'each':
+            return True
+        thing = thing.parent
+    return False
+
+
+def find_part(doc, path):
+    """The one part the dotted path names from the world ('pond.fish1'), or None: not a part of this file, or one of an array."""
+    top = [t for t in doc.live() if t.parent is None and t.word == 'world']
+    if len(top) != 1:
+        return None
+    node = top[0]
+    for seg in path.split('.'):
+        found = [c for c in node.children if not c.deleted and c.word in KIND_WORDS and c.name() == seg]
+        if len(found) != 1:
+            return None
+        node = found[0]
+        sig = node.sig()
+        if len(sig) > 2 and node.toks[sig[2]].text == '[':
+            return None
+    return node
+
+
+def declares(part, name):
+    return any(c.name() == name for c in part.children)
+
+
+def delete_thing(doc, thing, comment_to=None):
+    """Take the thing out. The comment lines before it go to what follows; its own comment goes to comment_to."""
+    i = doc.things.index(thing)
+    if i + 1 < len(doc.things):
+        doc.things[i + 1].lead = thing.lead + doc.things[i + 1].lead
+    else:
+        doc.tail = thing.lead + doc.tail
+    doc.things.pop(i)
+    if thing.parent:
+        thing.parent.children.remove(thing)
+    note = ' '.join(t.text for t in thing.toks if t.kind == 'comment')
+    if note and comment_to is not None:
+        comment_to.toks += [Tok('ws', '  '), Tok('comment', note)]
+
+
+def add_lines(doc, part, lines):
+    """Put each text as a thing at the end of the part's block, making the block ('{' for its ';', and a '}') if it has none."""
+    i = doc.things.index(part)
+    if part.term is not None and part.term.text == ';':
+        k = next(k for k, t in enumerate(part.toks) if t is part.term)
+        part.term.text = '{'
+        part.toks[k:k] = [Tok('ws', ' ')]
+        doc.things.insert(i + 1, Thing([], part.indent, [' ' * part.indent + '}'], part.number))
+    j = i + 1
+    while not (doc.things[j].word == '}' and doc.things[j].indent == part.indent):
+        j += 1
+    made = []
+    for text in lines:
+        new = Thing([], part.indent + 2, [' ' * (part.indent + 2) + text], part.number)
+        new.parent = part
+        part.children.append(new)
+        made.append(new)
+    doc.things[j:j] = made
+    return made
+
+
+def guide2_pbr(doc):
+    """`physical(` becomes `pbr(`."""
+    for t in doc.live():
+        for i in range(len(t.toks)):
+            before = next((t.toks[k].text for k in range(i - 1, -1, -1) if not is_blank(t.toks[k])), '')
+            if t.toks[i].kind == 'name' and t.toks[i].text == 'physical' and next_sig(t, i) == '(' and before != '.':
+                t.toks[i] = Tok('name', 'pbr')
+
+
+def field_parts(thing):
+    """(name, type, value, the other items) of `field NAME: T = V, ...`, or None."""
+    items = thing.items()
+    if not items:
+        return None
+    a, b = items[0]
+    m = re.fullmatch(r'field\s+(\w+)\s*:\s*(\w+)\s*=\s*(.*)', text_of(thing.toks[a:b + 1]), re.S)
+    if not m:
+        return None
+    return m.group(1), m.group(2), m.group(3).strip(), [text_of(thing.toks[x:y + 1]) for x, y in items[1:]]
+
+
+def rewrite_code(thing, text):
+    """Put text where the thing's code is, keeping its ';' and its comment."""
+    sig = thing.sig()
+    thing.replace(sig[0], sig[-1], text)
+    thing.word = thing.first_word()
+
+
+def is_mutable(options):
+    return any(re.match(r'mutable\s*:\s*true', x) for x in options)
+
+
+def guide2_derive(doc):
+    """`derive(field, F)` becomes the field's line as `calc field: T = F`; `derive(tint, F)` (or a child's) becomes `tint: F` on
+    the part's own line."""
+    derives = [(t, call_args(raw(t), 'derive')) for t in doc.live() if t.word == 'derive']
+    writers = {}                                                        # (part, setting or field) -> the derives that write it
+    for t, args in derives:
+        if not args or len(args) != 2 or not t.parent:
+            continue
+        m = re.fullmatch(r'(?:(\w+)\.)?(\w+)', args[0])
+        if not m:
+            continue
+        part = t.parent if m.group(1) is None else next((c for c in t.parent.children if c.name() == m.group(1)), None)
+        writers.setdefault((part, m.group(2)), []).append(t)
+    for t, args in derives:
+        m = re.fullmatch(r'(?:(\w+)\.)?(\w+)', args[0]) if args and len(args) == 2 and t.parent else None
+        if not m:
+            doc.note(t, 'derive(...) that is not `derive(target, formula)` in a part, left')
+            continue
+        target, formula = args
+        part = t.parent if m.group(1) is None else next((c for c in t.parent.children if c.name() == m.group(1)), None)
+        if len(writers[(part, m.group(2))]) != 1:
+            doc.note(t, 'derive(%s, ...): more than one derive writes it, left' % target)
+            continue
+        if m.group(2) == 'tint':
+            if part is None or part.word != 'part' or part.value() is None or 'tint' in part.settings():
+                doc.note(t, 'derive(%s, ...): no part with a shape and no tint: of its own to put it on, left' % target)
+            elif m.group(1) and re.search(r'\bself\b', formula):
+                doc.note(t, 'derive(%s, ...) reads self, which would mean the child there, left' % target)
+            else:
+                part.append_item('tint: ' + formula)
+                delete_thing(doc, t, part)
+            continue
+        field = next((c for c in t.parent.children if c.word == 'field' and c.name() == target), None)
+        got = field_parts(field) if field else None
+        if not got or got[1] not in CALC_TYPES or is_mutable(got[3]) \
+                or any(not re.match(r'(mutable|lives)\s*:', x) for x in got[3]):
+            doc.note(t, 'derive(%s, ...): not a field of this part a calc can take, left' % target)
+            continue
+        rest = [x for x in got[3] if not x.startswith('mutable')]
+        rewrite_code(field, ', '.join(['calc %s: %s = %s' % (got[0], got[1], formula)] + rest))
+        delete_thing(doc, t, field)
+
+
+def guide2_field(doc):
+    """`field N: T = V, mutable: true` becomes `var N: T = V`; without mutable, `let N: T = V`. Other options stay."""
+    for t in doc.live():
+        if t.word != 'field':
+            continue
+        got = field_parts(t)
+        opts = got[3] if got else []
+        if not got or any(not re.match(r'(mutable\s*:\s*(true|false)|lives\s*:\s*\w+)$', x) for x in opts):
+            doc.note(t, 'field line not of the form `field N: T = V, mutable:, lives:`, left')
+        elif t.parent and any(d.word == 'derive' and (call_args(raw(d), 'derive') or [''])[0] == got[0] for d in t.parent.children):
+            doc.note(t, 'field %s is written by a derive that was left, so it is left too' % got[0])
+        else:
+            word = 'var' if is_mutable(opts) else 'let'
+            rest = [x for x in opts if not x.startswith('mutable')]
+            rewrite_code(t, ', '.join(['%s %s: %s = %s' % (word, got[0], got[1], got[2])] + rest))
+
+
+def event_of(thing):
+    """(trigger, action) of `on(trigger, action)`, or None."""
+    args = call_args(raw(thing), 'on') if thing.word == 'on' else None
+    return args if args and len(args) == 2 else None
+
+
+def read_keys(action):
+    """(path, prop, [(seconds, value text)], loop word or None) of `start(keys(path.prop, [key(t, v), ...], loop:, ease: linear))`."""
+    start = call_args(action, 'start')
+    keys = call_args(start[0], 'keys') if start and len(start) == 1 else None
+    if not keys or len(keys) < 2 or not (keys[1].startswith('[') and keys[1].endswith(']')):
+        return None
+    m = re.fullmatch(r'((?:\w+\.)*\w+)\.(\w+)', keys[0])
+    listed = split_top(keys[1][1:-1])
+    if not m or listed is None:
+        return None
+    points = []
+    for item in listed:
+        kv = call_args(item, 'key')
+        sec = SECONDS.fullmatch(kv[0]) if kv and len(kv) == 2 else None
+        if not sec:
+            return None                                                 # world(...) and real(...) clocks stay
+        points.append((Fraction(sec.group(1) or sec.group(2)), kv[1]))
+    opts = {}
+    for o in keys[2:]:
+        om = re.fullmatch(r'(loop|ease)\s*:\s*(\w+)', o)
+        if not om:
+            return None
+        opts[om.group(1)] = om.group(2)
+    if opts.get('loop') not in (None, 'once', 'loop', 'pingpong') or opts.get('ease') not in (None, 'linear'):
+        return None
+    times = [p[0] for p in points]
+    if times[0] != 0 or any(b <= a for a, b in zip(times, times[1:])):
+        return None
+    return m.group(1), m.group(2), points, opts.get('loop')
+
+
+def curve_text(points, unit, loop):
+    """`curve(0 s: 0 m, ...)`, linear between the points as the old keys are, repeating as loop says."""
+    items = ['%s s: %s %s' % (num(t), num(v), unit) for t, v in points]
+    if loop == 'loop':
+        items.append('repeat: forever')
+    if loop == 'pingpong':
+        items += ['repeat: forever', 'direction: alternate']
+    return 'curve(%s)' % ', '.join(items + ['ease: linear'])
+
+
+def add_to_at(part, axis, name):
+    """Add `name` (metres) to the part's at: along the axis, giving it an at: if it has none. False if at: is not (x, y, z)."""
+    at = part.settings().get('at')
+    items = ['0', '0', '0'] if at is None else tuple_items(text_of(part.toks[at[0]:at[1] + 1]))
+    if items is None or len(items) != 3:
+        return False
+    items[axis] = name if items[axis] == '0' else '%s + %s' % (items[axis], name)
+    text = '(%s)' % ', '.join(items)
+    if at is None:
+        part.append_item('at: ' + text)
+    else:
+        part.replace(at[0], at[1], text)
+    return True
+
+
+def rotation_keys(part, trigger, points, loop):
+    """What rotation keys become: (the part's rotation: value, the lines for its block), or a reason (a text) to leave them."""
+    if trigger != 'created' or loop not in ('loop', 'pingpong'):
+        return 'turning keys that are not a loop from the start'
+    if any(k in part.settings() for k in TURN_SETTINGS):
+        return 'the part has a rotation of its own'
+    got = [TURN_KEY.fullmatch(v) for _, v in points]
+    if not all(got) or len({m.group(2) for m in got}) != 1:
+        return 'keys that are not rotation(a deg) with one about:'
+    angles = [Fraction(m.group(1)) for m in got]
+    about = ', about: ' + got[0].group(2) if got[0].group(2) else ''
+    if loop == 'loop' and angles[0] == 0 and angles[-1] != 0 and angles[-1] % 360 == 0:
+        rates = {(b - a) / (t - s) for (s, _), (t, _), a, b in zip(points, points[1:], angles, angles[1:])}
+        if len(rates) == 1:
+            try:
+                return 'rotation(now(world) * %s deg/s%s)' % (num(rates.pop()), about), []
+            except ValueError:
+                pass                                                    # no exact decimal: a curve instead
+    if any(abs(b - a) >= 180 for a, b in zip(angles, angles[1:])):
+        return 'two keys half a turn or more apart, which a curve of angles would turn the other way'
+    if declares(part, 'spin') or declares(part, 'spinCurve'):
+        return 'the part already has a spin'
+    curve = curve_text([(t, a) for (t, _), a in zip(points, angles)], 'deg', loop)
+    return 'rotation(spin%s)' % about, ['let spinCurve: curve = %s;' % curve, 'calc spin: angle = spinCurve(now(world));']
+
+
+def offset_keys(part, trigger, own, points, loop):
+    """What offset keys along one axis become: ((axis, name), the lines for the part's block), or a reason (a text) to leave them.
+    own: the click that starts them is on the part itself."""
+    if 'offset' in part.settings():
+        return 'the part has an offset of its own'
+    values = []
+    for _, v in points:
+        items = tuple_items(v)
+        got = [LENGTH.fullmatch(x) for x in items] if items and len(items) == 3 else [None]
+        if not all(got):
+            return 'keys that are not plain places'
+        values.append([Fraction(m.group(1)) * METRES[m.group(2)] for m in got])
+    moving = [a for a in range(3) if any(v[a] for v in values)]
+    if len(moving) != 1:
+        return 'an offset along more than one axis (or none): no calc of a place, and no spelling for adding places'
+    axis = moving[0]
+    pts = [(t, v[axis]) for (t, _), v in zip(points, values)]
+    once = trigger == 'clicked' and loop in (None, 'once') and own and pts[0][1] == 0 and pts[-1][1] == 0
+    if not once and not (trigger == 'created' and loop in ('loop', 'pingpong')):
+        return 'neither a loop from the start nor a click on the part that begins and ends where the part is'
+    name = 'hop' if once else 'drift'
+    if declares(part, name) or declares(part, name + 'Curve') or (once and declares(part, 'hoppedAt')):
+        return 'the part already has a %s' % name
+    lines = ['var hoppedAt: time = never;'] if once else []
+    lines.append('let %sCurve: curve = %s;' % (name, curve_text(pts, 'm', None if once else loop)))
+    lines.append('calc %s: length = %sCurve(%s);' % (name, name, 'since(hoppedAt)' if once else 'now(world)'))
+    if once:
+        lines.append('on clicked() { hoppedAt = now(); }')
+    return (axis, name), lines
+
+
+def guide2_keys(doc):
+    """`on(created|clicked(P), start(keys(X.prop, [key(sim(t), v), ...])))` becomes formulas of the clock on the part X: a spin,
+    a curve over now(world) for a looping motion, or `hoppedAt` and a curve since it for a one-off on a click."""
+    for t in doc.live():
+        event = event_of(t)
+        if not event or not re.match(r'start\(\s*keys\b', event[1]):
+            continue
+        got = read_keys(event[1])
+        click = call_args(event[0], 'clicked')
+        if not got or in_each(t) or not (event[0] == 'created' or (click and len(click) == 1)):
+            doc.note(t, 'keys(...) animator in a loop, or with a trigger, options or keys with no clean new form, left')
+            continue
+        path, prop, points, loop = got
+        part = find_part(doc, path)
+        last = path.split('.')[-1]
+
+        def uses(name):                                                  # how often the code writes `name.prop`
+            return sum(len(re.findall(r'(?<![\w.])%s\.%s\b' % (re.escape(name), prop), code_toks(u))) for u in doc.live())
+        if part is None or uses(path) != 1 or (last != path and uses(last)):
+            doc.note(t, 'keys(%s.%s): not one part of this file that nothing else names, left' % (path, prop))
+            continue
+        trigger = 'created' if event[0] == 'created' else 'clicked'
+        if prop == 'rotation':
+            result = rotation_keys(part, trigger, points, loop)
+        elif prop == 'offset':
+            result = offset_keys(part, trigger, bool(click) and find_part(doc, click[0]) is part, points, loop)
+        else:
+            result = 'keys of %s have no clean new form' % prop
+        if isinstance(result, str):
+            doc.note(t, 'keys(%s.%s) left: %s' % (path, prop, result))
+            continue
+        first, lines = result
+        if prop == 'rotation':
+            part.append_item('rotation: ' + first)
+        elif not add_to_at(part, *first):
+            doc.note(t, 'keys(%s.%s) left: the part\'s at: is not (x, y, z)' % (path, prop))
+            continue
+        made = add_lines(doc, part, lines) if lines else []
+        delete_thing(doc, t, made[0] if made else part)
+
+
+def guide2_on(doc):
+    """`on(clicked(P), set(a, b))` (one set, or a list of them) becomes `on clicked() { a = b; }` in P's block."""
+    for t in doc.live():
+        event = event_of(t)
+        if not event:
+            continue
+        click = call_args(event[0], 'clicked')
+        action = event[1]
+        acts = split_top(action[1:-1]) if action.startswith('[') and action.endswith(']') else [action]
+        sets = [call_args(a, 'set') for a in acts or []]
+        part = find_part(doc, click[0]) if click and len(click) == 1 else None
+        if part is None or in_each(t) or not sets or not all(s and len(s) == 2 for s in sets) \
+                or re.search(r'\bself\b', action) or any(declares(part, re.split(r'\W', s[0])[0]) for s in sets):
+            continue                                                    # listed by guide2_listed
+        made = add_lines(doc, part, ['on clicked() { %s }' % ' '.join('%s = %s;' % (a, b) for a, b in sets)])
+        delete_thing(doc, t, made[0])
+
+
+def guide2_sim(doc):
+    """`sim(4 s)` is `4 s`: sim is the default clock. world(...) and real(...) stay."""
+    for t in doc.live():
+        for _, i, j, m in reversed(find_calls(t, {'sim'})):
+            inner = text_of(t.toks[j + 1:m]).strip()
+            if re.fullmatch(r'%s\s*[a-z]+' % NUMBER, inner):
+                t.replace(i, m, inner)
+            else:
+                doc.note(t, 'sim(%s): not a plain time, left' % inner)
+
+
+def guide2_listed(doc):
+    """What the rules above left: every other `on(...)`, every transition(...) (the old glide eases in and out and no agreed
+    spelling says so, and the real ones move whatever part a var holds) and every `offset` still written."""
+    for t in doc.live():
+        if t.word == 'on' and event_of(t) and not re.match(r'start\(\s*keys\b', event_of(t)[1]):
+            doc.note(t, 'on(%s, ...) left: not a click that only sets values, on one named part of this file' % event_of(t)[0])
+        if find_calls(t, {'transition'}):
+            doc.note(t, 'transition(...) left: no exact approach(...) form')
+        if any(x.kind == 'name' and x.text == 'offset' for x in t.toks):
+            doc.note(t, 'offset left: not an animated offset a rule can turn into a var')
+
+
+RULES_GUIDE2 = [guide2_pbr, guide2_derive, guide2_field, guide2_keys, guide2_on, guide2_sim, guide2_listed]
 
 
 # ---- the text out
@@ -983,13 +1378,18 @@ def render(doc):
     return '\n'.join(out) + '\n'
 
 
-def convert(text, name='', state=None):
-    """The text of a world in the new form, and the notes (what was left unconverted)."""
-    doc = Doc(text, name, name.endswith('.state.ddd') if state is None else state)
-    doc.link()
-    for rule in RULES:
-        rule(doc)
-    return render(doc), doc.notes
+def convert(text, name='', state=None, guide2=False):
+    """The text of a world in the new form, and the notes (what was left unconverted). guide2 runs RULES_GUIDE2 after."""
+    state = name.endswith('.state.ddd') if state is None else state
+    notes = []
+    for rules in (RULES, RULES_GUIDE2) if guide2 else (RULES,):
+        doc = Doc(text, name, state)
+        doc.link()
+        for rule in rules:
+            rule(doc)
+        text = render(doc)
+        notes += doc.notes
+    return text, notes
 
 
 def worlds(root):
@@ -1001,7 +1401,8 @@ def main(argv):
     args = argv[1:]
     to_stdout = '--stdout' in args
     check = '--check' in args
-    args = [a for a in args if a not in ('--stdout', '--check')]
+    guide2 = '--guide2' in args
+    args = [a for a in args if a not in ('--stdout', '--check', '--guide2')]
     if '--all' in args:
         args = [str(p) for p in worlds(REPO)] + [a for a in args if a != '--all']
     if not args:
@@ -1011,7 +1412,7 @@ def main(argv):
     for f in args:
         path = Path(f)
         old = path.read_text(encoding='utf-8')
-        new, notes = convert(old, path.name)
+        new, notes = convert(old, path.name, guide2=guide2)
         for n in notes:
             print(n, file=sys.stderr)
         if to_stdout:
