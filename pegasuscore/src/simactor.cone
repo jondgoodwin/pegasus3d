@@ -323,6 +323,8 @@ pub actor Sim {
   net: NetState; // connected play (netplay.cone): the server's rows, the client's link, predictor and interpolator
   /// Whether the loader's world image has arrived.
   haveImage: bool;
+  /// Server only: its store is being opened (the world awaits it), so no step runs until it is open (W539).
+  opening: bool;
   /// On a client, whether the server's declarations were taken, which means the client is in.
   declaredFromServer: bool;
   /// On a client, how many steps it has waited to be joined.
@@ -491,7 +493,7 @@ pub actor Sim {
     let prep = start.prepared;
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
       Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), Walker.make(Vec3(0., 0., 0.), EYE_HEIGHT), String(), 0u64, false, 0u64, 0., 0u64, mutant, None[Published],
-      NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
+      NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
       PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Physics.none(), List[SolidMesh](), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied](), List[u64](), 0u64, List[Applied](), 0u64, 1u32, List[HeldPress](), SocketAddr.localhost(0u16), 0u64, false, false, 0i64, 0i64, 0u64, false, 0i64, PieceEdit.none());
   }
 
@@ -624,7 +626,7 @@ pub actor Sim {
     startFacing = img.startFacing; startEye = img.startEye;
     phys.eye = bodyEye(startEye);
     if !holdForAdmit { self.tellFacing(); }
-    haveImage = true;
+    haveImage = role != SIM_SERVER;   // (a server's is set once its store is open: nobody is admitted before, as when the store was read at once)
     var behaviour = Behaviour.none();
     behaviour <-> img.behaviour;
     worldStep = step;
@@ -656,8 +658,29 @@ pub actor Sim {
         // cannot must not serve without one
         // W387: an old journal folder beside a store file not yet there is looked for first (opening makes the file)
         let oldJournal = oldJournalBeside(io.net.store.view());
-        match NamedStore.open(io.net.store.view(), &shape, &uni rules, mutantIs("store-skip-recover")) {
-          case let Some(s) {
+        // W539: the store is opened by awaiting, so the worker is free for other actors while the disk is read
+        opening = true;   // (the step loop waits: the world is not whole until the store has put it back)
+        let t0 = Instant.now().nanos();
+        let engineGot = await SqliteEngine.open(io.net.store.view());
+        var engine = None[SqliteEngine];
+        match engineGot {
+          case let Ok(e) { engine = Some[SqliteEngine](e); }
+          case let Err(e) { print <- "pegasus-server: store "; printStr(io.net.store.view()); print <- " cannot be opened: "; printStr(e.message.view()); print <- "\n"; }
+        }
+        var opened = None[Opened[SqliteEngine]];
+        match engine {
+          case let Some(e) {
+            let got = await WorldStore[SqliteEngine].open(e, shape.copy());
+            match got {
+              case let Ok(o) { opened = Some[Opened[SqliteEngine]](o); }
+              case let Err(why) { var text = String(); text <- why; print <- "pegasus-server: store "; printStr(io.net.store.view()); print <- ": "; printStr(text.view()); print <- "\n"; }
+            }
+          }
+          case is None[SqliteEngine] {}
+        }
+        match opened {
+          case let Some(o) {
+            let s = NamedStore.adopt(o, io.net.store.view(), &shape, &uni rules, mutantIs("store-skip-recover"), t0);
             each p in &s.applied { pressTab.push(Applied(String.from(p.who.view()), p.epoch, p.seq)); }
             if pressTab.len() > 0usize && !mutantIs("created-no-wait") {
               createdHeld = true;
@@ -667,7 +690,7 @@ pub actor Sim {
             }
             named = Some[NamedStore](s);
           }
-          case is None[NamedStore] { print <- "pegasus-server: no store, no service\n"; libc.exit(1i32); }
+          case is None[Opened[SqliteEngine]] { print <- "pegasus-server: no store, no service\n"; libc.exit(1i32); }
         }
         if oldJournal.len() > 0usize {
           // read once into the rules; the first write of the store (step 0) carries every value over; the folder is kept
@@ -676,20 +699,30 @@ pub actor Sim {
             case let Some(n) {}
             case is None[u64] { print <- "pegasus-server: the old journal cannot be carried into the store; no service\n"; libc.exit(1i32); }
           }
-          var held = named.take();
           let none = List[Applied]();
-          match &uni held {
-            case var &uni Some(s) { if !s.endStep(&uni rules, 0u64, &none) { print <- "pegasus-server: the store failed; the server stops\n"; libc.exit(1i32); } }
+          // the step-0 write is on the disk before the old journal's folder is renamed (and before the writer starts)
+          var carried = ready[Result[void, SqliteError]](Ok[void, SqliteError](nil));
+          match &uni named {
+            case var &uni Some(s) { carried = s.carry(&uni rules, &none); }
             else {}
           }
-          named = held;
+          let carriedOk = await carried;
+          match carriedOk {
+            case let Ok(u) {}
+            case let Err(e) { print <- "pegasus-server: the store failed ("; printStr(e.message.view()); print <- "); the server stops\n"; libc.exit(1i32); }
+          }
           let moved = migratedName(oldJournal.view(), time.Timestamp.now().unixSeconds());
           match fs.rename(&Path.from(oldJournal.view()), &Path.from(moved.view())) {
             case is Ok { print <- "pegasus-server: the old journal is now in the store "; printStr(io.net.store.view()); print <- "; its folder is kept as "; printStr(moved.view()); print <- "\n"; }
             case is Err { print <- "pegasus-server: the old journal is in the store but its folder could not be renamed; it would be read again only if the store is removed\n"; }
           }
         }
+        // Mutant `created-no-wait`: the created rules run here, before the Sim takes any message from a person. (They used to
+        // run in the first step; since the store is opened by awaiting, the client's presses queue during the open and the
+        // first step applied them before the rules, so the mutant's put-back came too late to be seen: press-once-test case A.)
+        if pressTab.len() > 0usize && mutantIs("created-no-wait") { rules.animate(step, STEP_NS); }
         match &uni named { case var &uni Some(s) { s.start(io.net.commitEvery); } else {} }
+        opening = false;
       }
       if mutantIs("anim-never") { rules.anim.mutant = ANIM_MUTANT_NEVER; }
       if mutantIs("anim-twice") { rules.anim.mutant = ANIM_MUTANT_TWICE; }
@@ -713,6 +746,7 @@ pub actor Sim {
       match &named { case var &Some(s) { recovered = true; } else {} }
       each p in &parts { defined.push(if recovered { p.placement } else { self.placeOf(p) }); definedMat.push(p.material); definedLook.push(p.look); }
       net.tracker = PartTracker.make(&defined, &definedMat, &definedLook, mutantIs("delta-vs-sent"));
+      haveImage = true;
     }
     if role == SIM_CLIENT {
       net.view = PartView.make(parts.len());
@@ -1147,6 +1181,11 @@ pub actor Sim {
     }
     var next = Instant.now().nanos() + i64.from(STEP_NS);
     while running {
+      if opening {
+        _ = await aio.sleep(Duration.fromMillis(1i64));
+        next = Instant.now().nanos() + i64.from(STEP_NS);
+        continue;
+      }
       if resting {
         // W434: a world nobody is in waits on its socket, with a timer of 1 s; it wakes when someone has joined
         _ = await aio.sleep(Duration.fromMillis(1000i64));
@@ -1162,6 +1201,8 @@ pub actor Sim {
         continue;
       }
       _ = await aio.sleepUntil(Instant.fromNanos(next));
+      // the world can arrive, and its store start opening, while this loop sleeps: no step until the store has put the world back
+      if opening { continue; }
       var taken = 0u32;
       while running && Instant.now().nanos() >= next {
         if taken < MOST_STEPS_A_TURN {
@@ -1306,12 +1347,12 @@ pub actor Sim {
           var dieNow = false;
           if dieCommit != 0u64 { each m in &told { if u64.from(m.seq) >= dieCommit { dieNow = true; } } }
           if dieLate != 0u64 && dieLateAt == 0u64 { each m in &told { if u64.from(m.seq) >= dieLate { dieLateAt = step + 3u64; } } }
-          if !s.endStep(&uni rules, step, &told) { print <- "pegasus-server: the store failed; the server stops\n"; libc.exit(1i32); }
+          s.endStep(&uni rules, step, &told);
           if dieNow {
-            while s.committedStep() < step { busyFor(1u64); }
+            waitForCommit(s, step);
             print <- "pegasus-server: dying at step "; print <- step; print <- " right after its commit (PEGASUS_PRESS_DIE_COMMIT)\n"; libc.exit(9i32);
           }
-          if mutantIs("sim-waits-for-commit") { while s.committedStep() < step { busyFor(1u64); } }
+          if mutantIs("sim-waits-for-commit") { waitForCommit(s, step); }
           if !early {
             each m in &told { awaiting.push(Applied(String.from(m.who.view()), m.epoch, m.seq)); awaitingStep.push(step); }
             kept = s.committedStep();
@@ -1434,7 +1475,7 @@ pub actor Sim {
     let amount = f32.from(argNumber(e + i));
     var found = parts.len();
     each p in &parts {
-      if found == parts.len() && p.look.kind != LOOK_NONE && pathHas(p.name.view(), name.view()) { found = usize.from(p.id); }
+      if found == parts.len() && lookKindOf(&p.look) != LOOK_NONE && pathHas(p.name.view(), name.view()) { found = usize.from(p.id); }
     }
     if found == parts.len() { print <- "sim: light change: no light part named "; printStr(name.view()); print <- "\n"; return; }
     var look = parts[found].look;
@@ -2650,7 +2691,7 @@ pub actor Sim {
       var i = 0usize;
       while i < parts.len() {
         let p = &parts[i];
-        if p.look.kind != LOOK_NONE && p.definedLook.amount > 0. && rules.slots.within(p.slot, c.slot) {
+        if lookKindOf(&p.look) != LOOK_NONE && p.definedLook.amount > 0. && rules.slots.within(p.slot, c.slot) {
           var look = p.look;
           look.amount = p.definedLook.amount * c.value;
           self.setLook(i, look);
@@ -2670,7 +2711,7 @@ pub actor Sim {
     while i < looks.len() {
       var look = *looks[i];
       // the tints this machine's own derives wrote are its own: the server's deltas know nothing of them
-      if look.kind != LOOK_NONE && parts[i].definedLook.amount > 0. {
+      if lookKindOf(&look) != LOOK_NONE && parts[i].definedLook.amount > 0. {
         let a = rules.tintedAmount(parts[i].slot, parts[i].definedLook.amount);
         if a >= 0. { look.amount = a; }
       }
@@ -2770,6 +2811,7 @@ pub actor Sim {
     var best = NO_PART;
     var bestT: f32 = 1000000000.;
     each p in &parts {
+      if placedAtCamera(&p.look) { continue; }  // a part that follows the eye is not picked
       let sk = simKeyOf(p.key, &p.levels);
       each s in &heldShapes {
         if s.key == sk {
@@ -3017,6 +3059,18 @@ fn absf(x: f32) f32 { if x < 0. { 0. - x } else { x } }
 fn busyFor(ms: u64) {
   let end = Instant.now().nanos() + i64.from(ms * 1000000u64);
   while Instant.now().nanos() < end {}
+}
+
+/// Test paths only (PEGASUS_PRESS_DIE_COMMIT and the mutant sim-waits-for-commit): waits busily until the writer has committed `step`.
+/// The commit's answer needs other workers (the writer and the sqlite package's call actor), so with a single worker it could never
+/// come: after 30 s the server says so and stops rather than hang (W539).
+fn waitForCommit(s: &uni NamedStore, step: u64) {
+  var waited = 0u64;
+  while s.committedStep() < step {
+    busyFor(1u64);
+    waited = waited + 1u64;
+    if waited > 30000u64 { print <- "pegasus-server: the commit of step "; print <- step; print <- " did not finish in 30 s (one worker?); the server stops\n"; libc.exit(1i32); }
+  }
 }
 
 /// Prints `x` with three decimals.

@@ -1,0 +1,229 @@
+// A grid of heights, and what is read from it: the walking height, exact against the drawn triangles, and the drawn meshes. The island's land
+// is the grid with `nx` = `nz` = N, `cell` = CELL and the first sample at (-HALF, -HALF); a heightfield part's land (W556) is a grid of any size
+// with its own cell and origin. Both are read by these functions alone, so a foot and a picture meet on either.
+// Sample (i, j) is `heights[j * nx + i]`, at x = ox + i * cell, z = oz + j * cell. The quad (i, j) is cut along the diagonal that
+// `diagonalFlipped` says. Outside the grid the ground is the sea floor's depth at its edge, -30 m; with no heights it is 0 m.
+
+// Sample (i, j) of a grid; clamped to the grid
+fn gridSample(heights: &List[f32], nx: i32, nz: i32, i: i32, j: i32) f32 {
+  let ci = if i < 0 { 0 } else if i >= nx { nx - 1 } else { i };
+  let cj = if j < 0 { 0 } else if j >= nz { nz - 1 } else { j };
+  *heights[usize.from(cj * nx + ci)]
+}
+
+// The ground's height at (x, z), exact against the drawn fine mesh's triangles; 0 where there are no heights (the island is not baked:
+// a unit check's flat floor)
+fn gridHeight(heights: &List[f32], nx: i32, nz: i32, cell: f32, ox: f32, oz: f32, x: f32, z: f32) f32 {
+  if heights.len() == 0usize { return 0.; }
+  let gx = (x - ox) / cell;
+  let gz = (z - oz) / cell;
+  if gx < 0. || gz < 0. || gx >= f32.from(nx - 1) || gz >= f32.from(nz - 1) { return -30.; }
+  let i = i32.from(libc.floorf(gx));
+  let j = i32.from(libc.floorf(gz));
+  let fx = gx - f32.from(i);
+  let fz = gz - f32.from(j);
+  let a = gridSample(heights, nx, nz, i, j);
+  let b = gridSample(heights, nx, nz, i + 1, j);
+  let c = gridSample(heights, nx, nz, i, j + 1);
+  let d = gridSample(heights, nx, nz, i + 1, j + 1);
+  if !diagonalFlipped(i, j) {
+    // The diagonal from a to d
+    if fx >= fz { return a + fx * (b - a) + fz * (d - b); }
+    return a + fx * (d - c) + fz * (c - a);
+  }
+  // The diagonal from b to c
+  if fx + fz <= 1. { return a + fx * (b - a) + fz * (c - a); }
+  d + (1. - fx) * (c - d) + (1. - fz) * (b - d)
+}
+
+// The height of the triangle of the COARSE mesh (a vertex every COARSE_STRIDE samples, quads split by the same rule on the
+// vertices' sample indices divided by the stride) over (x, z): what is drawn beyond the fine mesh
+fn coarseGridHeight(heights: &List[f32], nx: i32, nz: i32, cell: f32, ox: f32, oz: f32, x: f32, z: f32) f32 {
+  if heights.len() == 0usize { return 0.; }
+  let gx = (x - ox) / (cell * f32.from(COARSE_STRIDE));
+  let gz = (z - oz) / (cell * f32.from(COARSE_STRIDE));
+  let cellsX = f32.from((nx - 1) / COARSE_STRIDE);
+  let cellsZ = f32.from((nz - 1) / COARSE_STRIDE);
+  if gx < 0. || gz < 0. || gx >= cellsX || gz >= cellsZ { return -30.; }
+  let ci = i32.from(libc.floorf(gx));
+  let cj = i32.from(libc.floorf(gz));
+  let fx = gx - f32.from(ci);
+  let fz = gz - f32.from(cj);
+  let a = gridSample(heights, nx, nz, ci * COARSE_STRIDE, cj * COARSE_STRIDE);
+  let b = gridSample(heights, nx, nz, (ci + 1) * COARSE_STRIDE, cj * COARSE_STRIDE);
+  let c = gridSample(heights, nx, nz, ci * COARSE_STRIDE, (cj + 1) * COARSE_STRIDE);
+  let d = gridSample(heights, nx, nz, (ci + 1) * COARSE_STRIDE, (cj + 1) * COARSE_STRIDE);
+  if !diagonalFlipped(ci, cj) {
+    if fx >= fz { return a + fx * (b - a) + fz * (d - b); }
+    return a + fx * (d - c) + fz * (c - a);
+  }
+  if fx + fz <= 1. { return a + fx * (b - a) + fz * (c - a); }
+  d + (1. - fx) * (c - d) + (1. - fz) * (b - d)
+}
+
+// The most fine quads along a side of the fine box of a heightfield: a land wider than this is drawn fine only in a box this wide
+// round its middle and coarse beyond it
+const GRID_FINE_SPAN: i32 = 1024;
+
+// A mesh of real heights over samples i0..i1 by j0..j1 of a grid, a vertex every 'stride' samples at (x, h, z); its quads are
+// split by the island's rule on the vertices' sample indices divided by 'stride', so they are the triangles gridHeight and
+// coarseGridHeight answer for. Its normals are the grid's central differences; its uvs are (x, z). With 'hole', the quads wholly
+// inside samples hi0..hi1 by hj0..hj1 are left out. 'box' is the fine box of a fine mesh next to a coarse one (`gridFineBox`): a vertex
+// on the box's edge that is not a coarse vertex lies on the coarse line between its neighbours, so the join has no crack (a box edge
+// of -1 is no edge: no vertex has it).
+fn gridPatch(heights: &List[f32], nx: i32, nz: i32, cell: f32, ox: f32, oz: f32, i0: i32, j0: i32, i1: i32, j1: i32, stride: i32,
+    hole: bool, hi0: i32, hj0: i32, hi1: i32, hj1: i32, box: &GridBox) mesh.Mesh {
+  let cols = (i1 - i0) / stride + 1;
+  let rows = (j1 - j0) / stride + 1;
+  var m = mesh.Mesh();
+  m.positions.reserve(usize.from(cols * rows));
+  m.normals.reserve(usize.from(cols * rows));
+  m.uvs.reserve(usize.from(cols * rows));
+  m.indices.reserve(usize.from(6 * (cols - 1) * (rows - 1)));
+  var cj = 0;
+  while cj < rows {
+    var ci = 0;
+    while ci < cols {
+      let i = i0 + ci * stride;
+      let j = j0 + cj * stride;
+      let x = ox + f32.from(i) * cell;
+      let z = oz + f32.from(j) * cell;
+      var y = gridSample(heights, nx, nz, i, j);
+      // an edge vertex of the fine box between two coarse vertices lies on their line
+      let onI = (i == box.i0 || i == box.i1) && (j % COARSE_STRIDE) != 0;
+      let onJ = (j == box.j0 || j == box.j1) && (i % COARSE_STRIDE) != 0;
+      if onI {
+        let ja = j - (j % COARSE_STRIDE);
+        let t = f32.from(j - ja) / f32.from(COARSE_STRIDE);
+        let ya = gridSample(heights, nx, nz, i, ja);
+        let yb = gridSample(heights, nx, nz, i, ja + COARSE_STRIDE);
+        y = ya + t * (yb - ya);
+      } else if onJ {
+        let ia = i - (i % COARSE_STRIDE);
+        let t = f32.from(i - ia) / f32.from(COARSE_STRIDE);
+        let ya = gridSample(heights, nx, nz, ia, j);
+        let yb = gridSample(heights, nx, nz, ia + COARSE_STRIDE, j);
+        y = ya + t * (yb - ya);
+      }
+      let s = f32.from(stride);
+      let hx = (gridSample(heights, nx, nz, i + stride, j) - gridSample(heights, nx, nz, i - stride, j)) / (2. * cell * s);
+      let hz = (gridSample(heights, nx, nz, i, j + stride) - gridSample(heights, nx, nz, i, j - stride)) / (2. * cell * s);
+      let il = 1. / (hx * hx + 1. + hz * hz).sqrt();
+      m.positions.push(Vec3(x, y, z));
+      m.normals.push(Vec3(0. - hx * il, il, 0. - hz * il));
+      m.uvs.push(Vec2(x, z));
+      ci = ci + 1;
+    }
+    cj = cj + 1;
+  }
+  cj = 0;
+  while cj + 1 < rows {
+    var ci = 0;
+    while ci + 1 < cols {
+      let i = i0 + ci * stride;
+      let j = j0 + cj * stride;
+      let inside = hole && i >= hi0 && i + stride <= hi1 && j >= hj0 && j + stride <= hj1;
+      if !inside {
+        let a = u32.from(cj * cols + ci);
+        let b = a + 1u32;
+        let c = a + u32.from(cols);
+        let d = c + 1u32;
+        if !diagonalFlipped(i / stride, j / stride) {
+          m.indices.push(a); m.indices.push(c); m.indices.push(d);
+          m.indices.push(a); m.indices.push(d); m.indices.push(b);
+        } else {
+          m.indices.push(a); m.indices.push(c); m.indices.push(b);
+          m.indices.push(b); m.indices.push(c); m.indices.push(d);
+        }
+      }
+      ci = ci + 1;
+    }
+    cj = cj + 1;
+  }
+  m
+}
+
+struct FineSpan { x: i32; y: i32; }
+
+// Where a side of `n` samples has its fine span: all of it when it is at most GRID_FINE_SPAN quads, else GRID_FINE_SPAN quads
+// round its middle, from a multiple of the coarse stride
+fn fineRange(n: i32) FineSpan {
+  let quads = n - 1;
+  if quads <= GRID_FINE_SPAN { return FineSpan(0, quads); }
+  let first = ((quads - GRID_FINE_SPAN) / 2 / COARSE_STRIDE) * COARSE_STRIDE;
+  FineSpan(first, first + GRID_FINE_SPAN)
+}
+
+/// The fine mesh's box in samples, as the terrain shader reads it: its vertices on the box's edge that are off a multiple of
+/// [`COARSE_STRIDE`] are put on the coarse line between their neighbours. A side of the box that is the grid's whole side has no
+/// coarse mesh beside it, so its edges are -1, which no vertex has (the shader changes nothing there).
+pub struct GridBox {
+  /// The first sample along x, or -1.
+  pub i0: i32;
+  /// The first sample along z, or -1.
+  pub j0: i32;
+  /// The last sample along x, or -1.
+  pub i1: i32;
+  /// The last sample along z, or -1.
+  pub j1: i32;
+}
+
+/// Gives the fine box of a grid of `nx` by `nz` samples (see [`GridBox`]), for the terrain shader's parameters.
+pub fn gridFineBox(nx: i32, nz: i32) GridBox {
+  let fx = fineRange(nx);
+  let fz = fineRange(nz);
+  GridBox(if fx.x > 0 { fx.x } else { -1 }, if fz.x > 0 { fz.x } else { -1 },
+    if fx.y < nx - 1 { fx.y } else { -1 }, if fz.y < nz - 1 { fz.y } else { -1 })
+}
+
+/// Makes a grid's land in pieces, the same way [`landTiles`] makes the island's: when the grid is wider than 1024 quads on a side, first the
+/// coarse mesh (a stand-in with its hole, a vertex every [`COARSE_STRIDE`] samples), then the fine mesh in square tiles of
+/// [`TILE_SAMPLES`] quads a side over a box 1024 quads wide round the grid's middle (all of the grid when it is smaller). The meshes have
+/// the grid's real heights (each vertex at (x, height, z), with the grid's own normals and uvs (x, z)), so that the part's own material
+/// draws them as it draws any mesh; the fine box's edge vertices that lie between two coarse ones are on the coarse line (the box is
+/// [`gridFineBox`]), so the join has no crack. The triangles are the cut [`gridHeight`] answers for.
+pub fn gridTiles(heights: &List[f32], nx: i32, nz: i32, cell: f32, ox: f32, oz: f32) List[mesh.Mesh] {
+  var out = List[mesh.Mesh]();
+  if nx < 2 || nz < 2 { return out; }
+  let fx = fineRange(nx);
+  let fz = fineRange(nz);
+  let box = gridFineBox(nx, nz);
+  let ring = fx.x > 0 || fz.x > 0 || fx.y < nx - 1 || fz.y < nz - 1;
+  if ring {
+    let ci = ((nx - 1) / COARSE_STRIDE) * COARSE_STRIDE;
+    let cj = ((nz - 1) / COARSE_STRIDE) * COARSE_STRIDE;
+    out.push(gridPatch(heights, nx, nz, cell, ox, oz, 0, 0, ci, cj, COARSE_STRIDE, true, fx.x, fz.x, fx.y, fz.y, &box));
+  }
+  var j = fz.x;
+  while j < fz.y {
+    var j1 = j + TILE_SAMPLES;
+    if j1 > fz.y { j1 = fz.y; }
+    var i = fx.x;
+    while i < fx.y {
+      var i1 = i + TILE_SAMPLES;
+      if i1 > fx.y { i1 = fx.y; }
+      out.push(gridPatch(heights, nx, nz, cell, ox, oz, i, j, i1, j1, 1, false, 0, 0, 0, 0, &box));
+      i = i1;
+    }
+    j = j1;
+  }
+  out
+}
+
+/// Gives the sum of a grid: an FNV-1a hash of its size, cell, origin and the bits of each height, never 0. A server and a client that
+/// built the same land have the same sum; a land is told to Sim with it, and the definition sum includes it.
+pub fn gridSum(heights: &List[f32], nx: i32, nz: i32, cell: f32, ox: f32, oz: f32) u64 {
+  var h = 14695981039346656037u64;
+  h = (h ^ u64.from(u32.from(nx))) * 1099511628211u64;
+  h = (h ^ u64.from(u32.from(nz))) * 1099511628211u64;
+  h = (h ^ u64.from(cell.bits())) * 1099511628211u64;
+  h = (h ^ u64.from(ox.bits())) * 1099511628211u64;
+  h = (h ^ u64.from(oz.bits())) * 1099511628211u64;
+  var k = 0usize;
+  while k < heights.len() {
+    let v = *heights[k];
+    h = (h ^ u64.from(v.bits())) * 1099511628211u64;
+    k = k + 1usize;
+  }
+  if h == 0u64 { 1u64 } else { h }
+}
