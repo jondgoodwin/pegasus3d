@@ -11,7 +11,6 @@ $here = Split-Path -Parent $PSCommandPath
 if (-not $Exe) { $Exe = Join-Path $here '..\build\release\pegasus.exe' }
 $worlds = Join-Path $here '..\worlds'
 $fixtures = Join-Path $worlds '..\tools\fixtures'
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $tmp = Join-Path $env:TEMP "card-test-$PID"
 New-Item -ItemType Directory -Force "$tmp\w" | Out-Null
 foreach ($f in 'cardshub.ddd', 'cardsb.ddd', 'cardshub.preview.png', 'cardsb.preview.png') { Copy-Item (Join-Path $fixtures $f) "$tmp\w\$f" }

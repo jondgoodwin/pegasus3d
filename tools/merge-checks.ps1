@@ -3,34 +3,29 @@
 # tests are the ones its builder hands in, which the merge runs beside this. -Full adds the end-to-end scripts, the
 # conformance run and the island browser's build and checks, for a run of everything.
 # Usage: pwsh -NoProfile -File tools\merge-checks.ps1 [-Compiler <cone tree>] [-LogDir <dir>] [-Full]
-#   -Compiler  the Cone tree whose conec, conestd and congo build (default $env:CONE_ROOT, else C:\src\cone)
+#   -Compiler  the Cone tree whose conec, conestd and congo build (default: what tools\coneenv.ps1 decides)
 #   -LogDir    one log per step (default <tree>\build\merge-checks)
 #   -Full      also the end-to-end scripts, conformance and the island browser
 # Exit 0 only if every step passed; stops at the first failure. Never refreshes or touches the hub (C:\src\pegasus-hub), from any tree.
 # Never runs --xr or a window that needs a person; stops only the processes it started, by their ids (a step that outlives its
 # limit is stopped by its id; the test scripts stop their own servers). Does not call loaded-run.ps1: wrap it from outside.
 # The conformance step compares against the guide browser's exe: $env:GUIDE_EXE, else the main checkout's (a reference, not built here).
-param([string]$Compiler = $(if ($env:CONE_ROOT) { $env:CONE_ROOT } else { 'C:\src\cone' }), [string]$LogDir = '', [switch]$Full)
+param([string]$Compiler = '', [string]$LogDir = '', [switch]$Full)
 $ErrorActionPreference = 'Stop'
 $tree = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')).TrimEnd('\')
-$snap = [IO.Path]::GetFullPath($Compiler).TrimEnd('\')
+if ($Compiler) { $env:CONE_ROOT = [IO.Path]::GetFullPath($Compiler).TrimEnd('\') }
+. "$PSScriptRoot\coneenv.ps1"   # $snap, CONGO_HOME, CONEC, CONESTD, CONE_DEPS, LIB and PATH
 if (-not $LogDir) { $LogDir = Join-Path $tree 'build\merge-checks' }
 New-Item -ItemType Directory -Force $LogDir | Out-Null
 $LogDir = (Resolve-Path $LogDir).Path
 $pwsh = (Get-Command pwsh).Source
 $py = (Get-Command python).Source
 
-$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;$snap\deps\openssl"
-$env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;$snap\deps\openssl"
 # the test scripts' selfsigned.ps1 needs openssl on PATH: Git for Windows has one, whether or not the caller's PATH does
 if (-not (Get-Command openssl -ErrorAction SilentlyContinue)) {
   $git = Get-Command git -ErrorAction SilentlyContinue
   if ($git) { $gu = Join-Path (Split-Path (Split-Path $git.Source)) 'usr\bin'; if (Test-Path "$gu\openssl.exe") { $env:PATH = "$env:PATH;$gu" } }
 }
-$env:CONGO_HOME = "$tree\tools\congo-home"
-$env:CONEC = "$snap\build\x64-release\conec.exe"
-$env:CONESTD = "$snap\build\x64-release\conestd.lib"
-$env:CONE_DEPS = "$snap\deps"
 $congo = "$snap\tools\congo\congo.py"
 $pegExe = "$tree\pegasus\build\release\pegasus.exe"
 $srvExe = "$tree\pegasusserver\build\release\pegasusserver.exe"

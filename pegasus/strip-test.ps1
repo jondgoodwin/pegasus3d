@@ -3,7 +3,6 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 . "$PSScriptRoot\tools\testenv.ps1"   # W408: the test window stays off the screen
-$env:PATH = "C:\libs\SDL3-3.4.16\lib\x64;$env:PATH"
 $out = Join-Path $env:TEMP "pegasus-strip-test"
 New-Item -ItemType Directory -Force $out | Out-Null
 $env:PEGASUS_BROWSER_FILE = Join-Path $out "person.txt"

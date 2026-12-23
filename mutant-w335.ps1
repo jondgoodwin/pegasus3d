@@ -5,13 +5,7 @@
 #   prologue  the initiator leaves the prologue out of the hash
 #   tag       the tag result of the decrypt ignored
 # usage: mutant-w335.ps1
-$snap = "C:\src\cone"
-$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
-$env:PATH = "$env:PATH;C:\src\cone\deps\openssl"
-$env:CONGO_HOME = "$PSScriptRoot\tools\congo-home"
-$env:CONEC = "$snap\build\x64-release\conec.exe"
-$env:CONESTD = "$snap\build\x64-release\conestd.lib"
-$env:CONE_DEPS = "C:\src\cone\deps"
+. "$PSScriptRoot\tools\coneenv.ps1"
 $p = Get-Process -Id $PID; $p.PriorityClass = 'BelowNormal'
 
 function Edit-Mutant([string]$text, [string]$from, [string]$to) {

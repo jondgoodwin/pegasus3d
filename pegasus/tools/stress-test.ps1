@@ -45,7 +45,6 @@ if (-not $World) {
 $worldPath = (Resolve-Path $World).Path
 $root = Split-Path -Parent $worldPath
 $name = Split-Path -Leaf $worldPath
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $env:PEGASUS_MARKS = '1'
 $env:PEGASUS_TRACE_UPLOADS = '1'
 if ($NoDraw) { Remove-Item Env:PEGASUS_DRAW_EVERY_FRAME -ErrorAction SilentlyContinue } else { $env:PEGASUS_DRAW_EVERY_FRAME = '1' }

@@ -6,12 +6,7 @@
 # the file with git (a throw-away change, never committed).
 # usage: mutant-w421.ps1 [name ...]
 . "$PSScriptRoot\mutant-lib.ps1"
-$snap = "C:\src\cone"
-$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
-$env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
-$env:CONGO_HOME = "$PSScriptRoot\tools\congo-home"
-$env:CONEC = "$snap\build\x64-release\conec.exe"
-$env:CONESTD = "$snap\build\x64-release\conestd.lib"
+. "$PSScriptRoot\tools\coneenv.ps1"
 $p = Get-Process -Id $PID; $p.PriorityClass = 'BelowNormal'
 function Edit-Mutant([string]$text, [string]$from, [string]$to) {
   if (-not $text.Contains($from)) { throw "mutant-w421: not found: $from" }

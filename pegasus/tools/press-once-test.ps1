@@ -16,7 +16,6 @@ $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasus-server.exe'
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
 $fixtures = Join-Path $worlds '..\tools\fixtures'
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 
 $tmp = Join-Path $env:TEMP "press-once-test-$PID"
 $certs = Join-Path $tmp 'certs'

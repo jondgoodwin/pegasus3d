@@ -4,7 +4,6 @@
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path $here 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = (Resolve-Path (Join-Path $here '..\build\release\pegasus.exe')).Path
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $env:PEGASUS_MESH_HASHES = '1'
 $env:PEGASUS_MESH_CACHE = 'off'
 if (-not $env:PEGASUS_BROWSER_FILE) { $env:PEGASUS_BROWSER_FILE = Join-Path $env:TEMP "values-test-browser-$PID.txt" }

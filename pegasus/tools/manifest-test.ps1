@@ -49,7 +49,6 @@ if (-not $World) {
 }
 $src = Split-Path -Parent (Resolve-Path $World).Path
 $name = Split-Path -Leaf $World
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
 if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }

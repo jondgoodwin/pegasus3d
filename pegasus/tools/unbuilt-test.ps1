@@ -3,7 +3,6 @@
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = (Resolve-Path (Join-Path $here '..\build\release\pegasus.exe')).Path
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $env:PEGASUS_MESH_HASHES = '1'
 $env:PEGASUS_MESH_CACHE = 'off'
 $dir = Join-Path $env:TEMP "unbuilt-test-$PID"

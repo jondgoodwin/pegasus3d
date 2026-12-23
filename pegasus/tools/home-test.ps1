@@ -9,7 +9,6 @@ $pg = Split-Path -Parent $here
 . (Join-Path $here 'testenv.ps1')
 $env:PEGASUS_UI_SCALE = '1.0'
 $exe = Join-Path $pg 'build\release\pegasus.exe'
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $out = Join-Path $pg 'build\home'
 New-Item -ItemType Directory -Force $out | Out-Null
 $fail = 0

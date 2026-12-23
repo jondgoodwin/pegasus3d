@@ -8,7 +8,6 @@ $pg = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $testPerson = $env:PEGASUS_BROWSER_FILE
 $exe = Join-Path $pg "build\release\pegasus.exe"
-$env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
 $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "door-test-cache-$PID"
 $out = Join-Path $pg "build\run-door$Mutant"
 New-Item -ItemType Directory -Force $out | Out-Null

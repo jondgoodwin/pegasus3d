@@ -6,7 +6,6 @@ $pg = Split-Path -Parent $here
 $env:PEGASUS_UI_SCALE = '1.0'   # W427: the scripts click at absolute points of the menu and the portal (drive\menu.drive)
 $testPerson = $env:PEGASUS_BROWSER_FILE   # W490: what the tests go back to after a script's own person file (never unset: unset is the person's own)
 $exe = Join-Path $pg 'build\release\pegasus.exe'
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $out = Join-Path $pg 'build\drive'
 New-Item -ItemType Directory -Force $out | Out-Null
 $fail = 0

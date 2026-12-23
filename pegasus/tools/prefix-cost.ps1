@@ -15,7 +15,6 @@ $exe = Join-Path $here '..\build\release\pegasus.exe'
 $worldPath = (Resolve-Path $World).Path
 $root = Split-Path -Parent $worldPath
 $name = Split-Path -Leaf $worldPath
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
 if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }
 $outLog = Join-Path $env:TEMP "prefixcost-$PID.out"

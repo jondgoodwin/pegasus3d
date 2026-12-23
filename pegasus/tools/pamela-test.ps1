@@ -10,7 +10,6 @@ $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 . (Join-Path $here 'testenv.ps1')
 if (-not $Exe) { $Exe = Join-Path $pg 'build\release\pegasus.exe' }
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $env:PEGASUS_UI_SCALE = '1.0'
 $out = Join-Path $pg 'build\drive'
 New-Item -ItemType Directory -Force $out | Out-Null

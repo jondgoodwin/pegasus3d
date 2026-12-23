@@ -11,7 +11,6 @@ $pg = Split-Path -Parent $here
 $exe = Join-Path $pg 'build\release\pegasus.exe'
 $worlds = Join-Path $pg 'worlds'
 $fixtures = Join-Path $worlds '..\tools\fixtures'
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $tmp = Join-Path $env:TEMP "watch-test-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
