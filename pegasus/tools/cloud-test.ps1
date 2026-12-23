@@ -30,6 +30,9 @@ function Take($name, $clouds, $v) {
 function Differ($a, $b) { $o = & python -I "$PSScriptRoot\shotdiff.py" $a $b; if ($o -match 'differing=(\d+) of (\d+)') { [int]$Matches[1], [int]$Matches[2] } else { throw "shotdiff: $o" } }
 function SameBytes($a, $b) { (Get-FileHash $a).Hash -eq (Get-FileHash $b).Hash }
 $ok = $true
+# the first shot with a person file shows the "Walk, Use, Menu" hint panel and the later ones do not (the file remembers): one warm-up shot
+# with no clouds, so that the pictures compared below are all taken with the same chrome
+$null = Take 'warmup' '' $views['20']
 foreach ($k in '20', 'zenith') {
   $v = $views[$k]
   $none = Take "clouds-$k-none" '' $v
