@@ -1,4 +1,4 @@
-# Build the guide browser with the 3dweb compiler snapshot; prints the last lines of the build
+# Build the guide browser with the Cone compiler that CONE_ROOT names (default C:\src\cone); prints the last lines of the build
 $snap = if ($env:CONE_ROOT) { $env:CONE_ROOT } else { 'C:\src\cone' }
 $env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;$snap\deps\openssl"
 $env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64"
