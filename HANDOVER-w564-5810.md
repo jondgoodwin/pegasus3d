@@ -1,0 +1,22 @@
+# HANDOVER W564 (lane 5810 -> next)
+Read HANDOVER-w564.md of lane 5802 (C:\src\pegasus3d-wt-5802\HANDOVER-w564.md) and C:\src\zz-lane-checkpoints\row-W564-design.md first; this lists what 5810 did on top.
+Worktree C:\src\pegasus3d-wt-5810, branch lane-5810-code-sky-0-the-frame-kind-arou, base origin/master ada21a25. Scratch C:\src\zz-lanes\5810.
+
+## Done (all UNCOMPILED, nothing built yet)
+- Tests: partbuild/tests/units.cone, frames.cone (+ .out, CRLF), names added to the partbuild/test.ps1 list. units.cone pushes a test row warm(kelvin: Temperature, haze: PerLength) onto the real vocabulary; each refusal must contain the argument name AND 'temperature' / 'per length'. (partbuild exports `refused`, so the test helper is `refusedFor`.)
+- conescript/src/lexer.cone: N_AROUND=228, N_K=229, N_PER=230, N_PER_M=231 (name text "per m"), N_LAST=231; words list extended.
+- parser.cone postfix: `per` followed by the name `m` -> unit N_PER_M.
+- understand.cone: Ty.Temperature/PerLength; tyName; unitDim; number() (a unit is needed); at the tool-call argument site (the params loop, `toldBefore`) a refused Temperature/PerLength argument's message gets the prefix "the argument 'NAME': " (assigns `self.problems[toldBefore].message = m`: if it does not compile, rebuild the Problem by pop and push); FRAME_WORLD/FRAME_AROUND_CAMERA consts; Unit.frame (default 0); in the option loop `around = self.aroundAt(value, kind)` (0 not around, 1 ok: frame set and `at` left Absent, 2 told); method aroundAt and fn isPathOf. Possible compile snags: the aroundAt arm ending in `return`; the message assignment.
+- gen_vocab.py NUMBERS += Temperature, PerLength. The generated vocabgen.cone does not change (a rerun gives a CRLF-only diff: `git checkout` it, do not commit it).
+- pegasuscore/src/messages.cone: LOOK_AROUND_CAMERA=0x100 flag in PartLook.kind, LOOK_KIND_MASK, lookKindOf(&look), placedAtCamera(&look). Sites switched to lookKindOf: renderactor.cone sceneLook (L447), simactor.cone L1478, L2694, L2714.
+
+## Not yet done
+1. Proof the tests fail on master: C:\src\zz-lanes\5810\prove.ps1 runs partbuild/test.ps1 units frames in a master worktree C:\src\zz-lanes\5810\master-wt (detached origin/master with my two tests copied in) -> prove-master.log, then in my worktree -> prove-branch.log. Run: pwsh -NoProfile -File C:\src\factory\tools\loaded-run.ps1 -LrBuild -LrLane <N> -LrCores 2 pwsh -NoProfile -File C:\src\zz-lanes\5810\prove.ps1 (the queue was 30+ minutes; I stopped my waiting run when handing over). Afterwards `git worktree remove --force C:\src\zz-lanes\5810\master-wt` from the repo.
+2. Fix compile errors; partbuild/test.ps1 (all) and conescript/test.ps1 green.
+3. worldimage.cone: ImagePart.frame (single construction site ~L646, field at the end, from w.units[slot].frame); declOf puts `look.kind = LOOK_AROUND_CAMERA` when p.frame != 0 (PartDecl look arg instead of noLook()); solidSpecOf (~L269) gives SolidSpec.none() for a frame part; simactor.pick (~L2810) skips parts with placedAtCamera(look). grep other ImagePart( users.
+4. renderactor.cone: chooseDrawnAt(eye: Vec3) (draw ~L1545 calls it with its eye; chooseDrawn() = chooseDrawnAt(Vec3(0,0,0)) so materialcheck/referencecheck are unchanged); for placedAtCamera(look) the drawn place = blendedPlace with translation m[12..14] = eye.
+5. pegasus/src/aroundcheck.cone (pattern: materialcheck.cone), registered in pegasus.cone's --checks list: part at the camera for 3 camera positions; the world's rotation kept when the camera turns; part-change messages counted when the camera moves = 0.
+6. Docs: pegasus\doc\design\content-language.md and worlds-and-scenes.md: a part's position is the world's, except an around(camera) part. Report: the manual has no page spelling K or `per m` (the sky-spelling doc is the source); flag-in-kind choice (no protocol change, LOOK_WORDS stays 17); N_AROUND added as a standard name (appended, renumbers nothing); argument-name prefix only for the two new unit types.
+7. pegasus\build.ps1; pegasus.exe --checks --no-audio (PEGASUS_BROWSER_FILE=C:\src\zz-lanes\5810\browser.json); an existing world's shot unchanged; hand-in picture (test world: a sphere `around(camera, rotation: world)` and a world-placed sphere, two camera positions); quality-pass.md; result.json (outcome report, checks, tests, left); report file.
+
+All builds: pwsh -NoProfile -File C:\src\factory\tools\loaded-run.ps1 -LrBuild -LrLane <N> -LrCores 2 <cmd>. A hook blocks in-place file rewrites from bash (and even the words in a heredoc): use the Edit/Write tools.
