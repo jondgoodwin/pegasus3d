@@ -7,7 +7,8 @@ $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 . (Join-Path $here 'testenv.ps1')
 $exe = Join-Path $pg 'build\release\pegasus.exe'
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl'
+$snap = if ($env:CONE_ROOT) { $env:CONE_ROOT } else { 'C:\src\cone' }
+$env:PATH += ";C:\libs\SDL3-3.4.16\lib\x64;$snap\deps\openssl"
 $out = Join-Path $pg 'build\drive'
 New-Item -ItemType Directory -Force $out | Out-Null
 $log = Join-Path $out 'air-checks.txt'

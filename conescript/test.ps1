@@ -1,7 +1,7 @@
-# Builds conescript and runs its tests with the default Cone compiler, then checks from the compiled objects that every
+# Builds conescript and runs its tests with the Cone compiler that CONE_ROOT names (default C:\src\cone), then checks from the compiled objects that every
 # helper native code calls without its gate is a true leaf (tests\check_leaves.py; llvm-objdump is a testing tool only).
 # Exit code 1 when anything failed.
-$snap = "C:\src\cone"
+$snap = if ($env:CONE_ROOT) { $env:CONE_ROOT } else { 'C:\src\cone' }
 $env:CONGO_HOME = "$PSScriptRoot\..\tools\congo-home"
 $env:CONEC = "$snap\build\x64-release\conec.exe"
 $env:CONESTD = "$snap\build\x64-release\conestd.lib"

@@ -1,5 +1,5 @@
 # Builds worldjournal and runs its test (the one-way reader of an old journal, W387) against the fixtures in pegasus\tools\fixtures.
-$snap = "C:\src\cone"
+$snap = if ($env:CONE_ROOT) { $env:CONE_ROOT } else { 'C:\src\cone' }
 $env:CONGO_HOME = "$PSScriptRoot\..\tools\congo-home"
 $env:CONEC = "$snap\build\x64-release\conec.exe"
 $env:CONESTD = "$snap\build\x64-release\conestd.lib"
