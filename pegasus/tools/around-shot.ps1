@@ -27,8 +27,8 @@ def centre(path, test):
             r, g, b = im.getpixel((x, y))
             if test(r, g, b): xs.append(x); ys.append(y)
     return (sum(xs) / len(xs), sum(ys) / len(ys), len(xs)) if xs else None
-blue = lambda r, g, b: b > 150 and r < 110 and g < 150
-red = lambda r, g, b: r > 150 and g < 110 and b < 110
+blue = lambda r, g, b: b > r + 50 and b > g + 40     # (the picture is exposed dark: the balls are told by hue, not brightness)
+red = lambda r, g, b: r > g + 50 and r > b + 40
 ba, bb = centre(sys.argv[1], blue), centre(sys.argv[2], blue)
 ra, rb = centre(sys.argv[1], red), centre(sys.argv[2], red)
 print('blue', ba, bb, 'red', ra, rb)
