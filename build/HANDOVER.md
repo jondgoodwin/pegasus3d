@@ -1,16 +1,29 @@
-# HANDOVER, lane 5876 (W556 remainder; successor of 5873), written at ~120k context
-Worktree C:\src\pegasus3d-wt-5876, branch lane-5876-code-land-1-the-heightfield-sh (5873's head + merge of origin/master aa7c7efe W564 + fixes), lane folder C:\src\zz-lanes\5876, checkpoint C:\src\zz-lane-checkpoints\lane-5876.md. Read first: the brief, C:\src\zz-lane-checkpoints\row-W556-design.md, this note. Builds/tests only via `pwsh -NoProfile -File C:\src\factory\tools\loaded-run.ps1 -LrBuild -LrLane <N> -LrCores 2 <cmd>` (queue 5-9 deep: start in background with `( ... &)`, poll with a loop of at most 110 s; a foreground call over 120 s is moved to the background). `sed -i` and python writes are blocked by a hook: use the Edit tool or printf >. PEGASUS_BROWSER_FILE to a scratch file before any pegasus.exe.
-## Done and shown (on this branch; logs in C:\src\zz-lanes\5876)
-- pegasus build OK on the head before the last two commits (build4.log; later commits changed only tests/docs/land-test.ps1/open.out).
-- `pegasus.exe --checks --no-audio` (checks2.log): 0 FAILED; `check land load` ok in all 6 lines; landcheck/walkcheck/solidcheck/heightfield unchanged.
-- Mutant PEGASUS_MUTANT=land-sum-shifted (checks-mutant.log): check land load FAILED as it should.
-- Island landSum 7473785643717818007 on master (checks-master.log, master worktree C:\src\pegasus3d-wt-5866-m, one-line print edit) = on this head (ISLAND_LAND_SUM in landloadcheck.cone).
-- partbuild `test.ps1 heightfield` ok: 19 checks (pbtest5.log), incl. `p =>` cases, three read-time refusals (`refusedAtReading`), and `ballGap` (ball y vs grid height + 0.5 at (12,-8): 116 micrometres; the test's world is the picture world with a 80 m box so no timing line is printed).
-- conescript test.ps1 (cstest1.log): all pass but `open`, whose only difference was the count 68 -> 79 (the plan-flag cases passed): open.out blessed (committed b348fc46). Not rerun after blessing.
-- Docs done: content-language.md, loader.md, render.md, sim.md entries; manual C:\src\conescript-manual\terrain.html edited (uncommitted in that repo: the `p =>` spelling, the shader-path look note; do not publish).
-## Left, in order
-1. land-test: `pegasus\tools\land-test.ps1 -OutDir C:\src\zz-lanes\<N>\land-test` through loaded-run (cwd pegasus). First run (landtest1.log) found: the two-lands shot exits 1 because a driven shot fails when a part is left out (pegasus.cone shotOnly -> leftOutFails); the script now expects exit 1 for that shot (committed after this note? see git log; commit it). Re-run it; check also: the picture hash of two.png equals island.png; the hills log has no "left out"; the PIL check of hills.png (PIL 13.0.0 is installed). If the island hash differs, find out why (a heightfield left out must leave the island's picture the same).
-2. Look ONCE at land-test\hills.png (hills lit, horizon; terrain.slang is black where world y < -1 and camera y > 0.6: heights about -1.5 to 9; raise the formula's offset in guidebrowser\worlds\land-heightfield.ddd, and the ball's y (= grid height 4.642884 + 0.5), and the test's HILLS_WORLD, if black). Convert/copy as PNG to C:\src\zz-lanes\<N>\ (report folder). Time line "build: heightfield: 201 x 201 samples took 25 ms (interpreted)" is printed by the world run: note native vs interpreted (5778 measured 198 ms native / 400 ms interpreted for 1025 x 1025).
-3. conescript\test.ps1 open once more (confirm open.out), `partbuild\test.ps1` whole, pegasusserver build if the brief wants it (`pegasus-server --checks` is in the merge's checks; the server has a `terrain(TerrainContent)` stub: build it with the server's build script and run its --checks if you can).
-4. quality-pass.md; report file C:\src\zz-lanes\<N>\report.md; result.json: outcome report, branch, head, worktree, `checks` rows (build, --checks on head, mutant, land-test, partbuild heightfield, conescript test), `tests`: `pwsh -NoProfile -File partbuild/test.ps1 heightfield`, `pwsh -NoProfile -File pegasus/tools/land-test.ps1` (try exactly as `pwsh -NoProfile -Command <text>` once), `pwsh -NoProfile -File conescript/test.ps1`; "merge-checks: left to the merge". `left`: the pattern-read-as-height; the part's own material (the terrain shader is used) per the brief's step 4 sentence; the ground-look job. The `p => ... p.x` spelling is the brief's word and may still be settled by the World designer.
-5. Remove worktree C:\src\pegasus3d-wt-5866-m (`git -C C:\src\pegasus3d worktree remove --force`) after reading its landSum run (done), and no process of yours should run at hand-back.
+# HANDOVER: fix-converter-rest (lane 9202), worktree C:\src\pegasus3d-wt-fixconvert, branch fix-converter-rest
+Brief: the original prompt (steps 1-7, acceptance 1-5). Do not edit conescript/, pegasuscore/, pegasus/src. No push/merge.
+
+## Done (committed in the WIP commit)
+- pegasus/tools/convert-world.py rewritten in parts: no looks_new fast path (every rule is idempotent on new form); a Thing keeps
+  the ';'/'{' it already ends with (Thing.term, a Tok) out of sig() so rules edit before it; Doc.read treats a kind-word header
+  ending '{' as a block opener (bracket_delta); rule_1 skips things with term; wrap_if removed and replaced by rule_6_bare_if
+  (unwraps the old `(if ...)` workaround); rule_4_box rewritten (expressions via Ex/add/sub/span, common-prefix pair `s-0.25 ..= s+0.25`
+  -> width 0.5 centred on s, constants folded exactly, rotation: handled by rotate_centre when on-axis or quarter turns,
+  card exception removed, backward constant range / bound with unit / unreadable ranges left old with a note); LEAVE_OLD removed.
+- convert-world.py --all run over every .ddd (incl. broken, misbehaved, unchecked, halfbroken); `--check --all` exits 0 (idempotent).
+  pamela-night.ddd regenerated by make-pamela-night.py (identical to the converted one; --check ok).
+- Changed worlds: guidebrowser board, home (block at (0,0.4,0), rotation kept), broken, misbehaved, unchecked; pegasus cardsb, cardshub (cards:
+  at y 1.12 -> 0.97, NEED reader branch), chess, first, portala, (bare `if`, `, at:` after it: NEED reader branch), pamela, pamela-night, halfbroken.
+## Left to do
+1. Tests in pegasus/tools/convert-world-test.py: replace test_rule_4_card_keeps_box (now converts: cardsb.ddd:30 cardHome at (0,0.97,2.5)); add tests on
+   real lines: chess.ddd:125-127 (squares -> box(width: 0.5, height: 0.08, depth: 0.5) ... at: (0.5 * file, 0, -0.5 * rank), bare if);
+   pamela.ddd:290 ridge (width 0.24 height 0.12 depth 6.6 at (0,5,0)); home.ddd:7 rotation (at (0,0.4,0)); an expression non-constant case (`0 ..= n`
+   -> ranges as expression); rotation not exact -> stays old with note; idempotence test: run convert twice over every `git ls-files *.ddd`, no change
+   (also state files; the old test's NEW/OLD whole world still holds, check it). Run: python pegasus/tools/convert-world-test.py.
+   Also update the docstring (rules list, "run again changes nothing").
+2. Build guidebrowser (loaded-run.ps1 -LrBuild -LrLane 9202 -LrCores 2; see how pegasus3d builds guidebrowser: guidebrowser/ build script) and regenerate
+   `python tools/checkworlds.py --update` and `python tools/checkhashes.py --update` + tools/mesh-hashes-pegasus (see fa1ee0cb); READ the diffs of
+   broken/misbehaved/unchecked/halfbroken .txt: every mistake in the old expected files must still be reported (note: unchecked f/g/j/k/l/m kept old boxes;
+   e (backward range) kept old; broken noColon/trailing/good4 kept old). Report which mesh hashes changed (boxes converted: expected only for those).
+3. W512 world comparison (meshhash --dump before/after) old (origin/master) vs new for each changed world; list worlds needing reader branch.
+4. grep acceptance 3: `git ls-files '*.ddd' | xargs grep -n "box(x:"` -> remaining are nested boxes inside shapes (let/fn/join/union/move, board, incubator, pamela walls etc.,
+   cannot take at:) and mistake-world boxes; list per file in the report.
+5. pegasus build + pegasus.exe --checks (through loaded-run.ps1), then commit, write build\REPORT-fix-converter.md, final report, SubagentHandback.
