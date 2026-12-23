@@ -362,6 +362,9 @@ pub struct Understood {
   /// The slots of the lands (heightfield parts) that code in the world asks about the ground (`land.height(p)` and the rest), each once.
   /// A builder makes these before it works out any place, so the answer is read from the land's drawn triangles.
   pub landsAsked: List[usize];
+  /// The spines that functions ask how near a point is (`if let Some(n) = spine.nearest(...)`), one for each such line, each
+  /// the value that makes it. A builder makes these before any function runs.
+  pub spinesAsked: List[Val];
 }
 
 // A function of a part, checked: one form for every function. Its parameters are its first locals; its statements and its
@@ -1049,7 +1052,7 @@ fn checkWorld(decls: &List[PartDecl], names: Names, vocab: Vocabulary, problems:
     List[Spot](), if decls.len() > 0usize { decls[0].usedFrom } else { 0u32 }, List[Shadow](), List[PartHeld](), List[Claim](),
     Untaken.none(), 0u32, List[Option[List[u32]]](), List[Option[List[DesignText]]](),
     if decls.len() > 0usize { keepApartOf(&decls[0].apart) } else { List[Apart]() },
-    List[usize](), List[u32](), List[usize](), List[usize](), List[usize](), List[usize](), 0u32);
+    List[usize](), List[u32](), List[usize](), List[usize](), List[usize](), List[usize](), 0u32, List[u32](), List[Val]());
   c.untaken <-> *untaken;
   var units = List[Unit]();
   if decls.len() > 0usize {
@@ -1111,7 +1114,8 @@ fn checkWorld(decls: &List[PartDecl], names: Names, vocab: Vocabulary, problems:
   var playerFields = List[FieldInfo]();
   playerFields <-> c.playerFields;
   var w = Understood(nodes, units, alive, List[usize](), table, fields, areas, derives, deriveOrder, rules, functions,
-    moves, vocabulary, avatars, portals, pointers, steppers, placeFields, placeNames, playerFields, List[Solidity](), List[usize]());
+    moves, vocabulary, avatars, portals, pointers, steppers, placeFields, placeNames, playerFields, List[Solidity](), List[usize](), List[Val]());
+  w.spinesAsked <-> c.spinesAsked;
   let newForm = decls.len() > 0usize && decls[0].kindWord != 0u32;
   w.solids = solidsOf(&w, &c.solidSlots, &c.solidLines, newForm);
   w.landsAsked <-> c.landsAsked;
@@ -1226,6 +1230,8 @@ struct Checker {
   landsAsked: List[usize];   // W557: the lands the code asks about the ground, by slot, each once
   landSlots: List[usize];    // W557: the parts checked so far that are made by a heightfield: the lands
   inOpen: u32;               // W557: over 0 while the body of a function a tool calls is read (it asks no land)
+  nearNames: List[u32];      // the names n.0 and n.1 of each 'if let ... nearest' whose first value is being read, outermost first
+  spinesAsked: List[Val];    // the spines asked how near a point is, in the order read
 
   // The part a name is looked for in after the part at 's', for a line written at 'at': the part holding it, but where a copy
   // meets a line its design wrote, the part holding the design's text, not the part holding the copy (W257c; the manual's
@@ -2680,6 +2686,9 @@ struct Checker {
               return Some[Val](Val.Local(*self.letIdx[k]));
             }
           }
+        }
+        if p.names.len() == 1usize {
+          match self.nearName(*p.names[0]) { case let Some(x) { return self.dynValue(e, want, scope); } case is None {} }
         }
         // A number or truth of the function being checked, or a member of a point of it
         match self.cur.find(*p.names[0]) {
@@ -5546,6 +5555,9 @@ struct Checker {
           x.dim = DIM_PLAIN;
           return Some[FnExpr](x);
         }
+        if p.names.len() == 1usize {
+          match self.nearName(first) { case let Some(x) { return Some[FnExpr](x); } case is None {} }
+        }
         match sc.find(first) {
           case let Some(k) {
             if sc.names[k].ty == ST_SURFACE { return self.surfaceStep(&p.names, p.at, sc.names[k].local); }
@@ -5790,6 +5802,10 @@ struct Checker {
 
   // The condition of an 'if' that gives a value: a truth
   fn condition(self: &uni, e: &Expr, sc: &uni FnScope) Option[FnExpr] {
+    if self.isNearAsk(e) {
+      self.fail(e.spot(), "an 'if let ... nearest' gives a number, not a value of the vocabulary or a point: ", NEAR_FORM, "");
+      return None;
+    }
     match self.stepExpr(e, sc) {
       case let Some(c) {
         if c.ty != ST_BOOL { self.fail(e.spot(), "the condition of an 'if' is a truth, not ", stName(c.ty), ""); return None; }
@@ -5801,6 +5817,7 @@ struct Checker {
 
   // 'if' as a value in a function's code: both values of one type, which is what it gives (SX_IF)
   fn stepChoice(self: &uni, parts: &List[Expr], sc: &uni FnScope) Option[FnExpr] {
+    if self.isNearAsk(&parts[0usize]) { return self.stepNear(parts, sc); }
     var c = sx(SX_TRUTH, ST_BOOL);
     var a = sx(SX_NUM, ST_NUM);
     var b = sx(SX_NUM, ST_NUM);
@@ -5817,12 +5834,127 @@ struct Checker {
     let other = self.letValue(&parts[2usize], sc);
     self.unseen = self.unseen - second;
     match other { case let Some(v) { b = v; } case is None { return None; } }
+    var x = sx(SX_IF, ST_NUM);
+    x.args.push(c);
+    self.bothSides(x, a, b, &parts[2usize])
+  }
+
+  // The condition the parser makes of 'if let Some(n) = spine.nearest(point, within: d)': a call of a name no text spells
+  fn isNearAsk(self: &uni, e: &Expr) bool {
+    match e {
+      case let Call(c) { isNearCall(&c.callee) }
+      else { false }
+    }
+  }
+
+  // 'n.0' or 'n.1' of an 'if let' being read, the innermost that binds the name
+  fn nearName(self: &, name: u32) Option[FnExpr] {
+    var k = self.nearNames.len();
+    while k > 0usize {
+      k = k - 1usize;
+      if *self.nearNames[k] == name {
+        var x = sx(SX_NEAR, ST_NUM);
+        x.index = u32.from(k / 2usize);
+        x.sym = u8.from(k % 2usize);
+        x.dim = DIM_LENGTH;
+        return Some[FnExpr](x);
+      }
+    }
+    None
+  }
+
+  // 'if let Some(n) = spine.nearest(point, within: d) { a } else { b }' (SX_NEAR_IF). The condition's arguments are the
+  // spine (its name put in as the call that makes it), its name, the names 'n.0' and 'n.1', the point and 'within'
+  fn stepNear(self: &uni, parts: &List[Expr], sc: &uni FnScope) Option[FnExpr] {
+    let cond = &parts[0usize];
+    let at = cond.spot();
+    var spineName = N_NONE;
+    match askArg(cond, 1usize) { case let Text(t) { spineName = t.text; } else {} }
+    var made = false;
+    match askArg(cond, 0usize) { case let Call(c) { made = c.callee.len() == 2usize && *c.callee[0usize] == N_SPINE; } else {} }
+    if !made {
+      var m = String.from("'");
+      m.append(self.names.text(spineName));
+      m.append("' is not a spine the part names: ");
+      m.append(NEAR_FORM);
+      self.problems.push(Problem(at, m));
+      return None;
+    }
+    var x = sx(SX_NEAR_IF, ST_NUM);
+    x.index = u32.from(self.spinesAsked.len());
+    self.syncLets(sc);
+    match self.value(askArg(cond, 0usize), Ty.Spine, sc.slot) {
+      case let Some(v) { self.spinesAsked.push(v); }
+      case is None { return None; }
+    }
+    // a function's plan parameter `p` is two numbers, x and z: the point is (p.x, 0, p.z)
+    var plan = false;
+    match askArg(cond, 4usize) {
+      case let Path(p) {
+        if p.names.len() == 1usize {
+          match sc.find(*p.names[0usize]) {
+            case let Some(k) {
+              if sc.names[k].ty == ST_PLAN {
+                var point = sx(SX_TUPLE, ST_POINT);
+                var i = 0u32;
+                while i < 3u32 {
+                  var c = sx(if i == 1u32 { SX_NUM } else { SX_LOCAL }, ST_NUM);
+                  c.index = sc.names[k].local + i / 2u32;
+                  point.args.push(c);
+                  i = i + 1u32;
+                }
+                x.args.push(point);
+                plan = true;
+              }
+            }
+            case is None {}
+          }
+        }
+      }
+      else {}
+    }
+    if !plan {
+      match self.stepExpr(askArg(cond, 4usize), sc) {
+        case let Some(p) {
+          if p.ty != ST_POINT { self.fail(askArg(cond, 4usize).spot(), "'nearest' takes a point (x, y, z) first: ", NEAR_FORM, ""); return None; }
+          x.args.push(p);
+        }
+        case is None { return None; }
+      }
+    }
+    match self.stepExpr(askArg(cond, 5usize), sc) {
+      case let Some(d) {
+        if d.ty != ST_NUM || (d.dim != DIM_PLAIN && d.dim != DIM_LENGTH && d.dim != DIM_ANY) {
+          self.fail(askArg(cond, 5usize).spot(), "'within:' is a length: ", NEAR_FORM, "");
+          return None;
+        }
+        x.args.push(d);
+      }
+      case is None { return None; }
+    }
+    var i = 2usize;
+    while i < 4usize {
+      match askArg(cond, i) { case let Text(t) { self.nearNames.push(t.text); } else {} }
+      i = i + 1usize;
+    }
+    var a = sx(SX_NUM, ST_NUM);
+    let got = self.letValue(&parts[1usize], sc);
+    _ = self.nearNames.pop();
+    _ = self.nearNames.pop();
+    match got { case let Some(v) { a = v; } case is None { return None; } }
+    var b = sx(SX_NUM, ST_NUM);
+    match self.letValue(&parts[2usize], sc) { case let Some(v) { b = v; } case is None { return None; } }
+    self.bothSides(x, a, b, &parts[2usize])
+  }
+
+  // The two values of an 'if' that gives one, of one type and unit, put after what 'x' already holds
+  fn bothSides(self: &uni, head: FnExpr, a: FnExpr, b: FnExpr, last: &Expr) Option[FnExpr] {
     if a.ty != b.ty || (a.ty == ST_VALUE && a.vty != b.vty) {
       var m = String.from("both values of an 'if' are of one type: the first is ");
       m.append(if a.ty == ST_VALUE { tyName(a.vty) } else { stName(a.ty) });
       m.append(", the other ");
       m.append(if b.ty == ST_VALUE { tyName(b.vty) } else { stName(b.ty) });
-      self.problems.push(Problem(parts[2usize].spot(), m));
+      self.problems.push(Problem(last.spot(), m));
       return None;
     }
     // two known units that differ, neither a plain number (a plain number beside a length is open, as in a shape)
@@ -5831,13 +5963,13 @@ struct Checker {
       m.append(dimName(a.dim));
       m.append(", the other ");
       m.append(dimName(b.dim));
-      self.problems.push(Problem(parts[2usize].spot(), m));
+      self.problems.push(Problem(last.spot(), m));
       return None;
     }
-    var x = sx(SX_IF, a.ty);
+    var x = head;
+    x.ty = a.ty;
     x.dim = if a.dim == b.dim { a.dim } else { DIM_ANY };
     x.vty = if a.vty != Ty.Pure { a.vty } else { b.vty };
-    x.args.push(c);
     x.args.push(a);
     x.args.push(b);
     Some[FnExpr](x)
@@ -6460,7 +6592,7 @@ struct Checker {
       }
       if self.fns[lv].stepped && self.fns[lv].ok && (stmtsLand(&self.fns[lv].body) || exprLand(&self.fns[lv].result)) {
         let at = self.fns[lv].at;
-        self.later.push(problem(at, "a function a stepper starts runs as the world runs, which has no land to ask: it cannot ask land.height, slope, normal or curvature"));
+        self.later.push(problem(at, "a function a stepper starts runs as the world runs, which has no land to ask: it cannot ask land.height, slope, normal or curvature, or a spine's nearest"));
         (&uni self.fns[lv]).ok = false;
       }
       lv = lv + 1usize;
@@ -6860,7 +6992,8 @@ fn openNames(e: &Expr, reads: &uni List[u32], calls: &uni List[u32]) {
     case let Binary(b) { openNamesOf(&b.operands, reads, calls); }
     case let Call(c) {
       if c.callee.len() == 1usize { calls.push(*c.callee[0usize]); }
-      var i = 0usize;
+      // an 'if let's first argument is its spine, which the function does not work out (stepNear)
+      var i = if isNearCall(&c.callee) { 1usize } else { 0usize };
       while i < c.args.len() { openNames(&c.args[i].value, reads, calls); i = i + 1usize; }
     }
     case let Closure(c) { openNamesOf(&c.body, reads, calls); }
@@ -6922,6 +7055,14 @@ fn exprMakes(e: &FnExpr) bool {
   false
 }
 
+// Argument i of the condition of an 'if let ... nearest' (stepNear); the condition itself when there is none
+fn askArg(cond: &Expr, i: usize) &Expr {
+  match cond {
+    case let Call(c) { &c.args[i].value }
+    else { cond }
+  }
+}
+
 // The question a name asks of a land (W557): 1 height, 2 slope, 3 normal, 4 curvature; 0 when the name is no question
 fn landQuestion(n: u32) u8 {
   if n == N_HEIGHT { return 1u8; }
@@ -6931,9 +7072,10 @@ fn landQuestion(n: u32) u8 {
   0u8
 }
 
-// Whether an expression, or a statement list, asks a land (W557): only a build has lands, so Sim code may not
+// Whether an expression, or a statement list, asks a land (W557) or how near a spine is (W608): only a build has lands and
+// spines, so Sim code may not
 fn exprLand(e: &FnExpr) bool {
-  if e.op == SX_LAND { return true; }
+  if e.op == SX_LAND || e.op == SX_NEAR_IF { return true; }
   var i = 0usize;
   while i < e.args.len() { if exprLand(&e.args[i]) { return true; } i = i + 1usize; }
   false

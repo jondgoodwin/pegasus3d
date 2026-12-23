@@ -59,13 +59,13 @@ struct Frame {
 // How a tool calls a function it was given (an open function, closure(sig) in the form). It lives in the run's HandleTable;
 // the executor readies it before an import that takes a closure and takes it back after. The function runs natively when
 // the calling run is native ('useNative'), else on a child interpreter, over the same verified code, which rule 5b keeps
-// from any import and any handle. Its fuel is the calling run's remaining fuel, which the calls draw on; a trap in it (out
+// from any handle and any import but a question (ImportEntry.query). Its fuel is the calling run's remaining fuel, which the calls draw on; a trap in it (out
 // of fuel, too deep, a maths domain) makes 'call' answer None, and the tool then returns false at once.
 //
 // THE NATIVE PATH (W226) has a context and a native stack of its own, never the outer run's (the outer run is stopped in a
 // gate, its frames live on its stack), made at the first call and kept for the caller's life. A closure's code can reach no
-// import, list or closure (rule 5b, and 'call' is the form's only call, of a unit named in the code), so its one gate
-// serves the maths (when a leaf helper answers 0) and a re-entry cannot happen. Should one happen it goes to the child interpreter and is counted, as is
+// list, closure or import but a question (rule 5b, and 'call' is the form's only call, of a unit named in the code), so its
+// one gate serves the maths (when a leaf helper answers 0) and the questions, and a re-entry cannot happen. Should one happen it goes to the child interpreter and is counted, as is
 // every other call the native path could not take.
 /// How a tool calls a function it was given, an open function (`closure(sig)` in the form). It lives in the `HandleTable` of the run. The function runs natively when the calling run is native, and otherwise on a child interpreter over the same verified code. Its fuel is what the calling run has left, and a trap in it (out of fuel, too deep, a maths domain) makes `call` answer `None`, so that the tool should return false at once.
 pub struct OpenCaller {
@@ -79,6 +79,11 @@ pub struct OpenCaller {
   refBase: usize;
   // the native path: the code to run natively (null: the child interpreter), and what it keeps between calls
   nat: *NativeCode;
+  // the questions a closure may ask (ImportEntry.query): the run's tables and handles, and the way to put one to them
+  qTables: usize;
+  qHandles: usize;
+  qCall: &fn(tables: usize, handles: usize, table: u32, slots: &mut Array[u64]) bool;
+  qWhy: String;             // why the last question was refused; empty if none was
   nctx: List[NativeCtx];    // one element, made at the first native call
   leaves: List[usize];      // the maths' leaf helpers (maths.cone) its context's table points at, made with it
   nstack: List[NativeStack];
@@ -103,14 +108,17 @@ pub struct OpenCaller {
   /// Makes a caller that is not in use, with all counts at zero.
   pub fn make() OpenCaller {
     OpenCaller(0usize as *VerifiedCode, Interpreter.make(), 0u64, None[Trap], List[u64](), List[u64](), 0u64, 0usize,
-               0usize as *NativeCode, List[NativeCtx](), List[usize](), List[NativeStack](), List[u64](), 0usize, false, false, 0u8, false,
+               0usize as *NativeCode, 0usize, 0usize, &noQuestion, String(), List[NativeCtx](), List[usize](), List[NativeStack](), List[u64](), 0usize, false, false, 0u8, false,
                0u64, 0u64, 0u64, 0u64, 0u64)
   }
 
   /// Returns how many calls a native run should have taken and did not: the sum of `fellReentry`, `fellNoStack`, `fellNoCode` and `fellRunner`.
   pub fn fallbacks(self: &) u64 { self.fellReentry + self.fellNoStack + self.fellNoCode + self.fellRunner }
 
-  fn ready(self: &mut, v: &VerifiedCode, fuel: u64) {
+  fn ready[V](self: &mut, v: &VerifiedCode, fuel: u64, tables: &ImportTables[V], handles: &mut HandleTable[V]) {
+    self.qTables = (tables as *ImportTables[V]) as usize;
+    self.qHandles = (handles as *HandleTable[V]) as usize;
+    self.qCall = &question[V];
     self.code = v as *VerifiedCode;
     self.fuel = fuel;
     self.stopped = None[Trap];
@@ -160,7 +168,27 @@ pub struct OpenCaller {
       case let Some(t) { self.stopped = Some[Trap](t); return None; }
       case is None {}
     }
-    let why = self.child.drive(v, &mut self.out);
+    var why = self.child.drive(v, &mut self.out);
+    // a question the closure asks is put to the host, and the closure goes on
+    while why == STOP_IMPORT && v.imports[usize.from(self.child.pend)].query {
+      let ri = &v.imports[usize.from(self.child.pend)];
+      let r = usize.from(ri.resultSlots);
+      let n = usize.from(ri.paramSlots);
+      let lo = self.child.rsp - n;
+      var win = List[u64]();
+      var q = 0usize;
+      while q < (if n > r { n } else { r }) { win.push(self.child.rd(lo + q)); q = q + 1usize; }
+      let ask = self.qCall;
+      if !ask(self.qTables, self.qHandles, ri.table, win.viewMut()) {
+        let refused = self.qWhy.clone();
+        self.fail(v, TrapKind.ImportFailed, unit, refused.view());
+        return None;
+      }
+      q = 0usize;
+      while q < r { self.child.wr(lo + q, *win[q]); q = q + 1usize; }
+      self.child.rsp = lo + r;
+      why = self.child.drive(v, &mut self.out);
+    }
     self.fuel = self.child.fuelLeft();
     if why == STOP_DONE && self.out.len() == 1usize { return Some[f64](f64.fromBits(*self.out[0usize])); }
     if why == STOP_TRAP {
@@ -206,6 +234,7 @@ pub struct OpenCaller {
     cx.trapSite = 0u64;
     self.nstack[0usize].bind(cx);
     self.domainOp = 0u8;
+    if self.qWhy.len() != 0usize { self.qWhy = String(); }
     self.busy = true;
     let t = lc.call(cx, unit, self.narea.viewMut());
     self.busy = false;
@@ -222,6 +251,7 @@ pub struct OpenCaller {
     else if t == TRAP_FUEL { self.fail(v, TrapKind.FuelOut, at, "out of fuel"); }
     else if t == TRAP_DEPTH { self.fail(v, TrapKind.DepthOut, at, "call depth exceeded"); }
     else if t == TRAP_UNREACHABLE { self.fail(v, TrapKind.Unreachable, at, "unreachable executed"); }
+    else if t == TRAP_GATE && self.qWhy.len() > 0usize { let why = self.qWhy.clone(); self.fail(v, TrapKind.ImportFailed, unit, why.view()); }
     else if t == TRAP_GATE && self.domainOp != 0u8 { self.fail(v, TrapKind.Domain, at, mathDomainText(self.domainOp)); }
     else if t == TRAP_GATE { self.fail(v, TrapKind.Unreachable, unit, "a function a tool calls reached an import, a list or a closure"); }
     else { self.fail(v, TrapKind.BadCall, unit, "the native code refused the call"); }
@@ -235,6 +265,19 @@ pub struct OpenCaller {
     m.append(what);
     self.stopped = Some[Trap](Trap(kind, unit, 0u32, m));
   }
+}
+
+fn noQuestion(tables: usize, handles: usize, table: u32, slots: &mut Array[u64]) bool { false }
+
+// A closure's question put to the host's import: its arguments in 'slots', its answer written over them. A refusal's
+// reason is copied where the closure's trap is told from
+fn question[V](tables: usize, handles: usize, table: u32, slots: &mut Array[u64]) bool {
+  let t = tables as *ImportTables[V];
+  let h = handles as *HandleTable[V];
+  let f = (*t).entries[usize.from(table)].call;
+  if f(&mut *h, slots) { return true; }
+  (*h).open.qWhy = (*h).fail.clone();
+  false
 }
 
 fn trap(kind: TrapKind, unit: usize, offset: usize, message: &str) Option[Trap] {
@@ -406,7 +449,7 @@ pub struct Interpreter {
         }
         handles.open.refEnv = 0u64;
       }
-      handles.open.ready(v, self.fuel);
+      handles.open.ready(v, self.fuel, tables, handles);
     }
     // The window is copied out and back: the host may reshape lists the compiler cannot tell from the stack
     let t0 = if self.profiling { Instant.now().nanos() } else { 0i64 };
