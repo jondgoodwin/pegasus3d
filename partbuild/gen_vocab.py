@@ -125,6 +125,10 @@ def rows():
             fn = re.fullmatch(r"Fn\((Pure(?:, *Pure)*)\) Pure", ty)
             if fn:
                 ty, arity = "Function", len(fn.group(1).split(","))
+            elif ty == "Fn(SurfacePoint) Pure":
+                # W546: the world writes one name, p => ...; the tool calls with six numbers (position, then normal).
+                # conescript's FN_SURFACE_POINT: the flag 0x100 and the six
+                ty, arity = "Function", 0x106
             elif ty not in NUMBERS and ty not in SLOTS and ty not in HANDLES:
                 sys.exit(f"{where}: unknown parameter type {ty} for {pname}")
             plist.append({"name": pname, "ty": ty, "cast": cast, "arity": arity, "words": words,
