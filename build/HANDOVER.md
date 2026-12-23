@@ -1,20 +1,29 @@
-# HANDOVER lane 5662 (W546 displace), successor of 5646. Worktree C:/src/pegasus3d-wt-5662, branch lane-5662-pegasus-call-displace-by-a-fun. Scratch/logs C:/src/zz-lanes/5662.
-Earlier state (pilot, checker, parser, vocab row, gen_vocab, design of six-number carrying): see the 5646 handover text below / git log.
+# HANDOVER: fix-converter-rest (lane 9202), worktree C:\src\pegasus3d-wt-fixconvert, branch fix-converter-rest
+Brief: the original prompt (steps 1-7, acceptance 1-5). Do not edit conescript/, pegasuscore/, pegasus/src. No push/merge.
 
-## Done by 5662
-- conescript: whole suite PASSES on the checker head (cs1.log: 20 tests passed, open = 54 checks; before-open.log in 5646's scratch C:/src/zz-lanes/5646/before-open.log = 20 failed).
-- partbuild/src/displace.cone now COMPILES (the library builds; 'by' is a Cone keyword: params named `amount`). pb2.log: partbuild 9 tests, 7 passed; `shapes` fails on master too (no shapes.out; not mine); `displace` test did not compile (fixed since).
-- partbuild/tests/displace.cone REWRITTEN (Built struct: made, hash, low, high, pos, note; no PartProducts() literal) + displace.out ("17 checks passed", force-added since *.out is ignored): NOT YET RUN after the rewrite. Expect possible compile slips or numeric-tolerance failures (bend test: high.y*1.1 / low.y*0.9; p.normal length test).
-- loader.md entry written (pegasus/doc/actors/loader.md, last bullet). Manual edited in C:/src/conescript-manual (shape-tools.html displace rows 312-315 + paragraph under "A point's values"; open-functions.html line 123 sentence): UNCOMMITTED there, alongside another lane's bevel edits in the same file: do not publish; mention in report.
-- Example world guidebrowser/worlds/shaping-displace.ddd written (slab laid flat: width 1, height 0.1, depth 1 so the top shows the wave; sphere; sun low from the side; arrival camera). Never built yet; syntax unverified (`2 cm *`, `(p.position.x * 2, 0, 0)` point literal inside closure, `(length(...) - 1)`).
-- Base worktree C:/src/pegasus3d-wt-5662-base (detached at origin/master, with displace.cone+.out copied in tests/) for the "fails before" evidence: REMOVE at the end with `git worktree remove --force C:/src/pegasus3d-wt-5662-base` (from C:/src/pegasus3d).
-
-## Left
-1. Re-run `pwsh -NoProfile -File C:/src/factory/tools/loaded-run.ps1 -LrBuild -LrLane <N> -LrCores 2 pwsh -NoProfile -File C:/src/zz-lanes/5662/batch2.ps1` (runs: partbuild all tests -> if pass: pegasus build.ps1 (pgbuild.log), --checks (checks.log), the shot (displace.bmp, shot.log: the 20 ms line), then displace test on master worktree (base-displace.log: must fail "unknown tool"-style/no displace; note the master worktree needs the latest displace.cone copied: done). Each loaded-run waited ~1-16 min in the queue: batch everything. Fix failures it shows (edit, commit, rerun).
-2. Look at the shot (convert bmp->PNG; python PIL or pwsh System.Drawing) once; wave must show in the lit surface; adjust the world's light/camera if not.
-3. 100k slab fuel/native: in displace.cone (levels: 7 test). Timing line print: check shot/test logs for "build: displace:" line (>=20 ms) and say whether native ran.
-4. conescript whole suite again only if conescript changes (none since cs1 run); heightPatch tests (openpatch) passed in pb2.log.
-5. names-check, quality-pass.md, result.json (outcome report; branch, head, worktree, checks rows with logs: open failing before = C:/src/zz-lanes/5646/before-open.log, after = C:/src/zz-lanes/5662/open1.log + cs1.log; partbuild pb*.log; base-displace.log; pegasus build/checks), tests: ["pwsh -NoProfile -File conescript/test.ps1", partbuild congo test command as repo-root-relative line (see how merge-checks runs partbuild tests), cores 2/8]. merge-checks: left to the merge.
-6. Report must say: new ConeScript words for world builders (bare `p => ...` closure form; `p.position`, `p.normal`, `position` standard name N_POSITION) wait for the World designer; how a field is added (carry its numbers after the six, raise FN_SURFACE_POINT in vocabulary.cone, pass them in toolDisplace, answer the name in surfaceStep in understand.cone); shapes carry no channels/uv for a function (PolyMesh pieces from tools have only internal channels smooth_weight/crease; glTF Mesh has uvs but not as PolyMesh); the manual's open-functions.html had no 'numbers only' sentence, I added a clause to line 123; named-function form refused (p => ... only); the slab in the example is laid flat (height 0.1) not depth 0.1.
-
-NOTE: partbuild/build/ is not ignored: never git add -A / -f partbuild; add files by name.
+## Done (committed in the WIP commit)
+- pegasus/tools/convert-world.py rewritten in parts: no looks_new fast path (every rule is idempotent on new form); a Thing keeps
+  the ';'/'{' it already ends with (Thing.term, a Tok) out of sig() so rules edit before it; Doc.read treats a kind-word header
+  ending '{' as a block opener (bracket_delta); rule_1 skips things with term; wrap_if removed and replaced by rule_6_bare_if
+  (unwraps the old `(if ...)` workaround); rule_4_box rewritten (expressions via Ex/add/sub/span, common-prefix pair `s-0.25 ..= s+0.25`
+  -> width 0.5 centred on s, constants folded exactly, rotation: handled by rotate_centre when on-axis or quarter turns,
+  card exception removed, backward constant range / bound with unit / unreadable ranges left old with a note); LEAVE_OLD removed.
+- convert-world.py --all run over every .ddd (incl. broken, misbehaved, unchecked, halfbroken); `--check --all` exits 0 (idempotent).
+  pamela-night.ddd regenerated by make-pamela-night.py (identical to the converted one; --check ok).
+- Changed worlds: guidebrowser board, home (block at (0,0.4,0), rotation kept), broken, misbehaved, unchecked; pegasus cardsb, cardshub (cards:
+  at y 1.12 -> 0.97, NEED reader branch), chess, first, portala, (bare `if`, `, at:` after it: NEED reader branch), pamela, pamela-night, halfbroken.
+## Left to do
+1. Tests in pegasus/tools/convert-world-test.py: replace test_rule_4_card_keeps_box (now converts: cardsb.ddd:30 cardHome at (0,0.97,2.5)); add tests on
+   real lines: chess.ddd:125-127 (squares -> box(width: 0.5, height: 0.08, depth: 0.5) ... at: (0.5 * file, 0, -0.5 * rank), bare if);
+   pamela.ddd:290 ridge (width 0.24 height 0.12 depth 6.6 at (0,5,0)); home.ddd:7 rotation (at (0,0.4,0)); an expression non-constant case (`0 ..= n`
+   -> ranges as expression); rotation not exact -> stays old with note; idempotence test: run convert twice over every `git ls-files *.ddd`, no change
+   (also state files; the old test's NEW/OLD whole world still holds, check it). Run: python pegasus/tools/convert-world-test.py.
+   Also update the docstring (rules list, "run again changes nothing").
+2. Build guidebrowser (loaded-run.ps1 -LrBuild -LrLane 9202 -LrCores 2; see how pegasus3d builds guidebrowser: guidebrowser/ build script) and regenerate
+   `python tools/checkworlds.py --update` and `python tools/checkhashes.py --update` + tools/mesh-hashes-pegasus (see fa1ee0cb); READ the diffs of
+   broken/misbehaved/unchecked/halfbroken .txt: every mistake in the old expected files must still be reported (note: unchecked f/g/j/k/l/m kept old boxes;
+   e (backward range) kept old; broken noColon/trailing/good4 kept old). Report which mesh hashes changed (boxes converted: expected only for those).
+3. W512 world comparison (meshhash --dump before/after) old (origin/master) vs new for each changed world; list worlds needing reader branch.
+4. grep acceptance 3: `git ls-files '*.ddd' | xargs grep -n "box(x:"` -> remaining are nested boxes inside shapes (let/fn/join/union/move, board, incubator, pamela walls etc.,
+   cannot take at:) and mistake-world boxes; list per file in the report.
+5. pegasus build + pegasus.exe --checks (through loaded-run.ps1), then commit, write build\REPORT-fix-converter.md, final report, SubagentHandback.
