@@ -7,7 +7,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $here
 $exe = Join-Path $here "build\debug\accountservice.exe"
 if (-not (Test-Path -LiteralPath $exe)) { Write-Output "FAIL: no $exe (build accountservice first)"; exit 1 }
-$env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
+. "$PSScriptRoot\..\tools\coneenv.ps1"
 $out = Join-Path $root "build\run-approved-live"
 New-Item -ItemType Directory -Force $out | Out-Null
 Remove-Item "$out\*" -Recurse -Force -ErrorAction SilentlyContinue

@@ -1,11 +1,6 @@
-# Build, test or run a package of this lane with the default Cone compiler (C:\src\cone), at below-normal priority.
+# Build, test or run a package of this lane with the Cone compiler that tools\coneenv.ps1 names, at below-normal priority.
 # usage: build-w274.ps1 PACKAGE [congo args...]   (default args: test)   e.g.  build-w274.ps1 worldstore test
-$snap = "C:\src\cone"
-$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
-$env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
-$env:CONGO_HOME = "$PSScriptRoot\tools\congo-home"
-$env:CONEC = "$snap\build\x64-release\conec.exe"
-$env:CONESTD = "$snap\build\x64-release\conestd.lib"
+. "$PSScriptRoot\tools\coneenv.ps1"
 $p = Get-Process -Id $PID; $p.PriorityClass = 'BelowNormal'
 $pkg = $args[0]
 Push-Location "$PSScriptRoot\$pkg"

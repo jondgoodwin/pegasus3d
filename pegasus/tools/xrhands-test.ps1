@@ -18,7 +18,6 @@ $exe = Join-Path $pg 'build\release\pegasus.exe'
 $srvExe = Join-Path $pg '..\pegasusserver\build\release\pegasusserver.exe'
 if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe))"; exit 1 }
 $worlds = Join-Path $pg 'worlds'
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl'
 $tmp = Join-Path $env:TEMP "xrhands-test-$PID"
 $certs = Join-Path $tmp 'certs'
 New-Item -ItemType Directory -Force $tmp | Out-Null

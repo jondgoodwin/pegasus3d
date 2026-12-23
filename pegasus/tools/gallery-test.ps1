@@ -23,7 +23,6 @@ $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'
 if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
 $fixtures = Join-Path $worlds '..\tools\fixtures'
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 # Every client here is headless (--steps with no --shot): no window, nothing drawn, no GPU, so it may run beside a browser in use.
 
 $tmp = Join-Path $env:TEMP "gallery-test-$PID"

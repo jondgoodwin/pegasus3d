@@ -1,6 +1,6 @@
 # run-pg.ps1 WORLD TAG ROUNDS STEPS : pegasus --steps with PEGASUS_PROFILE_RULES=1, interpreter then PEGASUS_NATIVE=1, round by round
 param([string]$World, [string]$Tag, [int]$Rounds, [int]$Steps)
-$env:PATH += ";C:\libs\SDL3-3.4.16\lib\x64"
+. "$PSScriptRoot\..\coneenv.ps1"
 $pg = "C:\src\pegasus3d-wt-native-time\pegasus\build\release\pegasus.exe"
 $env:PEGASUS_PROFILE_RULES = "1"
 $csv = "C:\src\native-bench\idle\pg-$Tag.csv"

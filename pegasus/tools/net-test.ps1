@@ -10,7 +10,6 @@ $exe = Join-Path $pg "build\release\pegasus.exe"
 if ($ServerExe -eq "") { $ServerExe = Join-Path $pg "..\pegasusserver\build\release\pegasusserver.exe" }
 if (-not (Test-Path -LiteralPath $ServerExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($ServerExe)) (build pegasusserver)"; exit 1 }
 $oldServe = $ServerExe -like "*\pegasus.exe"
-$env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64"
 # Its own mesh cache for this run, removed after (a cache shared with another lane's run changes what a run does; W156)
 $cacheDir = Join-Path $env:TEMP "net-test-cache-$PID"
 $env:PEGASUS_MESH_CACHE = if ($NoCache) { "off" } else { $cacheDir }

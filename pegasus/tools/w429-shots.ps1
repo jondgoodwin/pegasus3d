@@ -7,7 +7,6 @@ $pg = Split-Path -Parent $here
 $env:PEGASUS_UI_SCALE = $Scale
 if ($Big) { $env:PEGASUS_DRIVE_BIG = '1' }
 $exe = Join-Path $pg 'build\release\pegasus.exe'
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl'
 $out = Join-Path $pg 'build\w429'
 New-Item -ItemType Directory -Force $out | Out-Null
 $certs = Join-Path $out 'certs'

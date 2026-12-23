@@ -3,12 +3,7 @@
 $pkg = if ($args.Count -gt 0) { $args[0] } else { "jose" }
 $file = if ($args.Count -gt 1) { $args[1] } else { "jose.cone" }
 . "$PSScriptRoot\mutant-lib.ps1"
-$snap = "C:\src\cone"
-$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
-$env:PATH = "$env:PATH;C:\src\cone\deps\openssl"
-$env:CONGO_HOME = "$PSScriptRoot\tools\congo-home"
-$env:CONEC = "$snap\build\x64-release\conec.exe"
-$env:CONESTD = "$snap\build\x64-release\conestd.lib"
+. "$PSScriptRoot\tools\coneenv.ps1"
 $p = Get-Process -Id $PID; $p.PriorityClass = 'BelowNormal'
 $names = (Get-Content "$PSScriptRoot\$pkg\src\$file" | Select-String 'CHECK:(\w+)' | ForEach-Object { $_.Matches[0].Groups[1].Value })
 $bad = 0

@@ -21,7 +21,6 @@ $srvExe = Join-Path $root 'pegasusserver\build\release\pegasus-server.exe'
 $accExe = Join-Path $root 'accountservice\build\debug\accountservice.exe'
 $worlds = Join-Path $pg 'worlds'
 $fixtures = Join-Path $worlds '..\tools\fixtures'
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl'
 
 $tmp = Join-Path $env:TEMP "gallery-player-test-$PID"
 $certs = Join-Path $tmp 'certs'

@@ -15,7 +15,6 @@ $exe = Join-Path $pg "build\release\pegasus.exe"
 $srvExe = Join-Path $root "pegasusserver\build\release\pegasusserver.exe"
 if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
 $accExe = Join-Path $root "accountservice\build\debug\accountservice.exe"
-$env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
 $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "signin-test-cache-$PID"
 $out = Join-Path $pg "build\run-signin$Mutant"
 New-Item -ItemType Directory -Force $out | Out-Null

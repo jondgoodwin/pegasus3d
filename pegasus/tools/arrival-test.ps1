@@ -19,7 +19,6 @@ $exe = Join-Path $here '..\build\release\pegasus.exe'
 $worldPath = (Resolve-Path $World).Path
 $root = Split-Path -Parent $worldPath
 $name = Split-Path -Leaf $worldPath
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 
 # the headset check: a browser of Jon's is running, so nothing runs
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }

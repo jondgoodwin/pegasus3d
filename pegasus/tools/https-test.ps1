@@ -12,7 +12,6 @@ $here = Split-Path -Parent $PSCommandPath
 $exe = Join-Path $here '..\build\release\pegasus.exe'
 $serverExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'    # the server is its own program (W149)
 if (-not (Test-Path -LiteralPath $serverExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($serverExe)) (build pegasusserver)"; exit 1 }
-$env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
 if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }
 

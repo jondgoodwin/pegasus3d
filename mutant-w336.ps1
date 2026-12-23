@@ -4,12 +4,7 @@
 # (mutant-lib.ps1): otherwise it is reported as did not compile / timed out / survived / failed but no named check.
 # usage: mutant-w336.ps1 [name ...]     (default: every mutant)
 . "$PSScriptRoot\mutant-lib.ps1"
-$snap = "C:\src\cone"
-$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
-$env:PATH = "$env:PATH;C:\src\cone\deps\openssl"
-$env:CONGO_HOME = "$PSScriptRoot\tools\congo-home"
-$env:CONEC = "$snap\build\x64-release\conec.exe"
-$env:CONESTD = "$snap\build\x64-release\conestd.lib"
+. "$PSScriptRoot\tools\coneenv.ps1"
 $p = Get-Process -Id $PID; $p.PriorityClass = 'BelowNormal'
 
 # Replaces 'from' with 'to' in 'text', refusing to go on when 'from' is not there (a mutant that changes nothing proves nothing)

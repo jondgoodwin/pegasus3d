@@ -1,9 +1,6 @@
-# Builds codegen and runs its tests with the Cone compiler that CONE_ROOT names (default C:\src\cone), then checks every encoding against LLVM.
+# Builds codegen and runs its tests with the Cone compiler that tools\coneenv.ps1 names, then checks every encoding against LLVM.
 # The LLVM check is a testing tool only (C:\LLVM\23\bin\llvm-mc.exe); nothing in codegen depends on it.
-$snap = if ($env:CONE_ROOT) { $env:CONE_ROOT } else { 'C:\src\cone' }
-$env:CONGO_HOME = "$PSScriptRoot\..\tools\congo-home"
-$env:CONEC = "$snap\build\x64-release\conec.exe"
-$env:CONESTD = "$snap\build\x64-release\conestd.lib"
+. "$PSScriptRoot\..\tools\coneenv.ps1"
 Push-Location $PSScriptRoot
 $failed = 0       # the script's exit code: 1 when anything failed (the mutants' own exit codes are not it)
 python "$snap\tools\congo\congo.py" test --release 2>&1 | Select-Object -Last 40

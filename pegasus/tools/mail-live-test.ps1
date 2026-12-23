@@ -9,7 +9,7 @@ $accExe = Join-Path $root "accountservice\build\debug\accountservice.exe"
 $out = Join-Path $here "..\build\run-maillive"
 New-Item -ItemType Directory -Force $out | Out-Null
 Remove-Item "$out\*" -Recurse -Force -ErrorAction SilentlyContinue
-$env:PATH = "$env:PATH;C:\src\cone\deps\openssl"
+. "$PSScriptRoot\..\..\tools\coneenv.ps1"
 $aport = Get-Random -Minimum 8500 -Maximum 8900
 $p = Start-Process -FilePath $accExe -ArgumentList @("$aport", "$out\accounts.db", "--smtp", $Smtp) -RedirectStandardOutput "$out\account.log" -RedirectStandardError "$out\account.err" -PassThru -WindowStyle Hidden
 $ok = $false

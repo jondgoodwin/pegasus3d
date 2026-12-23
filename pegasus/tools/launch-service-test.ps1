@@ -12,7 +12,6 @@ $exe = Join-Path $pg "build\release\pegasus.exe"
 $srv = Join-Path $root "pegasusserver\build\release\pegasusserver.exe"
 $acc = Join-Path $root "accountservice\build\debug\accountservice.exe"
 foreach ($f in @($exe, $srv, $acc)) { if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { Write-Output "FAIL: no $f (build it)"; exit 1 } }
-$env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
 $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "launch-service-cache-$PID"
 $out = Join-Path $pg "build\run-launch-service"
 New-Item -ItemType Directory -Force $out | Out-Null
