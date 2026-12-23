@@ -129,6 +129,10 @@ def rows():
                 # W546: the world writes one name, p => ...; the tool calls with six numbers (position, then normal).
                 # conescript's FN_SURFACE_POINT: the flag 0x100 and the six
                 ty, arity = "Function", 0x106
+            elif ty == "Fn(PlanPoint) Pure":
+                # W556: the world writes p => ... p.x ... p.z (or two names); the tool calls with two numbers (x, z).
+                # conescript's FN_PLAN_POINT: the flag 0x200 and the two
+                ty, arity = "Function", 0x202
             elif ty not in NUMBERS and ty not in SLOTS and ty not in HANDLES:
                 sys.exit(f"{where}: unknown parameter type {ty} for {pname}")
             plist.append({"name": pname, "ty": ty, "cast": cast, "arity": arity, "words": words,
