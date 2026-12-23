@@ -1,11 +1,11 @@
 # Runs partbuild's tests with the default Cone compiler; exit code 1 when one failed. With names (displace openpatch), only those.
-# `shapes` has no tests\shapes.out on master (W504), so a bare run leaves it out of the list here until it has one.
+# (`congo test` takes one name at a time, so the list is here.)
 param([string[]]$Tests)
 $snap = "C:\src\cone"
 $env:CONGO_HOME = "$PSScriptRoot\..\tools\congo-home"
 $env:CONEC = "$snap\build\x64-release\conec.exe"
 $env:CONESTD = "$snap\build\x64-release\conestd.lib"
-if (-not $Tests) { $Tests = @('bevel', 'deletefaces', 'detaillevel', 'displace', 'holeextras', 'meshfile', 'newform', 'openpatch', 'written') }
+if (-not $Tests) { $Tests = @('bevel', 'deletefaces', 'detaillevel', 'displace', 'holeextras', 'meshfile', 'newform', 'openpatch', 'shapes', 'written') }
 $failed = 0
 Push-Location $PSScriptRoot
 foreach ($t in $Tests) {
