@@ -32,7 +32,7 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
   }
 
   $machinery = 'tools/merge-checks.ps1', 'tools/pick-checks.ps1', 'tools/coneenv.ps1', 'pegasus/tools/testenv.ps1'
-  foreach ($p in @($Changed | ForEach-Object { $_.Replace('\', '/') } | Sort-Object -Unique)) {
+  foreach ($p in @($Changed | Where-Object { $_ } | ForEach-Object { $_.Replace('\', '/') } | Sort-Object -Unique)) {
     if ($p -match '\.md$|(^|/)doc/|^examples/|(^|/)(COPYRIGHT|LICENSE)$') { $picks.Why.Add("${p}: a document: nothing to run"); continue }
     $there = Test-Path -LiteralPath "$Root/$p" -PathType Leaf
     $mine = @($tests | Where-Object { $c = $_.Covers; @($c | Where-Object { $p -like $_ }).Count })   # this path's test scripts

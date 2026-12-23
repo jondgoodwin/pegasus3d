@@ -29,6 +29,7 @@ function Check([string]$Name, [string[]]$Changed, [string]$Want) {
   if ($got -ceq $Want) { "ok    $Name" } else { "FAIL  ${Name}: picked '$got', expected '$Want'"; $script:bad++ }
 }
 $all = 'Build=accountservice,pegasus,server'
+Check 'no change picks nothing' @() ''
 Check 'documents pick nothing' @('README.md', 'pegasus/doc/x.txt', 'examples/old.acn', 'LICENSE') ''
 Check 'a world with a test' @('pegasus\worlds\a.ddd') 'Worlds=a Tests=a-test.ps1 Build=pegasus'
 Check 'a state file opens its world; its test is by hand' @('pegasus/worlds/b.state.ddd', 'pegasus/worlds/b.ddd') 'Worlds=b ByHand=slow-test.ps1 Build=pegasus'
