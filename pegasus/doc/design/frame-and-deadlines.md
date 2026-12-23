@@ -51,6 +51,7 @@ This note covers the picture and the sound on time: who may wait for whom and fo
 
 ## What exists today
 
+- Pegasus's Render draws a view surface's picture (a mirror, a camera screen) before the world that shows it, on the same GPU frame, so each is extra GPU work inside the frame's budget: one picture sized to the surface's window on screen (a mirror one for each eye in the headset, a screen one for both), none when a mirror's back faces the eye. Measured on the desktop GPU: about 0.14 ms for a mirror's picture at 65 536 texels and 0.13 ms for a screen's at 116 480 (`pegasus/src/viewsurface.cone`, `pegasus/doc/actors/render.md`). `[not built: a cap on the number of view pictures a frame]`
 - The island steps physics at 1/60 s, banking time and spending whole steps; at 72 frames a second about one frame in six has no step.
 - The island in single player takes turns: the shell blocks every frame until the View reports, and Sim awaits the world's turn (`browser/src/browser.cone`, `browser/src/simactor.cone`, `browser/src/viewactor.cone`). `[differs: Render and Audio never block waiting for Sim or a world's code]` A slow world turn lengthens the frame, and a hung one freezes the program.
 - The island connected is overlapped: the client never awaits the server, predicts its own body and draws others about 100 ms in the past (`browser/src/viewactor.cone`). Uploads are held to 4 MB a frame (`UPLOAD_BUDGET`).

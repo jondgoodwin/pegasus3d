@@ -156,6 +156,7 @@ pub struct ShotView {
   pub fn none() ShotView { ShotView(false, Vec3(0., 0., 0.), Vec3(0., 0., 0.), 60.) }
 }
 
+const STEREO_HALF_IPD: f32 = 0.032;    // W528: the headless stereo proof's eyes, 64 mm apart
 const SHOT_SETTLE_FRAMES = 119u32;    // drawn before a shot's own: it is the 120th frame, as the guide browser's shot is
 
 // Meshes and materials resident on the GPU, each by its own key
@@ -309,6 +310,13 @@ pub struct RenderCore {
   pub overBudgetFrames: u64;        // frames that uploaded more than UPLOAD_BUDGET_BYTES (a single item larger than it is taken alone)
   traceUploads: bool;               // PEGASUS_TRACE_UPLOADS is set: each frame that uploads prints its bytes
   frameOver: List[u64];             // W182, each zone's frame-time histogram, FRAME_STRIDE counts a zone: frames, then the frames that came over 8.3, 11.1, 13.9 and 16.7 ms after the one before, then the same four counted only up to every part drawn
+  drawTimes: bool;                  // W563: PEGASUS_DRAW_TIMES is set (with PEGASUS_DRAW_EVERY_FRAME): each off-screen frame's draw is timed and the frame waits for the GPU; printStats gives the means
+  drawCpuUs: List[u64];             // W563: microseconds to record the frame and submit it, one entry a frame
+  drawAllUs: List[u64];             // W563: microseconds from the start of the frame's recording until the GPU is idle again
+  drawCalls: u32;                   // W563: the renderer's draws, instances drawn, triangles and draw-list items in the last timed frame
+  drawInstances: u32;
+  drawTriangles: u64;
+  drawItems: usize;
   nearDrawnNs: u64;                 // W182, arrival: when every part within NEAR_METRES of the eye as the first snapshot had it was drawn (0: not yet)
   nearEye: Vec3;                    // that eye
   nearSet: bool;
@@ -336,6 +344,9 @@ pub struct RenderCore {
   markerProof: bool;                // W444: --panel-proof marker: a canned stroke in the shot
   inspect: Inspector;                 // W261d: the knight inspector (inspector.cone), comparison only
   panelWorld: PanelProof;           // W526: --panel-proof surface: the kit's card on a flat part and a cylinder's side (panelproof.cone)
+  views: ViewSurfaces;              // W528: the parts that show the scene again from another camera: a mirror, a camera screen (viewsurface.cone)
+  viewProof: ViewProof;             // W528: --panel-proof view...: a room with a mirror and a camera screen (viewproof.cone)
+  viewEye: u32;                     // W528: the eye the frame being drawn is for (0 on the desktop; the headless stereo shot draws 0, then 1)
   capProof: CapProof;               // W527: --panel-proof capture: a captured window or the desktop on a flat part (panelcapture.cone)
   sky: SkyDraw;                     // W565: the island's sky for a fixed hour, drawn alone: a check's hook (PEGASUS_SKY_HOUR; skydraw.cone); not set: nothing changes
   fogTime: FogTimer;                // W568: a measuring hook (PEGASUS_FOG_TIME=1, fogtime.cone): the GPU time of the image passes
@@ -351,9 +362,11 @@ pub struct RenderCore {
       0u32, None[Published], 0u32, false, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false,
       TerrainContent.empty(), false, MaterialArrivals(), List[TextureHandle](), MaterialArrivals(), None[IslandPipelines],
       0u64, 0usize, 0usize, 0u64, (libc.getenv("PEGASUS_TRACE_UPLOADS") as usize) != 0usize,
-      List[u64](), 0u64, Vec3(0., 0., 0.), false, CardArt.empty(),
+      List[u64](), (libc.getenv("PEGASUS_DRAW_TIMES") as usize) != 0usize, List[u64](), List[u64](), 0u32, 0u32, 0u64, 0usize,
+      0u64, Vec3(0., 0., 0.), false, CardArt.empty(),
       ReferenceSpec.none(), MeshHandle.none(), MaterialHandle.none(), false, 0u64, PartPicks(), LevelWants(), ZoneLoaders(), 0.,
-      ChromeArt.empty(), StripArt.empty(), 0u64, KitProof.make(false, 1.), String(), OverlayArt.make(1.), XrPanels.make(0u32), false, Marker.none(), false, Inspector.none(), PanelProof.make(false), CapProof.make(false), SkyDraw.make(), FogTimer.make(), airFromEnv())
+      ChromeArt.empty(), StripArt.empty(), 0u64, KitProof.make(false, 1.), String(), OverlayArt.make(1.), XrPanels.make(0u32), false, Marker.none(), false, Inspector.none(), PanelProof.make(false),
+      ViewSurfaces.make(1u32), ViewProof.make(0u32), 0u32, CapProof.make(false), SkyDraw.make(), FogTimer.make(), airFromEnv())
   }
 
   // A snapshot from zone 'z': drawn if the person is in that zone; else the newest of them waits for the person to cross into it
@@ -1418,6 +1431,10 @@ pub struct RenderCore {
     panelWorld.frame(g, encoder);
     capProof.setEye(camera.origin, camera.orientation * Vec3(0., 0., -1.));      // W527: the captured frame is put into its texture, and the part joins the draw list
     capProof.frame(g, encoder);
+    if views.count() > 0usize {       // W528: the view surfaces' pictures, drawn before the world that shows them (the desktop's one eye, or the headless stereo shot's eye)
+      views.selectEye(&uni g.list, viewEye);
+      _ = views.draw(&uni g.renderer, &uni g.device, camera, viewEye, &g.light, &uni g.list, target.width, target.height);
+    }
     self.drawWorldAndStrip(g, camera, encoder, target);
     if !self.isXr() && xrPanels.proof < 4u32 { overlay.draw(&uni g.device, encoder, target); }      // W427: the menu, portal and key hint, over the world and the strip
     kitProof.draw(&uni g.device, encoder, target);      // W426: the kit's test card, over everything (--kit-proof)
@@ -1555,6 +1572,21 @@ pub struct RenderCore {
     marker.draw(&uni g.list, &uni g.renderer, &uni g.device, zone);
   }
 
+  // W528: 'camera' made the proof's eye number 'eyeAt' (0 left, 1 right) of a picture 'w' by 'h': 32 mm each side of the viewer, the axes
+  // parallel, the frustum off-axis as a headset's eye is (angles from the vertical field of 60 degrees and the picture's shape)
+  fn stereoCamera(self: &, camera: &uni Camera, eyeAt: u32, w: u32, h: u32) {
+    let d = viewProof.look - viewProof.eye;
+    let n = libc.sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+    let forward = Vec3(d.x / n, d.y / n, d.z / n);
+    let right = forward.cross(Vec3(0., 1., 0.)).normalize();
+    let side = if eyeAt == 0u32 { 0. - STEREO_HALF_IPD } else { STEREO_HALF_IPD };
+    let from = viewProof.eye + right * side;
+    camera.lookAt(from, from + forward, Vec3(0., 1., 0.));
+    let up = tan(radians(30.));
+    let across = up * f32.from(w) / f32.from(h);
+    camera.setFovAngles(0. - across.atan(), across.atan(), up.atan(), 0. - up.atan());
+  }
+
   fn drawWith(self: &uni, g: &uni Gfx, eye: Vec3, look: LookIntent, shot: &str) {
     // the world's light and camera, as the snapshot's parts say: set on the GPU side when they changed
     let scene = self.sceneLook();
@@ -1572,7 +1604,9 @@ pub struct RenderCore {
     setSceneRange(&uni camera);
     camera.background = Color(0.5, 0.7, 0.9, 1.);
     let ahead = Vec3(0. - sin(look.yaw) * cos(look.pitch), sin(look.pitch), 0. - cos(look.yaw) * cos(look.pitch));
-    if shot.len() > 0usize && self.view.set {     // --shot-view: the shot's camera named, to be set beside another browser's
+    if viewProof.wanted() {                       // W528: the proof's room is looked at from its own place
+      camera.lookAt(viewProof.eye, viewProof.look, Vec3(0., 1., 0.));
+    } else if (shot.len() > 0usize || drawTimes) && self.view.set {     // --shot-view: the shot's camera named, to be set beside another browser's (W563: also for a timed run, PEGASUS_DRAW_TIMES)
       camera.fov = radians(self.view.fovDegrees);
       camera.lookAt(self.view.eye, self.view.look, Vec3(0., 1., 0.));
     } else {
@@ -1588,6 +1622,7 @@ pub struct RenderCore {
         if !c.mesh.isNone() { g.list.add(c.mesh, c.material, c.place); }
       }
     }
+    viewProof.frame(g, &uni views);      // W528: the proof's room, mirror and screen (--panel-proof view...): in the list for the world and the view surfaces' pictures
     cardArt.draw(&uni g.list, &uni g.renderer, &uni g.device, zone);
     self.drawMarker(g, &chosen, eye, ahead);
     chromeArt.draw(&uni g.list, &uni g.renderer, &uni g.device);     // (W262: after the world, as a plane near the eye: no draw flag skips depth yet)
@@ -1652,6 +1687,17 @@ pub struct RenderCore {
           self.drawWorld(g, &camera, &uni encoder, color);
           _ = g.device.queue.submit(encoder.finish());
           g.device.endFrame();
+          if drawTimes {       // W563: the draw's own cost: recording and submitting, then the wait for the GPU to finish it
+            let recorded = u64.from(Instant.now().nanos()) - begun;
+            g.device.waitIdle();
+            let all = u64.from(Instant.now().nanos()) - begun;
+            drawCpuUs.push(recorded / 1000u64);
+            drawAllUs.push(all / 1000u64);
+            drawCalls = g.renderer.drawCalls;
+            drawInstances = g.renderer.instancesDrawn;
+            drawTriangles = g.renderer.triangles;
+            drawItems = g.list.len();
+          }
           let took = u64.from(Instant.now().nanos()) - begun;
           if took > 8333333u64 { mark(" slow draw ends (us)\n", took / 1000u64); }
         }
@@ -1668,24 +1714,43 @@ pub struct RenderCore {
           case let Some(depth) {
             // The passes adapt over frames (the exposure to the scene, the anti-aliasing's history): the same frame is drawn
             // SHOT_SETTLE_FRAMES times first, as the guide browser's shot is its 120th
-            var settle = 0u32;
-            while settle < SHOT_SETTLE_FRAMES {
-              var warm = g.device.createCommandEncoder();
-              self.drawWorld(g, &camera, &uni warm, color);
-              _ = g.device.queue.submit(warm.finish());
-              g.device.endFrame();      // each is a frame of its own: a frame has a few command buffers, and past them drew black
-              settle = settle + 1u32;
+            // W528 (--panel-proof view-stereo): the headset's frame on the desktop: two shots, each from one eye (an off-axis camera 64 mm
+            // from the other), the mirror drawn once for each: FILE-left.png and FILE-right.png
+            let pictures = if viewProof.stereo { 2u32 } else { 1u32 };
+            var eyeAt = 0u32;
+            while eyeAt < pictures {
+              var eyeCamera = camera;
+              var file = String();
+              if viewProof.stereo {
+                self.stereoCamera(&uni eyeCamera, eyeAt, w, h);
+                file.append(shot);
+                file.append(if eyeAt == 0u32 { "-left.png" } else { "-right.png" });
+              } else {
+                file.append(shot);
+              }
+              viewEye = eyeAt;
+              var settle = 0u32;
+              while settle < SHOT_SETTLE_FRAMES {
+                var warm = g.device.createCommandEncoder();
+                self.drawWorld(g, &eyeCamera, &uni warm, color);
+                _ = g.device.queue.submit(warm.finish());
+                g.device.endFrame();      // each is a frame of its own: a frame has a few command buffers, and past them drew black
+                settle = settle + 1u32;
+              }
+              var encoder = g.device.createCommandEncoder();
+              self.drawWorld(g, &eyeCamera, &uni encoder, color);
+              var readback = g.device.createBuffer(u64.from(w) * u64.from(h) * 4u64, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
+              encoder.copyTextureToBuffer(color, &readback);
+              _ = g.device.queue.submit(encoder.finish());
+              g.device.waitIdle();
+              let picture = Image.fromTexels(readback.mappedBytes(), i32.from(w), i32.from(h), false);
+              let written = picture.save(&Path.from(file.view()));
+              print <- "render: "; print <- u64.from(g.list.len()); print <- " parts drawn to "; printStr(file.view());
+              if written { print <- "\n"; } else { print <- " (NOT written)\n"; }
+              eyeAt = eyeAt + 1u32;
             }
-            var encoder = g.device.createCommandEncoder();
-            self.drawWorld(g, &camera, &uni encoder, color);
-            var readback = g.device.createBuffer(u64.from(w) * u64.from(h) * 4u64, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
-            encoder.copyTextureToBuffer(color, &readback);
-            _ = g.device.queue.submit(encoder.finish());
-            g.device.waitIdle();
-            let picture = Image.fromTexels(readback.mappedBytes(), i32.from(w), i32.from(h), false);
-            let written = picture.save(&Path.from(shot));
-            print <- "render: "; print <- u64.from(g.list.len()); print <- " parts drawn to "; printStr(shot);
-            if written { print <- "\n"; } else { print <- " (NOT written)\n"; }
+            viewEye = 0u32;
+            views.report();
           }
           case is None[Texture] {}
         }
@@ -1718,6 +1783,10 @@ pub struct RenderCore {
               g.headset.swapEye(eye, &uni g.target);
               var encoder = g.device.createCommandEncoder();
               g.headset.eyeStart(&uni encoder, eye);
+              if views.count() > 0usize {    // W528: this eye's mirror picture (from this eye), and the screens' one picture (drawn for the first eye)
+                views.selectEye(&uni g.list, u32.from(eye));
+                _ = views.draw(&uni g.renderer, &uni g.device, &camera, u32.from(eye), &g.light, &uni g.list, g.headset.eyeWidth, g.headset.eyeHeight);
+              }
               g.renderer.render(&uni g.device, &uni encoder, &g.post.hdr, &g.target.depth, &camera, &g.light, &g.list);
               g.post.apply(&uni encoder, &g.target.texture);
               // W428: the panels, after the world, onto the eye's picture with no depth; the left grip in the world as the hands are drawn
@@ -1792,7 +1861,34 @@ pub struct RenderCore {
     print <- " (first "; printF(first); print <- " cd), camera "; print <- l.hasCamera; print <- " exposure "; printF(l.exposure); print <- "\n";
   }
 
+  // W563: the timed draws (PEGASUS_DRAW_TIMES): the first 30 frames left out (uploads and the first builds), then mean, median, 95th
+  // percentile and worst of each of the two times, and the renderer's draw count of the last frame
+  fn printDrawTimes(self: &) {
+    if !drawTimes || drawAllUs.len() < 40usize { return; }
+    let n = drawAllUs.len() - 30usize;
+    var cpu = List[u64]();
+    var all = List[u64]();
+    var cpuSum = 0u64;
+    var allSum = 0u64;
+    var i = 30usize;
+    while i < drawAllUs.len() {
+      cpu.push(drawCpuUs[i]);
+      all.push(drawAllUs[i]);
+      cpuSum = cpuSum + drawCpuUs[i];
+      allSum = allSum + drawAllUs[i];
+      i = i + 1usize;
+    }
+    cpu.sort();
+    all.sort();
+    print <- "render: draw times over "; print <- u64.from(n); print <- " frames (us): record+submit mean "; print <- cpuSum / u64.from(n);
+    print <- " median "; print <- cpu[n / 2usize]; print <- " p95 "; print <- cpu[n * 95usize / 100usize]; print <- " max "; print <- cpu[n - 1usize];
+    print <- "; to GPU idle mean "; print <- allSum / u64.from(n); print <- " median "; print <- all[n / 2usize]; print <- " p95 "; print <- all[n * 95usize / 100usize];
+    print <- " max "; print <- all[n - 1usize]; print <- "; last frame: "; print <- drawCalls; print <- " draw calls, ";
+    print <- drawInstances; print <- " instances, "; print <- drawTriangles; print <- " triangles, "; print <- u64.from(drawItems); print <- " items\n";
+  }
+
   pub fn printStats(self: &) {
+    self.printDrawTimes();
     print <- "render: "; print <- frame; print <- " frames; longest gap between frames "; printF(msOf(longestGapNs));
     print <- " ms; longest drawing with no new snapshot "; printF(msOf(longestSameNs)); print <- " ms ("; print <- framesDuringSame;
     print <- " frames); "; print <- u64.from(self.residentCount()); print <- " keys resident (meshes and materials), "; print <- u64.from(uploadedBytes);
@@ -2267,7 +2363,9 @@ actor Render {
       drawnOut: StateWriter[DrawnFrame], shot: String, exactKeys: usize, stopped: Sender[bool], finished: Sender[i32],
       stallMs: u64, stalePose: bool, shotAfter: u64, xr: bool, rays: StateWriter[HandRay], view: ShotView, reference: ReferenceSpec, kitProof: bool, panelProof: u32, inspectSpec: InspectSpec, inspectIn: StateReader[InspectInput]) {
     var core = RenderCore.make(looks, drawnOut, stalePose);
-    core.xrPanels = XrPanels.make(if panelProof == 7u32 || panelProof == 8u32 || panelProof == 9u32 || panelProof == 10u32 { 0u32 } else { panelProof });
+    core.xrPanels = XrPanels.make(if panelProof == 7u32 || panelProof == 8u32 || panelProof == 9u32 || panelProof >= 10u32 { 0u32 } else { panelProof });
+    core.viewProof = ViewProof.make(panelProof);       // W528: 11 view, 12 view-mirror, 13 view-screen, 14 view-stereo
+    core.views = ViewSurfaces.make(if xr || panelProof == 14u32 { 2u32 } else { 1u32 });
     core.markerProof = panelProof == 7u32;
     core.panelWorld = PanelProof.make(panelProof == 9u32);
     core.capProof = CapProof.make(panelProof == 10u32);
