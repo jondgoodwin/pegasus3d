@@ -33,7 +33,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
 LIGHT_FALLBACK = {'sunLight', 'pointLight', 'spotLight'}
-MATERIAL_FALLBACK = {'physical', 'pbr','plain', 'matte', 'water', 'reflective', 'translucent', 'clearCoat', 'glowing'}
+MATERIAL_FALLBACK = {'physical', 'pbr', 'plain', 'matte', 'water', 'reflective', 'translucent', 'clearCoat', 'glowing'}
 NOT_SOLID_MATERIALS = ('glow', 'water', 'pondWater', 'sea', 'sky')      # rule 0: the materials of what is not solid
 NOT_SOLID_SHAPES = ('islandSea', 'water')                                # rule 0: and the shapes of it
 KIND_WORDS = {'world', 'part', 'folder', 'material', 'light', 'arrival', 'player'}   # the words a thing that holds others may begin with
