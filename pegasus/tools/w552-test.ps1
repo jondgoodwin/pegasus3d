@@ -1,6 +1,6 @@
 # W552 (from W445's test): image files on surfaces. 1: surface-images.ddd shot: the toast names the missing and the oversized image, the
 # good ones are not named, the textured floor is not flat; 2: a served world fetches its image from its own address and another host's
-# image is refused. Run (after pegasus\build.ps1):  pwsh -NoProfile -File pegasus\tools\w552-test.ps1   BMPs in pegasus\build\w552
+# image is refused; 3: the images world opened again after another world says its problems again. Run (after pegasus\build.ps1):  pwsh -NoProfile -File pegasus\tools\w552-test.ps1   BMPs in pegasus\build\w552
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 . (Join-Path $here 'testenv.ps1')
@@ -58,5 +58,21 @@ try {
   $served = (Get-Content $sOut, (Join-Path $out 's.err') -Raw -ErrorAction SilentlyContinue) -join "`n"
   Check 'the served world fetched its image from its own address' ($served -match 'textures/stone\.png')
   Check 'the other host was never asked (the server saw no request for it, the world says it refused it)' ((-not ($served -match 'other\.example')) -and ((Get-Content $hlog -Raw) -match 'other\.example/x\.png'))
+  # 3: the images world, another world through a typed doorway, then Back: the images world says its problems again
+  $steps = Join-Path $out 'again.drive'
+  Set-Content $steps @('wait-log loader: imageFile: textures/big.png', 'wait 1500', 'key ctrl-l', 'wait-log browser: portal opened', 'wait 400',
+    "type https://127.0.0.1:$port/surface-imagehost.ddd", 'wait 300', 'key enter', 'wait-log player: a doorway opens to', 'wait-log shell: door up', 'wait 500',
+    'key w down', 'wait-log player: through the doorway', 'key w up', 'wait 3000', 'shot again-1-second.bmp',
+    'click 20 16', 'wait-log shell: strip button 1', 'wait 8000', 'shot again-2-back.bmp')
+  $alog = Join-Path $out 'again.log'
+  $p = Start-Process $exe -ArgumentList @('--no-audio', '--world', "https://127.0.0.1:$port/surface-images.ddd", '--drive', $steps, '--drive-log', $alog, '--drive-dir', $out) -WorkingDirectory $pg `
+    -RedirectStandardOutput $alog -RedirectStandardError "$alog.err" -PassThru -WindowStyle Hidden
+  if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue; Write-Output 'FAIL: the there-and-back run timed out'; $fail++ }
+  $again = Get-Content $alog -Raw
+  Check 'there and back: every step of the drive ran' ($again -match 'drive: done' -and -not ($again -match 'drive: FAILED'))
+  foreach ($n in 'textures/lost\.png', 'textures/big\.png') {
+    $c = [regex]::Matches($again, "loader: imageFile: $n").Count
+    Check "there and back: $n is said on each opening (said $c times)" ($c -eq 2)
+  }
 } finally { Stop-Process -Id $server.Id -ErrorAction SilentlyContinue }
 if ($fail -eq 0) { Write-Output 'w552-test: ok'; exit 0 } else { Write-Output "w552-test: $fail FAILED"; exit 1 }
