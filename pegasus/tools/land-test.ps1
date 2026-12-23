@@ -21,6 +21,7 @@ function Shoot([string]$name, [string]$world, [string]$extra) {
 }
 Shoot 'island-first' 'worlds/island.ddd' $view      # a first visit shows the controls card and builds the mesh cache: taken again
 Shoot 'island' 'worlds/island.ddd' $view
+Shoot 'two-first' 'tools/fixtures/two-lands.ddd' $view      # its first visit shows the key hint for 10 s of wall clock: taken again
 Shoot 'two' 'tools/fixtures/two-lands.ddd' $view
 Shoot 'hills' '../guidebrowser/worlds/land-heightfield.ddd' ''
 $ok = $true
