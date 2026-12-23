@@ -1319,7 +1319,7 @@ def guide2_listed(doc):
             doc.note(t, 'on(%s, ...) left: not a click that only sets values, on one named part of this file' % event_of(t)[0])
         if find_calls(t, {'transition'}):
             doc.note(t, 'transition(...) left: no exact approach(...) form')
-        if any(x.kind == 'name' and x.text == 'offset' for x in t.toks):
+        if any(x.kind == 'name' and x.text == 'offset' and next_sig(t, i) != '(' for i, x in enumerate(t.toks)):   # not outline.offset(...)
             doc.note(t, 'offset left: not an animated offset a rule can turn into a var')
 
 
