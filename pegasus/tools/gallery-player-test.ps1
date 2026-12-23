@@ -20,6 +20,7 @@ $exe = Join-Path $pg 'build\release\pegasus.exe'
 $srvExe = Join-Path $root 'pegasusserver\build\release\pegasus-server.exe'
 $accExe = Join-Path $root 'accountservice\build\debug\accountservice.exe'
 $worlds = Join-Path $pg 'worlds'
+$fixtures = Join-Path $worlds '..\tools\fixtures'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl'
 
 $tmp = Join-Path $env:TEMP "gallery-player-test-$PID"
@@ -41,7 +42,7 @@ function Free-Udp { $u = New-Object System.Net.Sockets.UdpClient 0; $p = $u.Clie
 
 function Make-Worlds($dir, $port, $extraField) {
   New-Item -ItemType Directory -Force $dir | Out-Null
-  $a = (Get-Content (Join-Path $worlds 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: galleryg' -replace '(?m)^world portala\b', 'world gallerya' -replace 'at: \(16, 0, 5\.6\)', 'at: (3, 0, 5.6)'
+  $a = (Get-Content (Join-Path $fixtures 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: galleryg' -replace '(?m)^world portala\b', 'world gallerya' -replace 'at: \(16, 0, 5\.6\)', 'at: (3, 0, 5.6)'
   Set-Content -Path (Join-Path $dir 'gallerya.ddd') -Value $a -NoNewline
   $door = "  part door: box(width: 1.2, height: 2.2, depth: 0.2), material: materials.board, at: (0, 0, 8.4) {`n    portal(self, to: gallerya, arrival: start, arrive: instant, mouth: 0.9 m, near: 2 m);`n  }`n"
   $g = (Get-Content (Join-Path $worlds 'gallery.ddd') -Raw) -replace '(?m)^world gallery\b', 'world galleryg' -replace 'worldState\(file: "gallery\.state\.ddd"\)', "worldState(server: `"localhost:$port`")"

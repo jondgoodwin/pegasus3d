@@ -18,11 +18,11 @@ function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-H
 
 function Invoke-Door($name, $slowMs) {
   $env:PEGASUS_BROWSER_FILE = "$out\$name-person.txt"
-  Set-Content $env:PEGASUS_BROWSER_FILE @("bookmark worlds/portalb.ddd", "place 3000 0 2000 0 worlds/portalb.ddd")
+  Set-Content $env:PEGASUS_BROWSER_FILE @("bookmark tools/fixtures/portalb.ddd", "place 3000 0 2000 0 tools/fixtures/portalb.ddd")
   $env:PEGASUS_DOOR_AT = "60"
   if ($slowMs -gt 0) { $env:PEGASUS_DOOR_SLOW = "$slowMs" }
   if ($Mutant -ne "") { $env:PEGASUS_MUTANT = $Mutant }
-  $p = Start-Process -FilePath $exe -ArgumentList @("--no-audio", "--world", "worlds/portala.ddd", "--steps", "900") -WorkingDirectory $pg -RedirectStandardOutput "$out\$name.log" -RedirectStandardError "$out\$name.err" -PassThru -WindowStyle Hidden
+  $p = Start-Process -FilePath $exe -ArgumentList @("--no-audio", "--world", "tools/fixtures/portala.ddd", "--steps", "900") -WorkingDirectory $pg -RedirectStandardOutput "$out\$name.log" -RedirectStandardError "$out\$name.err" -PassThru -WindowStyle Hidden
   if (-not $p.WaitForExit(120000)) { Write-Host "TIMEOUT: pid $($p.Id)"; Stop-Process -Id $p.Id -Force }
   Remove-Item Env:PEGASUS_DOOR_AT, Env:PEGASUS_DOOR_SLOW, Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
   $env:PEGASUS_BROWSER_FILE = $testPerson      # W490: back to the test's own person file (testenv.ps1), never unset: unset is the person's own
@@ -37,14 +37,14 @@ function Test-Arrived($lines, $x, $z) {
 }
 
 $r = Invoke-Door "resume" 0
-Check "a doorway opened to the marked world" ([bool]($r -match "a doorway opens to worlds/portalb.ddd"))
+Check "a doorway opened to the marked world" ([bool]($r -match "a doorway opens to tools/fixtures/portalb.ddd"))
 Check "the person went through it" ([bool]($r -match "through the doorway"))
 Check "and arrived at the remembered place" (Test-Arrived $r 300 200)
 
 $h = Invoke-Door "held" 3000
 $stepped = ($h | Select-String "stepped into the doorway" | Select-Object -First 1).LineNumber
 $through = ($h | Select-String "through the doorway" | Select-Object -First 1).LineNumber
-$crossed = $h | Select-String "player: crossing to worlds/portalb.ddd" | Select-Object -First 1
+$crossed = $h | Select-String "player: crossing to tools/fixtures/portalb.ddd" | Select-Object -First 1
 Check "the person stepped in, then went through" ($stepped -and $through -and $stepped -lt $through)
 Check "only once the world was ready" ($crossed -and $crossed.Line -match ", ready\)")
 

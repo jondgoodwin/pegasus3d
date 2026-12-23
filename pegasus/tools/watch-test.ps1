@@ -10,6 +10,7 @@ $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 $exe = Join-Path $pg 'build\release\pegasus.exe'
 $worlds = Join-Path $pg 'worlds'
+$fixtures = Join-Path $worlds '..\tools\fixtures'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $tmp = Join-Path $env:TEMP "watch-test-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
@@ -97,8 +98,8 @@ try {
   # and a later save to it reloads once. (portala has a door to portalb in the same folder; --cross-at walks the person into it)
   $wd = Join-Path $tmp 'two'
   New-Item -ItemType Directory -Force $wd | Out-Null
-  Copy-Item (Join-Path $worlds 'portala.ddd') $wd
-  Copy-Item (Join-Path $worlds 'portalb.ddd') $wd
+  Copy-Item (Join-Path $fixtures 'portala.ddd') $wd
+  Copy-Item (Join-Path $fixtures 'portalb.ddd') $wd
   $pb = Join-Path $wd 'portalb.ddd'
   $bText = [IO.File]::ReadAllText($pb)
   $bMoved = $bText.Replace('cap4: box(width: 1, height: 1, depth: 1), material: materials.glow, at: (0, 5.2, -22)', 'cap4: box(width: 1, height: 1, depth: 1), material: materials.glow, at: (0, 5.2, -21)')

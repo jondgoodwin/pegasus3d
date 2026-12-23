@@ -39,7 +39,7 @@ function Start-Stack($tag) {
   $url = "http://127.0.0.1:$aport"
   $end = (Get-Date).AddSeconds(60)
   do { Start-Sleep -Milliseconds 500; try { Invoke-WebRequest "$url/jwks.json" -OutFile "$st\jwks.json" -UseBasicParsing } catch {} } until ((Test-Path "$st\jwks.json") -or (Get-Date) -gt $end)
-  $null = Start-P $st 'server' (Join-Path $root 'pegasusserver\build\release\pegasusserver.exe') @('--port', "$port", '--loopback', '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-keys', "$st\jwks.json", '--allow-guests', '--steps', '9000')
+  $null = Start-P $st 'server' (Join-Path $root 'pegasusserver\build\release\pegasusserver.exe') @('--port', "$port", '--loopback', '--world', 'tools\fixtures\first.ddd', '--world-id', 'test-world', '--account-keys', "$st\jwks.json", '--allow-guests', '--steps', '9000')
   $end = (Get-Date).AddSeconds(60)
   while ((Get-Date) -lt $end -and -not ((Test-Path "$st\server.log") -and (Select-String -Path "$st\server.log" -Pattern 'Serving on UDP port' -Quiet))) { Start-Sleep -Milliseconds 200 }
   @{ st = $st; url = $url; port = $port }
@@ -71,7 +71,7 @@ function Run-Flow($tag, $mutant) {
   if ($mutant) { $env:PEGASUS_MUTANT = $mutant }
   $env:PEGASUS_XR_SIM = $sc
   $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "xrsim-cache-$PID"
-  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$($stk.port)", '--world', 'worlds\first.ddd', '--world-id', 'test-world', '--account-url', $stk.url, '--signin-dir', "$st\dir") `
+  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--join', "127.0.0.1:$($stk.port)", '--world', 'tools\fixtures\first.ddd', '--world-id', 'test-world', '--account-url', $stk.url, '--signin-dir', "$st\dir") `
     -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   $script:procs += $p
   Remove-Item Env:PEGASUS_XR_SIM

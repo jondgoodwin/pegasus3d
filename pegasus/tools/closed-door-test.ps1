@@ -46,7 +46,7 @@ function Bound-Port($p, $file, $prefix) {
 function Wait-Exit($p, $secs) { if (-not $p.WaitForExit($secs * 1000)) { Write-Host "TIMEOUT: pid $($p.Id)"; Stop-Process -Id $p.Id -Force } }
 $fail = 0
 function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
-$world = "worlds\first.ddd"
+$world = "tools\fixtures\first.ddd"
 $notReady = "browser: sheet: not ready"
 
 try {
@@ -117,8 +117,8 @@ try {
   New-Item -ItemType Directory -Force $wdir | Out-Null
   function Free-Udp { $u = New-Object System.Net.Sockets.UdpClient 0; $p = $u.Client.LocalEndPoint.Port; $u.Close(); $p }
   $udpB = Free-Udp; $udpC = Free-Udp; $udpX = Free-Udp
-  $a0 = Get-Content (Join-Path $pg "worlds\portala.ddd") -Raw
-  $b0 = Get-Content (Join-Path $pg "worlds\portalb.ddd") -Raw
+  $a0 = Get-Content (Join-Path $pg "tools\fixtures\portala.ddd") -Raw
+  $b0 = Get-Content (Join-Path $pg "tools\fixtures\portalb.ddd") -Raw
   function Make-Far($name, $udp, $backTo) {   # a served world: its rendering file names its server
     $b = $b0 -replace '(?m)^world portalb\b', "world $name" -replace 'to: portala\b', "to: $backTo"
     $b = $b -replace "(?m)^(world $name[^\r\n]*)", "`$1`n  worldState(server: `"127.0.0.1:$udp`");"

@@ -21,6 +21,7 @@ $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'
 if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
 $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
+$fixtures = Join-Path $worlds '..\tools\fixtures'
 $env:PATH += ';C:\libs\SDL3-3.4.16\lib\x64'
 $others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
 if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }
@@ -64,9 +65,9 @@ function Figure($text, $pat) { $m = [regex]::Match($text, $pat); if ($m.Success)
 
 # The worlds: A's door leads to portalsb; B's rendering file names its server
 function Make-Worlds($serverPort, $dirOut) {
-  $a = (Get-Content (Join-Path $worlds 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: portalsb' -replace '(?m)^world portala\b', 'world portalsa'
+  $a = (Get-Content (Join-Path $fixtures 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: portalsb' -replace '(?m)^world portala\b', 'world portalsa'
   Set-Content -Path (Join-Path $dirOut 'portalsa.ddd') -Value $a -NoNewline
-  $b = (Get-Content (Join-Path $worlds 'portalb.ddd') -Raw) -replace '(?m)^world portalb\b', 'world portalsb' -replace 'to: portala\b', 'to: portalsa'
+  $b = (Get-Content (Join-Path $fixtures 'portalb.ddd') -Raw) -replace '(?m)^world portalb\b', 'world portalsb' -replace 'to: portala\b', 'to: portalsa'
   $b = $b -replace '(?m)^(world portalsb[^\r\n]*)', "`$1`n  worldState(server: `"${ServerHost}:$serverPort`");"
   Set-Content -Path (Join-Path $dirOut 'portalsb.ddd') -Value $b -NoNewline
   Set-Content -Path (Join-Path $dirOut 'portalsb.state.ddd') -Value "// portalsb's state (W161): what only its server may know`nfield held: part = None, mutable: true;`neach p in pillars.parts {`n  on(clicked(p), set(held, p));`n}`n"

@@ -1,4 +1,4 @@
-# W490: Home from the simulated headset's menu (PEGASUS_XR_SIM, as xrsim-test.ps1): from worlds\first.ddd the menu's Home button takes the person
+# W490: Home from the simulated headset's menu (PEGASUS_XR_SIM, as xrsim-test.ps1): from tools\fixtures\first.ddd the menu's Home button takes the person
 # to worlds\island.ddd and the island is let in, with a person file full of other history. Its own person file (testenv.ps1), never the person's.
 # Usage: pwsh -NoProfile -File tools\home-xr-test.ps1   (exit 0 = ok)
 $here = Split-Path -Parent $PSCommandPath
@@ -10,9 +10,9 @@ $out = Join-Path $pg 'build\home'
 New-Item -ItemType Directory -Force $out | Out-Null
 $log = Join-Path $out 'home-xr.log'
 $env:PEGASUS_BROWSER_FILE = Join-Path $out 'home-xr-person.txt'
-Set-Content $env:PEGASUS_BROWSER_FILE @('history worlds/filler3.ddd', 'history worlds/filler2.ddd', 'history worlds/portalb.ddd', 'bookmark worlds/portala.ddd')
+Set-Content $env:PEGASUS_BROWSER_FILE @('history worlds/filler3.ddd', 'history worlds/filler2.ddd', 'history tools/fixtures/portalb.ddd', 'bookmark tools/fixtures/portala.ddd')
 $env:PEGASUS_XR_SIM = Join-Path $here 'drive\home.xrsim'
-$p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', 'worlds\first.ddd') -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
+$p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', 'tools\fixtures\first.ddd') -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
 if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force }
 Remove-Item Env:PEGASUS_XR_SIM -ErrorAction SilentlyContinue
 $fail = 0

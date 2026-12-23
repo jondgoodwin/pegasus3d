@@ -46,7 +46,7 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     exe = Path(a.exe).resolve()
-    worlds = [w.stem for w in sorted((REPO / "guidebrowser" / "worlds").glob("*.ddd"))] + ["../../pegasus/worlds/first"]
+    worlds = [w.stem for w in sorted((REPO / "guidebrowser" / "worlds").glob("*.ddd"))] + ["../../pegasus/tools/fixtures/first"]
     bad = 0
     for w in worlds:
         name = w.split("/")[-1]

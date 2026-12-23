@@ -85,7 +85,7 @@ def test_rule_4_box_arithmetic():
 
 
 def test_rule_4_card_converts():
-    # real line: pegasus/worlds/cardsb.ddd:30 (cardHome); a card's box converts like any other, the middle of the face is the box's
+    # real line: pegasus/tools/fixtures/cardsb.ddd:30 (cardHome); a card's box converts like any other, the middle of the face is the box's
     new, notes = conv('part w\n  part cardHome: box(x: -0.21 ..= 0.21, y: -0.15 ..= 0.15, z: -0.012 ..= 0.012), material: materials.frame, at: (0, 1.12, 2.5)\n'
                       '    portal(self, to: far, as: card, title: "Far")\n')
     check('rule 4: a portal card box converts, centred (cardsb.ddd:30)', (new.split('\n')[1], notes),
