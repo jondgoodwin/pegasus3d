@@ -5,7 +5,7 @@ $snap = "C:\src\cone"
 $env:CONGO_HOME = "$PSScriptRoot\..\tools\congo-home"
 $env:CONEC = "$snap\build\x64-release\conec.exe"
 $env:CONESTD = "$snap\build\x64-release\conestd.lib"
-if (-not $Tests) { $Tests = @('bevel', 'deletefaces', 'detaillevel', 'displace', 'frames', 'heightfield', 'holeextras', 'lamplayers', 'meshfile', 'newform', 'openpatch', 'rock', 'roughen', 'shapes', 'units', 'worldnoise', 'written') }
+if (-not $Tests) { $Tests = @('bevel', 'deletefaces', 'detaillevel', 'displace', 'frames', 'heightfield', 'holeextras', 'lamplayers', 'landask', 'landquery','meshfile', 'newform', 'openpatch', 'rock', 'roughen', 'shapes', 'units', 'worldnoise', 'written') }
 $failed = 0
 Push-Location $PSScriptRoot
 foreach ($t in $Tests) {
