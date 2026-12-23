@@ -1,0 +1,176 @@
+// W567 (Sky 3): the island's two static layers of cloud, drawn by a pass of their own (cloudfx.slang) over the sky, behind nothing but
+// the camera. Nothing a world writes names them: CloudRec is an internal record, set from the engine's side (for now only by the test
+// hook, renderactor.cone's cloudHook); where none is set nothing is drawn and nothing else changes.
+// This file holds the record, how it is packed for the shader (80 bytes, five vectors), the pipeline, and the same density functions
+// as the shader's in Cone, so that cloudcheck.cone can say what the pass draws without a GPU (keep them in step with cloudfx.slang).
+
+/// One picture of cloud: where the two layers are, how much of the sky each covers, how thick and how bright they are, and the light they are lit with.
+pub struct CloudRec {
+  pub lowHeight: f32;          // the low layer's height above the ground, metres
+  pub lowUnit: f32;            // the size of one unit of its pattern on its plane, metres
+  pub lowCover: f32;           // 0 (none) to 1 (overcast)
+  pub highHeight: f32;         // the cirrus's height, metres
+  pub highUnit: f32;
+  pub highCover: f32;
+  pub density: f32;            // how opaque the clouds are, 1 the island's fair weather
+  pub light: f32;              // the scale of the light they take, 1 the island's fair weather
+  pub sun: Vec3;              // unit length, towards the sun
+  pub cloudLight: Vec3;       // a white cloud's radiance from the sun and the moon, nits: the sun's irradiance through high air over pi, plus the moon's
+  pub ambient: Vec3;          // the sky's ambient radiance, nits
+
+  /// The island's fair weather, lit by 'day': a low layer 1800 m up (a pattern unit of 2500 m) with a cover of 0.42, and cirrus at 7500 m (9000 m) with 0.5, density 1, light 1.
+  pub fn fair(day: &DaySky) CloudRec {
+    let sun = day.cloudIrradiance();
+    let moon = day.moonIrradiance();
+    CloudRec(1800., 2500., 0.42, 7500., 9000., 0.5, 1., 1., day.sunDir.normalize(),
+      Vec3((sun.x + moon.x) / pi, (sun.y + moon.y) / pi, (sun.z + moon.z) / pi), day.ambient())
+  }
+
+  /// The numbers the shader reads, in the order cloudfx.slang's Params has them: five vectors of four.
+  pub fn pack(self: &) List[f32] {
+    var p = List[f32]();
+    p.push(lowHeight); p.push(lowUnit); p.push(highHeight); p.push(highUnit);
+    p.push(lowCover); p.push(highCover); p.push(density); p.push(light);
+    p.push(sun.x); p.push(sun.y); p.push(sun.z); p.push(0.);
+    p.push(cloudLight.x); p.push(cloudLight.y); p.push(cloudLight.z); p.push(0.);
+    p.push(ambient.x); p.push(ambient.y); p.push(ambient.z); p.push(0.);
+    p
+  }
+}
+
+// The pipeline: see-through (premultiplied), tested against the depth and not written, one vertex stream (the plane mesh's positions)
+pub fn makeCloudPipeline(renderer: &uni Renderer, device: &uni Device) PipelineHandle {
+  let desc = CustomPipeline(spirv: &CLOUDFX_SPIRV, textures: noTextures(), paramBytes: 80u64, streams: 1u32, cullMode: CULL_MODE_NONE,
+    depthWrite: false, alphaMode: ALPHA_BLEND);
+  renderer.addPipeline(device, &desc)
+}
+
+// ---- the shader's functions in Cone ----
+
+fn cloudSmooth(a: f32, b: f32, x: f32) f32 {
+  var t = (x - a) / (b - a);
+  if t < 0. { t = 0.; }
+  if t > 1. { t = 1.; }
+  t * t * (3. - 2. * t)
+}
+
+fn cloudHash(x: i32, y: i32) f32 {
+  var h = ((x as u32) * 1597334677u32) ^ ((y as u32) * 3812015801u32);
+  h = (h ^ (h >> 16u32)) * 2246822519u32;
+  h = (h ^ (h >> 13u32)) * 3266489917u32;
+  h = h ^ (h >> 16u32);
+  f32.from(h >> 8u32) * (1. / 16777216.)
+}
+
+fn cloudNoise(px: f32, py: f32) f32 {
+  let fx0 = libc.floorf(px);
+  let fy0 = libc.floorf(py);
+  let ix = fx0 as i32;
+  let iy = fy0 as i32;
+  var fx = px - fx0;
+  var fy = py - fy0;
+  fx = fx * fx * (3. - 2. * fx);
+  fy = fy * fy * (3. - 2. * fy);
+  let a = cloudHash(ix, iy) * (1. - fx) + cloudHash(ix + 1i32, iy) * fx;
+  let b = cloudHash(ix, iy + 1i32) * (1. - fx) + cloudHash(ix + 1i32, iy + 1i32) * fx;
+  a * (1. - fy) + b * fy
+}
+
+fn cloudFbm(x: f32, y: f32, octaves: i32) f32 {
+  var px = x;
+  var py = y;
+  var sum = 0.;
+  var amp = 0.5;
+  var i = 0i32;
+  while i < octaves {
+    sum = sum + amp * cloudNoise(px, py);
+    let nx = px * 2.03 + 17.1;
+    py = py * 2.03 + 9.2;
+    px = nx;
+    amp = amp * 0.5;
+    i = i + 1i32;
+  }
+  sum
+}
+
+/// The low layer's density, 0 to 1, at plane coordinates (x, y) for a cover of 0 (none) to 1 (overcast): what the pass draws before its opacity and the horizon fade.
+pub fn cloudDensityLow(x: f32, y: f32, coverAsked: f32) f32 {
+  let cover = if mutantIs("cloud-cover-ignored") { 0.42 } else { coverAsked };     // (the mutant: every cover is the fair weather's, so cover 0 and 1 draw the same)
+  let c1 = cloudFbm(x, y, 5i32);
+  let c2 = cloudFbm(x * 3.7 + 1.7 * c1, y * 3.7 + 1.7 * c1, 4i32);
+  let n = 0.65 * c1 + 0.35 * c2;
+  let t0 = 0.72 - 0.5 * cover;
+  cloudSmooth(t0, t0 + 0.16, n)
+}
+
+/// The high layer's (cirrus) density at plane coordinates (x, y), stretched along x.
+pub fn cloudDensityHigh(x: f32, y: f32, cover: f32) f32 {
+  let n = cloudFbm(x * 0.35 + 31., y * 1.4 + 5., 4i32);
+  let t0 = 0.74 - 0.5 * cover;
+  cloudSmooth(t0, t0 + 0.2, n)
+}
+
+/// The plane coordinate (x or z) where the ray from a camera at 'cam' (its x or z) looking along 'dirXZ' (the direction's x or z) with a vertical 'dirY' meets a layer 'height' metres up with a pattern unit of 'unit' metres.
+pub fn cloudPlane(cam: f32, dirXZ: f32, dirY: f32, height: f32, unit: f32) f32 {
+  let at = if mutantIs("cloud-parallax-lost") { 0. } else { cam };     // (the mutant: the camera's place is forgotten, so walking moves nothing)
+  (at + dirXZ * (height / dirY)) / unit
+}
+
+/// What the renderer holds of the clouds: the record to draw, if one is set, and the pipeline, plane mesh and material made for it at the first draw.
+pub struct CloudDraw {
+  pub set: bool;
+  pub rec: CloudRec;
+  made: bool;
+  mesh: MeshHandle;
+  material: MaterialHandle;
+
+  /// No clouds: nothing is drawn and nothing is made.
+  pub fn none() CloudDraw {
+    let day = DaySky.at(&DayConfig.standard(), 12.);
+    CloudDraw(false, CloudRec.fair(&day), false, MeshHandle.none(), MaterialHandle.none())
+  }
+
+  /// The record 'rec' to be drawn.
+  pub fn with(rec: CloudRec) CloudDraw {
+    CloudDraw(true, rec, false, MeshHandle.none(), MaterialHandle.none())
+  }
+
+  /// The clouds' draw into 'list' for an eye at 'eye', if a record is set. Its plane is placed far above the eye so that the renderer's
+  /// back-to-front order of see-through draws (by the distance of the mesh's centre) puts it first: behind the water, the mist and the
+  /// fog slabs, over the sky. The shader ignores where the plane is.
+  pub fn draw(self: &uni, renderer: &uni Renderer, device: &uni Device, list: &uni DrawList, eye: Vec3) {
+    if !set { return; }
+    if !made {
+      let pipe = makeCloudPipeline(renderer, device);
+      if !renderer.hasPipeline(pipe) { return; }
+      let plane = Mesh.plane(1, 1.);
+      mesh = renderer.addMesh(device, &plane);
+      let params = rec.pack();
+      let noMaps = List[TextureHandle]();
+      material = renderer.addCustomMaterial(device, pipe, params.view(), noMaps.view());
+      made = true;
+    }
+    var m = Mat4.identity();
+    m.m[12] = eye.x; m.m[13] = eye.y + 1000000.; m.m[14] = eye.z;
+    list.add(mesh, material, m);
+  }
+}
+
+/// The test hook (not a world's word): the environment variable PEGASUS_CLOUDS sets the clouds the renderer draws: "fair" (the island's
+/// fair weather at noon), "clear" (cover 0), "overcast" (cover 1). Unset, or anything else: none, and the picture is as it was.
+pub fn cloudHook() CloudDraw {
+  match env.get("PEGASUS_CLOUDS") {
+    case let Some(value) {
+      let day = DaySky.at(&DayConfig.standard(), 12.);
+      var rec = CloudRec.fair(&day);
+      if value.view() == "fair" { return CloudDraw.with(rec); }
+      if value.view() == "clear" { rec.lowCover = 0.; rec.highCover = 0.; return CloudDraw.with(rec); }
+      if value.view() == "overcast" { rec.lowCover = 1.; rec.highCover = 1.; return CloudDraw.with(rec); }
+    }
+    case is None[String] {}
+  }
+  CloudDraw.none()
+}
+
+// spirv-begin cloudfx.spv CLOUDFX_SPIRV
+// spirv-end
