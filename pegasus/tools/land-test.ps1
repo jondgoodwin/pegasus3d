@@ -13,17 +13,15 @@ if (-not $OutDir) { $OutDir = Join-Path $root 'build\land-test' }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 Set-Location $root
 $view = '-2200,244,49900,-2200,200,70000,60'
-function Shoot([string]$name, [string]$world, [string]$extra, [bool]$leftOutFails = $false) {
+function Shoot([string]$name, [string]$world, [string]$extra) {
   $argList = @('--world', $world, '--shot', "`"$OutDir\$name.png`"", '--shot-after', '60', '--no-audio') + $(if ($extra) { @('--shot-view', $extra) } else { @() })
   $p = Start-Process -FilePath $Exe -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput "$OutDir\$name.log"
   if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id; Write-Output "FAIL: $name timed out"; exit 1 }
-  # a driven shot fails the run when a part is left out (pegasus.cone: shotOnly -> leftOutFails): the two-lands world leaves the heightfield out on purpose, so exit 1 is its pass
-  $want = if ($leftOutFails) { 1 } else { 0 }
-  if ($p.ExitCode -ne $want) { Write-Output "FAIL: $name exited $($p.ExitCode), wanted $want"; exit 1 }
+  if ($p.ExitCode -ne 0) { Write-Output "FAIL: $name exited $($p.ExitCode)"; exit 1 }
 }
 Shoot 'island-first' 'worlds/island.ddd' $view      # a first visit shows the controls card and builds the mesh cache: taken again
 Shoot 'island' 'worlds/island.ddd' $view
-Shoot 'two' 'tools/fixtures/two-lands.ddd' $view $true
+Shoot 'two' 'tools/fixtures/two-lands.ddd' $view
 Shoot 'hills' '../guidebrowser/worlds/land-heightfield.ddd' ''
 $ok = $true
 $log = Get-Content "$OutDir\two.log" -Raw
@@ -33,7 +31,7 @@ $a = (Get-FileHash "$OutDir\island.png").Hash; $b = (Get-FileHash "$OutDir\two.p
 if ($a -ne $b) { Write-Output "FAIL: the island's picture differs when a heightfield is beside it ($a, $b)"; $ok = $false }
 else { Write-Output "the island's picture is the same with a heightfield left out beside it ($a)" }
 $hl = Get-Content "$OutDir\hills.log" -Raw
-if ($hl -match 'left out') { Write-Output 'FAIL: the heightfield world left a part out'; $ok = $false }
+if ($hl -match 'heightfield left out|after the builds: [1-9]\d* parts left out') { Write-Output 'FAIL: the heightfield world left a part out'; $ok = $false }
 $timing = ($hl -split "`n" | Where-Object { $_ -match 'heightfield' } | Select-Object -First 3) -join ' | '
 Write-Output "heightfield world: $timing"
 $py = "import sys`nfrom PIL import Image`nim=Image.open(sys.argv[1]).convert('RGB')`nc=im.getcolors(1<<24)`nc.sort(reverse=True)`nw,h=im.size`nprint(c[0][0]/(w*h))`nsys.exit(0 if c[0][0] < 0.9*w*h else 1)"
