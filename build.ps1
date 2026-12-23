@@ -1,6 +1,6 @@
 # Build the guide browser with the 3dweb compiler snapshot; prints the last lines of the build
-$snap = "C:\src\cone"
-$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
+$snap = if ($env:CONE_ROOT) { $env:CONE_ROOT } else { 'C:\src\cone' }
+$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;$snap\deps\openssl"
 $env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64"
 $env:CONGO_HOME = "$PSScriptRoot\tools\congo-home"   # where congo finds the conescript package (tools\congo-home\config.toml)
 $env:CONEC = "$snap\build\x64-release\conec.exe"
