@@ -3,11 +3,11 @@
 #  birth-leaks : /profiles gives the date of birth beside the band (register-live-test.ps1, "/profiles never carries the date")
 #  code-tells  : /code answers differently for an address that has an account (register-live-test.ps1, "byte-identical")
 # band-stored runs on a copy of the package; the other two edit accounts\src in place, build the service, run the live test, and restore
-# the file with git (a throw-away change, never committed). Needs sqlite3.lib on LIB (sqlitesync\build-lib.ps1).
+# the file with git (a throw-away change, never committed).
 # usage: mutant-w421.ps1 [name ...]
 . "$PSScriptRoot\mutant-lib.ps1"
 $snap = "C:\src\cone"
-$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl;$PSScriptRoot\sqlitesync\c\out"
+$env:LIB = "$env:LIB;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
 $env:PATH = "$env:PATH;C:\libs\SDL3-3.4.16\lib\x64;C:\src\cone\deps\openssl"
 $env:CONGO_HOME = "$PSScriptRoot\tools\congo-home"
 $env:CONEC = "$snap\build\x64-release\conec.exe"

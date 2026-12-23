@@ -54,7 +54,7 @@ mod worldstore;
 
 import collections use *;
 import time use *;
-import sqlitesync use *;
+import sqlite use *;
 import actors;
 import aio;
 import libc;
@@ -89,6 +89,16 @@ pub struct WorldShape {
 
   /// Makes a shape with the given world name and no parts, fields, place fields or player fields; the caller then pushes its own.
   pub fn empty(name: &str) WorldShape { WorldShape(String.from(name), List[String](), List[FieldSpec](), List[String](), List[FieldSpec]()) }
+
+  /// Makes a whole copy of the shape, for [`WorldStore.open`], which keeps its own while it works.
+  pub fn copy(self: &) WorldShape {
+    var out = WorldShape.empty(name.view());
+    each p in &parts { out.parts.push(String.from(p.view())); }
+    each f in &fields { out.fields.push(FieldSpec(String.from(f.name.view()), String.from(f.type.view()), f.stored)); }
+    each p in &places { out.places.push(String.from(p.view())); }
+    each f in &players { out.players.push(FieldSpec(String.from(f.name.view()), String.from(f.type.view()), f.stored)); }
+    out
+  }
 }
 
 /// One stored value of one player's, changed.
@@ -274,50 +284,66 @@ fn typeChange(old: &Entry, shape: &WorldShape, stored: &List[Entry]) String {
   why
 }
 
-/// An open store of one world, over an engine `E`. A store is handed once to a [`StoreWriter`], which alone uses it afterwards.
-pub struct WorldStore[E: Engine] is Sendable {
-  engine: E;
-  fieldNum: List[i64];              // by the shape's field, the store's number (-1: not kept)
-  fieldIsPart: List[bool];
-  partNum: List[i64];               // by slot
-  placeNum: List[i64];              // by place field
-  playerNum: List[i64];             // by the shape's player field, the store's number (-1: not kept)
+/// What an awaited [`WorldStore.open`] answers: the store, and what it found for the world.
+pub struct Opened[E: Engine] is Sendable {
+  /// The store, to hand to a [`StoreWriter`] once the caller has read what it needs of it.
+  pub store: Option[WorldStore[E]];
+  /// The stored values to put into the world, and the lines to tell whoever runs the server.
+  pub rec: Loaded;
+  /// Every player's stored values, as changes by player and field.
+  pub players: List[PlayerChange];
 
-  /// Opens the store held by `engine` for the world that `shape` describes, and leaves in `rec` every value the store holds
-  /// for it. It refuses, with an error saying why and with nothing changed, when the store is another world's or another
-  /// format's, or when a name now has a different type. Otherwise it brings the store to the shape: names that are new are
-  /// added and names that are gone are retired, and if either happens to a store that already held a world, a copy of the
-  /// store is made beside it first and `rec.lines` says where.
-  pub fn open(var engine: E, shape: &WorldShape, rec: &uni Loaded) Result[WorldStore[E], AnyError] {
-    var store = WorldStore[E](engine, List[i64](), List[bool](), List[i64](), List[i64](), List[i64]());
-    store.prepare(shape, rec)?;
-    store.recover(shape, rec)?;
-    Ok[WorldStore[E], AnyError](store)
+  /// Takes the store out of the answer, to hand it on (a store is held once: this is asked once).
+  pub fn takeStore(self: &uni) WorldStore[E] {
+    var taken = None[WorldStore[E]];
+    taken <-> self.store;
+    taken.unwrap()
+  }
+}
+
+// The actor that opens a store: the open reads and writes in turn, and an await stands only in an actor's behaviour. It
+// holds the engine and the shape until `go` takes them into its locals, so that no borrow of them lasts over an await.
+actor StoreOpener[E: Engine] {
+  engine: Option[E];
+  shape: WorldShape;
+
+  pub fn init(self: &new, engine: E, shape: WorldShape) { *self = Self(engine: Some[E](engine), shape: shape); }
+
+  pub async fn go(self, rp: actors.ReplyOf[Result[Opened[E], AnyError]]) {
+    var taken = None[E];
+    taken <-> engine;
+    var sh = WorldShape.empty("");
+    sh <-> shape;
+    let r = await self.build(taken.unwrap(), sh);
+    rp.answer(r);
   }
 
-  // The schema made to fit the shape, and the numbers of the shape's names taken from it
-  fn prepare(self: &uni, shape: &WorldShape, rec: &uni Loaded) Result[void, AnyError] {
-    let format = engine.run(Query.MetaGet, &with1(Value.text("format")))?;
-    let isNew = format.len() == 0usize;
+  // The schema made to fit the shape, and the numbers of the shape's names taken from it, then every value the store holds
+  async fn build(self, var engine: E, shape: WorldShape) Result[Opened[E], AnyError] {
+    var rec = Loaded.empty();
+    let formatRows = anyOf(await engine.run(Query.MetaGet, with1(Value.text("format"))))?;
+    let isNew = formatRows.len() == 0usize;
     if !isNew {
-      if format[0usize][0usize].asInt() != FORMAT { return refusal[void]("the store is of a format this server does not read"); }
-      let world = engine.run(Query.MetaGet, &with1(Value.text("world")))?;
-      let name = if world.len() > 0usize { world[0usize][0usize].asText() } else { String() };
+      if formatRows[0usize][0usize].asInt() != FORMAT { return refusal[Opened[E]]("the store is of a format this server does not read"); }
+      let worldRows = anyOf(await engine.run(Query.MetaGet, with1(Value.text("world"))))?;
+      let name = if worldRows.len() > 0usize { worldRows[0usize][0usize].asText() } else { String() };
       if name.view() != shape.name.view() {
         var why = String();
         why <- "the store is of the world '", name.view(), "', not '", shape.name.view(), "'";
-        return refusal[void](why.view());
+        return refusal[Opened[E]](why.view());
       }
     }
-    let live = entries(&engine.run(Query.SchemaAll, &none())?);
-    let retired = entries(&engine.run(Query.RetiredAll, &none())?);
-    var want = wanted(shape);
+    let liveRows = anyOf(await engine.run(Query.SchemaAll, none()))?;
+    let retiredRows = anyOf(await engine.run(Query.RetiredAll, none()))?;
+    let live = entries(&liveRows);
+    let retired = entries(&retiredRows);
+    var want = wanted(&shape);
 
     // types first, before anything is copied or changed
     var i = 0usize;
     while i < live.len() {
-      let why = typeChange(&live[i], shape, &live);
-      if why.len() > 0usize { return refusal[void](why.view()); }
+      let why = typeChange(&live[i], &shape, &live);
+      if why.len() > 0usize { return refusal[Opened[E]](why.view()); }
       i = i + 1usize;
     }
     var gone = List[usize]();
@@ -341,7 +367,8 @@ pub struct WorldStore[E: Engine] is Sendable {
     if !isNew && (added > 0usize || gone.len() > 0usize) {
       var suffix = String.from("before-");
       suffix <- stamp().view();
-      let to = engine.copyAside(suffix.view())?;
+      // outside any transaction, and before anything is changed
+      let to = anyOf(await engine.copyAside(suffix.view()))?;
       var line = String();
       line <- "the world changed (", added, " names new, ", gone.len(), " gone); the store as it was is copied to ", to.view();
       rec.lines.push(line);
@@ -363,13 +390,67 @@ pub struct WorldStore[E: Engine] is Sendable {
       }
     }
 
-    engine.begin()?;
-    let done = self.upgrade(shape, &live, &gone, &uni want, next, isNew, rec);
-    match done {
-      case let Ok(u) { engine.commit()?; }
-      case let Err(e) { _ = engine.rollback(); return Err[void, AnyError](e); }
+    // The upgrade is read first and then written as ONE batch: the server is the store's only writer at open. The field
+    // values are read before the batch retires anything, so a field that is going is skipped below.
+    let fieldRows = anyOf(await engine.run(Query.FieldAll, none()))?;
+    var batch = List[BatchWrite]();
+    if isNew {
+      batch.push(BatchWrite(Query.MetaPut, with2(Value.text("format"), Value.int(FORMAT))));
+      batch.push(BatchWrite(Query.MetaPut, with2(Value.text("world"), Value.text(shape.name.view()))));
     }
+    i = 0usize;
+    while i < gone.len() {
+      let g = &live[gone[i]];
+      if g.kind.view() == "field" { batch.push(BatchWrite(Query.RetireField, with1(Value.int(g.num)))); }
+      else if g.kind.view() == "pfield" { batch.push(BatchWrite(Query.RetirePField, with1(Value.int(g.num)))); }
+      else if g.kind.view() == "player" { batch.push(BatchWrite(Query.RetirePlayer, with1(Value.int(g.num)))); }
+      else { batch.push(BatchWrite(Query.RetirePart, with1(Value.int(g.num)))); }
+      batch.push(BatchWrite(Query.RetireSchema, with1(Value.int(g.num))));
+      i = i + 1usize;
+    }
+    // a part field whose target has just gone holds none
+    i = 0usize;
+    while i < fieldRows.len() {
+      let num = fieldRows[i][0usize].asInt();
+      let target = fieldRows[i][1usize].asInt();
+      var holder = String();
+      var path = String();
+      var goneField = false;
+      var k = 0usize;
+      while k < live.len() {
+        if live[k].num == num && live[k].type.view() == "part" && live[k].kind.view() == "field" { holder = live[k].name.clone(); }
+        k = k + 1usize;
+      }
+      k = 0usize;
+      while k < gone.len() {
+        if live[gone[k]].num == target && live[gone[k]].kind.view() == "part" { path = live[gone[k]].name.clone(); }
+        if live[gone[k]].num == num && live[gone[k]].kind.view() == "field" { goneField = true; }
+        k = k + 1usize;
+      }
+      if holder.len() > 0usize && path.len() > 0usize && !goneField {
+        batch.push(BatchWrite(Query.FieldPut, with2(Value.int(num), Value.int(-1i64))));
+        var l = String();
+        l <- "the field '", holder.view(), "' pointed at the part '", path.view(), "', which is no longer in the world: it is none";
+        rec.lines.push(l);
+      }
+      i = i + 1usize;
+    }
+    i = 0usize;
+    while i < want.len() {
+      if want[i].num < 0i64 {
+        batch.push(BatchWrite(Query.SchemaPut, with4(Value.int(next), Value.text(want[i].kind.view()), Value.text(want[i].name.view()), Value.text(want[i].type.view()))));
+        want[i].num = next;
+        next = next + 1i64;
+      }
+      i = i + 1usize;
+    }
+    if batch.len() > 0usize { anyOf(await engine.apply(batch))?; }
 
+    var fieldNum = List[i64]();
+    var fieldIsPart = List[bool]();
+    var partNum = List[i64]();
+    var placeNum = List[i64]();
+    var playerNum = List[i64]();
     i = 0usize;
     while i < shape.fields.len() {
       var num = -1i64;
@@ -395,68 +476,42 @@ pub struct WorldStore[E: Engine] is Sendable {
       else if want[i].kind.view() == "pfield" { placeNum.push(want[i].num); }
       i = i + 1usize;
     }
-    Ok[void, AnyError](nil)
+    var store = WorldStore[E](engine, fieldNum, fieldIsPart, partNum, placeNum, playerNum);
+
+    // every value the store holds, now that it fits the shape
+    let fields = anyOf(await store.engine.run(Query.FieldAll, none()))?;
+    let offsets = anyOf(await store.engine.run(Query.OffsetAll, none()))?;
+    let words = anyOf(await store.engine.run(Query.PFieldAll, none()))?;
+    let sent = anyOf(await store.engine.run(Query.AppliedAll, none()))?;
+    let playerRows = anyOf(await store.engine.run(Query.PlayerAll, none()))?;
+    store.recover(&fields, &offsets, &words, &sent, &uni rec);
+    let players = store.playersOf(&playerRows);
+    Ok[Opened[E], AnyError](Opened[E](Some[WorldStore[E]](store), rec, players))
+  }
+}
+
+/// An open store of one world, over an engine `E`. A store is handed once to a [`StoreWriter`], which alone uses it afterwards.
+pub struct WorldStore[E: Engine] is Sendable {
+  engine: E;
+  fieldNum: List[i64];              // by the shape's field, the store's number (-1: not kept)
+  fieldIsPart: List[bool];
+  partNum: List[i64];               // by slot
+  placeNum: List[i64];              // by place field
+  playerNum: List[i64];             // by the shape's player field, the store's number (-1: not kept)
+
+  /// Opens the store held by `engine` for the world that `shape` describes, and answers it with every value the store holds
+  /// for it (an [`Opened`]). It refuses, with an error saying why and with nothing changed, when the store is another
+  /// world's or another format's, or when a name now has a different type. Otherwise it brings the store to the shape: names
+  /// that are new are added and names that are gone are retired, and if either happens to a store that already held a world,
+  /// a copy of the store is made beside it first and `rec.lines` says where. The answer comes when the engine has answered
+  /// each of its reads and its one batch of writes; no worker waits for it.
+  pub fn open(engine: E, shape: WorldShape) actors.Awaitable[Result[Opened[E], AnyError]] {
+    let drv = StoreOpener[E](engine, shape);
+    actors.Awaitable[Result[Opened[E], AnyError]].make(fn(rp: actors.ReplyOf[Result[Opened[E], AnyError]]) [drv] { drv.go(rp); })
   }
 
-  // Inside one transaction: the meta rows of a new store, the gone names retired, the new ones numbered
-  fn upgrade(self: &uni, shape: &WorldShape, live: &List[Entry], gone: &List[usize], want: &uni List[Entry], from: i64,
-      isNew: bool, rec: &uni Loaded) Result[void, AnyError] {
-    if isNew {
-      _ = engine.run(Query.MetaPut, &with2(Value.text("format"), Value.int(FORMAT)))?;
-      _ = engine.run(Query.MetaPut, &with2(Value.text("world"), Value.text(shape.name.view())))?;
-    }
-    var i = 0usize;
-    while i < gone.len() {
-      let g = &live[gone[i]];
-      let num = with1(Value.int(g.num));
-      if g.kind.view() == "field" { _ = engine.run(Query.RetireField, &num)?; }
-      else if g.kind.view() == "pfield" { _ = engine.run(Query.RetirePField, &num)?; }
-      else if g.kind.view() == "player" { _ = engine.run(Query.RetirePlayer, &num)?; }
-      else { _ = engine.run(Query.RetirePart, &num)?; }
-      _ = engine.run(Query.RetireSchema, &num)?;
-      i = i + 1usize;
-    }
-    // a part field whose target has just gone holds none
-    let fields = engine.run(Query.FieldAll, &none())?;
-    i = 0usize;
-    while i < fields.len() {
-      let num = fields[i][0usize].asInt();
-      let target = fields[i][1usize].asInt();
-      var holder = String();
-      var path = String();
-      var k = 0usize;
-      while k < live.len() {
-        if live[k].num == num && live[k].type.view() == "part" && live[k].kind.view() == "field" { holder = live[k].name.clone(); }
-        k = k + 1usize;
-      }
-      k = 0usize;
-      while k < gone.len() {
-        if live[gone[k]].num == target && live[gone[k]].kind.view() == "part" { path = live[gone[k]].name.clone(); }
-        k = k + 1usize;
-      }
-      if holder.len() > 0usize && path.len() > 0usize {
-        _ = engine.run(Query.FieldPut, &with2(Value.int(num), Value.int(-1i64)))?;
-        var l = String();
-        l <- "the field '", holder.view(), "' pointed at the part '", path.view(), "', which is no longer in the world: it is none";
-        rec.lines.push(l);
-      }
-      i = i + 1usize;
-    }
-    var next = from;
-    i = 0usize;
-    while i < want.len() {
-      if want[i].num < 0i64 {
-        _ = engine.run(Query.SchemaPut, &with4(Value.int(next), Value.text(want[i].kind.view()), Value.text(want[i].name.view()), Value.text(want[i].type.view())))?;
-        want[i].num = next;
-        next = next + 1i64;
-      }
-      i = i + 1usize;
-    }
-    Ok[void, AnyError](nil)
-  }
-
-  // Every value the store holds, as changes in the shape's positions
-  fn recover(self: &uni, shape: &WorldShape, rec: &uni Loaded) Result[void, AnyError] {
+  // Every value the store holds, as changes in the shape's positions, from the rows of the engine
+  fn recover(self: &uni, fields: &Rows, offsets: &Rows, words: &Rows, sent: &Rows, rec: &uni Loaded) {
     var top = 0i64;
     var i = 0usize;
     while i < partNum.len() { if *partNum[i] > top { top = *partNum[i]; } i = i + 1usize; }
@@ -475,7 +530,6 @@ pub struct WorldStore[E: Engine] is Sendable {
     i = 0usize;
     while i < placeNum.len() { at.set(usize.from(*placeNum[i]), i64.from(i)); i = i + 1usize; }
 
-    let fields = engine.run(Query.FieldAll, &none())?;
     i = 0usize;
     while i < fields.len() {
       let f = posOf(&at, fields[i][0usize].asInt());
@@ -486,7 +540,6 @@ pub struct WorldStore[E: Engine] is Sendable {
       }
       i = i + 1usize;
     }
-    let offsets = engine.run(Query.OffsetAll, &none())?;
     i = 0usize;
     while i < offsets.len() {
       let s = posOf(&at, offsets[i][0usize].asInt());
@@ -495,7 +548,6 @@ pub struct WorldStore[E: Engine] is Sendable {
       }
       i = i + 1usize;
     }
-    let words = engine.run(Query.PFieldAll, &none())?;
     i = 0usize;
     while i < words.len() {
       let s = posOf(&at, words[i][0usize].asInt());
@@ -505,106 +557,16 @@ pub struct WorldStore[E: Engine] is Sendable {
       }
       i = i + 1usize;
     }
-    let sent = engine.run(Query.AppliedAll, &none())?;
     i = 0usize;
     while i < sent.len() {
       rec.applied.push(Applied(sent[i][0usize].asText(), u64.from(sent[i][1usize].asInt()), u32.from(sent[i][2usize].asInt())));
       i = i + 1usize;
     }
-    Ok[void, AnyError](nil)
   }
 
-  fn put(self: &uni, c: &Change) Result[void, AnyError] {
-    if c.kind == CHANGE_FIELD {
-      let num = *fieldNum[c.at];
-      if num < 0i64 { return Ok[void, AnyError](nil); }
-      var v = i64.from(c.x);
-      if *fieldIsPart[c.at] {
-        let slot = f64.fromBits(c.x);
-        v = if slot >= 0. && slot < f64.from(partNum.len()) { *partNum[usize.from(slot)] } else { -1i64 };
-      }
-      _ = engine.run(Query.FieldPut, &with2(Value.int(num), Value.int(v)))?;
-    } else if c.kind == CHANGE_OFFSET {
-      _ = engine.run(Query.OffsetPut, &with4(Value.int(*partNum[c.at]), Value.int(i64.from(c.x)), Value.int(i64.from(c.y)), Value.int(i64.from(c.z))))?;
-    } else {
-      _ = engine.run(Query.PFieldPut, &with4(Value.int(*partNum[c.at]), Value.int(*placeNum[c.place]), Value.int(i64.from(c.word)), Value.int(i64.from(c.x))))?;
-    }
-    Ok[void, AnyError](nil)
-  }
-
-  // The changes in one transaction: all of them kept once this returns Ok, or none
-  fn write(self: &uni, changes: &List[Change], presses: &List[Applied], players: &List[PlayerChange]) Result[void, AnyError] {
-    if changes.len() == 0usize && presses.len() == 0usize && players.len() == 0usize { return Ok[void, AnyError](nil); }
-    engine.begin()?;
-    var i = 0usize;
-    while i < changes.len() {
-      match self.put(&changes[i]) {
-        case let Ok(u) {}
-        case let Err(e) { _ = engine.rollback(); return Err[void, AnyError](e); }
-      }
-      i = i + 1usize;
-    }
-    i = 0usize;
-    while i < presses.len() {
-      let p = &presses[i];
-      match engine.run(Query.AppliedPut, &with3(Value.text(p.who.view()), Value.int(i64.from(p.epoch)), Value.int(i64.from(p.seq)))) {
-        case let Ok(u) {}
-        case let Err(e) { _ = engine.rollback(); return Err[void, AnyError](e); }
-      }
-      i = i + 1usize;
-    }
-    i = 0usize;
-    while i < players.len() {
-      let num = if players[i].field < playerNum.len() { *playerNum[players[i].field] } else { -1i64 };
-      if num >= 0i64 {
-        match engine.run(Query.PlayerPut, &with3(Value.text(players[i].who.view()), Value.int(num), Value.int(i64.from(players[i].bits)))) {
-          case let Ok(r) {}
-          case let Err(e) { _ = engine.rollback(); return Err[void, AnyError](e); }
-        }
-      }
-      i = i + 1usize;
-    }
-    engine.commit()
-  }
-
-  /// Keeps what a step changed, which must never be lost: when this returns `Ok` the changes are on disk, all of them, and
-  /// when it returns `Err` none of them are. A step that changed nothing writes nothing.
-  pub fn endStep(self: &uni, changes: &List[Change]) Result[void, AnyError] { self.write(changes, &List[Applied](), &List[PlayerChange]()) }
-
-  /// Does what [`WorldStore.endStep`] does, and in the same transaction keeps the presses the step applied: for each sender
-  /// and epoch, the newest press that was applied.
-  pub fn endStepApplied(self: &uni, changes: &List[Change], presses: &List[Applied]) Result[void, AnyError] { self.write(changes, presses, &List[PlayerChange]()) }
-
-  /// Does what [`WorldStore.endStep`] does, and in the same transaction keeps the players' changes, so that a crash cannot
-  /// split a change that moves a value from one player to another.
-  pub fn endStepWith(self: &uni, changes: &List[Change], players: &List[PlayerChange]) Result[void, AnyError] { self.write(changes, &List[Applied](), players) }
-
-  /// Keeps the changes, the applied presses and the players' changes together in one transaction.
-  pub fn endStepAll(self: &uni, changes: &List[Change], presses: &List[Applied], players: &List[PlayerChange]) Result[void, AnyError] { self.write(changes, presses, players) }
-
-  /// Reads one player's stored values, as changes at their positions in the shape's `players` list. A player with nothing
-  /// stored gives an empty list.
-  pub fn loadPlayer(self: &uni, who: &str) Result[List[Change], AnyError] {
-    var out = List[Change]();
-    let rows = engine.run(Query.PlayerGet, &with1(Value.text(who)))?;
-    var i = 0usize;
-    while i < rows.len() {
-      let num = rows[i][0usize].asInt();
-      var k = 0usize;
-      while k < playerNum.len() {
-        if *playerNum[k] == num { out.push(Change.ofField(k, u64.from(rows[i][1usize].asInt()))); }
-        k = k + 1usize;
-      }
-      i = i + 1usize;
-    }
-    Ok[List[Change], AnyError](out)
-  }
-
-  /// Reads every player's stored values, as changes by player and field. This is meant to be called once, before a
-  /// [`StoreWriter`] takes the store, so that the caller can keep the values in memory.
-  pub fn loadPlayers(self: &uni) Result[List[PlayerChange], AnyError] {
+  // Every player's stored values, as changes by player and field, from the rows of `PlayerAll`
+  fn playersOf(self: &uni, rows: &Rows) List[PlayerChange] {
     var out = List[PlayerChange]();
-    let rows = engine.run(Query.PlayerAll, &List[Value]())?;
     var i = 0usize;
     while i < rows.len() {
       let num = rows[i][1usize].asInt();
@@ -615,29 +577,86 @@ pub struct WorldStore[E: Engine] is Sendable {
       }
       i = i + 1usize;
     }
-    Ok[List[PlayerChange], AnyError](out)
+    out
   }
 
-  /// Deletes every stored value of the player `who`, in one transaction.
-  pub fn dropPlayer(self: &uni, who: &str) Result[void, AnyError] {
-    engine.begin()?;
-    match engine.run(Query.PlayerDrop, &with1(Value.text(who))) {
-      case let Ok(r) {}
-      case let Err(e) { _ = engine.rollback(); return Err[void, AnyError](e); }
+  // The statement that keeps one change
+  fn put(self: &uni, c: &Change, out: &uni List[BatchWrite]) {
+    if c.kind == CHANGE_FIELD {
+      let num = *fieldNum[c.at];
+      if num < 0i64 { return; }
+      var v = i64.from(c.x);
+      if *fieldIsPart[c.at] {
+        let slot = f64.fromBits(c.x);
+        v = if slot >= 0. && slot < f64.from(partNum.len()) { *partNum[usize.from(slot)] } else { -1i64 };
+      }
+      out.push(BatchWrite(Query.FieldPut, with2(Value.int(num), Value.int(v))));
+    } else if c.kind == CHANGE_OFFSET {
+      out.push(BatchWrite(Query.OffsetPut, with4(Value.int(*partNum[c.at]), Value.int(i64.from(c.x)), Value.int(i64.from(c.y)), Value.int(i64.from(c.z)))));
+    } else {
+      out.push(BatchWrite(Query.PFieldPut, with4(Value.int(*partNum[c.at]), Value.int(*placeNum[c.place]), Value.int(i64.from(c.word)), Value.int(i64.from(c.x)))));
     }
-    engine.commit()
+  }
+
+  // The changes as one batch, which the engine runs as one transaction: all of them kept once the answer is Ok, or none
+  fn write(self: &uni, changes: &List[Change], presses: &List[Applied], players: &List[PlayerChange]) actors.Awaitable[Result[void, SqliteError]] {
+    if changes.len() == 0usize && presses.len() == 0usize && players.len() == 0usize { return ready[Result[void, SqliteError]](Ok[void, SqliteError](nil)); }
+    var batch = List[BatchWrite]();
+    var i = 0usize;
+    while i < changes.len() {
+      self.put(&changes[i], &uni batch);
+      i = i + 1usize;
+    }
+    i = 0usize;
+    while i < presses.len() {
+      let p = &presses[i];
+      batch.push(BatchWrite(Query.AppliedPut, with3(Value.text(p.who.view()), Value.int(i64.from(p.epoch)), Value.int(i64.from(p.seq)))));
+      i = i + 1usize;
+    }
+    i = 0usize;
+    while i < players.len() {
+      let num = if players[i].field < playerNum.len() { *playerNum[players[i].field] } else { -1i64 };
+      if num >= 0i64 {
+        batch.push(BatchWrite(Query.PlayerPut, with3(Value.text(players[i].who.view()), Value.int(num), Value.int(i64.from(players[i].bits)))));
+      }
+      i = i + 1usize;
+    }
+    engine.apply(batch)
+  }
+
+  /// Keeps what a step changed, which must never be lost: the answer is `Ok` when the changes are on disk, all of them, and
+  /// `Err` when none of them are. A step that changed nothing writes nothing (and answers at once).
+  pub fn endStep(self: &uni, changes: &List[Change]) actors.Awaitable[Result[void, SqliteError]] { self.write(changes, &List[Applied](), &List[PlayerChange]()) }
+
+  /// Does what [`WorldStore.endStep`] does, and in the same transaction keeps the presses the step applied: for each sender
+  /// and epoch, the newest press that was applied.
+  pub fn endStepApplied(self: &uni, changes: &List[Change], presses: &List[Applied]) actors.Awaitable[Result[void, SqliteError]] { self.write(changes, presses, &List[PlayerChange]()) }
+
+  /// Does what [`WorldStore.endStep`] does, and in the same transaction keeps the players' changes, so that a crash cannot
+  /// split a change that moves a value from one player to another.
+  pub fn endStepWith(self: &uni, changes: &List[Change], players: &List[PlayerChange]) actors.Awaitable[Result[void, SqliteError]] { self.write(changes, &List[Applied](), players) }
+
+  /// Keeps the changes, the applied presses and the players' changes together in one transaction.
+  pub fn endStepAll(self: &uni, changes: &List[Change], presses: &List[Applied], players: &List[PlayerChange]) actors.Awaitable[Result[void, SqliteError]] { self.write(changes, presses, players) }
+
+  /// Deletes every stored value of the player `who`, in one transaction.
+  pub fn dropPlayer(self: &uni, who: &str) actors.Awaitable[Result[void, SqliteError]] {
+    var batch = List[BatchWrite]();
+    batch.push(BatchWrite(Query.PlayerDrop, with1(Value.text(who))));
+    engine.apply(batch)
   }
 
   /// Keeps changes that may be a little old after a crash, which a caller writes now and then rather than every step. It
   /// writes them in one transaction, the same as [`WorldStore.endStep`].
-  pub fn checkpoint(self: &uni, changes: &List[Change]) Result[void, AnyError] { self.write(changes, &List[Applied](), &List[PlayerChange]()) }
+  pub fn checkpoint(self: &uni, changes: &List[Change]) actors.Awaitable[Result[void, SqliteError]] { self.write(changes, &List[Applied](), &List[PlayerChange]()) }
 
-  /// Closes the store and its engine. The store is not used after this.
-  pub fn close(self: &uni) { engine.close(); }
+  /// Closes the store and its engine, after the writes already made. The store is not used after this.
+  pub fn close(self: &uni) actors.Awaitable[Result[void, SqliteError]] { engine.close() }
 
   /// Gives the engine underneath, for a caller that needs to ask it something of its own, as the tests do of their engine in memory.
   pub fn under(self: &uni) &uni E { &uni self.engine }
 }
+
 
 // Where in the shape the store's number 'num' is, -1 when it is not there
 fn posOf(at: &List[i64], num: i64) i64 {
