@@ -1,0 +1,57 @@
+# W567 (Sky 3): the static clouds' pictures. Runs pegasus.exe --shot of worlds\island.ddd from the island's start place (the cove's
+# beach, x -22 m, z 499 m, eye 1.6 m, facing -z), looking 20 degrees up and at the zenith, with the test hook PEGASUS_CLOUDS (an internal
+# hook, not a world's word: fair | clear | overcast; unset draws no clouds). Passes when
+#   - clear (cover 0) is (almost) the picture of no clouds: under 1% of the pixels differ by more than 2 of 255 (the pass draws nothing where there is no cloud),
+#   - fair differs from no clouds (it draws), and the same fair shot twice is the same picture (static, no clock),
+#   - overcast at the zenith differs from no clouds over most of the scene (cover 1 is nearly all cloud),
+#   - the three kinds of picture at both views exist.
+# Pictures stay in -Out (clouds-20-fair.png etc. are BMP data under a .png name, as every --shot is) for looking at.
+# Run from the repository root: pwsh -NoProfile -File pegasus\tools\cloud-test.ps1 [-Out <folder>] [-Lane <n>]
+param($Out = "$env:TEMP\w567-clouds", $Lane = 5872)
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path "$PSScriptRoot\..").Path
+. "$PSScriptRoot\testenv.ps1"
+$exe = "$root\build\release\pegasus.exe"
+New-Item -ItemType Directory -Force $Out | Out-Null
+$env:PEGASUS_SHOT_BIG = '1'
+Remove-Item env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
+$lr = 'C:\src\factory\tools\loaded-run.ps1'
+# the eye and the point looked at, centimetres, then the field of view in degrees
+$views = @{ '20' = '-2200,160,49900,-2200,3580,40503,70'; 'zenith' = '-2200,160,49900,-2200,10160,49899,70' }
+function Take($name, $clouds, $v) {
+  $file = "$Out\$name.png"
+  Remove-Item $file -ErrorAction SilentlyContinue
+  if ($clouds) { $env:PEGASUS_CLOUDS = $clouds } else { Remove-Item env:PEGASUS_CLOUDS -ErrorAction SilentlyContinue }
+  & pwsh -NoProfile -File $lr -LrBuild -LrLane $Lane -LrCores 2 $exe --no-audio --world "$root\worlds\island.ddd" --shot $file --shot-view $v --shot-after 30 | Out-Null
+  Remove-Item env:PEGASUS_CLOUDS -ErrorAction SilentlyContinue
+  if (-not (Test-Path $file)) { throw "no picture $file" }
+  $file
+}
+function Differ($a, $b, $tol = 0) { $o = & python -I "$PSScriptRoot\shotdiff.py" $a $b --tol $tol; if ($o -match 'differing=(\d+) of (\d+)') { [int]$Matches[1], [int]$Matches[2] } else { throw "shotdiff: $o" } }
+function SameBytes($a, $b) { (Get-FileHash $a).Hash -eq (Get-FileHash $b).Hash }
+$ok = $true
+# the first shot with a person file shows the "Walk, Use, Menu" hint panel and the later ones do not (the file remembers): one warm-up shot
+# with no clouds, so that the pictures compared below are all taken with the same chrome
+$null = Take 'warmup' '' $views['20']
+foreach ($k in '20', 'zenith') {
+  $v = $views[$k]
+  $none = Take "clouds-$k-none" '' $v
+  $clear = Take "clouds-$k-clear" 'clear' $v
+  $fairA = Take "clouds-$k-fair" 'fair' $v
+  $fairB = Take "clouds-$k-fair2" 'fair' $v
+  $over = Take "clouds-$k-overcast" 'overcast' $v
+  # cover 0 is nearly none, not none: the low layer's density passes 0 here and there (a mean of 0.0003 at the zenith, more near the horizon, where a
+  # pixel's ray crosses a vast stretch of the plane), so under 1% of the pixels may differ by more than 2 levels of 255 (a cloud's alpha of 1e-4 over the sky moves a pixel one level by rounding)
+  $n0, $total = Differ $none $clear 2
+  Write-Output "${k}: cover 0 differs from no clouds in $n0 of $total pixels"
+  if ($n0 -gt $total / 100) { Write-Output "FAIL ${k}: cover 0 draws cloud over more than 1% of the picture"; $ok = $false }
+  $n, $total = Differ $none $fairA
+  Write-Output "${k}: fair differs from no clouds in $n of $total pixels"
+  if ($n -lt $total / 50) { Write-Output "FAIL ${k}: fair draws (almost) nothing"; $ok = $false }
+  if (SameBytes $fairA $fairB) { Write-Output "${k}: two fair pictures are identical" } else { $n2, $t2 = Differ $fairA $fairB; Write-Output "FAIL ${k}: two fair pictures differ in $n2 pixels"; $ok = $false }
+  $n3, $t3 = Differ $none $over
+  Write-Output "${k}: overcast differs from no clouds in $n3 of $t3 pixels"
+  if ($k -eq 'zenith' -and $n3 -lt $t3 * 0.9) { Write-Output "FAIL zenith: overcast covers under 90% of the scene"; $ok = $false }
+}
+if ($ok) { Write-Output "cloud-test: ok" }
+exit $(if ($ok) { 0 } else { 1 })
