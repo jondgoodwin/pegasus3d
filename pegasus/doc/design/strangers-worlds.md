@@ -17,7 +17,7 @@ Inherits: [The content language](content-language.md) (ConeScript is resilient; 
 ### Design choices
 
 - **The isolation line goes around the world, as browsers isolate sites, not between script and physics.** It forbids isolating a world's code from its physics inside one world. `[design choice]`
-- **A world's code runs on a time budget with a watchdog.** It forbids world code that runs unbounded. Part building bounds a world's own per-texel function the same way: one build bakes at most `MAX_TEXELS` (4,194,304) texels, no side over 4096, and refuses, with no half-made map, when the unit runs out of fuel or the bake passes `BAKE_LIMIT_MS` (5 s) (`partbuild/src/texelbake.cone`). `[design choice]`
+- **A world's code runs on a time budget with a watchdog.** It forbids world code that runs unbounded. Part building bounds a world's own per-texel function the same way: one bake makes a map of at most `MAX_TEXELS` (4,194,304) texels, no side over 4096, and refuses, with no half-made map, when the unit runs out of fuel or the bake passes `BAKE_LIMIT_MS` (5 s) (`partbuild/src/texelbake.cone`). The texel and time bounds are on each bake; only the unit's fuel is shared by all of them, so whatever calls the bake bounds how many it makes. `[design choice]`
 - **A world learns only what Player hands over.** It forbids a world reading identity, devices, typing or body data on its own. `[design choice]`
 - **A stranger's world is never run as native code it supplied.** It forbids a server or a world sending compiled code for the browser to run. `[design choice]`
 - **A world that hangs stalls only itself:** its own Sims and nothing outside the world. It forbids a hung world stalling another world or the browser. `[design choice]`
