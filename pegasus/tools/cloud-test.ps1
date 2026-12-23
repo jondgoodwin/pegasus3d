@@ -7,7 +7,7 @@
 #   - the three kinds of picture at both views exist.
 # Pictures stay in -Out (clouds-20-fair.png etc. are BMP data under a .png name, as every --shot is) for looking at.
 # Run from the repository root: pwsh -NoProfile -File pegasus\tools\cloud-test.ps1 [-Out <folder>] [-Lane <n>]
-param($Out = "$env:TEMP\w567-clouds", $Lane = 5849)
+param($Out = "$env:TEMP\w567-clouds", $Lane = 5872)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..").Path
 . "$PSScriptRoot\testenv.ps1"
