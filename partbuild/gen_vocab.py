@@ -22,7 +22,7 @@ OUT = HERE / "src" / "gen" / "vocabgen.cone"
 
 FIRST_EIGHT = ["box", "plain", "srgb", "color", "rotation", "sunLight", "physical", "sphere"]
 
-NUMBERS = {"Pure", "Length", "Angle", "Illuminance", "Duration", "Intensity", "Luminance", "Temperature", "PerLength"}
+NUMBERS = {"Pure", "Length", "Angle", "Illuminance", "Duration", "Intensity", "Luminance", "Temperature", "PerLength", "Text", "TexelRate"}
 # Ty -> slots
 SLOTS = {"Truth": 1, "SimTime": 1, "Point": 3, "Direction": 3, "Point2": 2, "LengthRange": 2, "Color": 4, "Rotation": 4}
 # list and handle types: one slot, read through the handles
@@ -32,11 +32,11 @@ HANDLES = {
     "Modifiers": "readModifiers", "Points": "readPoints", "Points2": "readFlatPoints", "Numbers": "readNumbers",
     "Curves": "readCurves", "SweepTrack": "readSweepTrack", "SweepTracks": "readSweepTracks", "FaceSet": "readFaceSet",
     "FaceSets": "readFaceSets",
-    "HeightPatch": "readHeightPatch",
+    "HeightPatch": "readHeightPatch", "Pattern": "readPattern",
     "Height": "readHeight",
 }
 RESULTS = {"Shape", "Material", "Color", "Rotation", "Light", "Volume", "SimTime", "Outline", "Spine", "Modifier",
-           "Camera", "Stroke", "SweepTrack", "FaceSet", "HeightPatch", "Height", "Pure"}
+           "Camera", "Stroke", "SweepTrack", "FaceSet", "HeightPatch", "Height", "Pure", "Pattern"}
 
 
 def slots_of(ty):
