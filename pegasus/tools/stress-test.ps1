@@ -1,3 +1,4 @@
+# By hand: a timed measuring run that needs -Condition, and fetches from the live server by default
 # The arrival stress test (W182): open a world by URL and take a shot of it off screen (--shot: the frame loop is on its 72 Hz
 # timer), with PEGASUS_MARKS=1, and print per run and as medians the times from the world's opening to
 #   first part drawn, the parts within 10 m of the arrival drawn, ten parts, every part drawn, the longest frame gap up to every

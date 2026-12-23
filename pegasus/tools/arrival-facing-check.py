@@ -1,3 +1,4 @@
+# By hand: reads the portal hub's world files, which are outside this repository
 """W281: each portal-hub world's arrival faces what the person came to see.
 
 Reads the `start` arrival of each hub world file (at:, facing:, eye:) and checks that the look it asks for is within 15 degrees of

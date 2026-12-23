@@ -1,3 +1,4 @@
+# Covers: pegasus/worlds/gallery.ddd, pegasus/worlds/gallery.state.ddd
 # The boids shooting gallery (W228), a world run by pegasus-server that keeps what you did, end to end on loopback.
 #   pwsh tools\gallery-test.ps1 [-Mutant NAME]
 # The worlds are made in a temp folder: gallerya (portala.ddd, a local world with a door to galleryg) and galleryg (gallery.ddd,

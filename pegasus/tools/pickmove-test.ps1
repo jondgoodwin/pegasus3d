@@ -1,3 +1,4 @@
+# Covers: pegasus/worlds/room.ddd
 # W443: picking a part up and moving it writes the world's file. Run from anywhere:  pwsh -NoProfile -File pegasus\tools\pickmove-test.ps1
 # 1. headset (PEGASUS_XR_SIM, xrsim.cone): the right grip down on a part under the beam takes it, the beam carries it, grip up writes the
 #    file (the diff is one line); the left Y undoes it (the file is byte for byte as it was);

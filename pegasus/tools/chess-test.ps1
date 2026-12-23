@@ -1,3 +1,4 @@
+# Covers: pegasus/worlds/chess.ddd, pegasus/worlds/chess.state.ddd
 # The shared chessboard (W229): chess.ddd run by pegasus-server keeps where the pieces were put, end to end on loopback.
 #   pwsh tools\chess-test.ps1 [-Mutant NAME]
 # The worlds are made in a temp folder: chessa (portala.ddd, a local world with a door to chessg) and chessg (chess.ddd, its

@@ -1,3 +1,4 @@
+# Covers: pegasus/worlds/surface-images.ddd, pegasus/worlds/surface-imagehost.ddd
 # W552 (from W445's test): image files on surfaces. 1: surface-images.ddd shot: the toast names the missing and the oversized image, the
 # good ones are not named, the textured floor is not flat; 2: a served world fetches its image from its own address and another host's
 # image is refused; 3: the images world opened again after another world says its problems again. Run (after pegasus\build.ps1):  pwsh -NoProfile -File pegasus\tools\w552-test.ps1   BMPs in pegasus\build\w552

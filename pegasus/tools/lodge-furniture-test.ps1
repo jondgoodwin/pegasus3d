@@ -1,3 +1,4 @@
+# Covers: pegasus/worlds/lodge-furniture.ddd
 # W578: worlds\lodge-furniture.ddd opens with 0 problems, 0 parts dropped and 0 parts left out by the builds, and every
 # piece's parts are drawn. Usage: pwsh -NoProfile -File pegasus\tools\lodge-furniture-test.ps1 [-Exe <pegasus.exe>]   (exit 0 = pass)
 param([string]$Exe = '')
