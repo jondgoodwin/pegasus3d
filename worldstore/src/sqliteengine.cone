@@ -1,4 +1,5 @@
-// The world store's engine over SQLite (the sqlitesync package): the tables, and each Query's SQL. One file per world.
+// The world store's engine over SQLite (the sqlite package, whose database runs on a thread of its own): the tables, and each
+// Query's SQL. One file per world. Every call is awaited, so no worker waits on the disk.
 
 // The SQL of a query: one statement, or for the retiring ones a copy into the retired table and then the removal
 fn sqlOf(q: Query) &str {
@@ -28,100 +29,150 @@ fn sqlOf(q: Query) &str {
   }
 }
 
-/// An open SQLite database file holding one world's rows. It is the [`Engine`] that the server runs a [`WorldStore`] over.
-pub struct SqliteEngine is Engine, Sendable {
-  db: Db;
+// The tables of a new file, in the one transaction that opens the engine (run on the database's thread)
+fn makeTables(c: &Conn) Result[void, SqliteError] {
+  c.exec("create table if not exists meta (name text primary key, value blob not null)")?;
+  c.exec("create table if not exists schema (num integer primary key, kind text not null, name text not null, type text not null)")?;
+  c.exec("create table if not exists field (num integer primary key, value integer not null)")?;
+  c.exec("create table if not exists pfield (part integer not null, num integer not null, k integer not null, value integer not null, primary key (part, num, k))")?;
+  c.exec("create table if not exists \"offset\" (part integer primary key, x integer not null, y integer not null, z integer not null)")?;
+  c.exec("create table if not exists applied (who text not null, epoch integer not null, seq integer not null, primary key (who, epoch))")?;
+  c.exec("create table if not exists retired_schema (num integer, kind text, name text, type text)")?;
+  c.exec("create table if not exists retired_field (num integer, value integer)")?;
+  c.exec("create table if not exists retired_pfield (part integer, num integer, k integer, value integer)")?;
+  c.exec("create table if not exists retired_offset (part integer, x integer, y integer, z integer)")?;
+  c.exec("create table if not exists player (who text not null, num integer not null, value integer not null, primary key (who, num))")?;
+  c.exec("create table if not exists retired_player (who text, num integer, value integer)")?;
+  Ok[void, SqliteError](nil)
+}
+
+// One query with its values, run on the database's thread. A query that retires a name also removes it from the live tables.
+fn runOn(c: &Conn, q: Query, args: &Values) Result[Rows, SqliteError] {
+  match q {
+    case is RetirePlayer { _ = c.query(sqlOf(q), args)?; c.query("delete from player where num = ?1", args) }
+    case is RetireSchema { _ = c.query(sqlOf(q), args)?; c.query("delete from schema where num = ?1", args) }
+    case is RetireField { _ = c.query(sqlOf(q), args)?; c.query("delete from field where num = ?1", args) }
+    case is RetirePField { _ = c.query(sqlOf(q), args)?; c.query("delete from pfield where num = ?1", args) }
+    case is RetirePart {
+      _ = c.query(sqlOf(q), args)?;
+      _ = c.query("delete from pfield where part = ?1", args)?;
+      _ = c.query("insert into retired_offset select * from \"offset\" where part = ?1", args)?;
+      c.query("delete from \"offset\" where part = ?1", args)
+    }
+    else { c.query(sqlOf(q), args) }
+  }
+}
+
+// Opens the database and makes its tables, as an actor because it awaits twice
+actor EngineOpener {
   path: String;
-  fieldPut: Stmt;                   // the writes a step makes, kept prepared
-  pfieldPut: Stmt;
-  offsetPut: Stmt;
-  appliedPut: Stmt;
-  playerPut: Stmt;
+
+  pub fn init(self: &new, path: String) { *self = Self(path: path); }
+
+  pub async fn go(self, rp: actors.ReplyOf[Result[SqliteEngine, SqliteError]]) {
+    let p = String.from(path.view());
+    match await Database.open(p.view()) {
+      case let Err(e) { rp.answer(Err[SqliteEngine, SqliteError](e)); }
+      case let Ok(d) {
+        // one commit for all the tables, not one each
+        let made = await d.transact[void](Work[void](fn(c: &Conn) Result[void, SqliteError] { makeTables(c) }));
+        match made {
+          case let Ok(z) { rp.answer(Ok[SqliteEngine, SqliteError](SqliteEngine(Some[Database](d), p))); }
+          case let Err(e) {
+            _ = await d.close();
+            rp.answer(Err[SqliteEngine, SqliteError](e));
+          }
+        }
+      }
+    }
+  }
+}
+
+/// An open SQLite database file holding one world's rows. It is the [`Engine`] that the server runs a [`WorldStore`] over.
+/// The database lives on a thread of its own: each call is one job sent there, and the caller's worker goes on with other
+/// actors until the answer comes back. The `synchronous` setting is FULL, so a `apply` that answered is on the disk.
+pub struct SqliteEngine is Engine, Sendable {
+  db: Option[Database];             // None once it is closed
+  path: String;
 
   /// Opens the database file at `path`, making it and its tables if they are not there yet. It answers an error if the
   /// file cannot be opened.
-  pub fn open(path: &str) Result[SqliteEngine, AnyError] {
-    var db = Db.open(path)?;
-    db.begin()?;                                // one commit for all the tables, not one each
-    db.exec("create table if not exists meta (name text primary key, value blob not null)")?;
-    db.exec("create table if not exists schema (num integer primary key, kind text not null, name text not null, type text not null)")?;
-    db.exec("create table if not exists field (num integer primary key, value integer not null)")?;
-    db.exec("create table if not exists pfield (part integer not null, num integer not null, k integer not null, value integer not null, primary key (part, num, k))")?;
-    db.exec("create table if not exists \"offset\" (part integer primary key, x integer not null, y integer not null, z integer not null)")?;
-    db.exec("create table if not exists applied (who text not null, epoch integer not null, seq integer not null, primary key (who, epoch))")?;
-    db.exec("create table if not exists retired_schema (num integer, kind text, name text, type text)")?;
-    db.exec("create table if not exists retired_field (num integer, value integer)")?;
-    db.exec("create table if not exists retired_pfield (part integer, num integer, k integer, value integer)")?;
-    db.exec("create table if not exists retired_offset (part integer, x integer, y integer, z integer)")?;
-    db.exec("create table if not exists player (who text not null, num integer not null, value integer not null, primary key (who, num))")?;
-    db.exec("create table if not exists retired_player (who text, num integer, value integer)")?;
-    db.commit()?;
-    let fp = db.prepare(sqlOf(Query.FieldPut))?;
-    let pp = db.prepare(sqlOf(Query.PFieldPut))?;
-    let op = db.prepare(sqlOf(Query.OffsetPut))?;
-    let ap = db.prepare(sqlOf(Query.AppliedPut))?;
-    let lp = db.prepare(sqlOf(Query.PlayerPut))?;
-    Ok[SqliteEngine, AnyError](SqliteEngine(db, String.from(path), fp, pp, op, ap, lp))
-  }
-
-  fn once(self: &uni, sql: &str, args: &Values) Result[Rows, AnyError] {
-    var s = db.prepare(sql)?;
-    let out = s.rows(args);
-    s.close();
-    out
+  pub fn open(path: &str) actors.Awaitable[Result[SqliteEngine, SqliteError]] {
+    let drv = EngineOpener(String.from(path));
+    actors.Awaitable[Result[SqliteEngine, SqliteError]].make(fn(rp: actors.ReplyOf[Result[SqliteEngine, SqliteError]]) [drv] { drv.go(rp); })
   }
 
   /// Runs one query with its values, and answers its rows. A query that retires a name also removes it from the live tables.
-  pub fn run(self: &uni, q: Query, args: &Values) Result[Rows, AnyError] {
-    match q {
-      case is FieldPut { fieldPut.rows(args) }
-      case is PFieldPut { pfieldPut.rows(args) }
-      case is OffsetPut { offsetPut.rows(args) }
-      case is AppliedPut { appliedPut.rows(args) }
-      case is PlayerPut { playerPut.rows(args) }
-      case is RetirePlayer { _ = self.once(sqlOf(q), args)?; self.once("delete from player where num = ?1", args) }
-      case is RetireSchema { _ = self.once(sqlOf(q), args)?; self.once("delete from schema where num = ?1", args) }
-      case is RetireField { _ = self.once(sqlOf(q), args)?; self.once("delete from field where num = ?1", args) }
-      case is RetirePField { _ = self.once(sqlOf(q), args)?; self.once("delete from pfield where num = ?1", args) }
-      case is RetirePart {
-        _ = self.once(sqlOf(q), args)?;
-        _ = self.once("delete from pfield where part = ?1", args)?;
-        _ = self.once("insert into retired_offset select * from \"offset\" where part = ?1", args)?;
-        self.once("delete from \"offset\" where part = ?1", args)
+  pub fn run(self: &uni, q: Query, args: Values) actors.Awaitable[Result[Rows, SqliteError]] {
+    match &uni db {
+      case var &uni Some(d) {
+        return d.call[Rows](Work[Rows](fn(c: &Conn) [q, args] Result[Rows, SqliteError] { runOn(c, q, &args) }));
       }
-      else { self.once(sqlOf(q), args) }
+      else {}
     }
+    // a store used after its close: the same stop as any other misuse
+    None[actors.Awaitable[Result[Rows, SqliteError]]].unwrap()
   }
 
-  /// Starts a transaction.
-  pub fn begin(self: &uni) Result[void, AnyError] { db.begin() }
-  /// Ends the transaction and keeps its writes on disk.
-  pub fn commit(self: &uni) Result[void, AnyError] { db.commit() }
-  /// Ends the transaction and throws its writes away.
-  pub fn rollback(self: &uni) Result[void, AnyError] { db.rollback() }
+  /// Runs every statement of `batch`, in order, as ONE transaction (`begin immediate` to `commit`, on the database's thread).
+  pub fn apply(self: &uni, batch: List[Write]) actors.Awaitable[Result[void, SqliteError]] {
+    match &uni db {
+      case var &uni Some(d) {
+        return d.transact[void](Work[void](fn(c: &Conn) [batch] Result[void, SqliteError] {
+          var i = 0usize;
+          while i < batch.len() {
+            _ = runOn(c, batch[i].q, &batch[i].args)?;
+            i = i + 1usize;
+          }
+          Ok[void, SqliteError](nil)
+        }));
+      }
+      else {}
+    }
+    None[actors.Awaitable[Result[void, SqliteError]]].unwrap()
+  }
 
   // 'vacuum into' and not a copy of the file: in WAL mode the newest rows are beside it, not in it. It refuses a file that
-  // is already there, so a second copy within a second takes a numbered name
+  // is already there, so a second copy within a second takes a numbered name. It is one job on the database's thread and not a
+  // transaction ('vacuum' refuses to run inside one).
   /// Copies the whole database to a new file named after the database's own with `.` and `suffix` added, and answers that
   /// name. If a file of that name is already there, it tries the same name with `-2`, `-3` and so on added, up to `-9`
   /// before it gives up with an error.
-  pub fn copyAside(self: &uni, suffix: &str) Result[String, AnyError] {
-    var n = 1u32;
-    while true {
-      var to = path.clone();
-      to <- ".", suffix;
-      if n > 1u32 { to <- "-", n; }
-      var args = List[Value]();
-      args.push(Value.text(to.view()));
-      match self.once("vacuum into ?1", &args) {
-        case let Ok(r) { return Ok[String, AnyError](to); }
-        case let Err(e) { if n >= 9u32 { return Err[String, AnyError](e); } }
+  pub fn copyAside(self: &uni, suffix: &str) actors.Awaitable[Result[String, SqliteError]] {
+    let base = path.clone();
+    let sfx = String.from(suffix);
+    match &uni db {
+      case var &uni Some(d) {
+        return d.call[String](Work[String](fn(c: &Conn) [base, sfx] Result[String, SqliteError] {
+          var n = 1u32;
+          while true {
+            var to = base.clone();
+            to <- ".", sfx.view();
+            if n > 1u32 { to <- "-", n; }
+            var args = Values();
+            args.push(Value.text(to.view()));
+            match c.query("vacuum into ?1", &args) {
+              case let Ok(r) { return Ok[String, SqliteError](to); }
+              case let Err(e) { if n >= 9u32 { return Err[String, SqliteError](e); } }
+            }
+            n = n + 1u32;
+          }
+          Ok[String, SqliteError](base.clone())
+        }));
       }
-      n = n + 1u32;
+      else {}
     }
-    Err[String, AnyError](AnyError.msg("no copy made"))
+    None[actors.Awaitable[Result[String, SqliteError]]].unwrap()
   }
 
-  /// Closes the prepared statements and the database. The engine is not used after this.
-  pub fn close(self: &uni) { fieldPut.close(); pfieldPut.close(); offsetPut.close(); appliedPut.close(); playerPut.close(); db.close(); }
+  /// Closes the database, after the calls already made to it (the close is one more job on its thread). The engine is not
+  /// used after this.
+  pub fn close(self: &uni) actors.Awaitable[Result[void, SqliteError]] {
+    var taken = None[Database];
+    taken <-> db;
+    match taken {
+      case let Some(d) { d.close() }
+      case is None[Database] { ready[Result[void, SqliteError]](Ok[void, SqliteError](nil)) }
+    }
+  }
 }
