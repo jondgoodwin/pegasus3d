@@ -33,9 +33,10 @@ HANDLES = {
     "Curves": "readCurves", "SweepTrack": "readSweepTrack", "SweepTracks": "readSweepTracks", "FaceSet": "readFaceSet",
     "FaceSets": "readFaceSets",
     "HeightPatch": "readHeightPatch",
+    "Height": "readHeight",
 }
 RESULTS = {"Shape", "Material", "Color", "Rotation", "Light", "Volume", "SimTime", "Outline", "Spine", "Modifier",
-           "Camera", "Stroke", "SweepTrack", "FaceSet", "HeightPatch", "Pure"}
+           "Camera", "Stroke", "SweepTrack", "FaceSet", "HeightPatch", "Height", "Pure"}
 
 
 def slots_of(ty):
