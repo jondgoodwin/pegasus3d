@@ -133,6 +133,7 @@ Copy-Item (Join-Path $here 'fixtures\first*.ddd') $webRoot -Force
 $portal = Get-Content (Join-Path $here 'fixtures\portala.ddd') -Raw
 $portal.Replace('to: portalb', "to: `"$typed`"") | Set-Content (Join-Path $webRoot 'local-door.ddd')
 $portal.Replace('to: portalb', "to: `"file:///$typed`"") | Set-Content (Join-Path $webRoot 'local-door-file.ddd')
+$portal.Replace('to: portalb', "to: `"$($there.Replace('\', '\\'))`"") | Set-Content (Join-Path $webRoot 'local-door-backslash.ddd')
 $server = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), $webRoot, '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
   -RedirectStandardOutput $sOut -RedirectStandardError (Join-Path $out 'serve.err') -PassThru -NoNewWindow
 try {
@@ -161,7 +162,7 @@ try {
   $steps = Join-Path $out 'local-door.drive'
   Set-Content $steps @('wait-log arrival: all parts drawn', 'wait 1500', 'key right down', 'wait 800', 'key right up', 'wait 500', 'key w down',
     'wait-log could not be fetched', 'key w up', 'wait 2000')
-  foreach ($door in 'local-door', 'local-door-file') {     # the door names the drive path, then the file:/// form
+  foreach ($door in 'local-door', 'local-door-file', 'local-door-backslash') {     # the drive path with '/', the file:/// form, and with '\'
     $l = Run-Script $door "https://127.0.0.1:$port/$door.ddd" @() $empty $steps
     Check "${door}: a web world's door to a local file is fetched from the web, which fails" ((Lines $l 'https://127\.0\.0\.1:\d+/.*there\.ddd could not be fetched').Count -ge 1)
     # (the sim's own line names the door's 'to' as written; what matters is what the loader and the zone were given)
