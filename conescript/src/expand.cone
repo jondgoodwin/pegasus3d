@@ -191,9 +191,30 @@ struct Copier {
     cut(&uni w.functions, m.functions);
     cut(&uni w.behaviors, m.behaviors);
     cut(&uni self.table, m.table);
+    self.syncRoot();
     self.copies = m.copies;
     var given = skeleton(&m.given);
     self.given <-> given;
+  }
+
+  // The world's own fields and rules, in its entry of the table (made where a world read as it arrives has none), where a
+  // value a copy gives looks for them (W639)
+  fn syncRoot(self: &uni) {
+    var at = self.table.len();
+    var i = 0usize;
+    while i < self.table.len() { if self.table[i].path.len() == 1usize { at = i; } i = i + 1usize; }
+    if at == self.table.len() {
+      var path = List[u32]();
+      path.push(self.looped[0].name);
+      self.table.push(Entry(path, emptyPart(self.looped[0].name)));
+    }
+    let none = List[Bound]();
+    let w = &self.looped[0];
+    let e = &uni self.table.viewUni()[at];
+    var fields = foldFields(&w.fields, &none);
+    e.decl.fields <-> fields;
+    var behaviors = foldList(&w.behaviors, &none);
+    e.decl.behaviors <-> behaviors;
   }
 
   // What is added to the world already gathered: 'batch' is the world's own part holding only what is new, and the answer is
@@ -230,6 +251,7 @@ struct Copier {
     while i < added.functions.len() { whole.functions.push(foldFn(&added.functions[i], &List[Bound]())); i = i + 1usize; }
     i = 0usize;
     while i < added.behaviors.len() { whole.behaviors.push(fold(&added.behaviors[i], &List[Bound]())); i = i + 1usize; }
+    self.syncRoot();
     self.libs.clear();
     usedFiles(&self.looped[0], self.mark, names, &uni self.libs);
     var used = List[List[u32]]();
@@ -2051,6 +2073,236 @@ fn argFor(name: u32, args: &List[Arg], given: &uni usize) Option[Expr] {
   value
 }
 
+// -------- the values a copy gives, read where the copy is written (W639) --------
+
+// Where a given value is written, and what may catch a name of it inside the copy
+struct GivenAt {
+  scope: List[u32];        // the path the line is looked for from: the holder's, or for a design's line, round the design's text
+  here: List[u32];         // the holder as made
+  home: usize;             // the length of the design's text path where the line is a design's, else 0
+  depth: usize;            // ... and of the path of the copy it is made in
+  inside: List[u32];       // the names the design holds, and the copy writes under it
+}
+
+// The names of a part's fields and of all it holds
+fn namesIn(fields: &List[FieldDecl], children: &List[PartDecl], out: &uni List[u32]) {
+  var i = 0usize;
+  while i < fields.len() { out.push(fields[i].name); i = i + 1usize; }
+  i = 0usize;
+  while i < children.len() {
+    out.push(children[i].name);
+    namesIn(&children[i].fields, &children[i].children, out);
+    i = i + 1usize;
+  }
+}
+
+// The part in the table whose path is the first 'k' of 'path', then 'next' where that is a name
+fn entryAt(table: &List[Entry], path: &List[u32], k: usize, next: u32) Option[usize] {
+  let len = if next == N_NONE {k} else {k + 1usize};
+  var i = 0usize;
+  while i < table.len() {
+    let p = &table[i].path;
+    if p.len() == len {
+      var same = next == N_NONE || *p[k] == next;
+      var j = 0usize;
+      while j < k && same { if *p[j] != *path[j] { same = false; } j = j + 1usize; }
+      if same { return Some[usize](i); }
+    }
+    i = i + 1usize;
+  }
+  None
+}
+
+fn fieldAt(d: &PartDecl, name: u32) Option[usize] {
+  var i = 0usize;
+  while i < d.fields.len() { if d.fields[i].name == name { return Some[usize](i); } i = i + 1usize; }
+  None
+}
+
+// Does field 'f' of the part 'e' change while the world runs ('var', 'calc', 'mutable: true', a player's, or kept by a derive)?
+fn changesAt(e: &Entry, f: usize, derived: &List[Derived]) bool {
+  let fd = &e.decl.fields[f];
+  var k = 0usize;
+  while k < fd.options.len() {
+    let label = fd.options[k].label;
+    if label == N_VAR || label == N_CALC || label == N_PLAYER { return true; }
+    k = k + 1usize;
+  }
+  var changing = List[u32]();
+  changingFields(&e.decl.fields, &e.decl.behaviors, &e.decl.children, &uni changing);
+  k = 0usize;
+  while k < derived.len() {
+    if samePath(&derived[k].path, &e.path) { changing.push(derived[k].name); }
+    k = k + 1usize;
+  }
+  has(&changing, fd.name)
+}
+
+// A given value with every name in it found where it is written: a number or a truth is put in for its name, a part that
+// the design would catch is named by its whole path. 'whole' names every part so: for a field's own value, which is read
+// from the field's part. A field that changes is left as written, its name put in 'changed'
+fn writtenValue(e: &Expr, w: &GivenAt, table: &List[Entry], derived: &List[Derived], whole: bool, depth: u32,
+    changed: &uni u32) Expr {
+  let none = List[Bound]();
+  match e {
+    case let Path(p) { writtenName(p.at, &p.names, w, table, derived, whole, depth, changed) }
+    case let Tuple(t) { Expr.Tuple(t.at, writtenList(&t.items, w, table, derived, whole, depth, changed)) }
+    case let Range(r) { Expr.Range(r.at, writtenList(&r.ends, w, table, derived, whole, depth, changed)) }
+    case let Below(r) { Expr.Below(r.at, writtenList(&r.ends, w, table, derived, whole, depth, changed)) }
+    case let Items(l) { Expr.Items(l.at, writtenList(&l.items, w, table, derived, whole, depth, changed)) }
+    case let Call(c) {
+      var args = List[Arg]();
+      var i = 0usize;
+      while i < c.args.len() {
+        args.push(Arg(c.args[i].label, writtenValue(&c.args[i].value, w, table, derived, whole, depth, changed)));
+        i = i + 1usize;
+      }
+      Expr.Call(c.at, copyNames(&c.callee), args)
+    }
+    case let Negative(g) { Expr.Negative(g.at, writtenList(&g.operand, w, table, derived, whole, depth, changed)) }
+    case let Not(g) { Expr.Not(g.at, writtenList(&g.operand, w, table, derived, whole, depth, changed)) }
+    case let If(i) { Expr.If(i.at, writtenList(&i.parts, w, table, derived, whole, depth, changed)) }
+    case let Binary(b) { Expr.Binary(b.at, b.op, writtenList(&b.operands, w, table, derived, whole, depth, changed)) }
+    else { fold(e, &none) }
+  }
+}
+
+fn writtenList(l: &List[Expr], w: &GivenAt, table: &List[Entry], derived: &List[Derived], whole: bool, depth: u32,
+    changed: &uni u32) List[Expr] {
+  var out = List[Expr].withCapacity(l.len());
+  var i = 0usize;
+  while i < l.len() { out.push(writtenValue(&l[i], w, table, derived, whole, depth, changed)); i = i + 1usize; }
+  out
+}
+
+// One name or path, looked for outward from where it is written among the fields and parts of each holder; as written where
+// none has it, so it is read inside the copy (the design's own settings, W249) or told as nowhere
+fn writtenName(at: Spot, p: &List[u32], w: &GivenAt, table: &List[Entry], derived: &List[Derived], whole: bool, depth: u32,
+    changed: &uni u32) Expr {
+  let first = *p[0usize];
+  let asWritten = Expr.Path(at, copyNames(p));
+  if first == N_SELF || (p.len() == 1usize && first >= N_UP && first <= N_BACK) || depth > 16u32 { return asWritten; }
+  var k = w.scope.len();
+  while k > 0usize {
+    match entryAt(table, &w.scope, k, N_NONE) {
+      case let Some(h) {
+        if p.len() == 1usize && fieldAt(&table[h].decl, first) is Some {
+          return writtenField(at, p, h, w, table, derived, depth, changed);
+        }
+      }
+      case is None {}
+    }
+    var found = entryAt(table, &w.scope, k, first);
+    var base = k;                              // how many names of the scope come before the path's first
+    if found is None && k == 1usize && first == *w.scope[0usize] {
+      found = entryAt(table, &w.scope, 1usize, N_NONE);
+      base = 0usize;
+    }
+    match found {
+      case let Some(c) {
+        // follow the path down as far as parts go; a last name may be a field of the part reached
+        var cur = copyNames(&table[c].path);
+        var h = c;
+        var i = 1usize;
+        while i < p.len() {
+          match entryAt(table, &cur, cur.len(), *p[i]) {
+            case let Some(n) { h = n; cur.push(*p[i]); }
+            case is None {
+              if i + 1usize == p.len() && fieldAt(&table[h].decl, *p[i]) is Some {
+                return writtenField(at, p, h, w, table, derived, depth, changed);
+              }
+              break;
+            }
+          }
+          i = i + 1usize;
+        }
+        if !whole && !has(&w.inside, first) { return asWritten; }
+        // the whole path: for a part of the design's own text, the same place in the copy as made
+        var full = List[u32]();
+        var j = 0usize;
+        if w.home > 0usize && base >= w.home {
+          while j < w.depth + base - w.home && j < w.here.len() { full.push(*w.here[j]); j = j + 1usize; }
+        }
+        else { while j < base { full.push(*w.scope[j]); j = j + 1usize; } }
+        j = 0usize;
+        while j < p.len() { full.push(*p[j]); j = j + 1usize; }
+        return Expr.Path(at, full);
+      }
+      case is None {}
+    }
+    k = k - 1usize;
+  }
+  asWritten
+}
+
+// A name that is a field of the part 'h': its value, read from that part. A value that is not a number, truth, text or
+// place (a material, a shape) is put in only where the design would catch the name, or the field is reached by a path
+fn writtenField(at: Spot, p: &List[u32], h: usize, w: &GivenAt, table: &List[Entry], derived: &List[Derived], depth: u32,
+    changed: &uni u32) Expr {
+  let asWritten = Expr.Path(at, copyNames(p));
+  let name = *p[p.len() - 1usize];
+  var f = 0usize;
+  match fieldAt(&table[h].decl, name) { case let Some(i) { f = i; } case is None { return asWritten; } }
+  if changesAt(&table[h], f, derived) {
+    if *changed == N_NONE { *changed = name; }
+    return asWritten;
+  }
+  let none = List[Bound]();
+  match &table[h].decl.fields[f].value {
+    case let Some(v) {
+      let there = GivenAt(copyNames(&table[h].path), copyNames(&table[h].path), 0usize, 0usize, List[u32]());
+      let value = writtenValue(v, &there, table, derived, true, depth + 1u32, changed);
+      let worked = fold(&value, &none);
+      var plain = false;
+      match &worked {
+        case let Number(n) { plain = true; }
+        case let Truth(t) { plain = true; }
+        case let Text(t) { plain = true; }
+        case let Tuple(t) { plain = true; }
+        case let Path(t) { plain = true; }        // another part, named by its whole path
+        else {}
+      }
+      if plain || p.len() > 1usize || has(&w.inside, name) { worked }
+      else { asWritten }
+    }
+    case is None { asWritten }
+  }
+}
+
+// The values 'args' gives, read where the copy 'd' of 'design' is written; the name of the first field in them that changes,
+// else N_NONE
+fn writtenArgs(args: &uni List[Arg], d: &PartDecl, design: &PartDecl, here: &List[u32], homes: &Homes, table: &List[Entry],
+    derived: &List[Derived]) u32 {
+  var inside = List[u32]();
+  namesIn(&design.fields, &design.children, &uni inside);
+  namesIn(&d.fields, &d.children, &uni inside);
+  var home = 0usize;
+  var depth = 0usize;
+  if homes.len() > 0usize {
+    var pick = homes.len() - 1usize;
+    var h = homes.len();
+    while h > 0usize {
+      h = h - 1usize;
+      let t = &homes[h].text;
+      if !before(&d.at, &t.from) && before(&d.at, &t.to) { pick = h; break; }
+    }
+    home = homes[pick].text.design.len();
+    depth = homes[pick].depth;
+  }
+  let w = GivenAt(lineScope(here, homes, d.at), copyNames(here), home, depth, inside);
+  var changed = N_NONE;
+  let none = List[Bound]();
+  var out = List[Arg]();
+  var i = 0usize;
+  while i < args.len() {
+    let value = writtenValue(&args[i].value, &w, table, derived, false, 0u32, &uni changed);
+    out.push(Arg(args[i].label, fold(&value, &none)));
+    i = i + 1usize;
+  }
+  *args <-> out;
+  changed
+}
+
 // A number of things, in words: "1 value", "3 values"
 fn counted(m: &uni String, n: usize) {
   match json.formatF64(f64.from(n)) {
@@ -2616,7 +2868,7 @@ fn copyOptions(theirs: &List[Arg], env: &List[Bound], own: &List[Arg], mark: u32
 // copy that cannot be made: its design is written below it, or the copies run more than 16 deep ('deep'). 'given' takes the
 // names of the fields whose value is a copy's argument along the way (givenBy)
 fn designWhole(t: usize, table: &List[Entry], libs: &List[u32], mark: u32, names: &Names, deep: &uni bool, depth: u32,
-    given: &uni List[u32], chain: &uni List[usize]) Option[PartDecl] {
+    given: &uni List[u32], chain: &uni List[usize], derived: &List[Derived], changed: &uni u32) Option[PartDecl] {
   if depth > 16u32 { *deep = true; return None; }
   let d = &table[t].decl;
   var here = copyNames(&table[t].path);
@@ -2631,8 +2883,12 @@ fn designWhole(t: usize, table: &List[Entry], libs: &List[u32], mark: u32, names
     case let Some(u) {
       if holdsIt(&table[u].path, &here, d.name) { return Some[PartDecl](copyPart(d)); }
       chain.push(u);
-      match designWhole(u, table, libs, mark, names, deep, depth + 1u32, given, chain) {
+      match designWhole(u, table, libs, mark, names, deep, depth + 1u32, given, chain, derived, changed) {
         case let Some(base) {
+          // what this design gives the one it copies is read where it is written (W639)
+          let noHomes = Homes();
+          let c = writtenArgs(&uni args, d, &base, &here, &noHomes, table, derived);
+          if c != N_NONE { *changed = c; return None; }
           if spareValues(d.name, &callee, &base.fields, &args, names) is Some { return None; }
           givenBy(&base.fields, &d.fields, &args, given);
           return Some[PartDecl](withDifferences(&base, d, &args, mark, names));
@@ -2763,8 +3019,25 @@ fn copied(d: &PartDecl, here: &uni List[u32], table: &List[Entry], libs: &List[u
         if !holdsIt(&table[t].path, &scope, d.name) {
           design = t;
           var deep = false;
-          whole = designWhole(t, table, libs, mark, names, &uni deep, 0u32, &uni given, &uni chain);
-          if whole is None {
+          var changed = N_NONE;
+          whole = designWhole(t, table, libs, mark, names, &uni deep, 0u32, &uni given, &uni chain, derived, &uni changed);
+          match &whole {
+            case let Some(w) {
+              let c = writtenArgs(&uni args, d, w, here, homes, table, derived);
+              if c != N_NONE { changed = c; }
+            }
+            case is None {}
+          }
+          if changed != N_NONE {
+            var m = String.from("'");
+            m.append(names.text(d.name));
+            m.append("' is given '");
+            m.append(names.text(changed));
+            m.append("', a field that changes: a copy's value is read once, when it is built; to follow a changing value, write a calc");
+            unmade = Some[Expr](leftOutKind(d.at, m.view(), names));
+            whole = None;
+          }
+          else if whole is None {
             var m = quoted(&callee, names);
             if deep { m.append(" is a copy of copies more than 16 deep: does a design copy itself?"); }
             else { m.append(" is a copy that cannot be made, so it cannot be copied"); }
@@ -2881,6 +3154,18 @@ fn copied(d: &PartDecl, here: &uni List[u32], table: &List[Entry], libs: &List[u
       while k < dd.fields.len() { if dd.fields[k].name == args[a].label { known = true; } k = k + 1usize; }
       if !known { problems.push(problem(args[a].value.spot(), "the design has no field of that name")); }
       a = a + 1usize;
+    }
+    // a default that makes something (a material, a list) reads the design's other values (W639)
+    let others = without(&env, &changing);
+    var m = 0usize;
+    while m < env.len() {
+      var makes = false;
+      match &env[m].value { case let Call(c) { makes = true; } case let Items(l) { makes = true; } else {} }
+      if makes {
+        let made = fold(&env[m].value, &others);
+        env.set(m, Bound(env[m].name, made));
+      }
+      m = m + 1usize;
     }
     // what rules and functions have put in: the values, but for the fields that change
     let live = without(&env, &changing);
