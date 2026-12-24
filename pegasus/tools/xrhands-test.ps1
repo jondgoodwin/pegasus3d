@@ -8,6 +8,7 @@
 #   2 Jon's path: marker on with B, the Elsewhere card pulled and held (left hand away): it crosses, no stroke is drawn, the marker is
 #              off on the far side, and a pull on the bird there brings it down (the server logs `shot is now`)
 #   3 building: the Build row on, then a crossing: the mode is Using
+#   4 reload:   the menu's Reload in a shared world (W635): the person stands where they stood, joined to the server again
 # -Mutant NAME runs the client with PEGASUS_MUTANT=NAME (pen-takes-cards, marker-stays, build-follows, summon-not-a-pull,
 # pointer-one-frame): the run must then FAIL. Every run is --no-audio and the window is away. Exit 0 only if all passed.
 param([string]$Mutant = '')
@@ -27,7 +28,7 @@ $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
 $failed = 0
 $procs = @()
 $checked = 0
-$wantChecks = 10      # a run that breaks off part-way must not read as a pass
+$wantChecks = 11      # a run that breaks off part-way must not read as a pass
 function Check($what, $ok) { $script:checked++; if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
 function Wait-Text($file, $pattern, $secs, $proc = $null) {
   $end = (Get-Date).AddSeconds($secs)
@@ -80,13 +81,13 @@ try {
     [pscustomobject]@{ proc = $p; out = $so }
   }
   # One client run: the script's steps, the hub as its world, the headset simulator on. Returns the log's path.
-  function Run-Case($tag, [string[]]$steps) {
+  function Run-Case($tag, [string[]]$steps, [string]$world = 'hub.ddd') {
     $sc = Join-Path $tmp "c-$tag.txt"; $log = Join-Path $tmp "c-$tag.out"
     Set-Content $sc (@('wait 3000') + $steps)      # the end of the script quits Pegasus; a `done` line stops the script and does not
     $env:PEGASUS_XR_SIM = $sc
     $env:PEGASUS_BROWSER_FILE = Join-Path $tmp "person-$tag.txt"      # never the person's own bookmarks and history
     if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
-    $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', (Join-Path $dir 'hub.ddd')) -WorkingDirectory $pg `
+    $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', (Join-Path $dir $world)) -WorkingDirectory $pg `
       -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
     Remove-Item Env:PEGASUS_XR_SIM; Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
     $script:procs += $p
@@ -128,6 +129,20 @@ try {
   # --- 3: Building on, then a crossing
   $l = Run-Case 'build' @('button x', 'wait 800', 'aim menu Build', 'pull', 'wait 800', 'button x', 'wait 800', 'aim at 28 112 -100', 'pull', 'wait 6000')
   Check '3 Building on, then a crossing: the mode is Using' (Has $l 'browser: mode Using \(a crossing ends Building\)')
+
+  # --- 4: the menu's Reload in a shared world (W635): the person walks, pulls Reload, and stands where they stood, joined again
+  $l = Run-Case 'reload' @('stick up 700', 'wait 2500', 'say before', 'button x', 'wait 800', 'expect menu', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500') 'galleryg.ddd'
+  $steps = @(Select-String -LiteralPath $l -Pattern 'step \d+ feet \(([-\d.]+), ([-\d.]+), ([-\d.]+)\) yaw ([-\d.]+)')
+  $said = @(Select-String -LiteralPath $l -Pattern '^xrsim: before')
+  $ok4 = $false
+  if ($said.Count -gt 0 -and $steps.Count -gt 1) {
+    $a = @($steps | Where-Object LineNumber -lt $said[0].LineNumber)[-1].Matches[0].Groups
+    $b = $steps[-1].Matches[0].Groups
+    $d = [Math]::Sqrt((1..3 | ForEach-Object { [Math]::Pow([double]$a[$_].Value - [double]$b[$_].Value, 2) } | Measure-Object -Sum).Sum)
+    Write-Output ('reload: before ({0}, {1}, {2}) yaw {3}; after ({4}, {5}, {6}) yaw {7}; {8:n3} m apart' -f $a[1].Value, $a[2].Value, $a[3].Value, $a[4].Value, $b[1].Value, $b[2].Value, $b[3].Value, $b[4].Value, $d)
+    $ok4 = ($d -lt 0.05) -and ($a[4].Value -eq $b[4].Value)
+  }
+  Check '4 Reload keeps the person within 5 cm facing the same way, shuts the menu and joins the server again' ((Ran $l) -and $ok4 -and ((Count $l 'sim: joined as person') -ge 2))
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
