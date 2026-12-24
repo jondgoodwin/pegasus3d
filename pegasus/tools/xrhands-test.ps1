@@ -98,23 +98,23 @@ try {
   $srv = Start-Server 'a'
 
   # --- 1: the menu
-  # (a) the left hand 4 cm from the beam to Go to a world: the pull does the option (the list opens), the menu is not shut
-  $l = Run-Case 'menu' @('button x', 'wait 800', 'expect menu', 'lefthand near 4', 'aim menu Go to a world', 'pull', 'wait 1500', 'expect portal')
-  Check '1a the left hand 4 cm off the beam: the pull does the option (the Find list opens)' ((Ran $l) -and (Has $l 'browser: portal opened'))
+  # (a) the left hand 4 cm from the beam to the world strip (Travel): the pull does the option, the menu is not shut
+  $l = Run-Case 'menu' @('button x', 'wait 800', 'expect menu', 'lefthand near 4', 'aim menu Travel', 'pull', 'wait 1500', 'expect menu')
+  Check '1a the left hand 4 cm off the beam: the pull does the option (Travel opens)' ((Ran $l) -and (Has $l 'browser: menu Travel'))
   # (b) a left-trigger pull on an option does that option
-  $l = Run-Case 'left' @('button x', 'wait 800', 'expect menu', 'aim menu Go to a world', 'pull left', 'wait 1500', 'expect portal')
-  Check '1b a left-trigger pull on an option does it' ((Ran $l) -and (Has $l 'browser: portal opened'))
+  $l = Run-Case 'left' @('button x', 'wait 800', 'expect menu', 'aim menu Travel', 'pull left', 'wait 1500', 'expect menu')
+  Check '1b a left-trigger pull on an option does it' ((Ran $l) -and (Has $l 'browser: menu Travel'))
   # (c) marker on, then X: the menu opens and the marker is off; then a pull reaches the world, no stroke
   $l = Run-Case 'markx' @('marker toggle', 'expect marker on', 'button x', 'wait 800', 'expect menu', 'expect marker off', 'button x', 'wait 800', 'expect closed',
     'aim at 0 350 0', 'pull', 'wait 800', 'expect marker off')
   Check '1c marker on, then X: the menu opens, the marker is off, a pull afterwards draws nothing' ((Ran $l) -and ((Count $l 'marker: stroke') -eq 0))
   # (d) Pamela's garden pulled without scrolling
-  $l = Run-Case 'pamela' @('button x', 'wait 800', 'aim menu Go to a world', 'pull', 'wait 1500', 'expect portal', 'aim portal Pamela', 'pull', 'wait 6000',
+  $l = Run-Case 'pamela' @('button x', 'wait 800', 'aim menu Travel', 'pull', 'wait 800', 'aim menu Showcase', 'pull', 'wait 800', 'aim menu Pamela', 'pull', 'wait 6000',
     'aim at 0 120 -150', 'pull', 'wait 6000')
-  Check '1d Pamela''s garden is pulled in the list without scrolling, its doorway opens, and a pull on that goes in' ((Ran $l) -and (Has $l 'a doorway opens to .*pamela\.ddd') -and (Has $l 'player: crossing to .*pamela\.ddd') -and (Has $l 'player: the person inhabits zone 1'))
-  # (e) Bookmark leaves the menu open and its button says "Bookmarked"
-  $l = Run-Case 'mark' @('button x', 'wait 800', 'expect menu', 'aim menu Bookmark', 'pull', 'wait 800', 'expect menu', 'aim menu Bookmarked')
-  Check '1e Bookmark keeps the world, leaves the menu open and says Bookmarked' ((Ran $l) -and (Has $l 'browser: bookmarked'))
+  Check '1d Pamela''s garden is pulled in Showcase without scrolling, its doorway opens, and a pull on that goes in' ((Ran $l) -and (Has $l 'a doorway opens to .*pamela\.ddd') -and (Has $l 'player: crossing to .*pamela\.ddd') -and (Has $l 'player: the person inhabits zone 1'))
+  # (e) Travel's star keeps the world as a favourite and leaves the menu open
+  $l = Run-Case 'mark' @('button x', 'wait 800', 'expect menu', 'aim menu Travel', 'pull', 'wait 800', 'aim menu Favourite this world', 'pull', 'wait 800', 'expect menu')
+  Check '1e the star keeps the world and leaves the menu open' ((Ran $l) -and (Has $l 'browser: bookmarked'))
 
   # --- 2: Jon's path
   $l = Run-Case 'jon' @('button b', 'wait 300', 'expect marker on', 'aim at 28 112 -100', 'hold on', 'wait 3000', 'hold off', 'aim away', 'wait 12000',
