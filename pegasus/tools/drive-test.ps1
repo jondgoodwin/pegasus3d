@@ -10,10 +10,12 @@ $out = Join-Path $pg 'build\drive'
 New-Item -ItemType Directory -Force $out | Out-Null
 $fail = 0
 function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
-function Run-Script($name, $world, $extra) {
+function Run-Script($name, $world, $extra, $cwd = $pg, $script = (Join-Path $here "drive\$name.drive")) {
   $log = Join-Path $out "$name.log"
-  $p = Start-Process -NoNewWindow $exe -ArgumentList (@('--no-audio', '--world', $world, '--drive', (Join-Path $here "drive\$name.drive"), '--drive-log', $log, '--drive-dir', $out) + $extra) `
-    -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
+  # (a path with a space is quoted: Start-Process joins the list into one line)
+  $argList = @('--no-audio', '--world', $world, '--drive', $script, '--drive-log', $log, '--drive-dir', $out) + $extra | ForEach-Object { if ("$_" -match ' ') { "`"$_`"" } else { $_ } }
+  $p = Start-Process -NoNewWindow $exe -ArgumentList $argList `
+    -WorkingDirectory $cwd -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
   if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; Write-Host "TIMEOUT: $name" }
   Check "$name ran to its end" ((Test-Path $log) -and (Select-String -Path $log -Pattern 'drive: done' -Quiet) -and $p.ExitCode -eq 0)
   Check "${name}: the window's Vulkan run printed no validation error" (-not (Select-String -Path "$log.err" -Pattern 'Vulkan error' -Quiet))
@@ -106,6 +108,46 @@ if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force }
 Remove-Item Env:PEGASUS_MUTANT
 $env:PEGASUS_BROWSER_FILE = $testPerson
 Check 'menu: with menu-shortcut-dead the script FAILS (Ctrl+L opens nothing)' ($p.ExitCode -ne 0 -or -not (Select-String -Path $mlog -Pattern 'drive: done' -Quiet))
+
+# W628: the menu's cards open their worlds wherever Pegasus was started, and a full path typed in the address field opens that world.
+# The start folder is empty (no worlds in it); the web world is served by worldserve over https with a throwaway certificate.
+$empty = Join-Path $out 'empty-start'
+New-Item -ItemType Directory -Force $empty | Out-Null
+$first = Join-Path $here 'fixtures\first.ddd'
+function Door($log) { (Lines $log 'a doorway opens to') -join ',' }
+foreach ($card in 'showcase', 'home') {
+  $l = Run-Script $card $first @() $empty
+  Check "${card} from an empty start folder: a doorway to the island, and through it" ((Door $l) -match 'opens to [A-Za-z]:.*island\.ddd' -and (Lines $l '^player: through the doorway').Count -ge 1)
+}
+$certs = Join-Path $out 'certs'
+$null = & (Join-Path $here 'selfsigned.ps1') $certs
+$sOut = Join-Path $out 'serve.out'
+$server = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), (Join-Path $here 'fixtures'), '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
+  -RedirectStandardOutput $sOut -RedirectStandardError (Join-Path $out 'serve.err') -PassThru -NoNewWindow
+try {
+  $port = $null
+  for ($i = 0; $i -lt 50 -and -not $port; $i++) { Start-Sleep -Milliseconds 200; if ((Get-Content $sOut -Raw -ErrorAction SilentlyContinue) -match ' on (\d{3,5})') { $port = $Matches[1] } }
+  $env:PEGASUS_TEST_TRUST_CA = Join-Path $certs 'cert.pem'
+  $web = "https://127.0.0.1:$port/first.ddd"
+  $l = Run-Script 'showcase-web' $web @() $empty (Join-Path $here 'drive\showcase.drive')
+  Check 'showcase from a web world: the doorway is to the island file on this computer, and through it' ((Door $l) -match 'opens to [A-Za-z]:.*island\.ddd' -and (Lines $l '^player: through the doorway').Count -ge 1)
+  # A: a full path, in a folder with a space in its name, typed in the menu's address field; then Back
+  $there = Join-Path $out 'a world\there.ddd'
+  New-Item -ItemType Directory -Force (Split-Path $there) | Out-Null
+  Copy-Item (Join-Path $here 'fixtures\portalb.ddd') $there -Force
+  $typed = $there -replace '\\', '/'
+  $steps = Join-Path $out 'typed-path.drive'
+  Set-Content $steps @('wait-log arrival: all parts drawn', 'wait 300', 'key esc', 'wait-log shell: menu open', 'wait 400', 'key ctrl-l', 'wait 500',
+    "type $typed", 'wait 300', 'shot typed-path.bmp', 'key enter', 'wait-log player: the person inhabits zone 1', 'wait 2000',
+    'key esc', 'wait 800', 'click 640 182', 'wait 600', 'click 352 250', 'wait 6000', 'shot typed-back.bmp')
+  $l = Run-Script 'typed-path' $web @() $empty $steps
+  $went = Lines $l "browser's panel travels to"
+  Check 'typed path: the person went to the local world and arrived' (($went -join ',') -match ([regex]::Escape($typed)) -and (Lines $l '^player: the person inhabits zone 1').Count -ge 1)
+  Check 'typed path: Back returned to the web world' ($went.Count -eq 2 -and $went[-1] -match [regex]::Escape($web))
+} finally {
+  Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
+  Remove-Item Env:PEGASUS_TEST_TRUST_CA -ErrorAction SilentlyContinue
+}
 
 # The sign-in sheet, typed on the desktop sheet: its own test
 & pwsh -NoProfile -File (Join-Path $here 'sheet-desk-test.ps1')
