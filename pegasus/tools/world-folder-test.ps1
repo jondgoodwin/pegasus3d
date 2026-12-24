@@ -161,6 +161,8 @@ try {
   else {
     $h = Open-World "https://127.0.0.1:$port/plain/" 'https' -steps 60
     Check 'a folder at a web address: not opened, said once' ((Count $h.out 'a world that is a folder is not opened from a web address yet') -eq 1)
+    $h = Open-World "https://127.0.0.1:$port/plain" 'https-bare' -steps 60
+    Check "the same with no '/' at the address's end" ((Count $h.out 'a world that is a folder is not opened from a web address yet') -eq 1)
   }
 } finally {
   if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
