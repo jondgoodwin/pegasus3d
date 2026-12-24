@@ -49,7 +49,7 @@ SemiBold text of the same surface, by `Kit.render` onto the surface's texture.
   re-render of a panel decodes and uploads nothing (`PictureSources.decodes`, `Kit.uploads` count them).
 - **Absent means nothing.** `Kit.hasPicture(path)` is false for a file that is not there or does not decode; `image` then draws
   nothing, and the caller draws its fallback.
-- **Two pictures are wired in.** `webIconPath()`: the Web 3D icon, `pegasus/data/pegicon.png`. `personPicturePath()`: the person's
+- **Two pictures are wired in.** `webIconPath()`: the web3d mark, `pegasus/data/web3dmark.png`. `personPicturePath()`: the person's
   own picture, `person-picture.png` in their `.pegasus` folder, read at run time from there and nowhere else. **A personal
   picture is never copied into the repository, a test fixture or a log**; the checks do not open it. The menu proof does, on a
   developer's machine, to show the picture; `PEGASUS_PERSON_PICTURE` (a developer's override, not a world word) names another file
@@ -66,7 +66,7 @@ The headset's menu is laid out like a desktop app's, on one grid. Its items, the
 how they look changed. The desktop's menu (`chrome.cone`, `overlay.cone`: a list) shares no layout code with it, so only the
 headset's changed.
 
-- **The header**, 64 pixels tall, above a 1-pixel divider: on the left the Web 3D icon (`pegicon.png`, 32 square); beside it the
+- **The header**, 64 pixels tall, above a 1-pixel divider: on the left the web3d mark (`web3dmark.png`, 32 square); beside it the
   world's name (title size, SemiBold) with its address under it (small, dim), the same two values the wrist panel shows
   (`XrPanels.info`, set by `setInfo`), cut with `xrFit` to 312 pixels; on the right the person in a circle of 32. With their picture
   (`personPicturePath()`, drawn round over the disc) when `Kit.hasPicture` says it can be read; else the first letter of their name
