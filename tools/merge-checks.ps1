@@ -4,7 +4,8 @@
 # conformance run and the island browser's build and checks, for a run of everything.
 # -Since runs only what covers the change since a git ref (the ref to the working tree, and the untracked files), as picked by
 # tools\pick-checks.ps1: nothing for documents, the changed worlds opened off screen, the test scripts that cover the change, a
-# changed program built and checked, and the default check above for anything else.
+# changed program built and checked, a changed library's tests and the programs that use it, and the default check above for
+# anything else.
 # Usage: pwsh -NoProfile -File tools\merge-checks.ps1 [-Compiler <cone tree>] [-LogDir <dir>] [-Full | -Since <git ref> [-List]]
 #   -Compiler  the Cone tree whose conec, conestd and congo build (default: what tools\coneenv.ps1 decides)
 #   -LogDir    one log per step (default <tree>\build\merge-checks)
@@ -33,7 +34,7 @@ if ($Since) {
   Write-Output "since ${Since}: $(if ($picks.Why.Count) { 'picked' } else { 'nothing changed' })"
   $picks.Why | ForEach-Object { "  $_" }
   foreach ($t in $picks.ByHand) { "  by hand, not run: $t" }
-  "  to build: $($picks.Build -join ', '); --checks: $($picks.Checks -join ', '); scripts: $($picks.Tests -join ', ')"
+  "  library tests: $($picks.Libs -join ', '); to build: $($picks.Build -join ', ');--checks: $($picks.Checks -join ', '); scripts: $($picks.Tests -join ', ')"
   if ($List) { exit 0 }
 }
 if ($Compiler) { $env:CONE_ROOT = [IO.Path]::GetFullPath($Compiler).TrimEnd('\') }
@@ -63,7 +64,7 @@ $script:n = 0
 # $Judge (given the log and the exit code, returns lines saying what is wrong) decides the step instead of the exit code.
 function Step([string]$Name, [string]$Needs, [string]$Prog, [string[]]$ArgList, [string]$Cwd, [scriptblock]$Judge) {
   $script:n++
-  $lim = if ($Name -like 'build-*') { $buildMin } else { $limitMin }
+  $lim = if ($Name -match '^(build|test)-') { $buildMin } else { $limitMin }   # (a library's tests build it first)
   $log = Join-Path $LogDir ('{0:D2}-{1}.log' -f $script:n, $Name)
   $sw = [Diagnostics.Stopwatch]::StartNew()
   $rc = 1
@@ -107,6 +108,12 @@ function Test-Opened([string]$World, [string]$Log, [int]$Rc) {
   $wrong
 }
 
+# 0. the changed libraries' own tests (test.ps1 where one has it)
+foreach ($l in @(if ($picks) { $picks.Libs })) {
+  $f = "$tree\$l\test.ps1"
+  if (Test-Path -LiteralPath $f) { Step "test-$l" $f $pwsh @('-NoProfile', '-File', "`"$f`"") "$tree\$l" }
+  else { Step "test-$l" $congo $py @($congo, 'test', '--release') "$tree\$l" }
+}
 # 1. builds (the build scripts' own settings; congo's exit code is the step's; no hub refresh). An up-to-date program is only checked.
 $checks = if ($picks) { $picks.Checks } else { 'pegasus', 'server' }
 $build = if ($picks) { $picks.Build } else { 'pegasus', 'server', 'accountservice' }

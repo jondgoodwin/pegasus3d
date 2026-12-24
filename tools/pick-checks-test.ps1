@@ -19,12 +19,32 @@ Add-File 'pegasus/tools/helper.py'
 Add-File 'pegasus/tools/alone.py'
 Add-File 'pegasus/tools/fixtures/f.ddd'
 Add-File 'accountservice/door-mail-test.ps1'
+# packages: base is used by mid and core (so by pegasus, the guide browser and the server), auth by the account service only
+function Add-Package([string]$Name, [string]$Imports, [string]$Output = 'library') {
+  Add-File "$Name/congo.toml" "[package]`nname = `"$Name`"`noutput = `"$Output`""; Add-File "$Name/src/$Name.cone" $Imports
+}
+Add-Package 'base' 'import stdio use *;'
+Add-Package 'mid' "// import auth;`nimport    base   use *;   // import core"
+Add-Package 'core' 'pub import base.part use Thing;'
+Add-Package 'auth' 'import libc;'
+Add-Package 'pegasus' 'import libc; import mid use * but X;' 'executable'
+Add-Package 'pegasusserver' 'import core;' 'executable'
+Add-Package 'accountservice' 'import auth use *' 'executable'
+Add-Package 'guidebrowser' 'pub import mid;' 'executable'
+Add-Package 'browser' 'import base;' 'executable'
+Add-File 'base/tests/t.cone' 'import auth;'
+Add-File 'mid/tests/t.cone'
+Add-File 'core/test.ps1'
+Add-File 'auth/tests/t.cone' 'import base;'
+Add-Package 'lone' ''
+Add-File 'tools/behaviour-baseline/g.log'
+Add-File 'tools/checkworlds-expected/nosuch.txt'
 
 $script:bad = 0
 # the picks as one line, empty parts left out
 function Format-Picks($p) {
   @(if ($p.Whole) { 'whole' }
-    foreach ($k in 'Worlds', 'Conformance', 'Tests', 'ByHand', 'Checks', 'Build') { if ($p.$k.Count) { "$k=$(@($p.$k | ForEach-Object { ($_ -split '/')[-1] }) -join ',')" } }) -join ' '
+    foreach ($k in 'Worlds', 'Conformance', 'Tests', 'ByHand', 'Libs', 'Checks', 'Build') { if ($p.$k.Count) { "$k=$(@($p.$k | ForEach-Object { ($_ -split '/')[-1] }) -join ',')" } }) -join ' '
 }
 function Check([string]$Name, [string[]]$Changed, [string]$Want) {
   $got = Format-Picks (Get-CheckPicks $Changed $tree)
@@ -55,6 +75,19 @@ Check 'its fake relay' @('accountservice/tools/fake-smtp.py') 'Tests=door-mail-t
 Check 'guide browser source' @('guidebrowser/src/g.cone') 'Tests=checkhashes.py Build=guide'
 Check 'a guide shim' @('guidebrowser/shim/deskshim.c') 'Tests=checkhashes.py Build=guide'
 Check 'island browser source' @('browser/src/b.cone') 'Checks=browser Build=browser'
+Check 'a library: its tests, and every program that uses it, through another library too (never the island browser)' @('base/src/b.cone') 'Tests=checkhashes.py Libs=base Checks=pegasus,server Build=guide,pegasus,server'
+Check 'a library used by one program' @('auth/src/a.cone') "Tests=$acct Libs=auth Build=accountservice"
+Check 'a library test or test.ps1: its tests only' @('base/tests/t.cone', 'core/test.ps1') 'Libs=base,core'
+Check 'a library nothing uses, with no tests' @('lone/congo.toml') ''
+Check 'leftovers pick nothing' @('mutant-w1.ps1', 'build-w2.ps1', 'src/x.cpp', 'pegasus3d.vcxproj', '.gitignore', 'tools/release/release.ps1', 'browser/shots/a.png', 'base/examples/e.cone', 'guidebrowser/tools/x.py') ''
+Check 'what checkhashes reads, and itself' @('tools/mesh-hashes-pegasus/tree.txt') 'Tests=checkhashes.py Build=guide'
+Check 'saved results of a guide world' @('tools/behaviour-baseline/g.log', 'tools/checkworlds-expected/nosuch.txt') 'Conformance=g Build=guide,pegasus'
+Check 'the deploy scripts' @('tools/deploy/units/x.service') 'Tests=test-deploy.ps1'
+Add-File 'odd/congo.toml' 'output = "library"'; Add-File 'odd/src/o.cone' 'import "base";'
+Check 'an import that cannot be read' @('base/src/b.cone') "whole Libs=base $all"
+Add-File 'odd/src/o.cone' 'import libc;'
+Add-Package 'newprogram' 'import base;' 'executable'
+Check 'used by a program with no checks' @('base/src/b.cone') "whole Libs=base $all"
 Check 'the picker itself' @('tools/pick-checks.ps1') "whole Tests=pick-checks-test.ps1 $all"
 Check 'testenv is machinery' @('pegasus/tools/testenv.ps1') "whole Tests=window-away-check.ps1 $all"
 Check 'a mixed change: nothing lowers the whole check' @('README.md', 'conescript/src/x.cone', 'pegasus/worlds/a.ddd', 'guidebrowser/worlds/g.ddd') "whole Worlds=a Conformance=g Tests=a-test.ps1 Checks=pegasus,server Build=accountservice,guide,pegasus,server"
