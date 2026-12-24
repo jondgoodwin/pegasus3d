@@ -36,3 +36,5 @@ Walks s20 (middle) and s21 (hugging the wall) both reach the landing, feet y 16.
 ## Stage 2 DONE (second agent). Handed back here.
 Full red walk b3 (w-bands, r-bands.json): grass, door, stair, landing, gallery once round, 4 railing pushes held, down, grass. Pictures C:\src\zz-lighthouse\climb\. Evening copy remade (LAMPS 13.77 / 12.77). Both open 38 parts, 0 problems, 0 dropped, 0 left out.
 Left: stage 3 stone walk (routes.py class Tower style 0; needs a scratch arrival on the stack top; door sill is 0.65 above the rock with no steps, so it cannot be entered until the ramp or two steps), 4 ramp + causeway, 5 costs before/after, report, delete this file.
+Quality-pass fixes: middle outside step (rises 0.2 at most), ramp/landing faces 1.2 cm inside, stale comments. Re-walked: b4 (full), s22 (hugging) reach the landing.
+Still open from that pass: no window above step 38 (top turn and a half); walls ~0.5 m and treads ~1.08 m wide in the draw-in; C:\src\zz-lanes\629\asks.json.
