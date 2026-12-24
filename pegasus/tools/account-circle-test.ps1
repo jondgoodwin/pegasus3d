@@ -6,7 +6,7 @@
 # tab-order-skips and paste-one-box, which must make the register run fail.
 # -Mutants adds the run broken on purpose (who-ignored), which the test must see. A merge does not run it: whoever changes this test runs it
 # once with -Mutants and puts the log in their report.
-param([string]$Scale = '1.0', [switch]$Big, [switch]$ShotsOnly, [switch]$Mutants)# -Big: a 1920x1080 window; -ShotsOnly: only the sign-in run (the world, strip and card shots of the report, in build\drive)
+param([string]$Scale = '1.0', [switch]$Big, [switch]$ShotsOnly, [switch]$Mutants)     # -Big: a 1920x1080 window; -ShotsOnly: only the sign-in run (the world, strip and card shots of the report, in build\drive)
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 $root = Split-Path -Parent $pg
