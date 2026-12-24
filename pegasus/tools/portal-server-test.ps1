@@ -14,9 +14,7 @@
 # Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
 #    -ServerHost: how the pointer writes the server's host (W162): 'localhost' (the default), '127.0.0.1', or any name that reaches this machine.
 #    Every run is made with --no-audio.
-# -Mutants adds the run broken on purpose (run-bad-pointer), which the test must see. A merge does not run it: whoever changes this test
-# runs it once with -Mutants and puts the log in their report.
-param([int]$Runs = 3, [switch]$Latency, [string]$ServerHost = 'localhost', [switch]$Mutants)
+param([int]$Runs = 3, [switch]$Latency, [string]$ServerHost = 'localhost')
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
@@ -180,13 +178,11 @@ try {
   }
   # a crossing into a world whose pointer is bad is cancelled with the reason, not run whole
   # the mutant that runs a world with a bad pointer whole must be caught by the checks above (the world opens: no refusal)
-  if ($Mutants) {
-    $env:PEGASUS_MUTANT = 'run-bad-pointer'
-    $om = Run-Outcome "$base/bad1.ddd"
-    Remove-Item Env:\PEGASUS_MUTANT
-    Log-Case 'mutant' $om
-    Check 'the mutant run-bad-pointer is caught (the world opens when it should not)' (($om -notmatch 'The world does not open') -and ($om -match 'loader: world'))
-  }
+  $env:PEGASUS_MUTANT = 'run-bad-pointer'
+  $om = Run-Outcome "$base/bad1.ddd"
+  Remove-Item Env:\PEGASUS_MUTANT
+  Log-Case 'mutant' $om
+  Check 'the mutant run-bad-pointer is caught (the world opens when it should not)' (($om -notmatch 'The world does not open') -and ($om -match 'loader: world'))
   Set-Content -Path (Join-Path $dir 'portalsa-bad.ddd') -Value ($aText -replace 'to: portalsb\b', 'to: "bad1.ddd"') -NoNewline
   $env:PEGASUS_CROSS_LIMIT_MS = '4000'
   $o8 = & $exe --no-audio --world "$base/portalsa-bad.ddd" --steps 900 --no-proximity --cross-at 60 2>&1 | Out-String
