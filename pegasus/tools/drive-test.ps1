@@ -169,6 +169,15 @@ try {
     $asked = @(Lines $l '^(player: zone|loader:|fetch:).*there\.ddd')
     Check "${door}: the file on this computer was not opened" ($asked.Count -ge 1 -and @($asked | Where-Object { $_ -notmatch 'https://127\.0\.0\.1' }).Count -eq 0 -and (Lines $l '^player: the person inhabits zone').Count -eq 0)
   }
+  # the mutant portal-opens-local (a portal's 'to' is taken as written): the loader is given the file on this computer, and the check above sees it
+  $steps = Join-Path $out 'local-door-mutant.drive'
+  Set-Content $steps @('wait-log arrival: all parts drawn', 'wait 1500', 'key right down', 'wait 800', 'key right up', 'wait 500', 'key w down', 'wait 5000', 'key w up')
+  $env:PEGASUS_MUTANT = 'portal-opens-local'
+  $keep = $fail
+  $l = Run-Script 'local-door-mutant' "https://127.0.0.1:$port/local-door.ddd" @() $empty $steps
+  $fail = $keep
+  Remove-Item Env:PEGASUS_MUTANT
+  Check 'local-door MUTANT portal-opens-local: the loader was given the local file, and the test sees it' (@(Lines $l '^(player: zone|loader:|fetch:).*there\.ddd' | Where-Object { $_ -notmatch 'https://' }).Count -ge 1)
 } finally {
   Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
   Remove-Item Env:PEGASUS_TEST_TRUST_CA -ErrorAction SilentlyContinue
