@@ -76,12 +76,14 @@ pub struct WorldBakeJob {
   pub slot: u32;
   pub world: String;
   pub early: bool;
+  /// The cut-off of the material that asked, which the set's colour chain is built for.
+  pub cutoff: f32;
 }
 
-/// What a worker's bake of a world function gave: the set for Render if `made`, else why not, and the line to print.
+/// What a worker's bake of a world function gave: the set, without its mip chains, if `made`, else why not, and the line to print.
 pub struct WorldBaked {
   pub made: bool;
-  pub content: TextureSetContent;
+  pub set: RawTextureSet;
   pub why: String;
   pub line: String;
 }
@@ -193,8 +195,7 @@ actor Worker {
       }
       else {}
     }
-    let bytes = colour.pixels.len() + normal.pixels.len() + orm.pixels.len();
-    WorldBaked(made, TextureSetContent(key, colour, normal, orm, bytes), why, line)
+    WorldBaked(made, RawTextureSet(key, colour, normal, orm), why, line)
   }
 
   /// Bakes the island's land, once for a world: the island that Sim stands on and the grids that the renderer draws it from.
@@ -412,36 +413,54 @@ actor Writer {
 // PATTERN_VERSION). An image the world holds (`imageFile(...)`) is fetched from beside the world (`siblingOf`), each file read for
 // its header before any decoding (imagefile.cone: 4096 x 4096 pixels, 16 MB) and decoded here, never on the Loader's loop. The set goes
 // to Render as a TextureSetContent; the answer is why it was not made, "" when it was (the part then keeps its colour).
+// W554: every set, however it was made (the two above, a source's, a world function's bake), gets its mip chains here, in
+// `chainAndSend`, off the Loader's loop and off Render's frame: the host's `TextureChainer` builds them.
 actor SetMaker {
   fetcher: Fetcher;
+  /// Builds a set's mip chains (`useChainer`); `noChains` until the Loader is given one.
+  chainer: TextureChainer;
   /// How many sets were made, and how many refused (the checks).
   made: u64;
   refused: u64;
 
-  fn init(self: &new, web: WebFetch) { *self = Self(Fetcher(web), 0u64, 0u64); }
+  fn init(self: &new, web: WebFetch) { *self = Self(Fetcher(web), &noChains, 0u64, 0u64); }
 
-  /// The set a recipe makes, at its resolution, sent to Render under `key`; `folder` is the pattern cache's folder.
-  pub async fn recipe(self, key: ContentKey, req: TextureReq, folder: String, render: RenderSink) String {
+  /// Gives the SetMaker what builds the chains of every set it sends from now on.
+  pub async fn useChainer(self, builder: TextureChainer) { chainer = builder; }
+
+  // The one place a set gets its chains and is sent to Render, so that no sender can leave the chains out
+  fn chainAndSend(self: &uni, raw: RawTextureSet, cutoff: f32, render: RenderSink) {
+    render.textureSet(chainer(&raw, keyCutoff(cutoff)));
+  }
+
+  /// A set made elsewhere (the source's, or a world function's bake): chained and sent to Render. Answers once it is sent.
+  pub async fn send(self, raw: RawTextureSet, cutoff: f32, render: RenderSink) bool {
+    self.chainAndSend(raw, cutoff, render);
+    true
+  }
+
+  /// The set a recipe makes, at its resolution, sent to Render under `key` with its chains built for `cutoff`; `folder` is the
+  /// pattern cache's folder.
+  pub async fn recipe(self, key: ContentKey, cutoff: f32, req: TextureReq, folder: String, render: RenderSink) String {
     var r = req.recipe;
     var log = PatternCacheLog.make();
     let set = loadOrBake(&r, req.texelsPerMetre, folder.view(), &uni log);
     let colour = mapOfTexel(&set.baseColor);
     let normal = mapOfTexel(&set.normal);
     let orm = mapOfTexel(&set.orm);
-    let bytes = colour.pixels.len() + normal.pixels.len() + orm.pixels.len();
     made = made + 1u64;
     var line = String();
     line <- "loader: pattern set ", key, ": ", u64.from(log.loaded), " read from the cache, ", u64.from(log.baked), " baked\n";
     printStr(line.view());
     if log.note.len() > 0usize { printStr(log.note.view()); printStr(String.from("\n").view()); }
-    render.textureSet(TextureSetContent(key, colour, normal, orm, bytes));
+    self.chainAndSend(RawTextureSet(key, colour, normal, orm), cutoff, render);
     String()
   }
 
   /// The set an image makes: the colour file, and the normal and ORM files if the world named them (`names`: the three file names,
-  /// "" for none), each beside `world`; sent to Render under `key`. A file that is missing, not a PNG or over the limits refuses
-  /// the whole set, and the answer says which file and why.
-  pub async fn image(self, key: ContentKey, names: List[String], world: String, render: RenderSink) String {
+  /// "" for none), each beside `world`; sent to Render under `key` with its chains built for `cutoff`. A file that is missing, not a
+  /// PNG or over the limits refuses the whole set, and the answer says which file and why.
+  pub async fn image(self, key: ContentKey, cutoff: f32, names: List[String], world: String, render: RenderSink) String {
     var colour = noMap();
     var normal = noMap();
     var orm = noMap();
@@ -471,9 +490,8 @@ actor SetMaker {
       if which == 0usize { colour = map; } else if which == 1usize { normal = map; } else { orm = map; }
       which = which + 1usize;
     }
-    let bytes = colour.pixels.len() + normal.pixels.len() + orm.pixels.len();
     made = made + 1u64;
-    render.textureSet(TextureSetContent(key, colour, normal, orm, bytes));
+    self.chainAndSend(RawTextureSet(key, colour, normal, orm), cutoff, render);
     String()
   }
 
@@ -651,9 +669,11 @@ pub actor Loader {
       UsedFiles(), 0usize, List[bool](), List[String](), &noTextureSets, TextureSetAsks.make(), SetMaker(web), List[WorldBakeJob](), 0u32);
   }
 
-  /// Gives the Loader the source of the texture sets that materials name by `surface.setKey`; a set is sent to Render once, before
-  /// the first material that names it. Call it before the world is opened.
-  pub async fn useTextureSets(self, source: TextureSetSource) { sets = source; }
+  /// Gives the Loader the source of the texture sets that materials name by `surface.setKey` (`noTextureSets` for none) and
+  /// `builder`, which builds the mip chains of every set it sends to Render, however the set was made; a set is sent once for each
+  /// cut-off of the materials that name it. Call it before the world is opened, with a source or without one: without `builder`
+  /// the sets are sent with no chains and drawn plain.
+  pub async fn useTextureSets(self, source: TextureSetSource, builder: TextureChainer) { sets = source; maker.useChainer(builder); }
 
   /// Gives the server keys that the opened world's manifest named, current first; none if it named none or did not come over https or
   /// from this machine.
@@ -1372,7 +1392,6 @@ pub actor Loader {
     let world = job.world.clone();
     var got = await worker.bakeTexture(job.slot, key, String.from(folder.view()));
     busy.set(w, false);
-    bakesOut = bakesOut - 1u32;
     if got.line.len() > 0usize {
       var line = String.from("loader: ");
       line.append(got.line.view());
@@ -1381,15 +1400,17 @@ pub actor Loader {
     }
     if got.made {
       if !gone {
-        var content = TextureSetContent(0u64, noMap(), noMap(), noMap(), 0usize);
-        content <-> got.content;
-        render.textureSet(content);
+        var raw = RawTextureSet(0u64, noMap(), noMap(), noMap());
+        raw <-> got.set;
+        self.pump();                                          // (the worker is free while the chains are built)
+        _ = await maker.send(raw, job.cutoff, render);
       }
     } else {
       var why = String.from("textured: ");
       why.append(got.why.view());
       self.imageProblem(world.view(), key, why);
     }
+    bakesOut = bakesOut - 1u32;                               // (only now: the set is sent, so no count Render gets reaches 0 before it)
     render.pictures(u32.from(bakes.len()) + bakesOut);        // (after the set, so a shot that sees 0 has it)
     self.pump();
     self.tellLanded();
@@ -1560,15 +1581,15 @@ pub actor Loader {
 
   /// Loader -> Loader (event, W552): makes the texture set `key` that a material of the world `world` asked for, a recipe or an image
   /// (`names`: its three file names). A set that cannot be made leaves its parts plain and is said.
-  pub async fn setJob(self, key: ContentKey, req: TextureReq, names: List[String], world: String) {
+  pub async fn setJob(self, key: ContentKey, cutoff: f32, req: TextureReq, names: List[String], world: String) {
     if gone || simOnly { return; }
     var why = String();
     if req.kind == TEX_RECIPE {
       var folder = cacheFolder();
       folder.append("/patterns");
-      why = await maker.recipe(key, req, folder, render);
+      why = await maker.recipe(key, cutoff, req, folder, render);
     } else {
-      why = await maker.image(key, names, world.clone(), render);
+      why = await maker.image(key, cutoff, names, world.clone(), render);
     }
     if why.len() > 0usize { self.imageProblem(world.view(), key, why); }
   }
@@ -1576,11 +1597,12 @@ pub actor Loader {
   /// W552: how many texture sets were made and sent, and how many refused (made * 1000000 + refused; the checks).
   pub async fn setCounts(self) u64 { await maker.counts() }
 
-  /// Sends Render the texture set `setKey` names, if it names one that the source has and Render has not been sent.
-  fn sendTextureSet(self: &uni, setKey: u64) {
-    match setToSend(&uni asks.sent, sets, setKey) {
-      case let Some(set) { render.textureSet(set); }
-      case is None[TextureSetContent] {}
+  /// Has the SetMaker chain and send Render the texture set `setKey` names, if it names one that the source has and that has not
+  /// been given at this cut-off.
+  fn sendTextureSet(self: &uni, setKey: u64, cutoff: f32) {
+    match setToSend(&uni asks.sent, sets, setKey, cutoff) {
+      case let Some(set) { maker.send(set, cutoff, render); }
+      case is None[RawTextureSet] {}
     }
   }
 
@@ -1592,7 +1614,8 @@ pub actor Loader {
       if isMaterial {
         // a material key gives Render the material; Sim has no use for it
         if !simOnly {
-          sendTextureSet(p.material.surface.setKey);
+          let cutoff = p.material.surface.cutoff;       // (W554: a set's colour chain is built for it, so it travels with each job)
+          sendTextureSet(p.material.surface.setKey, cutoff);
           var content = materialContentOf(key, &p, shader);          // W552: a material that asks for a texture (a recipe, or an image the world holds): its set is made beside, off this loop, and
           // goes to Render when it is ready; the material is drawn plain until then. An image's key also holds the world's address
           // (another world's `logo.png` is another image), and each set is asked for once.
@@ -1603,18 +1626,18 @@ pub actor Loader {
           if req.kind != TEX_NONE {
             var setKey = p.material.surface.setKey;
             if req.kind == TEX_IMAGE { setKey = worldSetKey(setKey, pendingWorld.view()); content.look.surface.setKey = setKey; }
-            if !(req.kind == TEX_IMAGE && p.imageNames.len() == 0usize) && asks.ask(setKey) {
+            if !(req.kind == TEX_IMAGE && p.imageNames.len() == 0usize) && asks.ask(setKey, cutoff) {
               if req.kind == TEX_WORLD {
                 // W555: a world's own function: a Worker's job, after the builds near the arrival
                 match core.recipeFor(key) {
                   case let Some(r) {
-                    bakes.push(WorldBakeJob(setKey, r.slot, pendingWorld.clone(), earlyOnly.contains(&key)));
+                    bakes.push(WorldBakeJob(setKey, r.slot, pendingWorld.clone(), earlyOnly.contains(&key), cutoff));
                     render.pictures(u32.from(bakes.len()) + bakesOut);        // (before the material, so no shot slips between)
                   }
                   case is None[Recipe] {}
                 }
               } else {
-                selfactor.setJob(setKey, p.material.texture, p.imageNames.clone(), pendingWorld.clone());
+                selfactor.setJob(setKey, cutoff, p.material.texture, p.imageNames.clone(), pendingWorld.clone());
               }
             }
           }
