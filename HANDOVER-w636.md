@@ -37,3 +37,29 @@ The written form `import "p";` / `import NAME: "p";` is the brief's (Jon's, 24 D
 Judgement calls so far: a file's set is walled if any importer walls it; a single-thing file's top-level imports go inside the
 thing; `WorldFiles.add` still merges files added without import; an outside design's mistake is told at its own line rather
 than as "cannot be made from the design it copies"; reader tests went into files.cone to reuse its dumper.
+
+---- lane 6169 (24 Dec) ---- (read this over the NEXT list above)
+DONE since 6161
+- BA addition 1: clashes() now asks `seen` of each place field (understand.cone); tests importLocals in conescript/tests/files.cone
+  (failing before: C:\src\zz-lanes\6169\t1.log; passing: t4.log, 26/26 after merging master with W639).
+- Loader (design item 8): worldfetch.cone sourceOf / hasImports / importsRefusal / goesUp, WorldSource{imports, files[].place};
+  folder form removed (readFolderSource, readSourceNow, folderRefusal, siblingOf's folder branch, watchFolder). isFolder stays
+  only to say "a folder: open the main file in it". loaderactor openWorld reads the closure after worldUses; pegasus.cone count,
+  simactor edit refusal, pegasusserver refusal; '..' refused for web worlds (image names, card preview).
+  Mutant renamed: import-workers-main-only. parser: a one-text world tells "imports cannot be fetched yet" once.
+  Renamed importKey (was placeKey, clashed with partbuild); placeFolder, placeName private.
+- pegasus and pegasusserver BUILD (build-peg.log, build-srv.log in C:\src\zz-lanes\6169). NOTHING has been run with pegasus.exe yet.
+
+NEXT
+1. Replace pegasus/tools/world-folder-test.ps1 (tests the removed folder form, will FAIL now; merge-checks picks it) with
+   import-test.ps1, "# Covers: pegasuscore/src/worldfetch.cone": reuse its harness (Open-World, Same-World, Check, worldserve https);
+   cover lodge main + 4 pieces, two in a subfolder (acceptance 6: 0 left out, same parts/keys/mesh hashes, opening times, shots with
+   --shot); acceptance 1 (two worlds, a marketplace, one item 3 times, a shot each), 2, 4 (one "loader: imported" line per file),
+   7, 8 (two main files in one folder), refusals (folder, --join, served, edit, worldState, https imports told once), the mutant.
+2. Real case: C:\src\pegasus3d-wt-644 (read only; copy to scratch): pegasus/marketplace/{furniture.ddd,lighthouses.ddd,...},
+   items each with try/try.ddd, pegasus/worlds/island.ddd (and worlds/island/). 0 problems, parts as today's one file.
+3. Run pegasus/tools/drive-address-test.ps1, uses-test.ps1, manifest-test.ps1; meshhash + messages on three one-file worlds (acc. 9).
+4. Docs: content-language.md, isolation.md, arrival.md, pegasus/doc/actors/loader.md (W615 entry at line ~109 is now false).
+5. Cheap if possible: "no part of that name is beside this loop" gets no wall explanation.
+6. Then quality-pass.md, merge-checks -Since master.
+Watch: with imports only the main file is watched (judgement call).
