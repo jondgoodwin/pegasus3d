@@ -27,3 +27,8 @@ A geometry change in the ddd must be matched in routes.py (class Tower) and the 
 
 ## Left
 Fix the stick; finish the red walk (up, once round the gallery, four railing pushes, down to the grass); stone tower route; ramp (brief item 10, same seg/wedge primitive) and causeway (11); evening copy (LAMPS in make-lighthouse-evening.py: stone 12.12+1.65=13.77, bands 11.12+1.65=12.77, then run it; it is NOT updated, so lighthouse-evening.ddd no longer matches); pictures in C:\src\zz-lighthouse\climb\; costs before/after; report C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\lane-lighthouse-climb-report-2026-12-24.md; quality pass. No picture of the new towers has been looked at (lantern light 500 cd, lining textures, window frames, door leaf, brackets all unjudged).
+
+## Second agent, 24 Dec: stage 1 DONE (stick cured)
+Causes: (1) the lining leans in (draws to 1.25 near the top); a head against it, or a wall lantern, stops a body; (2) a body pressed to the wall stops at any riser (the walker's step-up fails).
+Cures: skirting along the wall at walkR (head clear), lanterns flat and solid:false (group 11/10), treads solid:false with a hidden ramp (group 12, part stairWalk, the walked surface), landing 45 deg thin plate.
+Walks s20 (middle) and s21 (hugging the wall) both reach the landing, feet y 16.198 (= 5.1 + 11.12). walker.py aborts at a stick (shots stick-*.png). bash go.sh WORLD ROUTE TAG. routes.py: upb, hug, slide, bands.
