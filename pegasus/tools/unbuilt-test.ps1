@@ -72,7 +72,7 @@ Write-Output "nothing builds: counted 1, run FAILED (exit $code5): $noneCounted"
 $aboveFails = $out3 -match "'d' is written below this copy" -and $out3 -match 'after the builds: 1 parts left out, 0 refusals' -and $code3 -ne 0 -and $out3 -match 'pegasus: FAILED'
 Write-Output "a copy above its design: counted, run FAILED (exit $code3): $aboveFails"
 $uncounted = $out2 -match 'also stands at the origin' -and $out2 -notmatch 'after the builds: [1-9]\d* parts left out' -and $code2 -eq 0 -and $out2 -match 'pegasus: ok'
-$told = $out -match "'bench' has no value for 'mat'; write 'inWorld: false' if it is only copied"
+$told = $out -match "'bench' has no value for 'mat'; write 'template' if it is only copied"
 $built = $out -match '(?m)^meshhash seat ' -and $out -match '2 parts, 1 distinct mesh keys'
 $counted = $out -match 'after the builds: 1 parts left out, 0 refusals'
 $failed = $code -ne 0 -and $out -match 'pegasus: FAILED' -and -not ($out -match 'pegasus: ok')
