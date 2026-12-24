@@ -1,0 +1,289 @@
+// A world made of many files (W613). Each file is parsed once, as it arrives, into its declarations; one file writes
+// 'world NAME { ... }' and the others write declarations alone, all at the world's outermost level. Each outermost
+// declaration records the names it uses, and goes through when what it needs has: those that need each other together. At
+// the end they are copied out and checked, in the order they went through, as one world.
+
+// The kinds of an outermost declaration: which list of its file's body holds it
+const D_PART = 0u8;
+const D_FIELD = 1u8;
+const D_FN = 2u8;
+const D_RULE = 3u8;
+const D_EACH = 4u8;
+
+// An outermost declaration of a file
+struct Item {
+  file: u32;
+  kind: u8;
+  index: usize;                  // its place in the list of its kind
+  name: u32;                     // N_NONE for a rule or a loop, which nothing needs
+  uses: List[u32];               // the names it, or anything in it, uses and does not declare
+  gone: bool;                    // it has gone through
+}
+
+/// A world made of files that are read one at a time, in any order. `add` each file as it arrives, then `finish` once.
+pub struct WorldFiles {
+  names: Names;
+  known: u32;                    // the names before the first file: the language's and the vocabulary's, which nothing waits for
+  fileNames: List[String];
+  bodies: List[PartDecl];        // by file number: the world's own part, or a part of no name holding what the file wrote
+  world: List[u32];              // the files that write a world: one
+  items: List[Item];
+  order: List[usize];            // the items that have gone through, in that order
+  problems: List[Problem];
+
+  /// Makes an empty world to read files into. `names` is as `read` takes it.
+  pub fn make(names: Names) WorldFiles {
+    let known = names.count;
+    WorldFiles(names, known, List[String](), List[PartDecl](), List[u32](), List[Item](), List[usize](), List[Problem]())
+  }
+
+  /// Reads one file, named `name`: it is parsed now, and what can go through does. A file's number in `Spot.file` is the
+  /// count of files added before it.
+  pub fn add(self: &uni, name: &str, text: &Array[u8]) {
+    let number = u32.from(self.bodies.len());
+    self.fileNames.push(String.from(name));
+    var table = Names.empty();
+    table <-> self.names;
+    var lx = lexerIn(text, table, true);
+    lx.file = number;
+    var p = parserOn(lx);
+    var body = PartDecl(Spot(1u32, 1u32, number), N_NONE, None[Expr], None[Expr], List[Arg](), List[PartDecl](),
+      List[FieldDecl](), List[FnDecl](), List[Expr](), List[EachDecl]());
+    if p.isName(N_WORLD) {
+      var parts = p.top();
+      if parts.len() > 0usize {
+        match parts.pop() { case let Some(d) { body = d; self.world.push(number); } case is None {} }
+      }
+    }
+    else {
+      p.items(&uni body.children, &uni body.fields, &uni body.functions, &uni body.behaviors, &uni body.eaches);
+      if p.kind() != TokKind.End { p.fail("this closes nothing"); }
+    }
+    self.names <-> p.lex.names;
+    var i = 0usize;
+    while i < p.lex.problems.len() {
+      self.problems.push(Problem(p.lex.problems[i].at, p.lex.problems[i].message.clone(), p.lex.problems[i].leftOut));
+      i = i + 1usize;
+    }
+    self.record(&body, number);
+    self.bodies.push(body);
+    self.goThrough(false);
+  }
+
+  // An item for each of a file's outermost declarations
+  fn record(self: &uni, body: &PartDecl, file: u32) {
+    var i = 0usize;
+    while i < body.children.len() {
+      var refs = List[u32]();
+      var bound = List[u32]();
+      usesDecl(&body.children[i], &uni refs, &uni bound);
+      self.item(file, D_PART, i, body.children[i].name, &refs, &bound);
+      i = i + 1usize;
+    }
+    i = 0usize;
+    while i < body.fields.len() {
+      var refs = List[u32]();
+      var bound = List[u32]();
+      usesField(&body.fields[i], &uni refs, &uni bound);
+      self.item(file, D_FIELD, i, body.fields[i].name, &refs, &bound);
+      i = i + 1usize;
+    }
+    i = 0usize;
+    while i < body.functions.len() {
+      var refs = List[u32]();
+      var bound = List[u32]();
+      usesFn(&body.functions[i], &uni refs, &uni bound);
+      self.item(file, D_FN, i, body.functions[i].name, &refs, &bound);
+      i = i + 1usize;
+    }
+    i = 0usize;
+    while i < body.behaviors.len() {
+      var refs = List[u32]();
+      var bound = List[u32]();
+      usesExpr(&body.behaviors[i], &uni refs, &uni bound);
+      self.item(file, D_RULE, i, N_NONE, &refs, &bound);
+      i = i + 1usize;
+    }
+    i = 0usize;
+    while i < body.eaches.len() {
+      var refs = List[u32]();
+      var bound = List[u32]();
+      usesEach(&body.eaches[i], &uni refs, &uni bound);
+      self.item(file, D_EACH, i, N_NONE, &refs, &bound);
+      i = i + 1usize;
+    }
+  }
+
+  fn item(self: &uni, file: u32, kind: u8, index: usize, name: u32, refs: &List[u32], bound: &List[u32]) {
+    var uses = List[u32]();
+    var i = 0usize;
+    while i < refs.len() {
+      if *refs[i] != name && !bound.contains(&*refs[i]) { uses.push(*refs[i]); }
+      i = i + 1usize;
+    }
+    self.items.push(Item(file, kind, index, name, uses, false));
+  }
+
+  // Does item 'i' wait for something that has not gone through and is not 'ready' to? A name no file has declared is waited
+  // for unless 'all' the files are in, or it is a word of the language or the vocabulary
+  fn waits(self: &, i: usize, ready: &List[bool], all: bool) bool {
+    var u = 0usize;
+    while u < self.items[i].uses.len() {
+      let n = *self.items[i].uses[u];
+      var declared = false;
+      var j = 0usize;
+      while j < self.items.len() {
+        if self.items[j].name == n {
+          declared = true;
+          if !self.items[j].gone && !*ready[j] { return true; }
+        }
+        j = j + 1usize;
+      }
+      if !declared && !all && n >= self.known { return true; }
+      u = u + 1usize;
+    }
+    false
+  }
+
+  // Everything that can goes through: what waits for nothing, and those that need only each other and what has gone
+  fn goThrough(self: &uni, all: bool) {
+    var ready = List[bool]();
+    var i = 0usize;
+    while i < self.items.len() { ready.push(!self.items[i].gone); i = i + 1usize; }
+    var changed = true;
+    while changed {
+      changed = false;
+      i = 0usize;
+      while i < self.items.len() {
+        if *ready[i] && self.waits(i, &ready, all) { ready.set(i, false); changed = true; }
+        i = i + 1usize;
+      }
+    }
+    var seen = List[usize]();
+    var low = List[usize]();
+    i = 0usize;
+    while i < self.items.len() { seen.push(0usize); low.push(0usize); i = i + 1usize; }
+    var stack = List[usize]();
+    var count = 0usize;
+    i = 0usize;
+    while i < ready.len() {
+      if *ready[i] && *seen[i] == 0usize { self.group(i, &ready, &uni seen, &uni low, &uni stack, &uni count); }
+      i = i + 1usize;
+    }
+  }
+
+  // Tarjan's strongly connected groups over the ready items: a group goes through once all it needs outside it has
+  fn group(self: &uni, i: usize, ready: &List[bool], seen: &uni List[usize], low: &uni List[usize], stack: &uni List[usize],
+      count: &uni usize) {
+    *count = *count + 1usize;
+    seen.set(i, *count);
+    low.set(i, *count);
+    stack.push(i);
+    var u = 0usize;
+    while u < self.items[i].uses.len() {
+      let n = *self.items[i].uses[u];
+      var j = 0usize;
+      while j < ready.len() {
+        if self.items[j].name == n && *ready[j] && !self.items[j].gone {
+          if *seen[j] == 0usize {
+            self.group(j, ready, seen, low, stack, count);
+            if *low[j] < *low[i] { low.set(i, *low[j]); }
+          }
+          else if stack.contains(&j) && *seen[j] < *low[i] { low.set(i, *seen[j]); }
+        }
+        j = j + 1usize;
+      }
+      u = u + 1usize;
+    }
+    if *low[i] == *seen[i] {
+      var from = stack.len() - 1usize;
+      while *stack[from] != i { from = from - 1usize; }
+      var k = from;
+      while k < stack.len() {
+        let m = *stack[k];
+        (&uni self.items.viewUni()[m]).gone = true;
+        self.order.push(m);
+        k = k + 1usize;
+      }
+      while stack.len() > from { _ = stack.pop(); }
+    }
+  }
+
+  // Is item 'a' written before 'b', by their files' names and their places in them?
+  fn earlier(self: &, a: usize, b: usize) bool {
+    let x = &self.items[a];
+    let y = &self.items[b];
+    if x.file != y.file { return byteLess(self.fileNames[usize.from(x.file)].view(), self.fileNames[usize.from(y.file)].view()); }
+    x.index < y.index
+  }
+
+  // The world's part with every declaration in the order it went through. Rules are put in the order of their files' names
+  // and places, so rules that fire together run in the same order whatever order the files arrived in
+  fn merged(self: &, world: u32) PartDecl {
+    let none = List[Bound]();
+    let w = &self.bodies[usize.from(world)];
+    var kind: Option[Expr] = None;
+    match &w.kind {
+      case let Some(e) { kind = Some[Expr](fold(e, &none)); }
+      case is None {}
+    }
+    var out = PartDecl(w.at, w.name, None, kind, foldArgs(&w.options, &none), List[PartDecl](), List[FieldDecl](),
+      List[FnDecl](), List[Expr](), List[EachDecl]());
+    out.kindWord = w.kindWord;
+    var rules = List[usize]();
+    var i = 0usize;
+    while i < self.order.len() {
+      let n = *self.order[i];
+      let it = &self.items[n];
+      let body = &self.bodies[usize.from(it.file)];
+      if it.kind == D_PART { out.children.push(cloneDecl(&body.children[it.index])); }
+      else if it.kind == D_FIELD { out.fields.push(foldField(&body.fields[it.index], &none)); }
+      else if it.kind == D_FN { out.functions.push(foldFn(&body.functions[it.index], &none)); }
+      else if it.kind == D_EACH { out.eaches.push(cloneEach(&body.eaches[it.index])); }
+      else {
+        var k = rules.len();
+        while k > 0usize && self.earlier(n, *rules[k - 1usize]) { k = k - 1usize; }
+        rules.insert(k, n);
+      }
+      i = i + 1usize;
+    }
+    i = 0usize;
+    while i < rules.len() {
+      let it = &self.items[*rules[i]];
+      out.behaviors.push(fold(&self.bodies[usize.from(it.file)].behaviors[it.index], &none));
+      i = i + 1usize;
+    }
+    out
+  }
+
+  /// The last file is in: everything left goes through, and the world is expanded and understood against `vocab`, as `read`
+  /// does. Call it once. The result has no `src`.
+  pub fn finish(self: &uni, vocab: Vocabulary) Reading {
+    self.goThrough(true);
+    var problems = List[Problem]();
+    var i = 0usize;
+    while i < self.problems.len() {
+      problems.push(Problem(self.problems[i].at, self.problems[i].message.clone(), self.problems[i].leftOut));
+      i = i + 1usize;
+    }
+    var written = List[PartDecl]();
+    if self.world.len() > 0usize { written.push(self.merged(*self.world[0usize])); }
+    else { problems.push(problem(Spot(1u32, 1u32, 0u32), "no file holds 'world NAME {'")); }
+    var table = Names.empty();
+    table <-> self.names;
+    let above = List[u32]();
+    if written.len() > 0usize { paintAsSpine(&written[0usize], &above, &table, &uni problems); }
+    let decls = expand(&written, &uni table, &uni problems);
+    let understood = understand(&decls, table, vocab, &uni problems);
+    Reading(understood, problems, String())
+  }
+}
+
+// Is the text 'a' before 'b', byte by byte?
+fn byteLess(a: &str, b: &str) bool {
+  let x: &Array[u8] = a;
+  let y: &Array[u8] = b;
+  var i = 0usize;
+  while i < x.len && i < y.len && x[i] == y[i] { i = i + 1usize; }
+  if i < x.len && i < y.len { x[i] < y[i] } else { x.len < y.len }
+}
