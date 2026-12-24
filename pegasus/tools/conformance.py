@@ -280,8 +280,8 @@ def main() -> int:
             bad += 1
         rows.append(name)
         print(f"{name}: [{counts}] loads {loads} | meshes {meshes} | behaviour {behav} | pegasus checks {chk}", flush=True)
-        if pcode != 0 and not killed and not any("FAILED" in l for l in plines):
-            print(f"  pegasus exited {pcode} with no FAILED or KILLED line; its output ends:")
+        if pcode != 0 and not clean and not checks and not killed:     # the row names no reason
+            print(f"  pegasus exited {pcode} with no FAILED check or KILLED line; its output ends:")
             for l in plines[-15:]:
                 print(f"    {l}")
             print("  and its error output ends:")
