@@ -20,6 +20,11 @@ if (Test-Path $table) {
   New-Item -ItemType Directory -Force (Join-Path $Hub 'data') | Out-Null
   try { Copy-Item $table (Join-Path $Hub 'data') -Force } catch { Write-Output "hub: input table NOT copied: $($_.Exception.Message)"; exit 1 }
 }
+# The web3d mark in the menu's header (picture.cone webIconPath): the same data folder
+$mark = Join-Path $Root 'pegasus\data\web3dmark.png'
+if (-not (Test-Path $mark)) { Write-Output "hub: no $mark : the menu would have no mark"; exit 1 }
+New-Item -ItemType Directory -Force (Join-Path $Hub 'data') | Out-Null
+try { Copy-Item $mark (Join-Path $Hub 'data') -Force } catch { Write-Output "hub: the mark NOT copied: $($_.Exception.Message)"; exit 1 }
 # The menus' and panels' letters (surface.cone loadFace: a fonts folder beside the executable). Without them the headset shows no menu and
 # no list of worlds (14 Dec: the real headset run said "xrpanel: Inter could not be read")
 $fonts = Join-Path $Root 'pegasus\fonts'
