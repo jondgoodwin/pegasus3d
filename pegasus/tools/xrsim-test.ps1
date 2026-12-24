@@ -4,6 +4,9 @@
 # the drop-downs with the stick), Continue, the code (typed on the keyboard), the signed-in toast.
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\xrsim-test.ps1
 # Cases: the sign-in, and the mutant xs-pixel-offset (xsPixel lands 40 px off) which must make the run FAIL.
+# -Mutants adds that run, which the test must see. A merge does not run it: whoever changes this test runs it once with -Mutants and puts the
+# log in their report.
+param([switch]$Mutants)
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 $root = Split-Path -Parent $pg
@@ -92,8 +95,10 @@ try {
   Check 'headset sign-in: the code typed on the keyboard signed in (the headset has no toast: the signer says so)' ((Lines $r.log 'signin: signed in as Ada').Count -ge 1)
   Check 'headset sign-in: no Vulkan validation error' (-not (Select-String -Path "$($r.log).err" -Pattern 'Vulkan error' -Quiet))
   if (-not $r.ok) { Get-Content $r.log | Select-String 'xrsim' | Select-Object -Last 12 | ForEach-Object { Write-Host "  $_" } }
-  $m = Run-Flow 'mutant' 'xs-pixel-offset'
-  Check 'headset sign-in: with the xs-pixel-offset mutant the script FAILS' (-not $m.ok)
+  if ($Mutants) {
+    $m = Run-Flow 'mutant' 'xs-pixel-offset'
+    Check 'headset sign-in: with the xs-pixel-offset mutant the script FAILS' (-not $m.ok)
+  }
 } catch { Write-Host "ERROR: $_"; $fail++ } finally {
   foreach ($q in $script:procs) { if (-not $q.HasExited) { Stop-Process -Id $q.Id -Force } }
 }
