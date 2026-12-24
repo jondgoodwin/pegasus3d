@@ -1,4 +1,5 @@
-# W420: the desktop sheets driven on the real keyboard path (drive\register, signin, waiting) against a local account service and a server
+# Covers: pegasus/src/desksheet.cone, pegasus/src/sheet.cone, pegasus/src/signin.cone, pegasus/src/strip.cone, pegasus/src/surface.cone, pegasus/src/theme.cone, pegasus/src/drive.cone
+# W420: the desktop sheets driven on the real keyboard path (drive\register.drive, drive\signin.drive, drive\waiting.drive) against a local account service and a server
 # that takes guests, in an away window (testenv.ps1). Codes come from the service's log ("the code for E is NNNNNN").
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\sheet-desk-test.ps1 [-Scale 1.25]
 # Cases: register (+ wrong code, pasted code, toast), sign in again (typed code), --approved-only (the waiting sheet), and the mutants

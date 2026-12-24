@@ -1,0 +1,49 @@
+# Covers: pegasus/src/chrome.cone, pegasus/src/menuscreens.cone, pegasus/src/menuicons.cone, pegasus/src/overlay.cone, pegasus/src/surface.cone, pegasus/src/theme.cone, pegasus/src/drive.cone
+# W427, W584: the menu and the portal by the mouse and the keys, in real windows (pegasus.exe): Back, the portal page, the menu's shortcuts.
+# Run from the pegasus folder:  pwsh -NoProfile -File tools\drive-menu-test.ps1 [-Mutants]
+# -Mutants adds the run broken on purpose (menu-shortcut-dead: Ctrl+L ignored), which the script must fail. A merge does not run it:
+# whoever changes this test runs it once with -Mutants and puts the log in their report.
+param([switch]$Mutants)
+$out = Join-Path (Split-Path -Parent $PSScriptRoot) 'build\drive-menu'
+. (Join-Path $PSScriptRoot 'testenv.ps1')
+. (Join-Path $PSScriptRoot 'drive-lib.ps1')
+
+$first = 'tools\fixtures\first.ddd'
+$portala = 'tools\fixtures\portala.ddd'
+$back = "$here\drive\back.drive"
+$portal = "$here\drive\portal.drive"
+$menu = "$here\drive\menu.drive"
+# The portal page: bookmarks (portalb first, then 13 more so the list scrolls), the wheel, a row, the doorway
+$portalPerson = @('bookmark tools/fixtures/portalb.ddd', 'place 3000 0 2000 0 tools/fixtures/portalb.ddd') + (1..13 | ForEach-Object { "bookmark worlds/filler$_.ddd" })
+$windows = @(
+  @{ Name = 'back'; World = $portala; Script = $back }
+  @{ Name = 'portal'; World = $portala; Script = $portal; Person = $portalPerson }
+  @{ Name = 'menu'; World = $first; Script = $menu; Person = @('bookmark worlds/filler1.ddd') }
+)
+if ($Mutants) {
+  $windows += @{ Name = 'menu-mutant'; World = $first; Script = $menu; Person = @('bookmark worlds/filler1.ddd'); Broken = $true; Env = @{ PEGASUS_MUTANT = 'menu-shortcut-dead' } }
+}
+$r = Run-Script $windows
+
+$l = $r['back'].Log
+Check 'back: the person crossed to portalb' ((Lines $l 'player: crossing to').Count -ge 1)
+Check 'back: the menu opened Travel, where Back is' ((Lines $l 'browser: menu Travel').Count -ge 1)
+Check 'back: arriving shut the menu' ((Lines $l '^shell: menu shut').Count -ge 1)   # (anchored: the run's own "drive: FAILED: ... shell: menu shut" line must not count)
+Check 'back: Ctrl+L in the open menu opened no portal' ((Lines $l 'browser: portal opened').Count -eq 0)
+Check 'back: Alt+Right and Alt+Left crossed again (four crossings in all)' ((Lines $l 'player: crossing to').Count -eq 4)
+Check 'back: and the person came back to portala' ((Lines $l 'player: crossing to') -join ',' -match 'portalb.*portala')
+
+$l = $r['portal'].Log
+Check 'portal: a doorway opened to portalb' ((Lines $l 'a doorway opens to tools/fixtures/portalb.ddd').Count -ge 1)
+Check 'portal: the person stepped into it and went through' ((Lines $l 'through the doorway').Count -ge 1)
+
+$l = $r['menu'].Log
+Check 'menu: Esc opened the menu, and the click on the world strip and Ctrl+H each opened Travel' ((Lines $l 'browser: menu Travel').Count -ge 2)
+Check 'menu: Ctrl+L opened the portal' ((Lines $l 'browser: portal opened').Count -ge 1)
+Check 'menu: Ctrl+D bookmarked the world' ((Lines $l 'browser: bookmarked').Count -eq 1)
+Check 'menu: a click off the card shut the menu' ((Lines $l 'shell: menu shut').Count -ge 4)
+if ($Mutants) {
+  $m = $r['menu-mutant']
+  Check 'menu: with menu-shortcut-dead the script FAILS (Ctrl+L opens nothing)' ($m.Proc.ExitCode -ne 0 -or -not (Select-String -Path $m.Log -Pattern 'drive: done' -Quiet))
+}
+Finish-Test
