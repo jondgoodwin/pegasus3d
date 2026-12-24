@@ -109,6 +109,9 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
       if (-not $there) { $mine += @(Get-Naming $p); $what += 'a guide world, deleted: nothing to compare' }
       elseif (Test-Path -LiteralPath "$Root/guidebrowser/worlds/$n.ddd") { [void]$picks.Conformance.Add($n); $what += "a guide world: conformance of $n" }
       else { $what += 'no guide world of that name: nothing to compare' }
+    } elseif ($p -eq 'pegasus/tools/conformance.py' -and $there) {
+      Get-ChildItem -LiteralPath "$Root/guidebrowser/worlds" -Filter *.ddd -File | ForEach-Object { [void]$picks.Conformance.Add($_.BaseName) }
+      $plain = $true; $what += 'the guide browser comparison: every guide world'
     } elseif ($p -like 'pegasus/tools/*') {
       $self = @($tests | Where-Object Path -eq $p)
       if ($self) { $mine += $self; $what += 'a test script' } else { $mine += @(Get-Naming $p); $what += 'a tool or fixture' }
