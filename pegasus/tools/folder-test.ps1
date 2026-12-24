@@ -14,11 +14,10 @@ $exe = Join-Path $here '..\build\release\pegasus.exe'
 $srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'
 if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
 $worlds = (Resolve-Path (Join-Path $here 'fixtures')).Path
-$others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
-if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }
 $name = if ($Url) { Split-Path -Leaf $Url } else { 'first.ddd' }
 $tmp = Join-Path $env:TEMP "w160-folder-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
+$env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'   # its own mesh cache: never the one an open Pegasus is using
 $failed = 0
 $ran = 0
 function Check($what, $ok) { $script:ran++; if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
