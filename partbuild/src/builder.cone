@@ -30,7 +30,9 @@ const LANDS_HANDLE = 3usize;
 
 // The handle that holds the spines the world's code asks how near a point is (`host.spine_near` reads their lines)
 const SPINES_HANDLE = 4usize;
-const KEPT_HANDLES = 5usize;
+/// Where the bake context of a world function's picture is kept (W555).
+const BAKE_HANDLE = 5usize;
+const KEPT_HANDLES = 6usize;
 
 /// A part's `PartLight.kind` when the part carries no light.
 pub const LIGHT_NONE = 0u32;
@@ -319,6 +321,16 @@ pub struct ClosureStats {
 
 /// Builds the parts of one world. Make one with `PartBuilder.make` and ask it for each part in the world's order with `buildPart`;
 /// it keeps the materials made so far so that a later part can name an earlier material part.
+/// What `PartBuilder.bakeMaterial` gives.
+pub struct BakedSet {
+  /// The maps, None when the bake was refused.
+  pub set: Option[TextureSet];
+  /// The line to print: the key, read or baked, the size and the calls.
+  pub line: String;
+  /// Why there is no set, "" when there is one.
+  pub why: String;
+}
+
 pub struct PartBuilder {
   code: VerifiedCode;
   tables: ImportTables[ToolValue];
@@ -326,6 +338,7 @@ pub struct PartBuilder {
   interp: Interpreter;
   nat: List[NativeCode];        // PEGASUS_NATIVE=1: the code compiled natively (one element), else empty (the interpreter runs)
   nrun: NativeRunner;
+  materialSlots: List[usize];   // W555: the slots of the material parts built, for a world function's bake to build again
   made: List[MaterialRec];      // the material parts' values, by slot
   texts: List[String];          // every name the world was written with, by id (an image's file is found among them by its textHash)
   peak: usize;                  // the most handles one run held at its end (W154: a loop that reassigns a handle keeps each old one)
@@ -358,6 +371,7 @@ pub struct PartBuilder {
         hs.allocValue(ToolValue.Level(0u32));
         hs.allocValue(ToolValue.Lands(List[LandRec]()));
         hs.allocValue(ToolValue.Spines(List[Option[sculpt.Path]]()));
+        hs.allocValue(ToolValue.Bake(BakeContext(0u64, 0u64, String(), None[TextureSet], String())));
         var landSlots = List[usize]();
         var landNames = List[String]();
         var l = 0usize;
@@ -375,7 +389,7 @@ pub struct PartBuilder {
         var texts = List[String]();
         var ni = 0u32;
         while ni < w.names.len() { texts.push(String.from(w.names.text(ni))); ni = ni + 1u32; }
-        var bld = PartBuilder(v, tables, hs, Interpreter.make(), nat, NativeRunner.make(), made, texts, 0usize, false, FIXED_FUEL, false, List[PolyMesh](), landSlots, landNames, false);
+        var bld = PartBuilder(v, tables, hs, Interpreter.make(), nat, NativeRunner.make(), List[usize](), made, texts, 0usize, false, FIXED_FUEL, false, List[PolyMesh](), landSlots, landNames, false);
         bld.makeSpines(u32.from(w.spinesAsked.len()));
         Ok[PartBuilder, List[CodeProblem]](bld)
       }
@@ -441,6 +455,8 @@ pub struct PartBuilder {
   // Runs a unit: its result slots in 'out'; the trap's message if it stopped
   fn run(self: &uni, unit: u32, out: &uni List[u64]) Option[String] {
     self.hs.fail = String();
+    var ctx = bakeContext(&self.hs);
+    if ctx.worldKey == 0u64 { ctx.worldKey = codeKey(self.code.source()); keepBakeContext(&mut self.hs, ctx); }
     let none = List[u64]();
     let own = if usize.from(unit) < self.code.unitCount() && self.code.makesClosures(usize.from(unit)) { OPEN_FUEL } else { FIXED_FUEL };
     let fuel = if self.fuelCap < own { self.fuelCap } else { own };
@@ -593,6 +609,12 @@ pub struct PartBuilder {
   /// Builds one part and returns its products. `slot` is the part's place in the world's nodes and `kind` is what the part is.
   /// A part a tool refused is left out: `made` is false and `notes` says why.
   pub fn buildPart(self: &uni, slot: usize, kind: Kind) PartProducts {
+    if kind == Kind.Material {
+      var have = false;
+      var m = 0usize;
+      while m < self.materialSlots.len() { if *self.materialSlots[m] == slot { have = true; } m = m + 1usize; }
+      if !have { self.materialSlots.push(slot); }
+    }
     self.refresh();
     if self.partRefused(slot) {
       // already reported by 'refusals': the part is left out without a note of its own
@@ -697,6 +719,52 @@ pub struct PartBuilder {
 
   /// Builds only the material of the shape part at `slot` (the one it names or has written in its line). The products have an empty
   /// mesh, the `material` and the `notes`, and nothing else.
+  /// Bakes the world function's set `key` (a `TEX_WORLD` request) of the material part `slot`, reading it from the pattern cache in
+  /// `folder` when it is there. Gives the set (None if the bake was refused), the lines to say and why it was refused.
+  pub fn bakeMaterial(self: &uni, slot: usize, key: u64, folder: String) BakedSet {
+    var ctx = bakeContext(&self.hs);
+    ctx.wanted = key;
+    ctx.folder = folder;
+    ctx.line = String();
+    keepBakeContext(&mut self.hs, ctx);
+    // a named material's function ran when its part was made, not on this part's line: its part is built again
+    var k = 0usize;
+    var n = List[usize]();
+    while k < self.materialSlots.len() { n.push(*self.materialSlots[k]); k = k + 1usize; }
+    k = 0usize;
+    var why = String();
+    while k < n.len() {
+      if bakeContext(&self.hs).wanted == 0u64 { break; }
+      let q = self.buildPart(*n[k], Kind.Material);
+      if bakeContext(&self.hs).wanted == 0u64 && q.notes.len() > 0usize { why = q.notes[0usize].clone(); }
+      k = k + 1usize;
+    }
+    let p = self.buildMaterial(slot);
+    var line = String();
+    var set = None[TextureSet];
+    // (the bake context is the last of the handles kept, so after buildMaterial's release it is the last of the values)
+    var held = None[ToolValue];
+    match self.hs.values.pop() { case var Some(v) { held <-> v; } case is None {} }
+    match held {
+      case var Some(t) {
+        match t {
+          case var Bake(c) {
+            line = c.line.clone();
+            set <-> c.set;
+            self.hs.values.push(Some[ToolValue](ToolValue.Bake(BakeContext(c.worldKey, 0u64, String(), None[TextureSet], String()))));
+          }
+          else {}
+        }
+      }
+      case is None {}
+    }
+    if set is None && why.len() == 0usize {
+      if p.notes.len() > 0usize { why = p.notes[0usize].clone(); }
+      else { why = String.from("the texel function's set was not made"); }
+    }
+    BakedSet(set, line, why)
+  }
+
   pub fn buildMaterial(self: &uni, slot: usize) PartProducts {
     self.refresh();
     var p = emptyProducts();

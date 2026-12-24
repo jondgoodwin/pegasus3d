@@ -8,6 +8,11 @@ pub const TEX_NONE = 0u32;
 pub const TEX_RECIPE = 1u32;
 /// A `TextureReq.kind`: image files the world holds, named by `file`, `normal` and `orm` (their `textHash`; 0 for none).
 pub const TEX_IMAGE = 2u32;
+/// A `TextureReq.kind`: the world's own texel function (`textured(by: chevronAt)`), baked by the Loader's workers.
+pub const TEX_WORLD = 3u32;
+
+/// The resolution of a world function's picture laid once over, when `resolution:` is left out.
+pub const DEFAULT_PICTURE: u32 = 512u32;
 
 /// The texels in a metre when a world does not say (`resolution:` left out): the engine's choice.
 pub const DEFAULT_TEXELS_PER_METRE: f32 = 256.;
@@ -15,7 +20,7 @@ pub const DEFAULT_TEXELS_PER_METRE: f32 = 256.;
 /// What a material asks to be drawn with: a recipe, or image files by name. The Loader makes the texture set from it; it is
 /// never cached with the material (a cached material keeps only the set's key).
 pub struct TextureReq {
-  /// `TEX_NONE`, `TEX_RECIPE` or `TEX_IMAGE`.
+  /// `TEX_NONE`, `TEX_RECIPE`, `TEX_IMAGE` or `TEX_WORLD`.
   pub kind: u32;
   /// The pattern, when `kind` is `TEX_RECIPE`; `size` and `tileMetres` are the material's (set by `textured`).
   pub recipe: Recipe;
@@ -27,11 +32,13 @@ pub struct TextureReq {
   pub orm: u32;
   /// How many texels a metre of the pattern gets; `DEFAULT_TEXELS_PER_METRE` when the world left it out.
   pub texelsPerMetre: f32;
+  /// The set's key when `kind` is `TEX_WORLD` (`worldBakeKey`: the function, what it captured, the size and the map).
+  pub fnKey: u64;
 }
 
 /// No texture: what every material has unless its world textures it.
 pub fn noTexture() TextureReq {
-  TextureReq(TEX_NONE, Recipe.Plank(PlankParams.siding(16, 0u32)), 0u32, 0u32, 0u32, DEFAULT_TEXELS_PER_METRE)
+  TextureReq(TEX_NONE, Recipe.Plank(PlankParams.siding(16, 0u32)), 0u32, 0u32, 0u32, DEFAULT_TEXELS_PER_METRE, 0u64)
 }
 
 /// The content key of the set a request makes: a recipe's key with its resolution, or the three file names. Never 0 (0 is no set).
@@ -44,6 +51,8 @@ pub fn textureKey(t: &TextureReq) u64 {
     h = mixWord(h, u64.from(t.file));
     h = mixWord(h, u64.from(t.normal));
     h = mixWord(h, u64.from(t.orm));
+  } else if t.kind == TEX_WORLD {
+    h = t.fnKey;
   } else {
     return 0u64;
   }
@@ -165,6 +174,103 @@ fn toolTextured(handles: &mut ToolHandles, source: TextureReq, size: f32, resolu
   if resolution > 0. { t.texelsPerMetre = resolution; }
   ModifierRec(MOD_TEXTURED, size, resolution, 0., t)
 }
+
+// The bake of a world function, kept by key in the pattern cache: read back if it is there, else baked, and kept only if the bake
+// was good. The set is left in `handles.baked` (empty maps when it refused).
+fn bakeInTool(handles: &mut ToolHandles, f: &ClosureArg, key: u64, width: u32, height: u32, size: f32, folder: String) {
+  var log = PatternCacheLog.make();
+  var good = true;
+  var calls = 0u64;
+  let t0 = Instant.now().nanos();
+  let spanU = if size > 0. { f64.from(size) } else { 1.0 };
+  let tile = if size > 0. { size } else { 1.0f32 };
+  var make = fn() TextureSet {
+    var b = bakeWorld(handles, f, width, height, spanU, spanU, tile, BAKE_LIMIT_MS);
+    good = b.made;
+    calls = b.stats.calls;
+    var colour = TexelMap.withCapacity(0, 0, 0);
+    var orm = TexelMap.withCapacity(0, 0, 0);
+    var normal = TexelMap.withCapacity(0, 0, 0);
+    colour <-> b.colour;
+    orm <-> b.orm;
+    normal <-> b.normal;
+    TextureSet(i32.from(width), colour, orm, normal, TexelMap.withCapacity(0, 0, 0), TexelMap.withCapacity(0, 0, 0),
+      TexelMap.withCapacity(0, 0, 0), ScalarMap.zeros(0))
+  };
+  let set = loadOrMake(key, folder.view(), &uni log, &uni make);
+  if !good && folder.len() > 0usize {
+    // a refused bake is not kept
+    let dir = Path.from(folder.view());
+    let name = cacheFileName(key);
+    match fs.removeFile(&dir.join(name.view())) { else {} }
+  }
+  var line = String();
+  line <- "pattern set ", key, ": ", u64.from(log.loaded), " read from the cache, ", u64.from(log.baked), " baked (", u64.from(width), " x ", u64.from(height), ", ", calls, " calls) in ", u64.from(Instant.now().nanos() - t0) / 1000000u64, " ms";
+  if log.note.len() > 0usize { line <- ": ", log.note.view(); }
+  var got = bakeContext(handles);
+  got.wanted = 0u64;
+  got.line = line;
+  if good { got.set = Some[TextureSet](set); }
+  keepBakeContext(handles, got);
+}
+
+/// A copy of the bake context the builder keeps at BAKE_HANDLE (without its set).
+pub fn bakeContext(hs: &ToolHandles) BakeContext {
+  var got = BakeContext(0u64, 0u64, String(), None[TextureSet], String());
+  if hs.values.len() > BAKE_HANDLE {
+    match &hs.values[BAKE_HANDLE] {
+      case let Some(v) {
+        match v {
+          case let Bake(c) { got.worldKey = c.worldKey; got.wanted = c.wanted; got.folder = c.folder.clone(); got.line = c.line.clone(); }
+          else {}
+        }
+      }
+      case is None {}
+    }
+  }
+  got
+}
+
+/// Puts `c` at BAKE_HANDLE.
+pub fn keepBakeContext(hs: &mut ToolHandles, c: BakeContext) { hs.values.set(BAKE_HANDLE, Some[ToolValue](ToolValue.Bake(c))); }
+
+// textured(by: a world function, size:, resolution:): resolution is (w, h) texels for a picture laid once over, or (n, 0) texels a
+// metre beside size:
+fn toolTexturedFn(handles: &mut ToolHandles, source: &ClosureArg, size: f32, resolution: Vec2) ModifierRec {
+  var t = noTexture();
+  t.kind = TEX_WORLD;
+  var width = DEFAULT_PICTURE;
+  var height = DEFAULT_PICTURE;
+  if size < 0. { refuse(handles, "textured: size: must not be negative"); }
+  else if resolution.x < 0. || resolution.y < 0. { refuse(handles, "textured: resolution: must not be negative"); }
+  else if resolution.y > 0. && size > 0. {
+    refuse(handles, "textured: resolution: (w, h) texels is for a picture laid once over: beside size: write 400 texels per m");
+  }
+  else if resolution.x > 0. && resolution.y == 0. && size == 0. {
+    refuse(handles, "textured: resolution: N texels per m needs size:; for a picture laid once over write (768, 1024) texels");
+  }
+  else {
+    if resolution.y > 0. {
+      width = u32.from(i64.from(minF32(resolution.x, 100000.)));
+      height = u32.from(i64.from(minF32(resolution.y, 100000.)));
+    } else if size > 0. {
+      let rate = if resolution.x > 0. { resolution.x } else { DEFAULT_TEXELS_PER_METRE };
+      let side = minF32(rate * size, 100000.);
+      width = u32.from(i64.from(side + 0.5));
+      if width < 4u32 { width = 4u32; }
+      height = width;
+    }
+    let why = bakeSizeProblem(width, height);
+    if why.len() > 0usize { refuse(handles, why); }
+  }
+  if refused(handles) { return ModifierRec(MOD_TEXTURED, size, 0., 0., t); }
+  var ctx = bakeContext(handles);
+  t.fnKey = worldBakeKey(unitKeyOf(ctx.worldKey, source.unit, &source.env), width, height, size);
+  if ctx.wanted == t.fnKey { bakeInTool(handles, source, t.fnKey, width, height, size, ctx.folder.clone()); }
+  ModifierRec(MOD_TEXTURED, size, 0., 0., t)
+}
+
+fn minF32(a: f32, b: f32) f32 { if a < b { a } else { b } }
 
 fn toolUnit(handles: &mut ToolHandles, kind: u32, name: &str, x: f32) ModifierRec {
   if !(x >= 0. && x <= 1.) {

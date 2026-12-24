@@ -1,16 +1,16 @@
-// Baking a world's own per-texel function into a texture set (surfaces, piece P5). The function is one the world wrote, of (u, v),
-// called by the tool through `handles.open.call` exactly as heightPatch calls its height function, once per texel of a map, at the
-// texel's centre; the result is a map, or a told refusal. Pure, bounded, deterministic:
-//  - pure: the function is one the verifier admitted as `Fn(Pure, Pure) Pure`; nothing wider;
+// Baking a world's own texel function into a texture set (surfaces P5 and W555). The function is one the world wrote, of a flat point
+// (u, v), called through `handles.open.callMany` as heightPatch calls its height function. It gives a whole texel at once, ten numbers:
+// the colour's four, height, roughness, metal, occlusion, alpha, and which of those five the world gave (1 height, 2 roughness, 4 metal,
+// 8 occlusion, 16 alpha). Pure, bounded, deterministic:
+//  - pure: the function is one the verifier admitted; nothing wider;
 //  - bounded: the map is at most MAX_TEXELS texels and MAX_BAKE_SIDE along a side; the whole bake takes at most BAKE_LIMIT_MS (read
 //    every 4096 texels) and the unit's fuel (the builder's OPEN_FUEL, shared by all its calls); a bake that runs out of either
 //    gives no map, and says why: a map is never silently wrong;
 //  - deterministic: texels are visited row by row, the bottom row first, on one thread, so the same function gives the same bytes.
-// One bake fills one map from one call per texel that returns one number; which field the number is (BakeField) is an argument, so
-// a world's function of several fields is baked once per field (`bakeField`). `bakeTexels` is the usual texture set: a colour and
-// a roughness. A colour is packed into the number as sRGB 8-bit R, G, B, A: ((r * 256 + g) * 256 + b) * 256 + a (exact in f64).
-// The packing is internal: a later, settled spelling may change it.
-// Internal API: no vocabulary row, no ConeScript name.
+// Every texel is four samples, at the four spots of a 2 x 2 grid inside it, averaged (colour in linear light), so a slanted edge comes
+// out smooth. Only the maps the world gave are made.
+
+const BAKE_CHECK_EVERY = 4096u64;
 
 /// The most texels one bake may make: 2048 x 2048, the island's amphora at one sample a texel. A native call of an amphora's weight
 /// costs about 90 ns and an interpreted one about 360 ns, and a quiet run measured 4194304 texels at 0.30 s native and 1.9 s interpreted.
@@ -20,34 +20,27 @@ pub const MAX_BAKE_SIDE = 4096u32;
 /// The longest a bake may take, in milliseconds (wall clock, read every 4096 texels): a hostile function can hurt only itself.
 pub const BAKE_LIMIT_MS = 5000u64;
 
-const BAKE_CHECK_EVERY = 4096u64;
 
-/// Which field of a texture one bake fills. The world's function is called once a texel and gives one number for that field.
-pub enum BakeField {
-  /// A colour, packed into the number as sRGB 8-bit R, G, B, A: ((r * 256 + g) * 256 + b) * 256 + a. A 4-channel 8-bit map.
-  Colour;
-  /// A height: any finite number, kept as an f32 (not quantised, so a smooth slope shows no terraces). The map is square.
-  Height;
-  /// Roughness, 0 to 1. A 1-channel 8-bit map.
-  Roughness;
-  /// Metal, 0 to 1. A 1-channel 8-bit map.
-  Metal;
-  /// Occlusion, 0 to 1. A 1-channel 8-bit map.
-  Occlusion;
-  /// Alpha (opacity), 0 to 1. A 1-channel 8-bit map.
-  Alpha;
-}
+/// The metres between a world's height 0 and height 1 (the planks' batten and groove are of this order).
+pub const WORLD_RELIEF = 0.02f32;
+// The algorithm's version, part of the cache key: raise it when a bake's bytes could differ.
+const WORLD_BAKE_VERSION = 1u64;
+// The samples along a texel's side (four a texel)
+const SAMPLES_SIDE = 2u32;
+// The numbers a texel function gives
+const TEXEL_NUMBERS = 10usize;
+const GAVE_HEIGHT = 1u32;
+const GAVE_ROUGH = 2u32;
+const GAVE_METAL = 4u32;
+const GAVE_OCCLUSION = 8u32;
 
-/// What a bake did: the texels it filled, how many of its calls ran as native code and how many that wanted native code fell back
-/// to the interpreter, and the nanoseconds it took.
-/// `texels` is, on a bake that gave maps, the maps' width x height (`bakeTexels` calls the roughness function too, but counts each
-/// texel once). On a refusal it is the texels completed before the one refused (or before the time ran out), counted in the pass
-/// that refused: in `bakeTexels`, a roughness pass that refuses counts its own texels, not the colour pass's. A bake refused
-/// before its first call (its size, its shape, its tileMetres) has 0. `nativeCalls` and `fallbacks` count the calls of the whole
-/// bake, the refused one included.
+/// What a bake did: the texels it filled, the calls made of the function (four a texel), how many of them ran as native code and how
+/// many that wanted native code fell back to the interpreter, and the nanoseconds it took.
 pub struct BakeStats {
-  /// The texels filled, or, after a refusal, completed before it (see above).
+  /// The texels filled, or, after a refusal, completed before it.
   pub texels: u64;
+  /// The calls of the function, the refused one included.
+  pub calls: u64;
   /// The calls of the function that ran as native code.
   pub nativeCalls: u64;
   /// The calls that wanted native code and ran in the interpreter instead.
@@ -57,222 +50,180 @@ pub struct BakeStats {
 }
 
 /// A texture set's maps, baked from a world's function. `made` is false when the bake refused (the tool said why through `refuse`);
-/// the maps are then empty.
-pub struct TexelBake {
+/// the maps are then empty. A map the function gave nothing for is empty too (0 by 0).
+pub struct WorldBake {
   /// Whether the maps were made.
   pub made: bool;
-  /// Colour, RGBA8 sRGB, 4 channels, rows bottom first.
+  /// Colour, sRGB with alpha in the fourth channel, rows bottom first (3 channels when the function gave a height and no alpha below 1).
   pub colour: TexelMap;
-  /// Occlusion (1), roughness (the value function, or 0.5 when there is none) and metal (0), 3 channels.
+  /// Occlusion, roughness, metal; empty when the function gave none of the three and no height.
   pub orm: TexelMap;
-  /// A flat normal map: (128, 128, 255) everywhere. The integrating job derives a real one from a height bake.
+  /// The normals the height gives; empty (flat) when the function gave no height.
   pub normal: TexelMap;
-  /// How many metres the texture covers, carried for the texture set (not an argument of the function).
-  pub tileMetres: f32;
   /// What the bake did.
   pub stats: BakeStats;
 }
 
-/// One field baked from a world's function. `made` is false when the bake refused (the tool said why through `refuse`); both maps
-/// are then empty.
-pub struct FieldBake {
-  /// Whether the map was made.
-  pub made: bool;
-  /// The field that was asked for.
-  pub field: BakeField;
-  /// The 8-bit map, rows bottom first: 4 channels for a colour, 1 for roughness, metal, occlusion and alpha; empty for a height.
-  pub map: TexelMap;
-  /// The heights as f32, rows bottom first; empty for every other field.
-  pub heights: ScalarMap;
-  /// What the bake did.
-  pub stats: BakeStats;
-}
+fn noStats() BakeStats { BakeStats(0u64, 0u64, 0u64, 0u64, 0u64) }
 
-fn noStats() BakeStats { BakeStats(0u64, 0u64, 0u64, 0u64) }
+fn noMap() TexelMap { TexelMap.withCapacity(0, 0, 0) }
 
-fn noMap(channels: i32) TexelMap { TexelMap(0, 0, channels, List[u8]()) }
+fn noBake(stats: BakeStats) WorldBake { WorldBake(false, noMap(), noMap(), noMap(), stats) }
 
-fn noBake(tileMetres: f32, stats: BakeStats) TexelBake {
-  TexelBake(false, noMap(4), noMap(3), noMap(3), tileMetres, stats)
-}
-
-// Why a bake over these bounds is refused ("" when it is not): the texel budget and the side
-fn sizeProblem(width: u32, height: u32) &str {
+/// Why a bake over these bounds is refused ("" when it is not): the texel budget and the side.
+pub fn bakeSizeProblem(width: u32, height: u32) &str {
   if width == 0u32 || height == 0u32 { return "bake: the map must be at least one texel each way"; }
   if width > MAX_BAKE_SIDE || height > MAX_BAKE_SIDE { return "bake: a side is over 4096 texels"; }
   if u64.from(width) * u64.from(height) > MAX_TEXELS { return "bake: the map is over 4194304 texels: make it smaller"; }
   ""
 }
 
-// The bytes a texel of a field's 8-bit map
-fn fieldChannels(field: BakeField) i32 { if field == BakeField.Colour { 4 } else { 1 } }
-
-// What is told when a 0 to 1 field's function gives a value outside that range
-fn unitRefusal(field: BakeField) &str {
-  if field == BakeField.Roughness { return "bake: the roughness function gave a value outside 0 to 1"; }
-  if field == BakeField.Metal { return "bake: the metal function gave a value outside 0 to 1"; }
-  if field == BakeField.Occlusion { return "bake: the occlusion function gave a value outside 0 to 1"; }
-  "bake: the alpha function gave a value outside 0 to 1"
+// The sum of one texel's samples
+struct TexelSum {
+  r: f64;
+  g: f64;
+  b: f64;
+  a: f64;
+  height: f64;
+  rough: f64;
+  metal: f64;
+  occlusion: f64;
+  alpha: f64;
 }
 
-// One pass: the function called at each texel's centre, bottom row first. Fills `floats` for a height, `bytes` for any other field
-// (4 a texel for a colour, 1 for the 0 to 1 fields). `startNanos` is when the whole bake began and `limitNanos` how long it may
-// take from then. `count` is left at the number of texels this pass completed, whether it returns true or false. False when it
-// refused (having said why).
-fn bakePass(handles: &mut ToolHandles, f: &ClosureArg, field: BakeField, width: u32, height: u32, startNanos: i64, limitNanos: i64,
-            bytes: &uni List[u8], floats: &uni List[f32], count: &uni u64) bool {
+fn zeroSum() TexelSum { TexelSum(0., 0., 0., 0., 0., 0., 0., 0., 0.) }
+
+// A value a map holds, 0 to 1 (written so that a NaN fails too; the tolerance is for a sum a hair past an end)
+fn inUnit(v: f64) bool { v >= -0.000001 && v <= 1.000001 }
+
+// Why the ten numbers of a sample are refused ("" when they are not)
+fn sampleProblem(got: &List[f64]) &str {
+  if got.len() != TEXEL_NUMBERS { return "bake: the function did not give a texel"; }
+  if !inUnit(*got[0usize]) || !inUnit(*got[1usize]) || !inUnit(*got[2usize]) || !inUnit(*got[3usize]) {
+    return "bake: the function gave a color outside 0 to 1";
+  }
+  let h = *got[4usize];
+  if !(h - h == 0.0) { return "bake: the height the function gave is not a number"; }
+  if !inUnit(h) { return "bake: the function gave a height outside 0 to 1"; }
+  if !inUnit(*got[5usize]) { return "bake: the function gave a roughness outside 0 to 1"; }
+  if !inUnit(*got[6usize]) { return "bake: the function gave a metal outside 0 to 1"; }
+  if !inUnit(*got[7usize]) { return "bake: the function gave an occlusion outside 0 to 1"; }
+  if !inUnit(*got[8usize]) { return "bake: the function gave an alpha outside 0 to 1"; }
+  ""
+}
+
+fn statsSince(handles: &ToolHandles, t0: i64, nativeBefore: u64, fellBefore: u64, texels: u64, calls: u64) BakeStats {
+  BakeStats(texels, calls, handles.open.nativeCalls - nativeBefore, handles.open.fallbacks() - fellBefore, u64.from(Instant.now().nanos() - t0))
+}
+
+/// Bakes a world's texel function into maps of `width` by `height` texels. The function is called four times a texel, at the four
+/// spots of a 2 x 2 grid in it, with u running 0 to `spanU` and v 0 to `spanV` over the map (metres when the material has a size, else
+/// 1 and 1). A height gives a normal map and occlusion (so the map must be square); only what the function gave is made. `tileMetres`
+/// is what one tile covers, for the slopes of the normals. Refuses (made is false, the reason told through `refuse`) a map over
+/// `MAX_TEXELS` or `MAX_BAKE_SIDE`, a value out of range or not a number, a unit that runs out of fuel, and a bake over `limitMs`.
+pub fn bakeWorld(handles: &mut ToolHandles, f: &ClosureArg, width: u32, height: u32, spanU: f64, spanV: f64, tileMetres: f32,
+                 limitMs: u64) WorldBake {
+  let t0 = Instant.now().nanos();
+  let nativeBefore = handles.open.nativeCalls;
+  let fellBefore = handles.open.fallbacks();
+  let problem = bakeSizeProblem(width, height);
+  if problem.len() > 0usize { refuse(handles, problem); return noBake(noStats()); }
+  let limitNanos = i64.from(limitMs) * 1000000i64;
+  let texels = usize.from(u64.from(width) * u64.from(height));
+  var sums = List[TexelSum].withCapacity(texels);
+  var got = List[f64].withCapacity(TEXEL_NUMBERS);
+  var mask = 0u32;
+  var done = 0u64;
+  var calls = 0u64;
   var y = 0u32;
-  var n = 0u64;
-  *count = 0u64;
   while y < height {
-    let v =(f64.from(y) + 0.5) / f64.from(height);
     var x = 0u32;
     while x < width {
-      if n % BAKE_CHECK_EVERY == 0u64 && Instant.now().nanos() - startNanos > limitNanos {
+      if done % BAKE_CHECK_EVERY == 0u64 && Instant.now().nanos() - t0 > limitNanos {
         refuse(handles, "bake: the function took too long (over the time limit)");
-        return false;
+        return noBake(statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
       }
-      let u = (f64.from(x) + 0.5) / f64.from(width);
-      match handles.open.call(f.unit, &f.env, &[u, v]) {
-        case let Some(r) {
-          if field == BakeField.Colour {
-            // (written so that a NaN fails too)
-            if !(r >= 0.0 && r < 4294967296.0) {
-              refuse(handles, "bake: the colour function gave a value that is not a packed colour (0 up to 2^32)");
-              return false;
-            }
-            let c = u64.from(r);
-            bytes.push(u8.from((c >> 24u64) & 255u64)); bytes.push(u8.from((c >> 16u64) & 255u64));
-            bytes.push(u8.from((c >> 8u64) & 255u64)); bytes.push(u8.from(c & 255u64));
-          } else if field == BakeField.Height {
-            let h = f32.from(r);
-            if !(r - r == 0.0 && h - h == 0.0) {
-              refuse(handles, "bake: the height function gave a value that is not a number");
-              return false;
-            }
-            floats.push(h);
-          } else {
-            // (the tolerance is for a sum that lands a hair past an end; written so that a NaN fails too)
-            if !(r >= -0.000001 && r <= 1.000001) {
-              refuse(handles, unitRefusal(field));
-              return false;
-            }
-            bytes.push(unitByte(f32.from(r)));
+      var sum = zeroSum();
+      var sy = 0u32;
+      while sy < SAMPLES_SIDE {
+        var sx = 0u32;
+        while sx < SAMPLES_SIDE {
+          let u = (f64.from(x) + (f64.from(sx) + 0.5) / f64.from(SAMPLES_SIDE)) / f64.from(width) * spanU;
+          let v = (f64.from(y) + (f64.from(sy) + 0.5) / f64.from(SAMPLES_SIDE)) / f64.from(height) * spanV;
+          calls = calls + 1u64;
+          if !handles.open.callMany(f.unit, &f.env, &[u, v], &uni got) {
+            // the interpreter says what the function's trap was (out of fuel, too deep ...); this is for a call that could not be made
+            refuse(handles, "bake: the function stopped");
+            return noBake(statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
           }
+          let why = sampleProblem(&got);
+          if why.len() > 0usize {
+            refuse(handles, why);
+            return noBake(statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
+          }
+          sum.r = sum.r + *got[0usize]; sum.g = sum.g + *got[1usize]; sum.b = sum.b + *got[2usize]; sum.a = sum.a + *got[3usize];
+          sum.height = sum.height + *got[4usize]; sum.rough = sum.rough + *got[5usize]; sum.metal = sum.metal + *got[6usize];
+          sum.occlusion = sum.occlusion + *got[7usize]; sum.alpha = sum.alpha + *got[8usize];
+          mask = mask | u32.from(i64.from(*got[9usize]));
+          sx = sx + 1u32;
         }
-        case is None {
-          // the interpreter says what the function's trap was (out of fuel, too deep ...); this is for a call that could not be made
-          refuse(handles, "bake: the function stopped");
-          return false;
-        }
+        sy = sy + 1u32;
       }
-      n = n + 1u64;
-      *count = n;
+      sums.push(sum);
+      done = done + 1u64;
       x = x + 1u32;
     }
     y = y + 1u32;
   }
-  true
-}
-
-fn statsSince(handles: &ToolHandles, t0: i64, nativeBefore: u64, fellBefore: u64, texels: u64) BakeStats {
-  BakeStats(texels, handles.open.nativeCalls - nativeBefore, handles.open.fallbacks() - fellBefore, u64.from(Instant.now().nanos() - t0))
-}
-
-/// Bakes a texture set: `colour` is called once for each of the width x height texels, at the texel's centre (u, v from 0 to 1), and
-/// gives the texel's packed sRGB colour; `value`, when there is one, gives each texel's roughness from 0 to 1 (the ORM map's green
-/// channel; occlusion is 1 and metal 0). Refuses (made is false, the reason told through `refuse`) a map over `MAX_TEXELS` or
-/// `MAX_BAKE_SIDE`, a result that is not a finite number in range, a unit that runs out of fuel, and a bake over `BAKE_LIMIT_MS`.
-pub fn bakeTexels(handles: &mut ToolHandles, colour: &ClosureArg, value: &Option[ClosureArg], width: u32, height: u32, tileMetres: f32) TexelBake {
-  bakeTexelsWithin(handles, colour, value, width, height, tileMetres, BAKE_LIMIT_MS)
-}
-
-/// `bakeTexels` with the time limit given in milliseconds (a test makes it short).
-pub fn bakeTexelsWithin(handles: &mut ToolHandles, colour: &ClosureArg, value: &Option[ClosureArg], width: u32, height: u32,
-                        tileMetres: f32, limitMs: u64) TexelBake {
-  let t0 = Instant.now().nanos();
-  let nativeBefore = handles.open.nativeCalls;
-  let fellBefore = handles.open.fallbacks();
-  let problem = sizeProblem(width, height);
-  if problem.len() > 0usize { refuse(handles, problem); return noBake(tileMetres, noStats()); }
-  if !(tileMetres > 0.0f32 && tileMetres < 1000000.0f32) {
-    refuse(handles, "bake: tileMetres must be a length above 0");
-    return noBake(tileMetres, noStats());
-  }
-  let limitNanos = i64.from(limitMs) * 1000000i64;
-  let texels = u64.from(width) * u64.from(height);
-  var none = List[f32]();
-  var pixels = List[u8].withCapacity(usize.from(texels * 4u64));
-  var n = 0u64;
-  if !bakePass(handles, colour, BakeField.Colour, width, height, t0, limitNanos, &uni pixels, &uni none, &uni n) {
-    return noBake(tileMetres, statsSince(handles, t0, nativeBefore, fellBefore, n));
-  }
-  var rough = List[u8]();
-  var haveValue = false;
-  match value {
-    case let Some(vf) {
-      haveValue = true;
-      rough = List[u8].withCapacity(usize.from(texels));
-      if !bakePass(handles, vf, BakeField.Roughness, width, height, t0, limitNanos, &uni rough, &uni none, &uni n) {
-        return noBake(tileMetres, statsSince(handles, t0, nativeBefore, fellBefore, n));
-      }
-    }
-    case is None {}
-  }
   let w = i32.from(width);
   let h = i32.from(height);
-  var orm = TexelMap.withCapacity(w, h, 3);
-  var normal = TexelMap.withCapacity(w, h, 3);
+  let k = 1.0 / f64.from(SAMPLES_SIDE * SAMPLES_SIDE);
+  if (mask & GAVE_HEIGHT) != 0u32 {
+    if width != height {
+      refuse(handles, "bake: a height needs a square map (the same number of texels each way)");
+      return noBake(statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
+    }
+    var field = surfacepatterns.PatternField.empty(w, tileMetres, WORLD_RELIEF);
+    var i = 0usize;
+    while i < texels {
+      let t = sums[i];
+      var texel = field.texels[i];
+      texel.height = f32.from(t.height * k);
+      texel.colour = Color(f32.from(t.r * k), f32.from(t.g * k), f32.from(t.b * k), 1.0f32);
+      texel.rough = f32.from(t.rough * k);
+      texel.cavity = f32.from(t.occlusion * k);
+      texel.metal = f32.from(t.metal * k);
+      texel.alpha = f32.from(t.a * k) * f32.from(t.alpha * k);
+      field.texels.set(i, texel);
+      i = i + 1usize;
+    }
+    var set = surfacepatterns.finishField(&uni field, 0.02f32, 4);
+    var colour = noMap();
+    var orm = noMap();
+    var normal = noMap();
+    colour <-> set.baseColor;
+    orm <-> set.orm;
+    normal <-> set.normal;
+    return WorldBake(true, colour, orm, normal, statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
+  }
+  var colour = TexelMap.withCapacity(w, h, 4);
+  let givesOrm = (mask & (GAVE_ROUGH | GAVE_METAL | GAVE_OCCLUSION)) != 0u32;
+  var orm = if givesOrm { TexelMap.withCapacity(w, h, 3) } else { noMap() };
   var i = 0usize;
-  let flat = unitByte(0.5f32);
-  while i < usize.from(texels) {
-    orm.pixels.push(255u8);
-    orm.pixels.push(if haveValue { *rough[i] } else { flat });
-    orm.pixels.push(0u8);
-    normal.pixels.push(128u8); normal.pixels.push(128u8); normal.pixels.push(255u8);
+  while i < texels {
+    let t = sums[i];
+    colour.pixels.push(unitByte(srgbEncode(f32.from(t.r * k))));
+    colour.pixels.push(unitByte(srgbEncode(f32.from(t.g * k))));
+    colour.pixels.push(unitByte(srgbEncode(f32.from(t.b * k))));
+    colour.pixels.push(unitByte(f32.from(t.a * k) * f32.from(t.alpha * k)));
+    if givesOrm {
+      orm.pixels.push(unitByte(f32.from(t.occlusion * k)));
+      orm.pixels.push(unitByte(f32.from(t.rough * k)));
+      orm.pixels.push(unitByte(f32.from(t.metal * k)));
+    }
     i = i + 1usize;
   }
-  TexelBake(true, TexelMap(w, h, 4, pixels), orm, normal, tileMetres, statsSince(handles, t0, nativeBefore, fellBefore, texels))
-}
-
-fn noField(field: BakeField, stats: BakeStats) FieldBake {
-  FieldBake(false, field, noMap(fieldChannels(field)), ScalarMap(0, List[f32]()), stats)
-}
-
-/// Bakes one field: `f` is called once for each of the width x height texels, at the texel's centre (u, v from 0 to 1), and gives
-/// that texel's number for `field` (see `BakeField`; a world's function of several fields is baked once for each). A height map is
-/// square, so its width and height must be equal. Refuses as `bakeTexels` does: a map over `MAX_TEXELS` or `MAX_BAKE_SIDE`, a
-/// result that is not a finite number in the field's range, a unit that runs out of fuel, and a bake over `BAKE_LIMIT_MS`.
-pub fn bakeField(handles: &mut ToolHandles, f: &ClosureArg, field: BakeField, width: u32, height: u32) FieldBake {
-  bakeFieldWithin(handles, f, field, width, height, BAKE_LIMIT_MS)
-}
-
-/// `bakeField` with the time limit given in milliseconds.
-pub fn bakeFieldWithin(handles: &mut ToolHandles, f: &ClosureArg, field: BakeField, width: u32, height: u32, limitMs: u64) FieldBake {
-  let t0 = Instant.now().nanos();
-  let nativeBefore = handles.open.nativeCalls;
-  let fellBefore = handles.open.fallbacks();
-  let problem = sizeProblem(width, height);
-  if problem.len() > 0usize { refuse(handles, problem); return noField(field, noStats()); }
-  if field == BakeField.Height && width != height {
-    refuse(handles, "bake: a height map must be square");
-    return noField(field, noStats());
-  }
-  let texels = u64.from(width) * u64.from(height);
-  var bytes = List[u8]();
-  var floats = List[f32]();
-  if field == BakeField.Height { floats = List[f32].withCapacity(usize.from(texels)); }
-  else { bytes = List[u8].withCapacity(usize.from(texels * u64.from(fieldChannels(field)))); }
-  var n = 0u64;
-  if !bakePass(handles, f, field, width, height, t0, i64.from(limitMs) * 1000000i64, &uni bytes, &uni floats, &uni n) {
-    return noField(field, statsSince(handles, t0, nativeBefore, fellBefore, n));
-  }
-  let stats = statsSince(handles, t0, nativeBefore, fellBefore, n);
-  if field == BakeField.Height {
-    return FieldBake(true, field, noMap(1), ScalarMap(i32.from(width), floats), stats);
-  }
-  let map = TexelMap(i32.from(width), i32.from(height), fieldChannels(field), bytes);
-  FieldBake(true, field, map, ScalarMap(0, List[f32]()), stats)
+  WorldBake(true, colour, orm, noMap(), statsSince(handles, t0, nativeBefore, fellBefore, done, calls))
 }
 
 // -------- a content key --------
@@ -282,7 +233,7 @@ pub fn bakeFieldWithin(handles: &mut ToolHandles, f: &ClosureArg, field: BakeFie
 // key is the same function), coarse (any edit to the world changes every key).
 
 // A 64-bit FNV-1a hash of a world's code in its stored encoding.
-fn codeKey(code: &Code) u64 {
+pub fn codeKey(code: &Code) u64 {
   let bytes = codeBytes(code);
   var h = 14695981039346656037u64;
   var i = 0usize;
@@ -304,8 +255,11 @@ fn mixWord(h: u64, w: u64) u64 {
 }
 
 /// The key of the function in unit `unit` of `code` that captured `env`: equal for the same function with the same captured values.
-pub fn unitKey(code: &Code, unit: u32, env: &List[u64]) u64 {
-  var h = mixWord(codeKey(code), u64.from(unit));
+pub fn unitKey(code: &Code, unit: u32, env: &List[u64]) u64 { unitKeyOf(codeKey(code), unit, env) }
+
+/// `unitKey` from a world code's key (`codeKey`), which the builder keeps.
+pub fn unitKeyOf(world: u64, unit: u32, env: &List[u64]) u64 {
+  var h = mixWord(world, u64.from(unit));
   h = mixWord(h, u64.from(env.len()));
   var i = 0usize;
   while i < env.len() {
@@ -313,4 +267,13 @@ pub fn unitKey(code: &Code, unit: u32, env: &List[u64]) u64 {
     i = i + 1usize;
   }
   h
+}
+
+/// The key of the set a world function makes: the function (`unitKeyOf`), the map's size, the metres a tile covers and the bake's version.
+pub fn worldBakeKey(fnKey: u64, width: u32, height: u32, size: f32) u64 {
+  var h = mixWord(fnKey, u64.from(width));
+  h = mixWord(h, u64.from(height));
+  h = mixWord(h, u64.from(size.bits()));
+  h = mixWord(h, WORLD_BAKE_VERSION);
+  if h == 0u64 { 1u64 } else { h }
 }
