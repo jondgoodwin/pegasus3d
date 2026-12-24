@@ -8,6 +8,10 @@
 # the mutant cannot fail: that case is told, not failed. W630: it also counts the textures sets put on the GPU, and fails with
 # set-per-material (each material uploads its own) and sets-never-freed (a gone world's textures stay).
 # Run from the repository root:  pwsh -NoProfile -File pegasus\tools\surface-test.ps1   (after pegasus\build.ps1)
+# -Mutants adds the runs broken on purpose (surface-drop-maps, mips-on-frame, set-per-material, sets-never-freed, sets-unchained,
+# pictures-early), which the test must see. A merge does not run them: whoever changes this test runs it once with -Mutants and puts the
+# log in their report.
+param([switch]$Mutants)
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 . (Join-Path $here 'testenv.ps1')
@@ -31,17 +35,23 @@ try {
   $gpu = $a.line -notmatch 'no GPU'
   if ($gpu) {
     Check 'surface: with a GPU the maps and the modifiers were checked' ($a.line -match 'maps true, modifiers true')
-    $env:PEGASUS_MUTANT = 'surface-drop-maps'; $m = Run-Checks 'mutant'; Remove-Item Env:PEGASUS_MUTANT
-    Check 'surface: with the surface-drop-maps mutant the checks FAIL' ($m.rc -ne 0 -and $m.line -match 'maps false')
+    if ($Mutants) {
+      $env:PEGASUS_MUTANT = 'surface-drop-maps'; $m = Run-Checks 'mutant'; Remove-Item Env:PEGASUS_MUTANT
+      Check 'surface: with the surface-drop-maps mutant the checks FAIL' ($m.rc -ne 0 -and $m.line -match 'maps false')
+    }
     Check 'surface: with a GPU the upload built no chain on the render thread' ($a.line -match 'chains built on the frame 0')
-    $env:PEGASUS_MUTANT = 'mips-on-frame'; $c = Run-Checks 'mutant-mips'; Remove-Item Env:PEGASUS_MUTANT
-    Check 'surface: with the mips-on-frame mutant the checks FAIL (3 chains built on the frame)' ($c.rc -ne 0 -and $c.line -match 'chains built on the frame 3')
+    if ($Mutants) {
+      $env:PEGASUS_MUTANT = 'mips-on-frame'; $c = Run-Checks 'mutant-mips'; Remove-Item Env:PEGASUS_MUTANT
+      Check 'surface: with the mips-on-frame mutant the checks FAIL (3 chains built on the frame)' ($c.rc -ne 0 -and $c.line -match 'chains built on the frame 3')
+    }
     # W630: a set is uploaded once however many materials name it, and freed with the zones that brought it
     Check 'surface: with a GPU the sharing and freeing of a set was checked' ($a.line -match 'textures uploaded 3; a second world keeps them true, the last world.s going frees them true; three reloads hold what the first load held true; a gone world.s set is not kept true; a drawn set stays until its material goes true')
-    $env:PEGASUS_MUTANT = 'set-per-material'; $sp = Run-Checks 'mutant-per-material'; Remove-Item Env:PEGASUS_MUTANT
-    Check 'surface: with the set-per-material mutant the checks FAIL (more than 3 textures uploaded)' ($sp.rc -ne 0 -and $sp.line -match 'textures uploaded (?!3;)\d+;')
-    $env:PEGASUS_MUTANT = 'sets-never-freed'; $nf = Run-Checks 'mutant-never-freed'; Remove-Item Env:PEGASUS_MUTANT
-    Check 'surface: with the sets-never-freed mutant the checks FAIL (the textures stay)' ($nf.rc -ne 0 -and $nf.line -match 'the last world.s going frees them false' -and $nf.line -match 'first load held false')
+    if ($Mutants) {
+      $env:PEGASUS_MUTANT = 'set-per-material'; $sp = Run-Checks 'mutant-per-material'; Remove-Item Env:PEGASUS_MUTANT
+      Check 'surface: with the set-per-material mutant the checks FAIL (more than 3 textures uploaded)' ($sp.rc -ne 0 -and $sp.line -match 'textures uploaded (?!3;)\d+;')
+      $env:PEGASUS_MUTANT = 'sets-never-freed'; $nf = Run-Checks 'mutant-never-freed'; Remove-Item Env:PEGASUS_MUTANT
+      Check 'surface: with the sets-never-freed mutant the checks FAIL (the textures stay)' ($nf.rc -ne 0 -and $nf.line -match 'the last world.s going frees them false' -and $nf.line -match 'first load held false')
+    }
     foreach ($f in 'planks.bmp', 'planks-island.bmp') { Remove-Item -LiteralPath (Join-Path $out $f) -ErrorAction SilentlyContinue }
     $env:PEGASUS_SURFACE_SHOTS = $out; $s = Run-Checks 'shots'; Remove-Item Env:PEGASUS_SURFACE_SHOTS
     Check 'surface: the two pictures are drawn' ($s.rc -eq 0 -and (Test-Path (Join-Path $out 'planks.bmp')) -and (Test-Path (Join-Path $out 'planks-island.bmp')))
@@ -71,10 +81,12 @@ print(round(sum(1 for i in range(n) if px[3 * i] > 120 and px[3 * i] - px[3 * i 
     }
     $h = Shoot-Plate 'plate'
     Check "surface: pegasus.exe shows the baked plate with its holes (orange share $h)" ($h -gt 0.1 -and $h -lt 0.6)
-    $env:PEGASUS_MUTANT = 'sets-unchained'; $u = Shoot-Plate 'plate-unchained'; Remove-Item Env:PEGASUS_MUTANT
-    Check "surface: with the sets-unchained mutant the plate is solid (orange share $u)" ($u -ge 0 -and $u -lt 0.01)
-    $env:PEGASUS_MUTANT = 'pictures-early'; $y = Shoot-Plate 'plate-early'; Remove-Item Env:PEGASUS_MUTANT
-    Check "surface: with the pictures-early mutant the shot is taken without the set (orange share $y)" ($y -ge 0 -and $y -lt 0.01)
+    if ($Mutants) {
+      $env:PEGASUS_MUTANT = 'sets-unchained'; $u = Shoot-Plate 'plate-unchained'; Remove-Item Env:PEGASUS_MUTANT
+      Check "surface: with the sets-unchained mutant the plate is solid (orange share $u)" ($u -ge 0 -and $u -lt 0.01)
+      $env:PEGASUS_MUTANT = 'pictures-early'; $y = Shoot-Plate 'plate-early'; Remove-Item Env:PEGASUS_MUTANT
+      Check "surface: with the pictures-early mutant the shot is taken without the set (orange share $y)" ($y -ge 0 -and $y -lt 0.01)
+    }
 
     # through a doorway: the plate world is served, its address typed into an empty room, and walked into; the zone's own Loader makes its set
     $certs = Join-Path $out 'surface-certs'
@@ -104,8 +116,10 @@ print(round(sum(1 for i in range(n) if px[3 * i] > 120 and px[3 * i] - px[3 * i 
       }
       $d = Walk-ToPlate 'door'
       Check "surface: the plate through a doorway has its holes (orange share $d)" ($d -gt 0.05 -and $d -lt 0.7)
-      $env:PEGASUS_MUTANT = 'sets-unchained'; $du = Walk-ToPlate 'door-unchained'; Remove-Item Env:PEGASUS_MUTANT
-      Check "surface: with the sets-unchained mutant the plate through a doorway is solid (orange share $du)" ($du -ge 0 -and $du -lt 0.01)
+      if ($Mutants) {
+        $env:PEGASUS_MUTANT = 'sets-unchained'; $du = Walk-ToPlate 'door-unchained'; Remove-Item Env:PEGASUS_MUTANT
+        Check "surface: with the sets-unchained mutant the plate through a doorway is solid (orange share $du)" ($du -ge 0 -and $du -lt 0.01)
+      }
     } finally { Stop-Process -Id $server.Id -ErrorAction SilentlyContinue; Remove-Item Env:PEGASUS_TEST_TRUST_CA -ErrorAction SilentlyContinue }
   } else {
     Write-Host 'told: no GPU here, so the maps were not checked and the mutant cannot fail'

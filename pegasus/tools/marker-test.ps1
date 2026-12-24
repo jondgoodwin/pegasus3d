@@ -2,6 +2,9 @@
 # trigger held. Marker mode on: the stroke shows in the window's picture as the right hand's magenta glow (counted in the BMP).
 # Marker mode off (the trigger alone): none. Marker mode on, then Clear: none. Also the desktop's proof picture (--panel-proof marker).
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\marker-test.ps1
+# -Mutants adds the run broken on purpose (marker-zone-leak), which the test must see. A merge does not run it: whoever changes this test
+# runs it once with -Mutants and puts the log in their report.
+param([switch]$Mutants)
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 . (Join-Path $here 'testenv.ps1')
@@ -55,8 +58,10 @@ try {
   Check "marker: the stick click clears all ($($c.n) pixels)" ($c.ran -and $c.n -ge 0 -and $c.n -lt 30)
   $d = Run-Case 'undo' ($draw + @('marker undo', 'wait 300')) $null
   Check "marker: A undoes the last stroke ($($d.n) pixels)" ($d.ran -and $d.n -ge 0 -and $d.n -lt 30)
-  $env:PEGASUS_MUTANT = 'marker-zone-leak'; & $exe --checks --no-audio *> $null; $rc = $LASTEXITCODE; Remove-Item Env:PEGASUS_MUTANT
-  Check 'marker: with the marker-zone-leak mutant the checks FAIL' ($rc -ne 0)
+  if ($Mutants) {
+    $env:PEGASUS_MUTANT = 'marker-zone-leak'; & $exe --checks --no-audio *> $null; $rc = $LASTEXITCODE; Remove-Item Env:PEGASUS_MUTANT
+    Check 'marker: with the marker-zone-leak mutant the checks FAIL' ($rc -ne 0)
+  }
   Remove-Item Env:PEGASUS_MESH_CACHE -ErrorAction SilentlyContinue
 } catch { Write-Host "ERROR: $_"; $fail++ }
 if ($fail -gt 0) { Write-Host "$fail failed"; exit 1 }
