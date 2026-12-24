@@ -165,6 +165,59 @@ fn buildKeyboard(s: &uni KitSurface, keys: &VKeyList, hot: i32, shift: bool) {
 fn kbPanelW() u32 { u32.from(((f32.from(KB_COLS) + 1.) * XR_KEY_UNIT).ceil()) }
 fn kbPanelH() u32 { u32.from(((f32.from(KB_ROWS) + 1.) * XR_KEY_UNIT).ceil()) }
 
+// ---- where a beam stops on a screen ----
+
+const XR_DOT_PX = 32u32;            // the beam's dot's texture, and its width in metres at XR_DOT_DIST
+const XR_DOT_WIDTH: f32 = 0.005;    // the dot is 5 mm across at the menu's distance, and the same angle farther away
+const XR_DOT_DIST: f32 = 0.8;
+
+// How far along the beam (unit direction) from 'from' it meets a screen that is open: the menu, portal list or sheet at 'screen', or the
+// keyboard under it when 'keysOn'. The test is `panelHit`, the one Player uses for the press. -1: it meets none
+pub fn beamOnScreens(screen: &PanelPlace, kind: u32, screenOn: bool, keysOn: bool, from: Vec3, along: Vec3) f32 {
+  var best: f32 = -1.;
+  if !screenOn { return best; }
+  if panelHit(from, along, screen).hit { best = (screen.centre - from).dot(screen.normal) / along.dot(screen.normal); }
+  if keysOn {
+    let keys = xsKeysPlace(screen, kind);
+    if panelHit(from, along, &keys).hit {
+      let t = (keys.centre - from).dot(keys.normal) / along.dot(keys.normal);
+      if best < 0. || t < best { best = t; }
+    }
+  }
+  best
+}
+
+// The beam against the screens (checked in --checks): at a menu tile, a key of the keyboard and a sheet it stops within 5 mm of the point the
+// press uses; past a screen's edge it meets none. PEGASUS_MUTANT=beam-ignores-screens must fail it
+fn checkBeamStops(mutant: bool) bool {
+  var ok = true;
+  let eye = Vec3(0., 1.6, 0.);
+  let from = Vec3(0.2, 1.2, -0.1);
+  var k = 0u32;
+  while k < 3u32 {
+    let kind = if k == 2u32 { XS_SHEET } else { XS_MENU };
+    let screen = xsPlace(eye, 0., kind);
+    var target = xsPoint(&screen, xsWidth(kind), xsHeight(kind), 80., 168.);
+    var keysOn = false;
+    if k == 1u32 {
+      keysOn = true;
+      let keys = kbLayout();
+      let r = xsKeyRect(&keys[3usize]);
+      let at = xsKeysPlace(&screen, kind);
+      target = xsPoint(&at, kbPanelW(), kbPanelH(), r.x + r.w * 0.5, r.y + r.h * 0.5);
+    }
+    let along = (target - from).normalize();
+    let t = if mutant { -1. } else { beamOnScreens(&screen, kind, true, keysOn, from, along) };
+    if t < 0. || (from + along * t - target).length() > 0.005 { ok = xrFail("a beam at a screen does not stop within 5 mm of the point the press uses"); }
+    let past = screen.centre + screen.right * (screen.halfW + 0.05);
+    let pastAlong = (past - from).normalize();
+    if beamOnScreens(&screen, kind, true, false, from, pastAlong) >= 0. { ok = xrFail("a beam past a screen's edge stopped on it"); }
+    if beamOnScreens(&screen, kind, false, false, from, along) >= 0. { ok = xrFail("a beam stopped on a screen that is not open"); }
+    k = k + 1u32;
+  }
+  ok
+}
+
 // ---- the panel in the world ----
 
 pub struct XrPanel {
@@ -253,6 +306,7 @@ struct XrPanelGpu {
   kit: Kit;
   kitScreen: Kit;                    // W422: the menu, sign-in sheet or portal's own
   kitKeys: Kit;                      // the keyboard's own: a Kit's text slots are written at record time, so two surfaces in one encoder need two
+  kitDot: Kit;                       // the beam's dot's own, for the same reason
   shader: ShaderModule;
   layout: BindGroupLayout;
   pipelineLayout: PipelineLayout;
@@ -313,11 +367,17 @@ pub struct XrPanels {
   viewKind: u32;
   viewVersion: u32;
   viewSeen: u32;
+  dot: Option[XrPanel];              // the dot where a beam stops on a screen, drawn after the screens (with no depth, so it shows over them)
+  dotAt: Array[Vec3, 2];             // where each hand's beam stops, when dotOn
+  dotOn: Array[bool, 2];
+  pub sim: bool;                     // PEGASUS_XR_SIM: a headset's screens and beam are drawn on the desktop's frame (test only)
+  ignoreScreens: bool;               // PEGASUS_MUTANT=beam-ignores-screens: a beam runs through the screens (the check must catch it)
   scale: f32;                        // W523: the texture density (xrPanelScale); set from the display before the first frame the panels are drawn
 
   pub fn make(proof: u32) XrPanels {
     XrPanels(proof, false, None[XrPanelGpu], None[XrPanel], None[XrPanel], kbLayout(), WristInfo(String.from("Pegasus"), String.from(""),
-      String.from("Guest")), 0u32, 1u32, -1, false, false, 0u32, None[XrPanel], blankView(), false, 0u32, 0u32, 0u32, 1.0)
+      String.from("Guest")), 0u32, 1u32, -1, false, false, 0u32, None[XrPanel], blankView(), false, 0u32, 0u32, 0u32, None[XrPanel],
+      [Vec3(0., 0., 0.), Vec3(0., 0., 0.)], [false, false], (libc.getenv("PEGASUS_XR_SIM") as usize) != 0usize, mutantIs("beam-ignores-screens"), 1.0)
   }
 
   // W523: the display's pixels per degree is known (the first located view): the panels' textures are made at its scale. Only before they are made.
@@ -329,6 +389,22 @@ pub struct XrPanels {
   }
 
   pub fn density(self: &) f32 { scale }
+
+  // How far along a beam it meets a screen that is open (-1: none)
+  pub fn screenStop(self: &, from: Vec3, along: Vec3) f32 {
+    if ignoreScreens { return -1.; }
+    beamOnScreens(&view.place, viewKind, viewOn, keysUp, from, along)
+  }
+
+  // Hand h's beam stops on a screen at 'at' (on), or on none
+  pub fn setDot(self: &uni, h: usize, on: bool, at: Vec3) {
+    if sim && on && (!dotOn[h] || (dotAt[h] - at).length() > 0.001) {
+      print <- "xr: beam on a screen at "; print <- at.x; print <- " "; print <- at.y; print <- " "; print <- at.z; print <- "\n";
+    }
+    if sim && !on && dotOn[h] { print <- "xr: beam on no screen\n"; }
+    dotOn[h] = on;
+    dotAt[h] = at;
+  }
 
 
   // Player's view of the open menu, sheet or portal (Render's chrome()): painted when it changes, off when it is closed
@@ -400,7 +476,12 @@ pub struct XrPanels {
         };
         let ss = kitScreen.surface(xrTexPx(MENU_PX_W, scale), xrTexPx(MENU_PX_H, scale), scale);
         screen = Some[XrPanel](XrPanel.make(ss, 0.8));
-        gpu = Some[XrPanelGpu](XrPanelGpu(kit, kitScreen, kitKeys, shader, layout, pipelineLayout, pipeline, depthTest));
+        var kitDot = match loadFaces() {
+          case let Some(f4) { Kit.makeWith(device, f4, format, true) }
+          else { return; }
+        };
+        dot = Some[XrPanel](XrPanel.make(kitDot.surface(XR_DOT_PX, XR_DOT_PX, 1.0), XR_DOT_DIST));
+        gpu = Some[XrPanelGpu](XrPanelGpu(kit, kitScreen, kitKeys, kitDot, shader, layout, pipelineLayout, pipeline, depthTest));
       }
       else { print <- "xrpanel: Inter could not be read (pegasus/fonts)\n"; }
     }
@@ -442,6 +523,18 @@ pub struct XrPanels {
               buildKeyboard(&uni p.surface, &keyList, hot, shift);
             }
             if g.kitKeys.render(&uni p.surface, device, encoder) && p.surface.renders == 1u32 { xrSay("keys", p); }
+          }
+          else {}
+        }
+        match &uni dot {
+          case var &uni Some(p) {
+            if p.surface.renders == 0u32 {       // a white middle in a dark ring: it shows on the navy and on the gold
+              p.surface.begin(XR_DOT_PX, XR_DOT_PX, 1.0);
+              let mid = f32.from(XR_DOT_PX) * 0.5;
+              p.surface.disc(mid, mid, mid, 0x000000u32, 1.);
+              p.surface.disc(mid, mid, mid * 0.62, 0xffffffu32, 1.);
+              _ = g.kitDot.render(&uni p.surface, device, encoder);
+            }
           }
           else {}
         }
@@ -511,6 +604,22 @@ pub struct XrPanels {
                 p.place(eye + fwd * XR_KEYS_DIST + Vec3(0., 0. - 0.3, 0.), eye);
               }
               drawPanel(g, p, encoder, target, depth, viewProj, 1.);
+            }
+          }
+          else {}
+        }
+        match &uni dot {
+          case var &uni Some(p) {
+            var h = 0usize;
+            while h < 2usize {
+              if dotOn[h] {
+                p.place(dotAt[h], eye);
+                let m = XR_DOT_WIDTH * (dotAt[h] - eye).length() / XR_DOT_DIST;
+                p.widthM = m;
+                p.heightM = m;
+                drawPanel(g, p, encoder, target, depth, viewProj, 1.);
+              }
+              h = h + 1usize;
             }
           }
           else {}
@@ -681,6 +790,7 @@ fn checkXrPanels(depthMutant: bool, wristMutant: bool) bool {
   if smp.mipmapFilter != FILTER_MODE_LINEAR || smp.minFilter != FILTER_MODE_LINEAR || smp.magFilter != FILTER_MODE_LINEAR {
     ok = xrFail("the panel sampler is not trilinear");
   }
+  if !checkBeamStops(mutantIs("beam-ignores-screens")) { ok = false; }
   if ok { print <- "xrpanel: sizes by angle, layouts, the wrist's 45 degrees, the beam to a key, the no-depth pass, the display's density and the mips hold\n"; }
   ok
 }

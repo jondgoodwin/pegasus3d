@@ -113,7 +113,7 @@ try {
     'aim at 0 120 -150', 'pull', 'wait 6000')
   Check '1d Pamela''s garden is pulled in Showcase without scrolling, its doorway opens, and a pull on that goes in' ((Ran $l) -and (Has $l 'a doorway opens to .*pamela\.ddd') -and (Has $l 'player: crossing to .*pamela\.ddd') -and (Has $l 'player: the person inhabits zone 1'))
   # (e) Travel's star keeps the world as a favourite and leaves the menu open
-  $l = Run-Case 'mark' @('button x', 'wait 800', 'expect menu', 'aim menu Travel', 'pull', 'wait 800', 'aim menu Favourite this world', 'pull', 'wait 800', 'expect menu')
+  $l = Run-Case 'mark' @('button x', 'wait 800', 'expect menu', 'aim menu Travel', 'pull', 'wait 800', 'aim menu Favorite this world', 'pull', 'wait 800', 'expect menu')
   Check '1e the star keeps the world and leaves the menu open' ((Ran $l) -and (Has $l 'browser: bookmarked'))
 
   # --- 2: Jon's path
