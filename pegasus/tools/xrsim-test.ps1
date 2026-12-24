@@ -48,7 +48,7 @@ function Write-Script($path, $moreFile) {
   Set-Content $path @(
     '# the headset sign-in: Menu, Sign in, name, email, date of birth, Continue, the code',
     'wait 3000', 'menu', 'expect menu',
-    'aim menu Sign in', 'pull', 'wait 500', 'expect sheet register',
+    'aim menu You', 'pull', 'wait 500', 'aim menu Sign in', 'pull', 'wait 500', 'expect sheet register',
     'aim sheet name', 'pull', 'type Ada',
     'aim sheet email', 'pull', 'type ada@example.org',
     'aim sheet month', 'pull', 'expect dropdown open', 'scrollrow December down', 'aim row December', 'pull', 'expect dropdown shut',
