@@ -547,18 +547,9 @@ pub fn resolveUrl(base: &str, ref: &str) String {
   out
 }
 
-/// Gives the location of `name` beside `loc`: `loc` up to and including its last '/' (or '\'), then `name`. A world that is
-/// a folder is itself the place its names are looked for, so there it is `name` inside `loc`.
+/// Gives the location of `name` beside `loc`: `loc` up to and including its last '/' (or '\'), then `name`.
 pub fn siblingOf(loc: &str, name: &str) String {
   let b: &Array[u8] = loc;
-  if isFolder(loc) {
-    let n: &Array[u8] = name;
-    var inside = String.withCapacity(b.len + 1usize + n.len);
-    inside.append(loc);
-    if b.len > 0usize && b[b.len - 1usize] != '/' && b[b.len - 1usize] != '\\' { inside.append("/"); }
-    inside.append(name);
-    return inside;
-  }
   var cut = 0usize;
   var i = 0usize;
   while i < b.len {
@@ -609,38 +600,41 @@ pub fn readWorldNow(loc: &str) String {
   out
 }
 
-// ---- what a world was read from (W615) ----
+// ---- what a world was read from (W615, W636) ----
 
 /// One file a world was read from.
 pub struct WorldSourceFile {
-  /// The name its problems are told under: the location the world was opened from, or the file's name in a folder.
+  /// The name its problems are told under: the location the world was opened from, or an imported file's path from the
+  /// main file's folder.
   pub name: String;
   /// The file's text.
   pub text: String;
+  /// For a world with imports, where the file was read from, as a whole path with '/' between the names; else empty.
+  pub place: String;
 }
 
-/// What a world was read from, kept so that it can be read again: one file, or the `.ddd` files of a folder in name order.
-/// A file's place in `files` is the number its problems carry in `Spot.file`.
+/// What a world was read from, kept so that it can be read again: one text, or a main file and the files it imports, each
+/// read once. A file's place in `files` is the number its problems carry in `Spot.file`.
 pub struct WorldSource {
-  /// The files, in the order they are read.
+  /// The files, the main one first.
   pub files: List[WorldSourceFile];
-  /// True for the files of a folder, which `WorldFiles` reads as one world; else there is one, read as the world's whole text.
-  pub folder: bool;
+  /// True for a world with imports, whose files `WorldFiles` reads as one world; else there is one, the world's whole text.
+  pub imports: bool;
 
   /// Makes the source of a world that is one text, named `name`.
   pub fn one(name: &str, text: &Array[u8]) WorldSource {
     var whole = String.withCapacity(text.len);
     whole.appendBytes(text);
     var files = List[WorldSourceFile].withCapacity(1usize);
-    files.push(WorldSourceFile(String.from(name), whole));
+    files.push(WorldSourceFile(String.from(name), whole, String()));
     WorldSource(files, false)
   }
 
   /// Makes another of the same.
   pub fn copy(self: &) WorldSource {
     var out = List[WorldSourceFile].withCapacity(self.files.len());
-    each f in &self.files { out.push(WorldSourceFile(f.name.clone(), f.text.clone())); }
-    WorldSource(out, self.folder)
+    each f in &self.files { out.push(WorldSourceFile(f.name.clone(), f.text.clone(), f.place.clone())); }
+    WorldSource(out, self.imports)
   }
 
   /// Gives the files' names, in order.
@@ -659,18 +653,19 @@ pub struct WorldSource {
 
   /// Reads the world against `vocab`. `names` is the table to read with, as `read` takes it.
   pub fn reading(self: &, names: Names, vocab: Vocabulary) Reading {
-    if !self.folder { return read(self.files[0usize].text.view(), names, vocab); }
+    if !self.imports { return read(self.files[0usize].text.view(), names, vocab); }
     var world = WorldFiles.make(names);
     each f in &self.files {
-      let name = f.name.clone();                  // (copied out: add may change what it is handed)
+      let name = f.name.clone();                  // (copied out: addAt may change what it is handed)
       let text = f.text.clone();
-      world.add(name.view(), text.view());
+      let place = f.place.clone();
+      world.addAt(name.view(), place.view(), text.view());
     }
     world.finish(vocab)
   }
 }
 
-/// Whether `loc` is a folder on this disk, which is opened as one world.
+/// Whether `loc` is a folder on this disk, which is not a world: the main file in it is opened.
 pub fn isFolder(loc: &str) bool {
   if isUrl(loc) { return false; }
   // (a folder written with a '/' or '\' at its end, as a shell's completion leaves it, is the same folder)
@@ -682,53 +677,76 @@ pub fn isFolder(loc: &str) bool {
   fs.isDir(&Path.from(bare.view()))
 }
 
-/// Reads the folder `folder` as one world: the `.ddd` files directly in it, in name order, byte by byte. What is to be told
-/// of the folder (a file that could not be read, a subfolder that is left alone) is added to `said`, a line each.
-pub fn readFolderSource(folder: &str, said: &uni String) WorldSource {
-  var files = List[WorldSourceFile]();
-  var subfolder = false;
-  match fs.readDir(&Path.from(folder)) {          // (fs.readDir gives the entries sorted by name, byte by byte)
-    case let Ok(entries) {
-      files = List[WorldSourceFile].withCapacity(entries.len());
-      each e in &entries {
-        if e.isFile && e.name.view().endsWith(".ddd") {
-          match fs.readFile(&e.path) {
-            case let Ok(text) { files.push(WorldSourceFile(e.name.clone(), String.from(text.view()))); }
-            else { said.append("loader: "); said.append(e.name.view()); said.append(" could not be read: what needs it is left out\n"); }
-          }
-        }
-        else if e.isDir {
-          match fs.readDir(&e.path) {
-            case let Ok(inner) {
-              each i in &inner { if i.isFile && i.name.view().endsWith(".ddd") { subfolder = true; } }
+/// Reads what the world at `loc`, whose main file's text is `text`, is read from: that text, and when it imports files, those
+/// and theirs, each read once, on the caller's own thread. A line is added to `said` for each file read. A file that cannot
+/// be read is left out, and the reader tells it at the import's line. A world at a web address, or a manifest, is its own text
+/// only: the reader tells what it imports.
+pub fn sourceOf(loc: &str, text: &Array[u8], said: &uni String) WorldSource {
+  var source = WorldSource.one(loc, text);
+  if isUrl(loc) || isManifest(loc) || importsIn(text).len() == 0usize { return source; }
+  var here = String.from(loc);
+  match fs.absolute(&Path.from(loc)) { case let Ok(p) { here = String.from(p.view()); } else {} }
+  let main = normalPlace(here.view());
+  source.imports = true;
+  (&uni source.files.viewUni()[0usize]).place = main.clone();
+  var seen = List[String]();
+  seen.push(importKey(main.view()));
+  var next = 0usize;
+  while next < source.files.len() {
+    let from = source.files[next].place.clone();
+    let wanted = importsIn(source.files[next].text.view());
+    each path in &wanted {
+      if !isFullUrl(path.view()) {
+        let place = importPlace(from.view(), path.view());
+        let key = importKey(place.view());
+        if !seen.contains(&key) {
+          seen.push(key);
+          match fs.readFile(&Path.from(place.view())) {
+            case let Ok(bytes) {
+              var name = relativeFolder(main.view(), place.view());
+              name.append(fileNameOf(place.view()));
+              said.append("loader: imported "); said.append(name.view()); said.append("\n");
+              source.files.push(WorldSourceFile(name, String.from(bytes.view()), place));
             }
             else {}
           }
         }
       }
     }
-    else {}
+    next = next + 1usize;
   }
-  if subfolder { said.append("loader: a subfolder holding .ddd files is ignored: the world is the files directly in the folder\n"); }
-  WorldSource(files, true)
+  source
 }
 
-/// Reads what the world at `loc` is read from, from disk, on the caller's own thread: a folder's files, or else the one text
-/// `readWorldNow` gives. There are no files if nothing could be read.
-pub fn readSourceNow(loc: &str) WorldSource {
-  if isFolder(loc) { var said = String(); return readFolderSource(loc, &uni said); }
-  let text = readWorldNow(loc);
-  if text.len() == 0usize { return WorldSource(List[WorldSourceFile](), false); }
-  WorldSource.one(loc, text.view())
+// The last name of a path, its ending with it
+fn fileNameOf(place: &str) &str {
+  let b: &Array[u8] = place;
+  var from = 0usize;
+  var i = 0usize;
+  while i < b.len { if b[i] == '/' { from = i + 1usize; } i = i + 1usize; }
+  &place[from..<b.len]
 }
 
-/// Gives why a folder's world cannot be opened yet, for what its files hold: a state file or a used file. Empty if it can.
-pub fn folderRefusal(source: &WorldSource) String {
-  each f in &source.files {
-    if f.name.view().endsWith(".state.ddd") || mentionsCall(f.text.view(), "worldState(") || mentionsCall(f.text.view(), "worldUses(") {
-      return String.from("a world that is a folder cannot use worldUses, worldState or a state file yet");
-    }
+/// Whether `name`, a path a world writes, has a `..` in it. A world from a web address may not go up (W636).
+pub fn goesUp(name: &str) bool {
+  let b: &Array[u8] = name;
+  var i = 0usize;
+  while i + 1usize < b.len {
+    if b[i] == '.' && b[i + 1usize] == '.' && (i == 0usize || b[i - 1usize] == '/') && (i + 2usize == b.len || b[i + 2usize] == '/') { return true; }
+    i = i + 1usize;
   }
+  false
+}
+
+/// Whether the world file at `loc`, on this disk, imports other files.
+pub fn hasImports(loc: &str) bool { importsIn(readWorldNow(loc).view()).len() > 0usize }
+
+/// Gives why a world with imports cannot be opened yet, for what its files hold: a state file or 'worldState'. Empty if it can.
+pub fn importsRefusal(source: &WorldSource) String {
+  let pointer = statePointerOf(source.files[0usize].text.view());
+  var state = pointer.file.len() > 0usize || pointer.server.len() > 0usize;
+  each f in &source.files { if mentionsCall(f.text.view(), "worldState(") { state = true; } }
+  if state { return String.from("a world with imports cannot use worldState or a state file yet"); }
   String()
 }
 
