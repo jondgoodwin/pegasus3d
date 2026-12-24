@@ -82,13 +82,18 @@ try {
   $files = @(Get-Content (Join-Path $served $name) | Where-Object { $_ -notmatch '^//' -and $_.Trim() }).Count
 
   function Open-World($keysFrom) {
-    $before = (Get-Content $errLog -ErrorAction SilentlyContinue | Measure-Object).Count
+    # (the server's log holds a traceback each time a client drops a connection at exit: only its GET lines are requests. They are counted
+    # by themselves, before and after: a GET written on the end of a half-written traceback line would be missed by a count of all lines)
+    $before = @(Get-Content $errLog -ErrorAction SilentlyContinue | Where-Object { $_ -match ' GET /' }).Count
     $out = & $exe --world $url --keys-from $keysFrom --steps 300 2>&1 | Out-String
-    # (the server's log holds a traceback each time a client drops a connection at exit: only its GET lines are requests)
-    $log = @(Get-Content $errLog -ErrorAction SilentlyContinue | Select-Object -Skip $before | Where-Object { $_ -match ' GET /' })
+    $log = @(Get-Content $errLog -ErrorAction SilentlyContinue | Where-Object { $_ -match ' GET /' } | Select-Object -Skip $before)
     [pscustomobject]@{ out = $out; requests = $log.Count; files = @($log | Where-Object { $_ -match 'GET /first-' }).Count }
   }
-  $okRun = { param($o) ($o -match 'jobs started nearest first: yes: ok') -and ($o -match 'check resident keys: \d+ \(want \d+\), \d+ released: ok') }
+  # a run whose own checks fail says which: a merge keeps only what this script prints
+  $okRun = { param($o)
+    $good = ($o -match 'jobs started nearest first: yes: ok') -and ($o -match 'check resident keys: \d+ \(want \d+\), \d+ released: ok')
+    if (-not $good) { Write-Host "the run's own checks failed; its last lines:"; ($o.TrimEnd() -split "`r?`n") | Select-Object -Last 40 | ForEach-Object { Write-Host "    $_" } }
+    $good }
 
   # 1. cold, then warm
   $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache1'

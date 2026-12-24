@@ -97,7 +97,7 @@ try {
   # One run of the world at $name: headless, or with -AsShot a shot (no --shot-after: the shot itself waits for the world).
   # $counted: the one-file form's key count is checked (not for a world that is meant to lose its copies)
   function Open-World($name, $run, [switch]$AsShot, [switch]$counted, [int]$ShotAfter = 0) {
-    $before = (Get-Content $errLog -ErrorAction SilentlyContinue | Measure-Object).Count
+    $before = @(Get-Content $errLog -ErrorAction SilentlyContinue | Where-Object { $_ -match ' GET /' }).Count   # (requests alone: a GET can land on the end of a half-written traceback line)
     $arg = @('--world', "https://127.0.0.1:$port/$name", '--no-audio')
     if ($counted) { $arg += @('--keys-from', (Join-Path $served 'one.ddd')) }
     $bmp = Join-Path $dir "$run.bmp"
@@ -108,7 +108,7 @@ try {
     $code = $LASTEXITCODE
     $seconds = $watch.Elapsed.TotalSeconds
     Set-Content -Path (Join-Path $dir "$run.txt") -Value $out
-    $log = @(Get-Content $errLog -ErrorAction SilentlyContinue | Select-Object -Skip $before | Where-Object { $_ -match ' GET /' })
+    $log = @(Get-Content $errLog -ErrorAction SilentlyContinue | Where-Object { $_ -match ' GET /' } | Select-Object -Skip $before)
     $summary = @([regex]::Matches($out, '\d+ parts, \d+ distinct mesh keys, \d+ distinct material keys') | ForEach-Object Value) -join ';'
     $hashes = @($out -split "`r?`n" | Where-Object { $_ -match '^meshhash ' } | Sort-Object -Unique) -join "`n"
     $lost = if ($out -match 'after the builds: (\d+) parts left out') { [int]$Matches[1] } else { 0 }
