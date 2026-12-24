@@ -9,8 +9,9 @@
 #              off on the far side, and a pull on the bird there brings it down (the server logs `shot is now`)
 #   3 building: the Build row on, then a crossing: the mode is Using
 #   4 reload:   the menu's Reload in a shared world (W635): the menu shuts and the person is joined to the server again
+#   5 keep:     the menu's Reload in a local world keeps the person's place and facing
 # -Mutant NAME runs the client with PEGASUS_MUTANT=NAME (pen-takes-cards, marker-stays, build-follows, summon-not-a-pull,
-# pointer-one-frame): the run must then FAIL. Every run is --no-audio and the window is away. Exit 0 only if all passed.
+# pointer-one-frame, reload-forgets-place): the run must then FAIL. Every run is --no-audio and the window is away. Exit 0 only if all passed.
 param([string]$Mutant = '')
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path $here 'testenv.ps1')
@@ -28,7 +29,7 @@ $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
 $failed = 0
 $procs = @()
 $checked = 0
-$wantChecks = 11      # a run that breaks off part-way must not read as a pass
+$wantChecks = 12     # a run that breaks off part-way must not read as a pass
 function Check($what, $ok) { $script:checked++; if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
 function Wait-Text($file, $pattern, $secs, $proc = $null) {
   $end = (Get-Date).AddSeconds($secs)
@@ -135,6 +136,41 @@ try {
   $l = Run-Case 'reload' @('aim at 28 112 -100', 'pull', 'wait 6000', 'stick up 700', 'wait 2500', 'button x', 'wait 800', 'expect menu', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500')
   # Where they stand is not asserted: the server places a joined person at the arrival, and a client cannot ask for another place
   Check '4 Reload in a shared world shuts the menu (expect closed) and joins the server again' ((Ran $l) -and ((Count $l 'sim: joined as person') -ge 2))
+
+  # --- 5: the menu's Reload in a local world (W635) keeps the person's place and facing. The sim cannot turn, so the world's
+  # arrival is turned to face +x while the person stands: a Reload that lost the facing would arrive facing it
+  Copy-Item (Join-Path $dir 'pamela.ddd') (Join-Path $dir 'reload.ddd')
+  $go = (Join-Path $tmp 'c-keep.go.txt').Replace('\', '/')
+  $sc = Join-Path $tmp 'c-keep.txt'; $log = Join-Path $tmp 'c-keep.out'
+  Set-Content $sc @('wait 3000', 'stick up 1500', 'wait 2500', 'say before', "more $go")
+  $env:PEGASUS_XR_SIM = $sc
+  $env:PEGASUS_BROWSER_FILE = Join-Path $tmp 'person-keep.txt'
+  if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
+  $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', (Join-Path $dir 'reload.ddd')) -WorkingDirectory $pg `
+    -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
+  Remove-Item Env:PEGASUS_XR_SIM; Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
+  $procs += $p
+  $placeRx = '^step \d+ feet \(([^)]*)\) yaw (\S+)'
+  $before = $null
+  if (Wait-Text $log 'xrsim: before' 90 $p) {
+    $before = @(Select-String -Path $log -Pattern $placeRx)[-1].Matches[0].Groups
+    $w = Get-Content (Join-Path $dir 'reload.ddd') -Raw
+    Set-Content (Join-Path $dir 'reload.ddd') $w.Replace('at: (-8, 0, 3.3), facing: (0, 0, -1)', 'at: (-8, 0, 3.3), facing: (1, 0, 0)') -NoNewline
+    Set-Content "$go.tmp" @('button x', 'wait 800', 'expect menu', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500')
+    Move-Item "$go.tmp" $go
+  }
+  if (-not $p.WaitForExit(150000)) { Stop-Process -Id $p.Id -Force; Write-Host '   TIMEOUT: keep' }
+  $kept = $false
+  if ($before) {
+    $after = @(Select-String -Path $log -Pattern $placeRx)[-1].Matches[0].Groups
+    $a = $before[1].Value -split ', '; $b = $after[1].Value -split ', '
+    $moved = [Math]::Sqrt([Math]::Pow([double]$a[0] - [double]$b[0], 2) + [Math]::Pow([double]$a[2] - [double]$b[2], 2))
+    $turned = [Math]::Abs([double]$before[2].Value - [double]$after[2].Value)
+    $walked = [Math]::Abs([double]$a[2] - 3.3)      # (they left the arrival, so staying put is not arriving again)
+    Write-Host "   Reload: moved $moved m, turned $turned rad, from $walked m past the arrival"
+    $kept = $moved -le 0.05 -and $turned -le 0.02 -and $walked -gt 0.5
+  }
+  Check '5 Reload in a local world keeps the person within 5 cm, facing the same way, with the menu shut' ((Ran $log) -and $kept -and (Has $log 'placed where they left'))
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
