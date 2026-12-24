@@ -103,6 +103,17 @@ The island is `C:\src\pegasus3d` master (`browser/src/`); the studio is the bran
   parts. `[differs: one structure, and a trigger is a stimulus with its response]` The pages that change with the
   decided design are actions, events, subscriptions, behaviors and visitors.
 
+## Pegasus's menu choices are named actions (W584)
+
+Every choice in Pegasus's menu is a named action raised into the input map's output list (`InputMap.raise`), as if a binding had
+produced it (phase press, overlay band), and carried out where the list is read (`PlayerActor.menuStep`, `Chrome.menuAction`), so
+a key and a click take one road. The names: `browser.menu`, `browser.menu.here`, `browser.menu.travel`, `browser.menu.you`,
+`browser.back`, `browser.forward`, `browser.address`, `browser.bookmark`, `browser.history`, `browser.build`, `browser.fly`
+(Build mode only), `browser.travel.tab` (value: 0 Favourites, 1 History, 2 Home, 3 Showcase), `browser.travel.pick` (value: card
+number), `browser.you.tab` (value: tab number), `browser.you.sign-in`, `browser.you.profiles`, `browser.you.profile` (value:
+profile number), `browser.settings.full-view`, `browser.settings.quit`. A world can bind only `world.*` names, so it cannot reach
+`browser.*`; letting a world hook them is a later design.
+
 ## Open
 
 ### Other decisions to confirm
