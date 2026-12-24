@@ -5,7 +5,8 @@
 # The check passes; with the surface-drop-maps mutant (the upload leaves the maps out) it FAILS, and so does it with the mips-on-frame
 # mutant (W554: the upload builds the chains itself, 3 builds on the render thread, 0 expected); with PEGASUS_SURFACE_SHOTS set it draws
 # the plank siding on a flat quad offscreen, twice, and writes the two pictures (BMP) into build\drive. With no GPU the check says so and
-# the mutant cannot fail: that case is told, not failed.
+# the mutant cannot fail: that case is told, not failed. W630: it also counts the textures sets put on the GPU, and fails with
+# set-per-material (each material uploads its own) and sets-never-freed (a gone world's textures stay).
 # Run from the repository root:  pwsh -NoProfile -File pegasus\tools\surface-test.ps1   (after pegasus\build.ps1)
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
@@ -35,6 +36,12 @@ try {
     Check 'surface: with a GPU the upload built no chain on the render thread' ($a.line -match 'chains built on the frame 0')
     $env:PEGASUS_MUTANT = 'mips-on-frame'; $c = Run-Checks 'mutant-mips'; Remove-Item Env:PEGASUS_MUTANT
     Check 'surface: with the mips-on-frame mutant the checks FAIL (3 chains built on the frame)' ($c.rc -ne 0 -and $c.line -match 'chains built on the frame 3')
+    # W630: a set is uploaded once however many materials name it, and freed with the zones that brought it
+    Check 'surface: with a GPU the sharing and freeing of a set was checked' ($a.line -match 'textures uploaded 3; a second world keeps them true, the last world.s going frees them true; three reloads hold what the first load held true; a gone world.s set is not kept true; a drawn set stays until its material goes true')
+    $env:PEGASUS_MUTANT = 'set-per-material'; $sp = Run-Checks 'mutant-per-material'; Remove-Item Env:PEGASUS_MUTANT
+    Check 'surface: with the set-per-material mutant the checks FAIL (more than 3 textures uploaded)' ($sp.rc -ne 0 -and $sp.line -match 'textures uploaded (?!3;)\d+;')
+    $env:PEGASUS_MUTANT = 'sets-never-freed'; $nf = Run-Checks 'mutant-never-freed'; Remove-Item Env:PEGASUS_MUTANT
+    Check 'surface: with the sets-never-freed mutant the checks FAIL (the textures stay)' ($nf.rc -ne 0 -and $nf.line -match 'the last world.s going frees them false' -and $nf.line -match 'first load held false')
     foreach ($f in 'planks.bmp', 'planks-island.bmp') { Remove-Item -LiteralPath (Join-Path $out $f) -ErrorAction SilentlyContinue }
     $env:PEGASUS_SURFACE_SHOTS = $out; $s = Run-Checks 'shots'; Remove-Item Env:PEGASUS_SURFACE_SHOTS
     Check 'surface: the two pictures are drawn' ($s.rc -eq 0 -and (Test-Path (Join-Path $out 'planks.bmp')) -and (Test-Path (Join-Path $out 'planks-island.bmp')))
