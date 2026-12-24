@@ -26,8 +26,8 @@ def content_hash(data):
     return hashlib.sha256(data).hexdigest()
 
 
-# the words that declare a thing with a name: the old form's `part` and the new form's kinds (Guide 1)
-PART_KINDS = ("part", "folder", "material", "light", "arrival")
+# the words that declare a thing with a name: the old form's `part`, `template` (W637) and the new form's kinds (Guide 1)
+PART_KINDS = ("part", "template", "folder", "material", "light", "arrival")
 
 
 def part_name(stripped):
