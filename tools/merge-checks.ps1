@@ -17,7 +17,7 @@
 # or touches the hub (C:\src\pegasus-hub), from any tree.
 # Never runs --xr or a window that needs a person; stops only the processes it started, by their ids (a step that outlives its
 # limit is stopped by its id; the test scripts stop their own servers). Does not call loaded-run.ps1: wrap it from outside.
-# The conformance step compares against the guide browser's exe: $env:GUIDE_EXE, else the main checkout's (a reference, not built here).
+# The conformance step compares against the guide browser: $env:GUIDE_EXE, else this tree's own, built here (an old one cannot read today's worlds).
 param([string]$Compiler = '', [string]$LogDir = '', [switch]$Full, [string]$Since = '', [switch]$List)
 $ErrorActionPreference = 'Stop'
 $tree = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')).TrimEnd('\')
@@ -51,7 +51,7 @@ if (-not (Get-Command openssl -ErrorAction SilentlyContinue)) {
 $congo = "$snap\tools\congo\congo.py"
 $pegExe = "$tree\pegasus\build\release\pegasus.exe"
 $srvExe = "$tree\pegasusserver\build\release\pegasusserver.exe"
-$guideExe = if ($env:GUIDE_EXE) { $env:GUIDE_EXE } else { 'C:\src\pegasus3d\guidebrowser\build\release\guidebrowser.exe' }
+$guideExe = if ($env:GUIDE_EXE) { $env:GUIDE_EXE } else { "$tree\guidebrowser\build\release\guidebrowser.exe" }
 $xrLoader = 'C:\src\openxr\openxr_loader_windows-1.1.65\x64\bin\openxr_loader.dll'
 $limitMin = 40       # no test step runs longer than this; it is stopped by its id (and its children) and fails
 $buildMin = 120      # a build from nothing under load took over 40 min (9 Dec)
@@ -118,6 +118,13 @@ if ('server' -in $build) {
   if (Test-Path $srvExe) { Copy-Item $srvExe "$tree\pegasusserver\build\release\pegasus-server.exe" -Force }
 }
 if ($Full) { Step 'build-browser' $congo $py @($congo, 'build', '--release') "$tree\browser" }
+if (($Full -or 'guide' -in $build) -and -not $env:GUIDE_EXE) {
+  # its two C shims are built by hand (cef\build-shim.ps1, shim\build-shim.ps1) and not kept in git: a fresh worktree takes the main checkout's
+  foreach ($d in 'cef\bin', 'shim\out') {
+    if (-not (Test-Path "$tree\guidebrowser\$d\*.lib")) { New-Item -ItemType Directory -Force "$tree\guidebrowser\$d" | Out-Null; Copy-Item "C:\src\pegasus3d\guidebrowser\$d\*shim.*" "$tree\guidebrowser\$d\" }
+  }
+  Step 'build-guide' $congo $py @($congo, 'build', '--release') "$tree\guidebrowser"
+}
 if ('accountservice' -in $build) { Step 'build-accountservice' $congo $py @($congo, 'build') "$tree\accountservice" }     # debug: signin-test starts build\debug\accountservice.exe
 # 2. the programs' own checks, by exit code
 if ($whole) {

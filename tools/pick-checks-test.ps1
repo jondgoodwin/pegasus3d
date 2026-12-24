@@ -9,6 +9,7 @@ Add-File 'pegasus/worlds/b.ddd' 'world b { worldState(file: "b.state.ddd"); }'
 Add-File 'pegasus/worlds/textures/t.png'
 Add-File 'pegasus/worlds/directory.txt'
 Add-File 'guidebrowser/worlds/g.ddd'
+Add-File 'tools/mesh-hashes/g.txt'
 Add-File 'pegasus/tools/a-test.ps1' "# Covers: pegasus/worlds/a.ddd`n& pegasus.exe tools\fixtures\f.ddd"
 Add-File 'pegasus/tools/b-test.ps1' "& pegasus.exe; & pegasus-server.exe; helper.py"
 Add-File 'pegasus/tools/x-live-test.ps1' 'f.ddd'
@@ -36,7 +37,8 @@ Check 'a state file opens its world; its test is by hand' @('pegasus/worlds/b.st
 Check 'a texture opens the worlds that name it' @('pegasus/worlds/textures/t.png') 'Worlds=a Tests=a-test.ps1 Build=pegasus'
 Check 'a deleted texture too' @('pegasus/worlds/textures/gone.png', 'pegasus/worlds/textures/t.png') "whole Worlds=a Tests=a-test.ps1 $all"
 Check 'a world-folder file no world names' @('pegasus/worlds/directory.txt') "whole $all"
-Check 'a guide world' @('guidebrowser/worlds/g.ddd') 'Conformance=g Build=pegasus'
+Check 'a guide world' @('guidebrowser/worlds/g.ddd') 'Conformance=g Build=guide,pegasus'
+Check 'a guide world with its saved shapes' @('guidebrowser/worlds/g.ddd', 'tools/mesh-hashes/g.txt') 'Conformance=g Build=guide,pegasus'
 Check 'a test script runs itself' @('pegasus/tools/b-test.ps1') 'Tests=b-test.ps1,window-away-check.ps1 Build=pegasus,server'
 Check 'a helper: the tests that name it' @('pegasus/tools/helper.py') 'Tests=b-test.ps1,window-away-check.ps1 Build=pegasus,server'
 Check 'a helper no test names' @('pegasus/tools/alone.py') 'Tests=window-away-check.ps1'
@@ -44,7 +46,7 @@ Check 'a fixture, with a live test by hand' @('pegasus/tools/fixtures/f.ddd') 'T
 Check 'an unknown path' @('pegasus/src/pegasus.cone') "whole $all"
 Check 'the picker itself' @('tools/pick-checks.ps1') "whole Tests=pick-checks-test.ps1 $all"
 Check 'testenv is machinery' @('pegasus/tools/testenv.ps1') "whole Tests=window-away-check.ps1 $all"
-Check 'a mixed change: nothing lowers the whole check' @('README.md', 'conescript/src/x.cone', 'pegasus/worlds/a.ddd', 'guidebrowser/worlds/g.ddd') "whole Worlds=a Conformance=g Tests=a-test.ps1 $all"
+Check 'a mixed change: nothing lowers the whole check' @('README.md', 'conescript/src/x.cone', 'pegasus/worlds/a.ddd', 'guidebrowser/worlds/g.ddd') "whole Worlds=a Conformance=g Tests=a-test.ps1 Build=accountservice,guide,pegasus,server"
 Remove-Item -LiteralPath $tree -Recurse -Force
 if ($script:bad) { "pick-checks-test: $($script:bad) FAILED"; exit 1 }
 'pick-checks-test: ok'

@@ -53,7 +53,7 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
       if ($open) { $what += "open $($open -join ', ')" }
       elseif ($rel -match '\.ddd$' -and -not $there) { $what += 'deleted: no world to open' }
       else { $picks.Whole = $true; $what += 'no world names it: the whole default check' }
-    } elseif ($p -like 'guidebrowser/worlds/*.ddd') {
+    } elseif ($p -like 'guidebrowser/worlds/*.ddd' -or $p -like 'tools/mesh-hashes/*.txt') {   # (the guide's saved shapes: their world)
       if ($there) { $n = [IO.Path]::GetFileNameWithoutExtension($p); [void]$picks.Conformance.Add($n); $what += "a guide world: conformance of $n" }
       else { $mine += @(Get-Naming $p); $what += 'a guide world, deleted: nothing to compare' }
     } elseif ($p -like 'pegasus/tools/*') {
@@ -75,6 +75,7 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
   if ($picks.Tests.Contains('pegasus/tools/window-away-check.ps1')) { $picks.Why.Add('a change under pegasus/tools: pegasus/tools/window-away-check.ps1') }
 
   if ($picks.Worlds.Count -or $picks.Conformance.Count) { [void]$picks.Build.Add('pegasus') }
+  if ($picks.Conformance.Count) { [void]$picks.Build.Add('guide') }
   if ($picks.Whole) { 'pegasus', 'server', 'accountservice' | ForEach-Object { [void]$picks.Build.Add($_) } }
   foreach ($t in $scripts | Where-Object { $picks.Tests.Contains($_.Path) -and $_.Path -match '\.ps1$' -and $_.Path -notmatch '-check\.' }) {
     if ($t.Text -match 'pegasus\.exe') { [void]$picks.Build.Add('pegasus') }
