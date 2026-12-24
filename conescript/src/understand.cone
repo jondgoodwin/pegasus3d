@@ -404,6 +404,7 @@ pub struct FnInfo {
   /// What is wrong with the function when it takes parameters. It is told once its use is known.
   pub issues: List[Problem];
   copy: usize = 0usize;            // the copy it came to with the design, by slot; 0 for none (the world is no copy)
+  blamed: bool = false;            // it 'acts' and was judged before a part called it: each part that does is told (W616)
 }
 
 /// Returns the index in the body of function `f` of the statement that sets local `k` to a value of the vocabulary, as the lets of a fixed function do, or `None` if there is none. The value is then `body[i].value[0].val`.
@@ -1138,12 +1139,20 @@ struct Growing {
   }
 
   fn mark(self: &) Since {
+    var flags = List[u8].withCapacity(self.c.fns.len());
+    var i = 0usize;
+    while i < self.c.fns.len() {
+      let f = &self.c.fns[i];
+      flags.push((if f.ok { FN_OK } else { 0u8 }) | (if f.fixed { FN_FIXED } else { 0u8 })
+        | (if f.stepped { FN_STEPPED } else { 0u8 }) | (if f.blamed { FN_BLAMED } else { 0u8 }));
+      i = i + 1usize;
+    }
     Since(self.c.nodes.len(), self.w.units.len(), self.c.fields.len(), self.c.areas.len(), self.c.derives.len(), self.c.rules.len(),
       self.c.later.len(), self.c.fns.len(), self.c.moves.len(), self.c.avatars.len(), self.c.portals.len(), self.c.pointers.len(),
       self.c.steppers.len(), self.c.placeFields.len(), self.c.placeNames.len(), self.c.playerFields.len(), self.c.problems.len(),
       self.c.unbuilt.len(), self.c.unmadeCopies.len(), self.c.shadows.len(), self.c.held.len(), self.c.claimed.len(),
       self.c.solidSlots.len(), self.c.calcFields.len(), self.c.letFields.len(), self.c.landsAsked.len(), self.c.landSlots.len(),
-      self.c.spinesAsked.len(), self.c.opens.len(), self.w.order.len(), copyBools(&self.w.alive))
+      self.c.spinesAsked.len(), self.c.opens.len(), self.w.order.len(), copyBools(&self.w.alive), flags)
   }
 
   // Takes back what has been added since 'm'
@@ -1165,6 +1174,16 @@ struct Growing {
     cut(&uni self.c.rules, m.rules);
     cut(&uni self.c.later, m.later);
     cut(&uni self.c.fns, m.fns);
+    var i = 0usize;
+    while i < self.c.fns.len() {
+      let flags = *m.flags[i];
+      let f = &uni self.c.fns[i];
+      f.ok = (flags & FN_OK) != 0u8;
+      f.fixed = (flags & FN_FIXED) != 0u8;
+      f.stepped = (flags & FN_STEPPED) != 0u8;
+      f.blamed = (flags & FN_BLAMED) != 0u8;
+      i = i + 1usize;
+    }
     cut(&uni self.c.moves, m.moves);
     cut(&uni self.c.avatars, m.avatars);
     cut(&uni self.c.portals, m.portals);
@@ -1201,7 +1220,13 @@ struct Since {
   problems: usize; unbuilt: usize; unmade: usize; shadows: usize; held: usize; claimed: usize; solid: usize; calcFields: usize;
   letFields: usize; landsAsked: usize; landSlots: usize; spinesAsked: usize; opens: usize; order: usize;
   alive: List[bool];
+  flags: List[u8];               // by function: what calls found of it (FN_OK, FN_FIXED, FN_STEPPED, FN_BLAMED)
 }
+
+const FN_OK = 1u8;
+const FN_FIXED = 2u8;
+const FN_STEPPED = 4u8;
+const FN_BLAMED = 8u8;
 
 fn cut[T](l: &uni List[T], n: usize) {
   while l.len() > n { _ = l.pop(); }
@@ -7154,9 +7179,15 @@ struct Checker {
     }
     var g = 0usize;
     while g < self.fns.len() {
-      if self.fns[g].fixed && self.fns[g].acts && (g >= since.fns || !*wasFixed[g]) {
-        let at = self.fns[g].at;
-        self.problems.push(problem(at, "a function that makes part of the world as it is read cannot go through parts or read or set where they stand"));
+      if self.fns[g].fixed && self.fns[g].acts {
+        // read before anything that makes the world called it: the mistake is each caller's. Else it is its own line's
+        if g < since.fns && !*wasFixed[g] { (&uni self.fns[g]).blamed = true; }
+        if self.fns[g].blamed && self.tellCallers(units, since.units, g) {}
+        else if g >= since.fns || !*wasFixed[g] {
+          (&uni self.fns[g]).blamed = false;
+          let at = self.fns[g].at;
+          self.problems.push(problem(at, "a function that makes part of the world as it is read cannot go through parts or read or set where they stand"));
+        }
       }
       var issues = List[Problem]();
       issues <-> (&uni self.fns[g]).issues;
@@ -7208,6 +7239,58 @@ struct Checker {
       }
       s = s + 1usize;
     }
+  }
+
+  // Each part from unit 'from' on that calls function 'g', itself or through others, is told and left out: 'g' goes through
+  // parts or reads where they stand, so it cannot make part of the world, but it was read and judged before them (W616,
+  // Design 2). False if none calls it
+  fn tellCallers(self: &uni, units: &List[Unit], from: usize, g: usize) bool {
+    var reach = List[bool]();                       // by function: 'g', or one that calls one that reaches it
+    var i = 0usize;
+    while i < self.fns.len() { reach.push(i == g); i = i + 1usize; }
+    var changed = true;
+    while changed {
+      changed = false;
+      var h = 0usize;
+      while h < self.fns.len() {
+        if !*reach[h] {
+          var called = List[usize]();
+          callsInStmts(&self.fns[h].body, &uni called);
+          callsInExpr(&self.fns[h].result, &uni called);
+          var c = 0usize;
+          while c < called.len() {
+            if *reach[*called[c]] && !*reach[h] { reach.set(h, true); changed = true; }
+            c = c + 1usize;
+          }
+        }
+        h = h + 1usize;
+      }
+    }
+    var told = false;
+    var cu = from;
+    while cu < units.len() {
+      var called = List[usize]();
+      callsInVal(&units[cu].make, &uni called);
+      var o = 0usize;
+      while o < units[cu].options.len() { callsInVal(&units[cu].options[o], &uni called); o = o + 1usize; }
+      var c = 0usize;
+      var hit = false;
+      while c < called.len() && !hit {
+        let f = *called[c];
+        if *reach[f] {
+          hit = true;
+          told = true;
+          var m = String.from("this part calls '");
+          m.append(self.names.text(self.fns[f].name));
+          m.append("', which goes through parts or reads or sets where they stand, so cannot make part of the world: it is left out");
+          self.claimed.push(Claim(self.problems.len(), cu));
+          self.problems.push(Problem(self.nodes[cu].at, m, true));
+        }
+        c = c + 1usize;
+      }
+      cu = cu + 1usize;
+    }
+    told
   }
 
   // What each file of a world may hold (D3, the spec's S3 and S5). S3: code from the state file never reads me or a field that lives
