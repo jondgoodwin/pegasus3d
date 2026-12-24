@@ -9,8 +9,8 @@ limit on a hang (a window that never reaches its exit frame), so it is generous:
 import subprocess
 
 
-def run(cmd, timeout, cwd=None, env=None):
-    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+def run(cmd, timeout, cwd=None, env=None, stderr=subprocess.DEVNULL):
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=stderr)
     try:
         out, _ = proc.communicate(timeout=timeout)
         return proc.returncode, out, ""
