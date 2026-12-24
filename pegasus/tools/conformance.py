@@ -76,7 +76,7 @@ def guide_problems(exe: Path, world: str):
     return code, lines + ([why] if why else [])      # a killed run is a problem line, so the loads column shows the difference
 
 
-def pegasus_run(exe: Path, world: str, steps: int, clicks, person: Path):
+def pegasus_run(exe: Path, world: str, steps: int, clicks, person: Path, cache: dict):
     """(exit code, output lines, error output lines) of pegasus run in the worlds folder, so problem lines name the file as the guide's do.
     The Loader's workers print a hash line in several writes, so two workers' lines can tear into each other; a run with a
     torn line is repeated (up to 5 times)."""
@@ -86,7 +86,7 @@ def pegasus_run(exe: Path, world: str, steps: int, clicks, person: Path):
             cmd += ["--press-part", f"{step},{path}"]
         with tempfile.TemporaryFile() as errfile:
             code, out, why = timedrun.run(cmd, 300, cwd=WORLDS, stderr=errfile,
-                                          env=env({"PEGASUS_MESH_HASHES": "1", "PEGASUS_BROWSER_FILE": str(person)}))
+                                          env=env({"PEGASUS_MESH_HASHES": "1", "PEGASUS_BROWSER_FILE": str(person), **cache}))
             errfile.seek(0)
             errors = errfile.read().decode("utf-8", "replace").splitlines()
         lines = out.decode("utf-8", "replace").splitlines()
@@ -208,11 +208,14 @@ def main() -> int:
     rows, bad, behdiff = [], 0, 0
     # each world has its own person file: programs running at once must not share one
     people = tempfile.TemporaryDirectory(prefix="pegasus-conformance-", ignore_cleanup_errors=True)
+    # and one mesh cache of their own, empty at first: the person's, once full of another build's meshes, loads a world of 1301 parts in
+    # 7 s instead of 1, so a run of 240 steps ended before its world was in and failed
+    cache = {"PEGASUS_MESH_CACHE": str(Path(people.name) / "mesh")}
 
     def run_programs(name):
         _, gprob = guide_problems(Path(args.guide), name)
         steps = args.steps or (STEPS_CLICKED if name in CLICKS else STEPS_OTHER)
-        return (gprob,) + pegasus_run(Path(args.pegasus), name, steps, CLICKS.get(name, ()), Path(people.name) / f"{name}.txt")
+        return (gprob,) + pegasus_run(Path(args.pegasus), name, steps, CLICKS.get(name, ()), Path(people.name) / f"{name}.txt", cache)
 
     pool = ThreadPoolExecutor(AT_ONCE)
     runs = [pool.submit(run_programs, name) for name in names]
