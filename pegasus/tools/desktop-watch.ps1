@@ -6,7 +6,7 @@
 # The run is stopped at once, exit code 1, only on a sighting of a Pegasus window of this run's own tree, or of a window of this run's tree
 # taking the foreground. Another process's window (another lane's Pegasus, Jon's own) and a non-Pegasus window of the tree (a console) are
 # logged (once per hwnd) and the run carries on. It prints the samples, the sightings of ours and the foreign ones at the end.
-#   pwsh -NoProfile -File pegasus\tools\desktop-watch.ps1 pwsh -NoProfile -File pegasus\tools\drive-test.ps1
+#   pwsh -NoProfile -File pegasus\tools\desktop-watch.ps1 pwsh -NoProfile -File pegasus\tools\drive-shell-test.ps1
 param([Parameter(Mandatory, Position = 0)][string]$Command, [Parameter(ValueFromRemainingArguments)][string[]]$Rest)
 Add-Type -TypeDefinition @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
