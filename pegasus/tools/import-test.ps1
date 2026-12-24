@@ -228,6 +228,8 @@ if (Test-Path $serverExe) {
   Set-Content -Path (Join-Path $dir 'served.txt') -Value $out
   Check 'pegasus-server does not serve a world with imports: said once' ((Count $out 'pegasus-server: a world with imports is not served yet') -eq 1 -and $LASTEXITCODE -ne 0)
 } else { Check "pegasusserver.exe is built ($serverExe)" $false }
+# (a world from the web may not name a file above its own folder; read over https below)
+Save 'refused\up.ddd' "world u {`n$floor`n  folder finishes { material up: [pbr(color: color(1, 1, 1), roughness: 1), textured(by: imageFile(`"../x.png`"), size: 1 m)]; }`n  part p: uvBox(box(width: 1, height: 1, depth: 1)), material: finishes.up;`n  part card: box(width: 0.42, height: 0.3, depth: 0.02), at: (0, 1.5, 0), material: matte(color(0.7, 0.6, 0.5)) {`n    portal(self, to: `"w.ddd`", as: card, title: `"Home`", preview: `"../y.png`");`n  }`n$arrive`n}"
 # (the mutant: the workers are given the main file alone, so their parts number otherwise than the Loader's)
 $env:PEGASUS_MUTANT = 'import-workers-main-only'
 $mu = Open-World (Join-Path $dir 'lodge6\world.ddd') 'mutant'
@@ -250,6 +252,9 @@ try {
   else {
     $h = Open-World "https://127.0.0.1:$port/refused/w.ddd" 'https' -steps 120
     Check 'imports in a world from the web: said once that they cannot be fetched, and the rest runs' ((Count $h.out 'imports cannot be fetched yet') -eq 1 -and $h.parts -ge 1)
+    $up = Open-World "https://127.0.0.1:$port/refused/up.ddd" 'https-up' -steps 120
+    Check 'a world from the web naming a picture above its own folder: said, and not fetched' ((Count $up.out '../x.png: a world from the web cannot name a file above its own folder') -ge 1)
+    Check "a world from the web naming a card's picture above its own folder: said, and not fetched" ((Count $up.out "preview picture ../y.png is above the world's folder") -eq 1)
   }
 } finally {
   if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
