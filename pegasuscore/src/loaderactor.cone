@@ -69,6 +69,23 @@ pub struct Built {
   pub entry: List[u8];
 }
 
+/// A world function's picture to bake (W555): the material's set key, the part the material is made from, its world, and whether
+/// the slot is numbered in the early text.
+pub struct WorldBakeJob {
+  pub key: ContentKey;
+  pub slot: u32;
+  pub world: String;
+  pub early: bool;
+}
+
+/// What a worker's bake of a world function gave: the set for Render if `made`, else why not, and the line to print.
+pub struct WorldBaked {
+  pub made: bool;
+  pub content: TextureSetContent;
+  pub why: String;
+  pub line: String;
+}
+
 /// A worker that builds one job at a time for the Loader. It is opened with the world's text and then builds the jobs it is sent, reading
 /// from the mesh cache first.
 actor Worker {
@@ -148,6 +165,36 @@ actor Worker {
         }
       }
     }
+  }
+
+  /// Bakes the picture of a world's texel function (W555), or reads it from the pattern cache in `folder`: the set `key` of the
+  /// material of the part `slot`.
+  pub async fn bakeTexture(self, slot: u32, key: ContentKey, folder: String) WorldBaked {
+    var colour = noMap();
+    var normal = noMap();
+    var orm = noMap();
+    var made = false;
+    var why = String.from("the world's code was refused, so its function cannot run");
+    var line = String();
+    match &uni builder {
+      case var &uni Some(b) {
+        var got = b.bakeMaterial(usize.from(slot), key, folder);
+        why = got.why.clone();
+        line = got.line.clone();
+        match &uni got.set {
+          case var &uni Some(s) {
+            made = true;
+            colour = mapOfTexel(&s.baseColor);
+            normal = mapOfTexel(&s.normal);
+            orm = mapOfTexel(&s.orm);
+          }
+          case is None {}
+        }
+      }
+      else {}
+    }
+    let bytes = colour.pixels.len() + normal.pixels.len() + orm.pixels.len();
+    WorldBaked(made, TextureSetContent(key, colour, normal, orm, bytes), why, line)
   }
 
   /// Bakes the island's land, once for a world: the island that Sim stands on and the grids that the renderer draws it from.
@@ -571,6 +618,9 @@ pub actor Loader {
   asks: TextureSetAsks;
   /// W552: makes the texture sets that a world's materials ask for (recipes baked, images fetched and decoded), off this Loader's loop.
   maker: SetMaker;
+  /// W555: the world functions' pictures to bake, when a worker is free, and how many a worker has now.
+  bakes: List[WorldBakeJob];
+  bakesOut: u32;
 
   /// Makes a Loader that reports to `report`. `render` is where built content goes, `expectBuilds` how many keys the world makes (0 if not
   /// known), `retire` and `offByOne` are check switches, `simOnly` makes it a server's Loader that sends the renderer nothing, `web` is
@@ -598,7 +648,7 @@ pub actor Loader {
       Fetcher(web), String(), List[String](), Reader(), FileArrival.make(0usize, false), List[u32](), List[ContentKey](), List[ContentKey](), List[ContentKey](), false,
       String(), 0u64, String(), 0u64, List[ContentKey](), has, 0u64, 0u64, 0u64, List[ManifestEntry](), List[bool](), None[BrowserSink], 0u32, false, 0usize, Writer(), lost, false, buildBound(),
       mutantIs("no-build-bound"), List[ContentKey](), 0u64, 0xFFFFFFFFFFFFFFFFu64, leftOutFails, leftOutOnly, 0u64,
-      UsedFiles(), 0usize, List[bool](), List[String](), &noTextureSets, TextureSetAsks.make(), SetMaker(web));
+      UsedFiles(), 0usize, List[bool](), List[String](), &noTextureSets, TextureSetAsks.make(), SetMaker(web), List[WorldBakeJob](), 0u32);
   }
 
   /// Gives the Loader the source of the texture sets that materials name by `surface.setKey`; a set is sent to Render once, before
@@ -1283,6 +1333,64 @@ pub actor Loader {
       }
       w = w + 1usize;
     }
+    // W555: with no build waiting, a free worker bakes a world function's picture
+    w = 0usize;
+    while w < WORKERS && bakes.len() > 0usize {
+      if !busy[w] && !*lost[w] {
+        match bakes.pop() {
+          case var Some(job) {
+            if job.world.view() != pendingWorld.view() {
+              _ = asks.failed(job.world.view(), job.key, String());
+              continue;
+            }
+            busy.set(w, true);
+            bakesOut = bakesOut + 1u32;
+            if textGen > 0u64 {
+              let gen = if job.early { earlyGen } else { textGen };
+              if *has[w] != gen {
+                let text = if job.early { String.from(earlyText.view()) } else { String.from(latest.view()) };
+                workers[w].open(w, pendingWorld.clone(), text, String.from(cache.dir.view()), cache.stamp, false, true);
+                has.set(w, gen);
+              }
+            }
+            selfactor.bake(w, job);
+          }
+          case is None {}
+        }
+      }
+      w = w + 1usize;
+    }
+  }
+
+  /// Loader -> Loader (event, W555): worker `w` bakes `job`; the set goes to Render, or the part stays plain and the reason is said.
+  pub async fn bake(self, w: usize, job: WorldBakeJob) {
+    let worker = workers[w].clone();
+    var folder = cacheFolder();
+    folder.append("/patterns");
+    let key = job.key;
+    let world = job.world.clone();
+    var got = await worker.bakeTexture(job.slot, key, String.from(folder.view()));
+    busy.set(w, false);
+    bakesOut = bakesOut - 1u32;
+    if got.line.len() > 0usize {
+      var line = String.from("loader: ");
+      line.append(got.line.view());
+      line.append("\n");
+      printStr(line.view());
+    }
+    if got.made {
+      if !gone {
+        var content = TextureSetContent(0u64, noMap(), noMap(), noMap(), 0usize);
+        content <-> got.content;
+        render.textureSet(content);
+      }
+    } else {
+      var why = String.from("textured: ");
+      why.append(got.why.view());
+      self.imageProblem(world.view(), key, why);
+    }
+    self.pump();
+    self.tellLanded();
   }
 
   // W186.
@@ -1494,7 +1602,15 @@ pub actor Loader {
             var setKey = p.material.surface.setKey;
             if req.kind == TEX_IMAGE { setKey = worldSetKey(setKey, pendingWorld.view()); content.look.surface.setKey = setKey; }
             if !(req.kind == TEX_IMAGE && p.imageNames.len() == 0usize) && asks.ask(setKey) {
-              selfactor.setJob(setKey, p.material.texture, p.imageNames.clone(), pendingWorld.clone());
+              if req.kind == TEX_WORLD {
+                // W555: a world's own function: a Worker's job, after the builds near the arrival
+                match core.recipeFor(key) {
+                  case let Some(r) { bakes.push(WorldBakeJob(setKey, r.slot, pendingWorld.clone(), earlyOnly.contains(&key))); }
+                  case is None[Recipe] {}
+                }
+              } else {
+                selfactor.setJob(setKey, p.material.texture, p.imageNames.clone(), pendingWorld.clone());
+              }
             }
           }
           render.material(content);
@@ -1580,7 +1696,7 @@ pub actor Loader {
   fn tellLanded(self: &uni) {
     if landedSent || simOnly { return; }
     let idle = core.inFlight() == 0usize && core.queued() == 0usize;
-    if (arrived && (!retire || retired)) || (stopping && idle) {
+    if (arrived && (!retire || retired) && bakes.len() == 0usize && bakesOut == 0u32) || (stopping && idle) {
       landedSent = true;
       render.landed();
     }
