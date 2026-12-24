@@ -2,9 +2,11 @@
 
     python pegasus/tools/conformance.py                 run all, print the table; exit 1 on any difference in loads or meshes
     python pegasus/tools/conformance.py knight board    only these worlds
-    python pegasus/tools/conformance.py --steps 600     steps pegasus runs (default 600)
+    python pegasus/tools/conformance.py --steps 600     steps pegasus runs every world (default: see STEPS_CLICKED)
     python pegasus/tools/conformance.py --pegasus PATH --guide PATH     (or the GUIDE_EXE environment variable; the default
                                                                          is the main checkout's guide browser build)
+
+The programs of up to AT_ONCE worlds run at once; the worlds are compared and printed one at a time, in name order.
 
 Per world:
   loads      the problem lines pegasus prints (loader) against `guidebrowser --check-world` (tools/checkworlds-expected is
@@ -25,6 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
@@ -47,6 +50,10 @@ CLICKS = {
     "rook": [(300, "rooks")],
 }
 MASKED = {"board"}
+# Steps pegasus runs, for a world with clicks above and for any other. Too few steps can pass while checking less: at 330
+# board's glide is unfinished and it fails, but at 60 guide3 silently loses an event.
+STEPS_CLICKED, STEPS_OTHER = 420, 240
+AT_ONCE = 8     # worlds whose programs run at once (they mostly wait: pegasus steps at 60 a second)
 # Events pegasus rightly has that the guide's baseline lacks, because the baseline's click (screen centre, measured 28 Nov
 # also at y 0.62) did not reach the block, while pegasus's press on the block does: the world's own rule is
 # on(clicked(block), start(keys(block.offset, ...))).
@@ -69,21 +76,25 @@ def guide_problems(exe: Path, world: str):
     return code, lines + ([why] if why else [])      # a killed run is a problem line, so the loads column shows the difference
 
 
-def pegasus_run(exe: Path, world: str, steps: int, clicks=()):
-    """(exit code, output lines) of pegasus run in the worlds folder, so problem lines name the file as the guide's do.
+def pegasus_run(exe: Path, world: str, steps: int, clicks, person: Path, cache: dict):
+    """(exit code, output lines, error output lines) of pegasus run in the worlds folder, so problem lines name the file as the guide's do.
     The Loader's workers print a hash line in several writes, so two workers' lines can tear into each other; a run with a
     torn line is repeated (up to 5 times)."""
     for _ in range(5):
         cmd = [str(exe), "--no-audio", "--world", world + ".ddd", "--steps", str(steps)]
         for step, path in clicks:
             cmd += ["--press-part", f"{step},{path}"]
-        code, out, why = timedrun.run(cmd, 300, cwd=WORLDS, env=env({"PEGASUS_MESH_HASHES": "1"}))
+        with tempfile.TemporaryFile() as errfile:
+            code, out, why = timedrun.run(cmd, 300, cwd=WORLDS, stderr=errfile,
+                                          env=env({"PEGASUS_MESH_HASHES": "1", "PEGASUS_BROWSER_FILE": str(person), **cache}))
+            errfile.seek(0)
+            errors = errfile.read().decode("utf-8", "replace").splitlines()
         lines = out.decode("utf-8", "replace").splitlines()
         if why:
-            return code, lines + ["KILLED: " + why]      # a hang is not repeated: it is a failure with its reason
+            return code, lines + ["KILLED: " + why], errors      # a hang is not repeated: it is a failure with its reason
         if all(re.match(r"^meshhash \S+ \d+$", l) for l in lines if "meshhash" in l):
             break
-    return code, lines
+    return code, lines, errors
 
 
 def hashes(lines, prefix=""):
@@ -189,15 +200,31 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--look", action="store_true", help="also take a picture pair of each world and compare mean colours")
     ap.add_argument("worlds", nargs="*")
-    ap.add_argument("--steps", type=int, default=600)
+    ap.add_argument("--steps", type=int)
     ap.add_argument("--pegasus", default=str(REPO / "pegasus" / "build" / "release" / "pegasus.exe"))
     ap.add_argument("--guide", default=str(GUIDE))
     args = ap.parse_args()
     names = args.worlds or [p.stem for p in sorted(WORLDS.glob("*.ddd"))]
     rows, bad, behdiff = [], 0, 0
-    for name in names:
-        gcode, gprob = guide_problems(Path(args.guide), name)
-        pcode, plines = pegasus_run(Path(args.pegasus), name, args.steps, CLICKS.get(name, ()))
+    # each world has its own person file: programs running at once must not share one
+    people = tempfile.TemporaryDirectory(prefix="pegasus-conformance-", ignore_cleanup_errors=True)
+    # and one mesh cache of their own, empty at first: the person's, once full of another build's meshes, loads a world of 1301 parts in
+    # 7 s instead of 1, so a run of 240 steps ended before its world was in and failed
+    cache = {"PEGASUS_MESH_CACHE": str(Path(people.name) / "mesh")}
+
+    def run_programs(name):
+        _, gprob = guide_problems(Path(args.guide), name)
+        steps = args.steps or (STEPS_CLICKED if name in CLICKS else STEPS_OTHER)
+        return (gprob,) + pegasus_run(Path(args.pegasus), name, steps, CLICKS.get(name, ()), Path(people.name) / f"{name}.txt", cache)
+
+    pool = ThreadPoolExecutor(AT_ONCE)
+    runs = [pool.submit(run_programs, name) for name in names]
+    for name, run in zip(names, runs):
+        try:
+            gprob, pcode, plines, perrors = run.result()
+        except BaseException:       # interrupted, or a program could not be started: start no more
+            pool.shutdown(cancel_futures=True)
+            raise
         pprob = [l for l in plines if PROBLEM.match(l)]
         loads = "ok" if pprob == gprob else f"DIFF: guide {len(gprob)} problem(s), pegasus {len(pprob)}"
         loader = next((l for l in plines if l.startswith("loader: world")), "")
@@ -254,9 +281,17 @@ def main() -> int:
             chk = "FAILED, as expected" if clean else f"NOT as expected {EXPECT_FAILED[name]}: exit {pcode}, {checks + killed}"
         if loads != "ok" or (differ or onlyg or onlyp) or not clean:
             bad += 1
-        rows.append((name, counts, loads, meshes, behav, chk))
-    for r in rows:
-        print(f"{r[0]}: [{r[1]}] loads {r[2]} | meshes {r[3]} | behaviour {r[4]} | pegasus checks {r[5]}")
+        rows.append(name)
+        print(f"{name}: [{counts}] loads {loads} | meshes {meshes} | behaviour {behav} | pegasus checks {chk}", flush=True)
+        if pcode != 0 and not clean and not checks and not killed:     # the row names no reason
+            print(f"  pegasus exited {pcode} with no FAILED check or KILLED line; its output ends:")
+            for l in plines[-15:]:
+                print(f"    {l}")
+            print("  and its error output ends:")
+            for l in perrors[-15:]:
+                print(f"    {l}")
+    pool.shutdown()
+    people.cleanup()
     lookdiff = 0
     if args.look:
         for name in names:
@@ -265,7 +300,7 @@ def main() -> int:
                 lookdiff += 1 if differs else 0
                 print(f"look {name}: {text}{' DIFFERS' if differs else ''}")
     print(f"{len(rows)} world(s), {bad} with a difference in loads, meshes or checks; "
-          f"{sum(1 for r in rows if r[0] in CLICKS)} with replayed clicks, {behdiff} of them with a different event list"
+          f"{sum(1 for r in rows if r in CLICKS)} with replayed clicks, {behdiff} of them with a different event list"
           + (f"; {lookdiff} with a look difference" if args.look else ""))
     return 1 if bad or behdiff or lookdiff else 0
 

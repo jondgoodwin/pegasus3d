@@ -59,6 +59,8 @@ Check 'a texture opens the worlds that name it' @('pegasus/worlds/textures/t.png
 Check 'a deleted texture too' @('pegasus/worlds/textures/gone.png', 'pegasus/worlds/textures/t.png') "whole Worlds=a Tests=a-test.ps1 $all"
 Check 'a world-folder file no world names' @('pegasus/worlds/directory.txt') "whole $all"
 Check 'a guide world' @('guidebrowser/worlds/g.ddd') 'Conformance=g Build=guide,pegasus'
+Add-File 'pegasus/tools/conformance.py'
+Check 'the comparison script: every guide world' @('pegasus/tools/conformance.py') 'Conformance=g Tests=window-away-check.ps1 Build=guide,pegasus'
 Check 'a guide world with its saved shapes' @('guidebrowser/worlds/g.ddd', 'tools/mesh-hashes/g.txt') 'Conformance=g Build=guide,pegasus'
 Check 'a test script runs itself' @('pegasus/tools/b-test.ps1') 'Tests=b-test.ps1,window-away-check.ps1 Build=pegasus,server'
 Check 'a helper: the tests that name it' @('pegasus/tools/helper.py') 'Tests=b-test.ps1,window-away-check.ps1 Build=pegasus,server'

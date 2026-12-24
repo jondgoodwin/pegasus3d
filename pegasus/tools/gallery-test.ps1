@@ -9,14 +9,17 @@
 #    again the two birds are still gone and the billboard says 002;
 # 2. a second client, there from before the shots, sees the same: 48 birds up, 002, and every bird moves;
 # 3. with the wait shortened (the world's text) a bird shot just before everyone leaves is flying again when someone next comes,
-#    sooner than the wait could pass after their arrival, and the score stays; the world rested after 30 s of nobody (logged, under
-#    1.2 s of CPU in 60 s) and resumed, its clock `now` counting the rest (W434); 3b. a quick crossing (back within 10 s) does not rest it;
+#    sooner than the wait could pass after their arrival, and the score stays; the world rested after 30 s of nobody and no sooner than
+#    25 s after the last person left, so a quick crossing does not rest it (logged, under 0.3 s of CPU in 15 s), and resumed, its
+#    clock `now` counting the rest (W434);
 # 4. a restarted server starts the world again: 50 birds, 000.
+# The parts run side by side, as three runs of this script (1-2, 3, 4; -Part), each with its own folder, server and port; what each
+# said is printed when all have ended, in that order.
 # -Mutant runs the server (or both) with PEGASUS_MUTANT=NAME; the run must then FAIL:
 #    clock-stops-at-rest (`now` does not count the time the world rested; W434), snapshot-one-packet (a snapshot is one
 #    packet, as before W228).
 # Every run is --no-audio. Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
-param([string]$Mutant = '', [int]$Wait = 50)
+param([string]$Mutant = '', [int]$Wait = 45, [string]$Part = '', [string]$Dir = '')
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
@@ -26,7 +29,41 @@ $worlds = (Resolve-Path (Join-Path $here '..\worlds')).Path
 $fixtures = Join-Path $worlds '..\tools\fixtures'
 # Every client here is headless (--steps with no --shot): no window, nothing drawn, no GPU, so it may run beside a browser in use.
 
-$tmp = Join-Path $env:TEMP "gallery-test-$PID"
+if ($Part -eq '') {
+  # Start the three parts, wait for them, print what each said. Each has a folder under this one, so all of it goes at the end.
+  $tmp = Join-Path $env:TEMP "gallery-test-$PID"
+  New-Item -ItemType Directory -Force $tmp | Out-Null
+  $parts = @()
+  $failed = 0
+  try {
+    foreach ($n in '1', '3', '4') {
+      $a = @('-NoProfile', '-File', "`"$PSCommandPath`"", '-Part', $n, '-Dir', "`"$(Join-Path $tmp "part$n")`"", '-Wait', "$Wait")
+      if ($Mutant -ne '') { $a += @('-Mutant', $Mutant) }
+      $so = Join-Path $tmp "part$n.log"
+      $p = Start-Process (Get-Process -Id $PID).Path -ArgumentList $a -RedirectStandardOutput $so -RedirectStandardError "$so.err" -PassThru -WindowStyle Hidden
+      $null = $p.Handle
+      $parts += [pscustomobject]@{ name = $n; proc = $p; out = $so }
+    }
+    foreach ($r in $parts) {
+      $r.proc.WaitForExit()
+      $said = @(Get-Content $r.out)
+      $said
+      Get-Content "$($r.out).err"
+      $bad = @($said -match '^FAIL').Count
+      if ($r.proc.ExitCode -ne 0 -and $bad -eq 0) { "FAIL: part $($r.name) broke off (exit $($r.proc.ExitCode))"; $bad = 1 }
+      $failed += $bad
+    }
+  }
+  finally {
+    # (a part still running here was interrupted: it goes with what it started)
+    foreach ($r in $parts) { if (-not $r.proc.HasExited) { & taskkill /T /F /PID $r.proc.Id *> $null; $null = $r.proc.WaitForExit(10000) } }
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+  }
+  if ($failed -eq 0) { Write-Output 'gallery-test: all passed'; exit 0 } else { Write-Output "gallery-test: $failed FAILED"; exit 1 }
+}
+
+$tmp = $Dir
+$env:PEGASUS_BROWSER_FILE = Join-Path $tmp 'person.txt'   # each part its own
 $certs = Join-Path $tmp 'certs'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $null = & (Join-Path $here 'selfsigned.ps1') $certs
@@ -111,6 +148,7 @@ try {
   if ($fport -eq 0) { Write-Output 'FAIL: the file server did not start'; exit 3 }
   $script:base = "https://127.0.0.1:$fport"
 
+  if ($Part -eq '1') {
   # --- 1 and 2
   $s = Start-Server $dir $udp 'keep'
   $watch = Start-Client 'watch' @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand', '--steps', '1500')
@@ -139,9 +177,12 @@ try {
   Check 'no client fetched the state file' (-not (Select-String -Path (Join-Path $tmp 'f.err') -Pattern 'galleryg.state' -Quiet))
   Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue
 
+  }
+
+  if ($Part -eq '3') {
   # --- 3: a world nobody is in rests after 30 s (no step functions, almost no CPU) and its clock goes on. The wait is $Wait s:
   # the shot bird lands at about 4 s, the shooter leaves at about 7 s, the world rests at about 37 s (by then `now` is about 37, short of the wait),
-  # and a newcomer 100 s on finds the new bird flying, because `now` counted the rest. (PEGASUS_MUTANT=clock-stops-at-rest: it does not.)
+  # and a newcomer 60 s on finds the new bird flying, because `now` counted the rest. (PEGASUS_MUTANT=clock-stops-at-rest: it does not.)
   $dir3 = Join-Path $tmp 'w3'
   Make-Worlds $dir3 $udp $Wait
   Copy-Item (Join-Path $dir3 'galleryg.state.ddd') (Join-Path $dir 'galleryg.state.ddd') -Force
@@ -151,45 +192,51 @@ try {
   $left = Get-Date
   Say-View 'the shooter, leaving,' $v3
   Check 'the bird is gone and the billboard says 001 as the shooter leaves' (($v3.down -eq 1) -and ($v3.score -eq 1))
-  $null = Wait-Text $s3.out 'sim: world rests' 60
+  $rested = Wait-Text $s3.out 'sim: world rests' 60
+  $restAfter = ((Get-Date) - $left).TotalSeconds
+  Write-Output ("   the world was seen to rest {0:N1} s after the shooter left" -f $restAfter)
+  Check 'the world came to rest no sooner than 25 s after the shooter left (a quick crossing does not rest it)' ($rested -and $restAfter -ge 25)
   Start-Sleep -Seconds 5
   $cpu0 = (Get-Process -Id $s3.proc.Id).TotalProcessorTime.TotalSeconds
-  Start-Sleep -Seconds 60
+  Start-Sleep -Seconds 15
   $cpu1 = (Get-Process -Id $s3.proc.Id).TotalProcessorTime.TotalSeconds
-  Write-Output ("   the resting server used {0:N2} s of CPU in 60 s ({1:N2}%)" -f ($cpu1 - $cpu0), (($cpu1 - $cpu0) / 60 * 100))
-  Check 'the resting server uses under 1.2 s of CPU in 60 s (2%)' (($cpu1 - $cpu0) -lt 1.2)
-  $rest = [int](100 - ((Get-Date) - $left).TotalSeconds)
+  Write-Output ("   the resting server used {0:N2} s of CPU in 15 s ({1:N2}%)" -f ($cpu1 - $cpu0), (($cpu1 - $cpu0) / 15 * 100))
+  Check 'the resting server uses under 0.3 s of CPU in 15 s (2%)' (($cpu1 - $cpu0) -lt 0.3)
+  $rest = [int](60 - ((Get-Date) - $left).TotalSeconds)
   if ($rest -gt 0) { Start-Sleep -Seconds $rest }
   $c4 = Start-Client 'later' @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand', '--steps', '240')
   $v4 = Read-View (Finish $c4 60)
   Say-View "someone $([int]((Get-Date) - $left).TotalSeconds) s later (4 s of its own)," $v4
-  Check "nobody was there for 100 s (the wait is $Wait s, the world rested): the new bird is flying, and the billboard still says 001" (($v4.down -eq 0) -and ($v4.moved -eq 50) -and ($v4.score -eq 1))
+  Check "nobody was there for 60 s (the wait is $Wait s, the world rested): the new bird is flying, and the billboard still says 001" (($v4.down -eq 0) -and ($v4.moved -eq 50) -and ($v4.score -eq 1))
   $l3 = Get-Content $s3.out -Raw
   Check 'the server logged that the world rested and resumed' (($l3 -match 'sim: world rests') -and ($l3 -match 'sim: world resumes after'))
   Stop-Process -Id $s3.proc.Id -Force -ErrorAction SilentlyContinue
 
-  # --- 3b: a quick crossing: out and back within 10 s, the world does not rest and every bird goes on moving
-  $s3b = Start-Server $dir3 $udp 'cross'
-  $ca = Start-Client 'xa' @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand', '--steps', '300')
-  $null = Finish $ca 60
-  Start-Sleep -Seconds 8
-  $cb = Start-Client 'xb' @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand', '--steps', '240')
-  $vb = Read-View (Finish $cb 60)
-  Say-View 'someone back after 8 s,' $vb
-  Check 'a quick crossing: the world did not rest, and all 50 birds move' (($vb.moved -eq 50) -and ((Get-Content $s3b.out -Raw) -notmatch 'sim: world rests'))
-  Stop-Process -Id $s3b.proc.Id -Force -ErrorAction SilentlyContinue
+  }
 
-  # --- 4: the same server program started again
+  if ($Part -eq '4') {
+  # --- 4: the same server program started again, after a bird was shot in it
+  $dir3 = Join-Path $tmp 'w3'
+  Make-Worlds $dir3 $udp $Wait
+  Copy-Item (Join-Path $dir3 'galleryg.state.ddd') (Join-Path $dir 'galleryg.state.ddd') -Force
+  $sb = Start-Server $dir3 $udp 'before'
+  $cb = Start-Client 'before' @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand', '--steps', '420', '--press-part', '200,flock.b[5].body')
+  $vb = Read-View (Finish $cb 60)
+  Say-View 'before the restart, the shooter' $vb
+  Check 'before the restart a bird is gone and the billboard says 001' (($vb.down -eq 1) -and ($vb.score -eq 1))
+  Stop-Process -Id $sb.proc.Id -Force -ErrorAction SilentlyContinue
+  $null = $sb.proc.WaitForExit(5000)
   $s4 = Start-Server $dir3 $udp 'restart'
   $c5 = Start-Client 'restart' @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand', '--steps', '240')
   $v5 = Read-View (Finish $c5 60)
   Say-View 'after a restart,' $v5
   Check 'a restarted server starts the world afresh: no bird gone, 000' (($v5.down -eq 0) -and ($v5.score -eq 0) -and ($v5.moved -eq 50))
   Stop-Process -Id $s4.proc.Id -Force -ErrorAction SilentlyContinue
+  }
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
-  if ($env:GALLERY_LOGS) { New-Item -ItemType Directory -Force $env:GALLERY_LOGS | Out-Null; Copy-Item (Join-Path $tmp '*.out'), (Join-Path $tmp '*.err') $env:GALLERY_LOGS -Force }
+  if ($env:GALLERY_LOGS) { $keep = Join-Path $env:GALLERY_LOGS "part$Part"; New-Item -ItemType Directory -Force $keep | Out-Null; Copy-Item (Join-Path $tmp '*.out'), (Join-Path $tmp '*.err') $keep -Force }
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
-if ($failed -eq 0) { Write-Output 'gallery-test: all passed'; exit 0 } else { Write-Output "gallery-test: $failed FAILED"; exit 1 }
+exit [int]($failed -ne 0)

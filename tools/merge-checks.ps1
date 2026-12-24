@@ -7,7 +7,8 @@
 # changed program built and checked, a changed library's tests and the programs that use it, and the default check above for
 # anything else.
 # The changed libraries' own tests and the program builds run together, at most $env:PYTHON_CPU_COUNT / 2 at once (4 when it is
-# not set; a share of 2 runs them in turn), and the first to fail stops the others. Everything after runs one step at a time.
+# not set; a share of 2 runs them in turn), and -Full's ten end-to-end scripts run all together. In both, the first to
+# fail stops the others. Everything else runs one step at a time.
 # Usage: pwsh -NoProfile -File tools\merge-checks.ps1 [-Compiler <cone tree>] [-LogDir <dir>] [-Full | -Since <git ref> [-List]]
 #   -Compiler  the Cone tree whose conec, conestd and congo build (default: what tools\coneenv.ps1 decides)
 #   -LogDir    one log per step (default <tree>\build\merge-checks)
@@ -173,6 +174,12 @@ function Test-Opened([string]$World, [string]$Log, [int]$Rc) {
   $wrong
 }
 
+# How many steps run at once: decided here only. Builds and library tests keep processors busy: half the cores the caller was
+# given (loaded-run sets PYTHON_CPU_COUNT), at least 1; 4 when it says nothing. The end-to-end scripts mostly wait, so their
+# number does not follow the cores.
+$cores = $env:PYTHON_CPU_COUNT -as [int]
+$buildsAtOnce = if ($cores) { [Math]::Max(1, [int][Math]::Floor($cores / 2)) } else { 4 }
+$scriptsAtOnce = 10
 # Steps 0 and 1 run together: none of them opens a window, uses a port or measures time, and congo writes each one's output
 # under its own package's build folder.
 # 0. the changed libraries' own tests (test.ps1 where one has it)
@@ -196,12 +203,9 @@ if (($Full -or 'guide' -in $build) -and (-not $env:GUIDE_EXE -or ($picks -and $p
   $group += New-Step 'build-guide' $congo $py @($congo, 'build', '--release') "$tree\guidebrowser"
 }
 if ('accountservice' -in $build) { $group += New-Step 'build-accountservice' $congo $py @($congo, 'build') "$tree\accountservice" }     # debug: signin-test starts build\debug\accountservice.exe
-# At once: half the cores the caller was given (loaded-run sets PYTHON_CPU_COUNT), at least 1; 4 when it says nothing. When
-# more than one, Pegasus's build, the longest, starts first.
-$cores = $env:PYTHON_CPU_COUNT -as [int]
-$atOnce = if ($cores) { [Math]::Max(1, [int][Math]::Floor($cores / 2)) } else { 4 }
-if ($atOnce -gt 1) { $group = @($group | Where-Object Name -eq 'build-pegasus') + @($group | Where-Object Name -ne 'build-pegasus') }
-if ($group) { Wait-Steps $group $atOnce }
+# When more than one builds at once, Pegasus's build, the longest, starts first.
+if ($buildsAtOnce -gt 1) { $group = @($group | Where-Object Name -eq 'build-pegasus') + @($group | Where-Object Name -ne 'build-pegasus') }
+if ($group) { Wait-Steps $group $buildsAtOnce }
 if ('pegasus' -in $build -and (Test-Path $xrLoader)) { Copy-Item $xrLoader "$tree\pegasus\build\release\" -Force }   # beside the exe, as pegasus\build.ps1 does
 if ('server' -in $build -and (Test-Path $srvExe)) { Copy-Item $srvExe "$tree\pegasusserver\build\release\pegasus-server.exe" -Force }
 # 2. the programs' own checks, by exit code. The island browser's: any NO line, a timeout or a missing exe fails (the W389
@@ -234,10 +238,12 @@ if ($picks) {
   exit 0
 }
 if (-not $Full) { Write-Output ('merge-checks: PASS ({0:N0}s; builds and both --checks; -Full adds the end-to-end scripts, conformance and the island browser)' -f ((Get-Date) - $t0).TotalSeconds); exit 0 }
-# 3. the end-to-end scripts, then the guide worlds
-foreach ($t in 'gallery-test', 'chess-test', 'store-test', 'gallery-store-test', 'signin-test', 'xrsim-test', 'marker-test', 'pickmove-test', 'xrhands-test', 'watch-test') {
-  Step $t "$tree\pegasus\tools\$t.ps1" $pwsh @('-NoProfile', '-File', "$tree\pegasus\tools\$t.ps1") $tree
-}
+# 3. the end-to-end scripts, together: each has its own folders and takes free ports, and stops only what it started. Then the
+# guide worlds.
+$group = @(foreach ($t in 'gallery-test', 'chess-test', 'store-test', 'gallery-store-test', 'signin-test', 'xrsim-test', 'marker-test', 'pickmove-test', 'xrhands-test', 'watch-test') {
+  New-Step $t "$tree\pegasus\tools\$t.ps1" $pwsh @('-NoProfile', '-File', "$tree\pegasus\tools\$t.ps1") $tree
+})
+Wait-Steps $group $scriptsAtOnce
 Step 'conformance' $guideExe $py @('-I', "$tree\pegasus\tools\conformance.py", '--pegasus', $pegExe, '--guide', $guideExe) $tree
 # 4. last: the island browser's own checks
 & $browserChecks
