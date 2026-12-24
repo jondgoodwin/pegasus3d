@@ -38,25 +38,35 @@ display pixels, the panels' levels, the sampler).
 
 ## Pictures in a panel (the toolkit, `surface.cone` and `picture.cone`)
 
-`KitSurface.image(path, x, y, w, h, round)` puts a picture in a rectangle given in points, as the other shapes are placed. The
-toolkit draws a picture; which picture to show belongs to the caller. `round` crops the picture's middle square to its inscribed
-circle with an antialiased edge (the crop is made once, in the texels, with a full mip chain made on the CPU), so the picture is
-sharp at the panel's density and smooth when shown smaller. Pictures are drawn after the shapes and Regular text and under the
-SemiBold text of the same surface, by `Kit.render` onto the surface's texture.
+`KitSurface.image(path, x, y, w, h, corner)` puts a picture in a rectangle given in points, as the other shapes are placed. The
+toolkit draws a picture; which picture to show belongs to the caller. The picture is cut to the largest middle part with the
+rectangle's proportions, so it is never squashed, and its corners are rounded by `corner` points with an antialiased edge (a square
+with a corner of half its side is a circle). The cut is made once, in the texels, with a full mip chain made on the CPU, so the
+picture is sharp at the panel's density and smooth when shown smaller. Pictures are drawn after the shapes and Regular text and under
+the SemiBold text of the same surface, by `Kit.render` onto the surface's texture.
 
 - **Cached by path.** `PictureSources` decodes a file once (`imagedecode.decode`: PNG or JPEG, with alpha) and remembers one that
-  could not be read or decoded, so it is not tried again. The `Kit` uploads one texture for each path and roundness, once. A
+  could not be read or decoded, so it is not tried again. The `Kit` uploads one texture for each path and cut (proportions and corner,
+  in thousandths), once. A
   re-render of a panel decodes and uploads nothing (`PictureSources.decodes`, `Kit.uploads` count them).
 - **Absent means nothing.** `Kit.hasPicture(path)` is false for a file that is not there or does not decode; `image` then draws
   nothing, and the caller draws its fallback.
-- **Two pictures are wired in.** `webIconPath()`: the web3d mark, `pegasus/data/web3dmark.png`. `personPicturePath()`: the person's
+- **Where pictures come from.** `webIconPath()`: the web3d mark, `pegasus/data/web3dmark.png`; the worlds' pictures (below); and
+  `personPicturePath()`: the person's
   own picture, `person-picture.png` in their `.pegasus` folder, read at run time from there and nowhere else. **A personal
   picture is never copied into the repository, a test fixture or a log**; the checks do not open it. The menu proof does, on a
   developer's machine, to show the picture; `PEGASUS_PERSON_PICTURE` (a developer's override, not a world word) names another file
   instead, and a path that is not there shows the fallback.
 
+**World pictures.** The menu's Travel cards and the world strip in its header show the picture that the directory's optional fourth
+column names (`title | address | line | picture`, a file beside the directory file). `Chrome.menuRow` is the one place that matches
+a world to its picture. Under every picture lies a tile, the world's first letter on a disc of a colour its name chooses, so a
+world without a picture, or a file that will not load, shows the tile; no code asks whether the picture exists. No picture is ever
+fetched from a world's own server (that is the rule portal cards follow too).
+
 Checks: `checkPictures` (a 4 x 4 pattern with transparent pixels made in the check: square keeps its colours in place, round has
-transparent corners and a smooth edge; the icon is decoded once for three asks; a missing file gives nothing). Proof:
+transparent corners and a smooth edge; a wide picture cut for a card keeps the card's proportions, its middle and clear corners;
+the icon is decoded once for three asks; a missing file gives nothing). Proof:
 `pegasus --panel-proof picture [--shot FILE]`, the icon square and round at 48 and 96 points; it prints the decodes and uploads
 after a second recording of the panel.
 
@@ -66,13 +76,14 @@ The headset's menu and the desktop's (Esc) are one menu with one layout (`menusc
 desktop places the same card in the window (`menuDeskSheet`).
 
 - **The header** stays on every screen, with three entries and no back button: the web3d mark (`web3dmark.png`) opens **Here** (the default, and what
-  a reopened menu shows); the world strip (an empty slot for the world's picture, its name and address) opens **Travel**; the
-  person's circle opens **You**. The circle shows their picture (`personPicturePath()`) when it can be read, else the first letter
-  of their name (`personInitial`) on a colour the name chooses (`personColour`).
+  a reopened menu shows); the world strip (the world's picture in a circle over its tile, its name and address) opens **Travel**;
+  the person's circle opens **You**. The circle shows their picture (`personPicturePath()`) when it can be read, else the first
+  letter of their name (`nameInitial`) on a colour the name chooses (`nameColour`).
 - **Here:** "While you're here": Build (only for a world loaded from a local file) and Fly (only in Build mode). The world's own
   choices have no row yet, because a world can't declare them.
 - **Travel:** back, forward, the address field and the Favourite star; tabs Favourites, History (newest first), Home and Showcase;
-  cards in two rows of four that the stick or wheel scrolls. A card travels there.
+  cards in two rows of four that the stick or wheel scrolls. A card travels there. Its world's picture fills it inside its edge,
+  with the name and one line at the bottom over a darkening; without a picture the tile shows.
 - **You:** tabs Me and Buttons and keys, plus Settings (Full view, Quit) on the desktop only.
 - **One spacing unit, 8 pixels:** every margin, gap and control edge is a multiple of it; the card is 656 wide and at most 488
   high. `checkMenuScreens` (`menucheck.cone`) holds it, with mutant `menu-gap-7`.
@@ -84,7 +95,8 @@ desktop places the same card in the window (`menuDeskSheet`).
   in `menuscreens.cone`.
 
 Checks (`checkMenuScreens`): every hit rectangle of every screen lies inside the card, none overlaps another, each is at least 4
-degrees across; margins and gaps are multiples of 8; what each screen offers; each choice raises its action. `checkXrScreens` keeps
+degrees across; margins and gaps are multiples of 8; what each screen offers; each choice raises its action; pictures change no hit
+rectangle; the cards carry the directory's pictures. `checkXrScreens` keeps
 the initial, colour and picture checks. Proof: `pegasus --panel-proof menu|menu-desk here|travel|you|building --shot FILE`.
 
 ## A panel on a part's surface (W526)
