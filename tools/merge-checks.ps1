@@ -6,6 +6,8 @@
 # tools\pick-checks.ps1: nothing for documents, the changed worlds opened off screen, the test scripts that cover the change, a
 # changed program built and checked, a changed library's tests and the programs that use it, and the default check above for
 # anything else.
+# The changed libraries' own tests and the program builds run together, at most $env:PYTHON_CPU_COUNT / 2 at once (4 when it is
+# not set; a share of 2 runs them in turn), and the first to fail stops the others. Everything after runs one step at a time.
 # Usage: pwsh -NoProfile -File tools\merge-checks.ps1 [-Compiler <cone tree>] [-LogDir <dir>] [-Full | -Since <git ref> [-List]]
 #   -Compiler  the Cone tree whose conec, conestd and congo build (default: what tools\coneenv.ps1 decides)
 #   -LogDir    one log per step (default <tree>\build\merge-checks)
@@ -60,28 +62,91 @@ $buildMin = 120      # a build from nothing under load took over 40 min (9 Dec)
 $t0 = Get-Date
 $script:n = 0
 
-# Run one step: a precondition (a file that must exist, or ''), the program and its arguments, the folder to run in.
-# $Judge (given the log and the exit code, returns lines saying what is wrong) decides the step instead of the exit code.
-function Step([string]$Name, [string]$Needs, [string]$Prog, [string[]]$ArgList, [string]$Cwd, [scriptblock]$Judge) {
+# A step: a precondition (a file that must exist, or ''), the program and its arguments, the folder to run in. $Judge (given the
+# log and the exit code, returns lines saying what is wrong) decides the step instead of the exit code. Its number, and so its
+# log's name, is the order it is made in, whenever it is started.
+function New-Step([string]$Name, [string]$Needs, [string]$Prog, [string[]]$ArgList, [string]$Cwd, [scriptblock]$Judge) {
   $script:n++
-  $lim = if ($Name -match '^(build|test)-') { $buildMin } else { $limitMin }   # (a library's tests build it first)
-  $log = Join-Path $LogDir ('{0:D2}-{1}.log' -f $script:n, $Name)
-  $sw = [Diagnostics.Stopwatch]::StartNew()
-  $rc = 1
-  if ($Needs -and -not (Test-Path -LiteralPath $Needs -PathType Leaf)) {
-    "FAIL: missing $Needs" | Set-Content $log; $rc = 1; $Judge = $null
-  } else {
-    $err = "$log.err"
-    $p = Start-Process -FilePath $Prog -ArgumentList $ArgList -WorkingDirectory $Cwd -RedirectStandardOutput $log -RedirectStandardError $err -PassThru -WindowStyle Hidden
-    $null = $p.Handle
-    if ($p.WaitForExit($lim * 60000)) { $p.WaitForExit(); $rc = $p.ExitCode }
-    else { & taskkill /T /F /PID $p.Id *> $null; $rc = 124; "TIMEOUT after $lim min, stopped pid $($p.Id) and its children" | Add-Content $log }
-    if (Test-Path $err) { $e = Get-Content $err -Raw; if ($e) { "--- stderr ---`n$e" | Add-Content $log }; Remove-Item $err -Force }
-    if ($null -eq $rc) { $rc = 1 }
+  [pscustomobject]@{ Name = $Name; Needs = $Needs; Prog = $Prog; ArgList = $ArgList; Cwd = $Cwd; Judge = $Judge
+    Lim = if ($Name -match '^(build|test)-') { $buildMin } else { $limitMin }   # (a library's tests build it first)
+    Log = Join-Path $LogDir ('{0:D2}-{1}.log' -f $script:n, $Name); P = $null; Sw = $null; Rc = 1 }
+}
+function Start-Step($s) {
+  $s.Sw = [Diagnostics.Stopwatch]::StartNew()
+  if ($s.Needs -and -not (Test-Path -LiteralPath $s.Needs -PathType Leaf)) { "FAIL: missing $($s.Needs)" | Set-Content $s.Log; $s.Judge = $null; return }
+  $s.P = Start-Process -FilePath $s.Prog -ArgumentList $s.ArgList -WorkingDirectory $s.Cwd -RedirectStandardOutput $s.Log -RedirectStandardError "$($s.Log).err" -PassThru -WindowStyle Hidden
+  $null = $s.P.Handle
+}
+function Test-Ended($s) { -not $s.P -or $s.P.HasExited -or $s.Sw.Elapsed.TotalMinutes -ge $s.Lim }
+# Stops a process this script started, by its id, with its children. taskkill /T misses a child born while it works, so what is
+# under the step is noted before it, and after it whatever is left of that or was born to it is stopped too.
+function Stop-Step($s) {
+  $mine = @{ $s.P.Id = $s.P.StartTime.AddSeconds(-1) }   # id -> when it was created, so that a reused id is not taken for ours
+  $alive = {
+    foreach ($c in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Sort-Object CreationDate)) {
+      $id = [int]$c.ProcessId; $par = [int]$c.ParentProcessId
+      if (-not $mine.ContainsKey($id) -and $mine.ContainsKey($par) -and $c.CreationDate -ge $mine[$par]) { $mine[$id] = $c.CreationDate; $id }
+      elseif ($mine.ContainsKey($id) -and ($c.CreationDate - $mine[$id]).Duration().TotalSeconds -le 1) { $id }
+    }
   }
-  Write-Output ('{0,-22} exit {1,-4} {2,6:N1}s  {3}' -f $Name, $rc, $sw.Elapsed.TotalSeconds, $log)
-  $wrong = @(if ($Judge) { & $Judge $log $rc } elseif ($rc -ne 0) { "exit $rc" })
-  if ($wrong) { if ($Judge) { $wrong | ForEach-Object { "  $_" } }; Write-Output "merge-checks: FAIL at $Name"; exit 1 }
+  $null = & $alive
+  & taskkill /T /F /PID $s.P.Id *> $null
+  $null = $s.P.WaitForExit(10000)
+  foreach ($try in 1..5) {
+    $left = @(& $alive)
+    if (-not $left) { break }
+    foreach ($id in $left) { & taskkill /F /PID $id *> $null }
+    Start-Sleep -Milliseconds 200
+  }
+}
+function Add-Stderr($s) {
+  $err = "$($s.Log).err"
+  if (Test-Path $err) { $e = Get-Content $err -Raw; if ($e) { "--- stderr ---`n$e" | Add-Content $s.Log }; Remove-Item $err -Force -ErrorAction SilentlyContinue }
+}
+# An ended (or overrunning) step: its exit code, its log made whole, its result line
+function Complete-Step($s) {
+  if ($s.P) {
+    if ($s.P.HasExited) { $s.P.WaitForExit(); $s.Rc = $s.P.ExitCode }
+    else { Stop-Step $s; $s.Rc = 124; "TIMEOUT after $($s.Lim) min, stopped pid $($s.P.Id) and its children" | Add-Content $s.Log }
+    Add-Stderr $s
+    if ($null -eq $s.Rc) { $s.Rc = 1 }
+  }
+  Write-Output ('{0,-22} exit {1,-4} {2,6:N1}s  {3}' -f $s.Name, $s.Rc, $s.Sw.Elapsed.TotalSeconds, $s.Log)
+}
+# Start the steps in the order given, at most $AtOnce running, and wait for them all. The first that fails ends the run: the
+# others still running are stopped, and said to be, so that nobody reads them as failures.
+function Wait-Steps([object[]]$Steps, [int]$AtOnce) {
+  $waiting = [Collections.Generic.List[object]]::new($Steps); $running = [Collections.Generic.List[object]]::new()
+  try {
+    while ($waiting.Count -or $running.Count) {
+      while ($waiting.Count -and $running.Count -lt $AtOnce) { $s = $waiting[0]; $waiting.RemoveAt(0); Start-Step $s; $running.Add($s) }
+      foreach ($s in @($running)) {
+        if (-not (Test-Ended $s)) { continue }
+        Complete-Step $s
+        $null = $running.Remove($s)
+        $wrong = @(if ($s.Judge) { & $s.Judge $s.Log $s.Rc } elseif ($s.Rc -ne 0) { "exit $($s.Rc)" })
+        if (-not $wrong) { continue }
+        if ($s.Judge) { $wrong | ForEach-Object { "  $_" } }
+        foreach ($o in @($running)) {
+          if (Test-Ended $o) { Complete-Step $o }
+          else {
+            Stop-Step $o
+            Add-Stderr $o
+            "STOPPED because $($s.Name) failed; not a failure of this step" | Add-Content $o.Log
+            Write-Output ('{0,-22} stopped    {1,6:N1}s  {2}  (because {3} failed; not a failure of its own)' -f $o.Name, $o.Sw.Elapsed.TotalSeconds, $o.Log, $s.Name)
+          }
+          $null = $running.Remove($o)
+        }
+        foreach ($o in $waiting) { Write-Output ('{0,-22} not started' -f $o.Name) }
+        Write-Output "merge-checks: FAIL at $($s.Name)"; exit 1
+      }
+      if ($running.Count) { Start-Sleep -Milliseconds 100 }
+    }
+  } finally { foreach ($s in $running) { if ($s.P -and -not $s.P.HasExited) { Stop-Step $s } } }   # (left only if this script breaks off)
+}
+# Run one step in turn
+function Step([string]$Name, [string]$Needs, [string]$Prog, [string[]]$ArgList, [string]$Cwd, [scriptblock]$Judge) {
+  Wait-Steps @(New-Step $Name $Needs $Prog $ArgList $Cwd $Judge) 1
 }
 
 # What is wrong with a world's opening (nothing: it is clean, or as the world says it opens).
@@ -108,33 +173,37 @@ function Test-Opened([string]$World, [string]$Log, [int]$Rc) {
   $wrong
 }
 
+# Steps 0 and 1 run together: none of them opens a window, uses a port or measures time, and congo writes each one's output
+# under its own package's build folder.
 # 0. the changed libraries' own tests (test.ps1 where one has it)
-foreach ($l in @(if ($picks) { $picks.Libs })) {
+$group = @(foreach ($l in @(if ($picks) { $picks.Libs })) {
   $f = "$tree\$l\test.ps1"
-  if (Test-Path -LiteralPath $f) { Step "test-$l" $f $pwsh @('-NoProfile', '-File', "`"$f`"") "$tree\$l" }
-  else { Step "test-$l" $congo $py @($congo, 'test', '--release') "$tree\$l" }
-}
+  if (Test-Path -LiteralPath $f) { New-Step "test-$l" $f $pwsh @('-NoProfile', '-File', "`"$f`"") "$tree\$l" }
+  else { New-Step "test-$l" $congo $py @($congo, 'test', '--release') "$tree\$l" }
+})
 # 1. builds (the build scripts' own settings; congo's exit code is the step's; no hub refresh). An up-to-date program is only checked.
 $checks = if ($picks) { $picks.Checks } else { 'pegasus', 'server' }
 $build = if ($picks) { $picks.Build } else { 'pegasus', 'server', 'accountservice' }
-if ('pegasus' -in $build) {
-  Step 'build-pegasus' $congo $py @($congo, 'build', '--release') "$tree\pegasus"
-  if (Test-Path $xrLoader) { Copy-Item $xrLoader "$tree\pegasus\build\release\" -Force }   # beside the exe, as pegasus\build.ps1 does
-}
-if ('server' -in $build) {
-  Step 'build-server' $congo $py @($congo, 'build', '--release') "$tree\pegasusserver"
-  if (Test-Path $srvExe) { Copy-Item $srvExe "$tree\pegasusserver\build\release\pegasus-server.exe" -Force }
-}
-if ($Full -or 'browser' -in $build) { Step 'build-browser' $congo $py @($congo, 'build', '--release') "$tree\browser" }
+if ('pegasus' -in $build) { $group += New-Step 'build-pegasus' $congo $py @($congo, 'build', '--release') "$tree\pegasus" }
+if ('server' -in $build) { $group += New-Step 'build-server' $congo $py @($congo, 'build', '--release') "$tree\pegasusserver" }
+if ($Full -or 'browser' -in $build) { $group += New-Step 'build-browser' $congo $py @($congo, 'build', '--release') "$tree\browser" }
 # (checkhashes.py checks this tree's own guide browser, so it is built even when GUIDE_EXE names another for conformance)
 if (($Full -or 'guide' -in $build) -and (-not $env:GUIDE_EXE -or ($picks -and $picks.Tests.Contains('tools/checkhashes.py')))) {
   # its two C shims are built by hand (cef\build-shim.ps1, shim\build-shim.ps1) and not kept in git: a fresh worktree takes the main checkout's
   foreach ($d in 'cef\bin', 'shim\out') {
     if (-not (Test-Path "$tree\guidebrowser\$d\*.lib")) { New-Item -ItemType Directory -Force "$tree\guidebrowser\$d" | Out-Null; Copy-Item "C:\src\pegasus3d\guidebrowser\$d\*shim.*" "$tree\guidebrowser\$d\" }
   }
-  Step 'build-guide' $congo $py @($congo, 'build', '--release') "$tree\guidebrowser"
+  $group += New-Step 'build-guide' $congo $py @($congo, 'build', '--release') "$tree\guidebrowser"
 }
-if ('accountservice' -in $build) { Step 'build-accountservice' $congo $py @($congo, 'build') "$tree\accountservice" }     # debug: signin-test starts build\debug\accountservice.exe
+if ('accountservice' -in $build) { $group += New-Step 'build-accountservice' $congo $py @($congo, 'build') "$tree\accountservice" }     # debug: signin-test starts build\debug\accountservice.exe
+# At once: half the cores the caller was given (loaded-run sets PYTHON_CPU_COUNT), at least 1; 4 when it says nothing. When
+# more than one, Pegasus's build, the longest, starts first.
+$cores = $env:PYTHON_CPU_COUNT -as [int]
+$atOnce = if ($cores) { [Math]::Max(1, [int][Math]::Floor($cores / 2)) } else { 4 }
+if ($atOnce -gt 1) { $group = @($group | Where-Object Name -eq 'build-pegasus') + @($group | Where-Object Name -ne 'build-pegasus') }
+if ($group) { Wait-Steps $group $atOnce }
+if ('pegasus' -in $build -and (Test-Path $xrLoader)) { Copy-Item $xrLoader "$tree\pegasus\build\release\" -Force }   # beside the exe, as pegasus\build.ps1 does
+if ('server' -in $build -and (Test-Path $srvExe)) { Copy-Item $srvExe "$tree\pegasusserver\build\release\pegasus-server.exe" -Force }
 # 2. the programs' own checks, by exit code. The island browser's: any NO line, a timeout or a missing exe fails (the W389
 # ragdoll-landing exception is gone: the line passes on master, W535).
 $brExe = "$tree\browser\build\release\browser.exe"
