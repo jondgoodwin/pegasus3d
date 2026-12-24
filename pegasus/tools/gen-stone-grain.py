@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make the plain-stone surface of worlds/lodge-stone-sample.ddd: one seamless tile of grain and mottling, no joints.
+"""Make the plain-stone surface of worlds/lighthouse.ddd: one seamless tile of grain and mottling, no joints.
 
 patterns.rock.granite always draws its blocks' cracks (two blocks a tile at least), which on a single stone reads as
 a picture stuck on. This tile has none. Writes worlds/textures/stone-grain.png and stone-grain_n.png (512 x 512, to be
