@@ -130,7 +130,9 @@ $typed = $there -replace '\\', '/'
 $webRoot = Join-Path $out 'webroot'
 New-Item -ItemType Directory -Force $webRoot | Out-Null
 Copy-Item (Join-Path $here 'fixtures\first*.ddd') $webRoot -Force
-(Get-Content (Join-Path $here 'fixtures\portala.ddd') -Raw).Replace('to: portalb', "to: `"$typed`"") | Set-Content (Join-Path $webRoot 'local-door.ddd')
+$portal = Get-Content (Join-Path $here 'fixtures\portala.ddd') -Raw
+$portal.Replace('to: portalb', "to: `"$typed`"") | Set-Content (Join-Path $webRoot 'local-door.ddd')
+$portal.Replace('to: portalb', "to: `"file:///$typed`"") | Set-Content (Join-Path $webRoot 'local-door-file.ddd')
 $server = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), $webRoot, '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
   -RedirectStandardOutput $sOut -RedirectStandardError (Join-Path $out 'serve.err') -PassThru -NoNewWindow
 try {
@@ -159,11 +161,13 @@ try {
   $steps = Join-Path $out 'local-door.drive'
   Set-Content $steps @('wait-log arrival: all parts drawn', 'wait 1500', 'key right down', 'wait 800', 'key right up', 'wait 500', 'key w down',
     'wait-log could not be fetched', 'key w up', 'wait 2000')
-  $l = Run-Script 'local-door' "https://127.0.0.1:$port/local-door.ddd" @() $empty $steps
-  Check "web world's door to a local file: fetched from the web, which fails" ((Lines $l 'https://127\.0\.0\.1:\d+/.*there\.ddd could not be fetched').Count -ge 1)
-  # (the sim's own line names the door's 'to' as written; what matters is what the loader and the zone were given)
-  $asked = @(Lines $l '^(player: zone|loader:|fetch:).*there\.ddd')
-  Check "web world's door to a local file: the file on this computer was not opened" ($asked.Count -ge 1 -and @($asked | Where-Object { $_ -notmatch 'https://127\.0\.0\.1' }).Count -eq 0 -and (Lines $l '^player: the person inhabits zone').Count -eq 0)
+  foreach ($door in 'local-door', 'local-door-file') {     # the door names the drive path, then the file:/// form
+    $l = Run-Script $door "https://127.0.0.1:$port/$door.ddd" @() $empty $steps
+    Check "${door}: a web world's door to a local file is fetched from the web, which fails" ((Lines $l 'https://127\.0\.0\.1:\d+/.*there\.ddd could not be fetched').Count -ge 1)
+    # (the sim's own line names the door's 'to' as written; what matters is what the loader and the zone were given)
+    $asked = @(Lines $l '^(player: zone|loader:|fetch:).*there\.ddd')
+    Check "${door}: the file on this computer was not opened" ($asked.Count -ge 1 -and @($asked | Where-Object { $_ -notmatch 'https://127\.0\.0\.1' }).Count -eq 0 -and (Lines $l '^player: the person inhabits zone').Count -eq 0)
+  }
 } finally {
   Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
   Remove-Item Env:PEGASUS_TEST_TRUST_CA -ErrorAction SilentlyContinue
