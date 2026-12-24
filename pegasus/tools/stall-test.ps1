@@ -3,13 +3,12 @@
 # "pegasus: FAILED" (a part left out fails a run, W236b).
 # With the mutant `no-build-bound` the bound is not kept: the world does not complete (no landed line, the run not ok).
 #   pwsh tools\stall-test.ps1
-# The headset check first: it does not run while a browser outside the lane worktrees is running.
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
-$others = Get-Process browser, guidebrowser, pegasus -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike 'C:\src\pegasus3d-wt-*' }
-if ($others) { Write-Output "a browser outside the lane worktrees is running ($($others.Id -join ',')): not running"; exit 2 }
 $env:PEGASUS_BUILD_BOUND_MS = '500'
+$cache = Join-Path $env:TEMP "stall-test-cache-$PID"   # its own mesh cache: never the one an open Pegasus is using
+$env:PEGASUS_MESH_CACHE = $cache
 $ok = $true
 function Run-Stall([string]$mutant) {
   $env:PEGASUS_MUTANT = $mutant
@@ -28,5 +27,6 @@ $out = Run-Stall 'no-build-bound'
 $stuck = (-not ($out -match 'loader: all 9 keys landed')) -and (-not ($out -match 'pegasus: ok'))
 Write-Output "mutant no-build-bound: the world does not complete (no landed line, not ok): $stuck"
 if (-not $stuck) { $ok = $false }
-Remove-Item Env:PEGASUS_BUILD_BOUND_MS
+Remove-Item Env:PEGASUS_BUILD_BOUND_MS, Env:PEGASUS_MESH_CACHE
+Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue
 if ($ok) { Write-Output 'stall-test: ok' } else { Write-Output 'stall-test: FAILED'; exit 1 }
