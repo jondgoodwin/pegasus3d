@@ -133,7 +133,7 @@ Copy-Item (Join-Path $here 'fixtures\first*.ddd') $webRoot -Force
 $portal = Get-Content (Join-Path $here 'fixtures\portala.ddd') -Raw
 $portal.Replace('to: portalb', "to: `"$typed`"") | Set-Content (Join-Path $webRoot 'local-door.ddd')
 $portal.Replace('to: portalb', "to: `"file:///$typed`"") | Set-Content (Join-Path $webRoot 'local-door-file.ddd')
-$portal.Replace('to: portalb', "to: `"$($there.Replace('\', '\\'))`"") | Set-Content (Join-Path $webRoot 'local-door-backslash.ddd')
+$portal.Replace('to: portalb', "to: `"$there`"") | Set-Content (Join-Path $webRoot 'local-door-backslash.ddd')
 $server = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), $webRoot, '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
   -RedirectStandardOutput $sOut -RedirectStandardError (Join-Path $out 'serve.err') -PassThru -NoNewWindow
 try {
