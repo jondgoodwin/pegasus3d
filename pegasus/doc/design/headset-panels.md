@@ -82,9 +82,9 @@ desktop places the same card in the window (`menuDeskSheet`).
 - **The beam** ends on whatever screen it meets (the menu, the portal list, a sheet, the keyboard), with a dot about 5 mm
   across at the menu's distance, drawn over the panel; a screen counts even when a part of the world is nearer. The point is
   the one a press uses (`panelHit`).
-- **Here:** "While you're here": Reload (every world; the person stays where they stand and the menu shuts), Build (only for a
-  world loaded from a local file) and Fly (only in Build mode). The world's own choices have no row yet, because a world
-  can't declare them.
+- **Here:** "While you're here": Reload (every world; the menu shuts, and the person stays where they stand, except in a shared world,
+  where the server places a person who joins at the arrival), Build (only for a world loaded from a local file) and Fly (only in
+  Build mode). The world's own choices have no row yet, because a world can't declare them.
 - **Travel:** the world strip carries a small compass, for "this takes you places". Back, forward, the address field and the Favorite star; tabs Favorites, History (newest first), Home and Showcase;
   cards in two rows of four that the stick or wheel scrolls. A card travels there. Its world's picture fills it inside its edge,
   with the name and one line at the bottom over a darkening; without a picture the tile shows.
