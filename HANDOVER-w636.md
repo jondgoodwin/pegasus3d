@@ -87,3 +87,33 @@ NEXT
 4. merge-checks -Since master (-List first), quality pass, result.json (checks, tests, left). Report BA additions and judgement calls
    (above and in row-636-design.md), and new public names (WorldFiles.addAt, importsIn, importPlace, normalPlace, importKey, isFullUrl,
    relativeFolder, sourceOf, hasImports, importsRefusal, goesUp; WorldSource.imports, WorldSourceFile.place).
+
+---- lane 6180 (24 Dec) ---- (read this over everything above)
+STATE: merged master (2d02aa6e), docs written, all acceptance run and merge-checks PASS at d7786f51 (report: C:\src\zz-lanes\6180\report.md;
+result rows: C:\src\zz-lanes\6180\result-d7786f51.json; logs beside it). Then the quality check (C:\src\zz-lanes\6180\asks.json, 74 asks) ran and I
+was fixing its list. The LAST COMMIT'S EDITS ARE NOT COMPILED OR TESTED:
+- goesUp splits on '\' too (+ a line in worldfetchcheck.cone, run by pegasus --checks)
+- playeractor says when a web world's preview goes up (check the Cone `else if ... { var got = await ... }` compiles)
+- rule 7 moved: imports.cone `seenFrom` (new pub name; add it to pegasuscore/conescript export list only if needed), understand.cone pathFrom calls it
+- worldfiles fileAt is a Dict (placeIds); lexer.cone uses Dict without an import, so none added
+- files.cone importPieces also reads the files backwards (ask 17); files.out should not change
+
+LEFT ON THE ASK LIST, then rebuild (C:\src\zz-lanes\6180\build.ps1), tests.ps1, mesh.ps1 (make C:\src\pegasus3d-wt-6180m again first:
+git worktree add --detach origin/master; remove after), asmerge.ps1 (runs the three result.json test commands as the merge does), result.json:
+- ask 43/44: drive "a rule in one piece reads a var in a neighbouring piece and follows it". Scratch C:\src\zz-lanes\6180\acc3 (w.ddd imports hearth, gauge).
+  Tried and refused: set() on a number field (part fields only); keys/transition on a number (rotation/offset only); derive onto offset (field or tint only);
+  `if` in a formula; a dotted field in at: or in transition(hearth.held.offset). NOT tried: `on(created/clicked, start(stepAnimator(grate, step: grow)))`
+  with `fn grow(p: part, dt: duration) bool { set(p.fire, p.fire + 1); ... }` in one piece and `derive(lever.tint, hearth.grate.fire)` in the other
+  (see worlds/gallery.state.ddd line 131), then a drive window with two shots. If that works, add to import-test.ps1; else say so in the report.
+- ask 62: show the real case's island.ddd (272 parts) has the parts of a one-file form: join C:\src\zz-lanes\6180\real\pegasus\worlds\island\island.ddd
+  by script (each import replaced by `folder NAME { file }`, or the thing itself for a one-thing file, imports first) and compare sorted mesh hashes
+  (PEGASUS_MESH_HASHES=1; see Open-World in import-test.ps1).
+- web '..' refusal has no driven test (ask list, rules): in import-test.ps1's https section add a world with textured(by: imageFile("../x.png"), ...) and look
+  for "cannot name a file above its own folder" in the output.
+- stale folder-form comments: pegasus/src/pegasus.cone:29-31, pegasuscore/src/worldimage.cone:216, loaderactor.cone:118.
+- content-language.md says the working rules are kept "together in imports.cone", as does imports.cone's header: not true. Each is in one place:
+  5 and 7 imports.cone; 6 worldfiles oneThing; 8 worldfetch sourceOf; 9 worldfiles wallsFrom (+ namedForFolder, within in imports.cone).
+- isolation.md (a named design note, ask 33): add under "What exists today" that the walls between a world's files keep names apart only; an imported file runs as the world's own, no isolation of code.
+- Answer in the report, not by change: design 3's per-file need tables (ask 16: composed instead); sounds (ask 22: no world file writes a sound's path; show by grep
+  of the vocabulary); isFolder stays only to say "open the main file in it" (ask 25); HANDOVER*.md is left out of the merge; import in a loop refused (judgement call);
+  firstSeen walks the table as findDesign beside it does, only when there are walls.
