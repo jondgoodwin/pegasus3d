@@ -32,3 +32,7 @@ Fix the stick; finish the red walk (up, once round the gallery, four railing pus
 Causes: (1) the lining leans in (draws to 1.25 near the top); a head against it, or a wall lantern, stops a body; (2) a body pressed to the wall stops at any riser (the walker's step-up fails).
 Cures: skirting along the wall at walkR (head clear), lanterns flat and solid:false (group 11/10), treads solid:false with a hidden ramp (group 12, part stairWalk, the walked surface), landing 45 deg thin plate.
 Walks s20 (middle) and s21 (hugging the wall) both reach the landing, feet y 16.198 (= 5.1 + 11.12). walker.py aborts at a stick (shots stick-*.png). bash go.sh WORLD ROUTE TAG. routes.py: upb, hug, slide, bands.
+
+## Stage 2 DONE (second agent). Handed back here.
+Full red walk b3 (w-bands, r-bands.json): grass, door, stair, landing, gallery once round, 4 railing pushes held, down, grass. Pictures C:\src\zz-lighthouse\climb\. Evening copy remade (LAMPS 13.77 / 12.77). Both open 38 parts, 0 problems, 0 dropped, 0 left out.
+Left: stage 3 stone walk (routes.py class Tower style 0; needs a scratch arrival on the stack top; door sill is 0.65 above the rock with no steps, so it cannot be entered until the ramp or two steps), 4 ramp + causeway, 5 costs before/after, report, delete this file.
