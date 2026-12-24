@@ -69,7 +69,9 @@ Remove-Item Env:PEGASUS_MUTANT
 Check 'click MUTANT pick-centre: the run does not press the boxes (the test sees it)' ((Lines $l '^sim: step .*lift by').Count -eq 0)
 $l = Run-Script 'back' 'tools\fixtures\portala.ddd' @()
 Check 'back: the person crossed to portalb' ((Lines $l 'player: crossing to').Count -ge 1)
-Check 'back: the click on the strip went to Back (button 1)' ((Lines $l 'shell: strip button 1').Count -ge 1)
+Check 'back: the menu opened Travel, where Back is' ((Lines $l 'browser: menu Travel').Count -ge 1)
+Check 'back: Ctrl+L in the open menu opened no portal' ((Lines $l 'browser: portal opened').Count -eq 0)
+Check 'back: Alt+Right and Alt+Left crossed again (four crossings in all)' ((Lines $l 'player: crossing to').Count -eq 4)
 Check 'back: and the person came back to portala' ((Lines $l 'player: crossing to') -join ',' -match 'portalb.*portala')
 $env:PEGASUS_INPUT_WORLD = 'key.escape=world.x;key.f11=world.x;primary=world.jump'
 $l = Run-Script 'reserved' 'tools\fixtures\first.ddd' @()
@@ -91,7 +93,8 @@ Check 'portal: the person stepped into it and went through' ((Lines $l 'through 
 $env:PEGASUS_BROWSER_FILE = Join-Path $out 'menu-person.txt'
 Set-Content $env:PEGASUS_BROWSER_FILE @('bookmark worlds/filler1.ddd')
 $l = Run-Script 'menu' 'tools\fixtures\first.ddd' @()
-Check 'menu: the menu opened under Esc and the click on Go to a world opened the portal' ((Lines $l 'browser: portal opened').Count -ge 4)
+Check 'menu: Esc opened the menu, and the click on the world strip and Ctrl+H each opened Travel' ((Lines $l 'browser: menu Travel').Count -ge 2)
+Check 'menu: Ctrl+L opened the portal' ((Lines $l 'browser: portal opened').Count -ge 1)
 Check 'menu: Ctrl+D bookmarked the world' ((Lines $l 'browser: bookmarked').Count -eq 1)
 Check 'menu: a click off the card shut the menu' ((Lines $l 'shell: menu shut').Count -ge 4)
 $env:PEGASUS_MUTANT = 'menu-shortcut-dead'

@@ -1,7 +1,7 @@
 # W490: Home is the island, from any world, whatever the person's file holds. From tools\fixtures\first.ddd the menu's Home row (tools\drive\home.drive)
 # must take the person to worlds\island.ddd, and the island must be let in (ready) though nothing is built within 30 m of the beach where the
 # person arrives. Run twice: with an empty person file, and with a file full of other history. Then once more with the mutants:
-# `home-is-history` (Home is the oldest line of the history) must go elsewhere, `far-never-ready` (a world with nothing near its arrival is never
+# (the menu's Travel, its Home tab, the card there, then the door it opens) `home-is-history` (Home is the oldest line of the history) must go elsewhere, `far-never-ready` (a world with nothing near its arrival is never
 # ready) must never let the person in. Each run's own person file is its own: never the person's (testenv.ps1).
 # Usage: pwsh -NoProfile -File tools\home-test.ps1   (exit 0 = all ok)
 $here = Split-Path -Parent $PSCommandPath
@@ -43,8 +43,8 @@ foreach ($case in @(@('empty', @()), @('full', $other))) {
 # mutant home-is-history: with a history whose oldest line is not the island, Home goes there instead
 $r = Run-Home 'home-mutant-history' $other 'home-is-history' 60000
 Check 'MUTANT home-is-history: Home did not go to the island (the test sees it)' ((Lines $r.Log $island).Count -eq 0)
-# mutant far-never-ready: the island is crossed to but never let in
+# mutant far-never-ready: the island 's door opens but it never lets the person in
 $r = Run-Home 'home-mutant-far' @() 'far-never-ready' 60000
-Check 'MUTANT far-never-ready: the island is never ready (the test sees it)' ((Lines $r.Log $island).Count -ge 1 -and (Lines $r.Log 'player: the person inhabits zone 1').Count -eq 0 -and (Lines $r.Log $ready).Count -eq 0)
+Check 'MUTANT far-never-ready: the island is never ready, so its door closes (the test sees it)' ((Lines $r.Log 'a doorway opens to [^ ]*island\.ddd').Count -ge 1 -and (Lines $r.Log 'player: the person inhabits zone 1').Count -eq 0 -and (Lines $r.Log $ready).Count -eq 0)
 if ($fail -gt 0) { Write-Host "$fail failed"; exit 1 }
 Write-Host 'all ok'
