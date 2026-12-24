@@ -15,9 +15,9 @@ LAMP_GLASS_LIT = '    material lampGlass: [matte(srgb(255, 236, 190)), glowing(c
 PANE = '    material glassPane: [matte(srgb(160, 196, 204)), translucent(covers: 0.3)];'
 PANE_LIT = '    material glassPane: [matte(srgb(160, 196, 204)), translucent(covers: 0.3), glowing(color: srgb(255, 200, 120), strength: 60 nits)];'
 # one real light inside each lantern room: the marker line sits inside the lamp part, whose origin is the tower's foot; the lamp's height
-# is the tower's h + 1.7 (see `lighthouse` in lighthouse.ddd): stone h 12, bands h 11. The candela is the day's units divided by the
+# is the tower's h + 1.77 (see `lighthouse` in lighthouse.ddd): stone h 12, bands h 11 (the gallery floor, h + 0.12, plus 1.65). The candela is the day's units divided by the
 # night's exposure, which is much more open (as make-pamela-night.py's LAMP_DIVISOR).
-LAMPS = {'stone': 13.7, 'bands': 12.7}
+LAMPS = {'stone': 13.77, 'bands': 12.77}
 CANDELA = 150
 REACH = '40 m'
 LIGHT = 'light lamp: pointLight(reach: %s, color: color(1, 0.8, 0.5), intensity: %d candela, source: 0.2 m), at: (0, %s, 0);'
