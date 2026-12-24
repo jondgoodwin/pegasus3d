@@ -4,7 +4,9 @@
 # (the Sign in sheet opens), and the mutant who-ignored (the identity is not told: the sign-in run must FAIL).
 # Run from the pegasus folder:  pwsh -NoProfile -File toolsccount-circle-test.ps1 [-Scale 1.25]
 # tab-order-skips and paste-one-box, which must make the register run fail.
-param([string]$Scale = '1.0', [switch]$Big, [switch]$ShotsOnly)     # -Big: a 1920x1080 window; -ShotsOnly: only the sign-in run (the world, strip and card shots of the report, in build\drive)
+# -Mutants adds the run broken on purpose (who-ignored), which the test must see. A merge does not run it: whoever changes this test runs it
+# once with -Mutants and puts the log in their report.
+param([string]$Scale = '1.0', [switch]$Big, [switch]$ShotsOnly, [switch]$Mutants)# -Big: a 1920x1080 window; -ShotsOnly: only the sign-in run (the world, strip and card shots of the report, in build\drive)
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 $root = Split-Path -Parent $pg
@@ -122,8 +124,10 @@ try {
   Check 'switch: ran to its end' $r3.ok
   Check 'switch: the Sign in sheet is open' ((Lines $r3.log 'browser: sheet: switch account: sign in').Count -ge 1)
   # 4. the bug back (who-ignored): the identity is not told, so the sign-in run must FAIL
-  $s4, $r4 = Sign-InRun 'circle-mutant' 'who-ignored'
-  Check 'mutant who-ignored: the sign-in run FAILS' (-not $r4.ok)
+  if ($Mutants) {
+    $s4, $r4 = Sign-InRun 'circle-mutant' 'who-ignored'
+    Check 'mutant who-ignored: the sign-in run FAILS' (-not $r4.ok)
+  }
 } catch { if ("$_" -ne 'shots only: done') { Write-Host "ERROR: $_"; $fail++ } } finally {
   foreach ($q in $script:procs) { if (-not $q.HasExited) { Stop-Process -Id $q.Id -Force } }
 }

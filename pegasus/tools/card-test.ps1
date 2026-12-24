@@ -5,7 +5,9 @@
 # order cardshub.ddd writes them: 0 Desert (same origin), 1 Desert elsewhere (another origin: crosses on a click like any card, but is not prepared by pointing), 2 Far card (4.5 m
 # away)).
 # Run from anywhere:  pwsh tools\card-test.ps1 [-Exe path\to\pegasus.exe]
-param([string]$Exe = '')
+# -Mutants adds the runs broken on purpose (card-hover-contacts, card-needs-hold), which the test must see. A merge does not run them: whoever
+# changes this test runs it once with -Mutants and puts the log in their report.
+param([string]$Exe = '', [switch]$Mutants)
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 if (-not $Exe) { $Exe = Join-Path $here '..\build\release\pegasus.exe' }
@@ -50,10 +52,12 @@ try {
   Expect 'another origin: pointed at, nothing is prepared before the click; the 60 ms click crosses' (($clicked -ge 0) -and ($started -gt $clicked) -and ($o -match 'the person inhabits zone 1')) ''
   $o = Run 'away-hover' @('--card-press', '120,0,1')
   Expect 'another origin: pointing alone prepares nothing and does not cross' (($o -match "is pointed at") -and ($o -match 'not preparing') -and ($o -notmatch 'player: zone \d+ started') -and ($o -notmatch 'completes: crossing to')) ''
-  $o = Run 'away-hover-mutant' @('--card-press', '120,0,1') 'card-hover-contacts'
-  Expect 'MUTANT card-hover-contacts: pointing prepares another origin (the test sees it)' ($o -match 'player: zone \d+ started') ''
-  $o = Run 'away-click-mutant' @('--card-press', '120,60,1') 'card-needs-hold'
-  Expect 'MUTANT card-needs-hold: a 60 ms click does not cross (the test sees it)' ($o -notmatch 'completes: crossing to') ''
+  if ($Mutants) {
+    $o = Run 'away-hover-mutant' @('--card-press', '120,0,1') 'card-hover-contacts'
+    Expect 'MUTANT card-hover-contacts: pointing prepares another origin (the test sees it)' ($o -match 'player: zone \d+ started') ''
+    $o = Run 'away-click-mutant' @('--card-press', '120,60,1') 'card-needs-hold'
+    Expect 'MUTANT card-needs-hold: a 60 ms click does not cross (the test sees it)' ($o -notmatch 'completes: crossing to') ''
+  }
   $o = Run 'far' @('--card-press', '120,900,2')
   Expect 'a card 4.5 m away cannot be pressed' (($o -notmatch 'is pointed at') -and ($o -notmatch 'completes: crossing to')) ''
   # (the way back by the Home card is checked in card-server-test.ps1, whose run goes on after the first crossing)

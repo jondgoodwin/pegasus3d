@@ -2,6 +2,9 @@
 # and a prepared zone the server drops (PEGASUS_PREPARED_LIMIT_STEPS shortens its 60 s) is prepared again by the next hover or click, and the
 # crossing completes. Worlds are made in a temp folder from cardshub.ddd and cardsb.ddd. Run from anywhere:  pwsh tools\card-server-test.ps1
 # Every run is silent (--no-audio). Prints ok/FAIL; stops what it started; exit 0 only if all passed.
+# -Mutants adds the run broken on purpose (zone-starts-spent), which the test must see. A merge does not run it: whoever changes this test
+# runs it once with -Mutants and puts the log in their report.
+param([switch]$Mutants)
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
@@ -83,7 +86,7 @@ try {
   Set-Content (Join-Path $dir 'cardsd.ddd') $d -NoNewline
   $plan = @('100,0,1', '600,50,2', '700,50,0', '1,50,0', '1,50,1', '1,50,0', '1,50,0', '1,50,0', '1,50,1', '1,50,0')
   $flags = @($plan | ForEach-Object { '--card-press'; $_ })
-  foreach ($mutant in '', 'zone-starts-spent') {
+  foreach ($mutant in @(''; if ($Mutants) { 'zone-starts-spent' })) {
     $tag = if ($mutant) { 'many-mutant' } else { 'many' }
     $s = Start-Server $tag '300'
     $env:PEGASUS_MUTANT = $mutant

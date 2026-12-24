@@ -4,7 +4,9 @@
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\sheet-desk-test.ps1 [-Scale 1.25]
 # Cases: register (+ wrong code, pasted code, toast), sign in again (typed code), --approved-only (the waiting sheet), and the mutants
 # tab-order-skips and paste-one-box, which must make the register run fail.
-param([string]$Scale = '1.0', [switch]$Big)     # -Big: a 1920x1080 window (the shots of the report: -Scale 1.25 with and without -Big)
+# -Mutants adds those two runs, which the test must see. A merge does not run them: whoever changes this test runs it once with -Mutants and
+# puts the log in their report.
+param([string]$Scale = '1.0', [switch]$Big, [switch]$Mutants)# -Big: a 1920x1080 window (the shots of the report: -Scale 1.25 with and without -Big)
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 $root = Split-Path -Parent $pg
@@ -101,10 +103,12 @@ try {
   $r = Run-Flow $s 'signin' 'signin-more' 'type' $null
   Check 'signin: ran to its end (typed email, typed code)' $r.ok
   Check 'signin: the toast shows' ((Lines $r.log 'browser: toast: Signed in as Ada').Count -ge 1)
-  foreach ($mu in 'tab-order-skips', 'paste-one-box') {
-    $m = Start-Stack $mu $false; $m.seen = 0
-    $r = Run-Flow $m 'register' 'register-more' 'paste' $mu
-    Check "register: with $mu the script FAILS" (-not $r.ok)
+  if ($Mutants) {
+    foreach ($mu in 'tab-order-skips', 'paste-one-box') {
+      $m = Start-Stack $mu $false; $m.seen = 0
+      $r = Run-Flow $m 'register' 'register-more' 'paste' $mu
+      Check "register: with $mu the script FAILS" (-not $r.ok)
+    }
   }
   $w = Start-Stack 'waiting' $true; $w.seen = 0
   $r = Run-Flow $w 'waiting' 'waiting-more' 'type' $null
