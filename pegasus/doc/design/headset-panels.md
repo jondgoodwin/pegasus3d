@@ -79,9 +79,13 @@ desktop places the same card in the window (`menuDeskSheet`).
   a reopened menu shows); the world strip (the world's picture in a circle over its tile, its name and address) opens **Travel**;
   the person's circle opens **You**. The circle shows their picture (`personPicturePath()`) when it can be read, else the first
   letter of their name (`nameInitial`) on a colour the name chooses (`nameColour`).
-- **Here:** "While you're here": Build (only for a world loaded from a local file) and Fly (only in Build mode). The world's own
-  choices have no row yet, because a world can't declare them.
-- **Travel:** back, forward, the address field and the Favourite star; tabs Favourites, History (newest first), Home and Showcase;
+- **The beam** ends on whatever screen it meets (the menu, the portal list, a sheet, the keyboard), with a dot about 5 mm
+  across at the menu's distance, drawn over the panel; a screen counts even when a part of the world is nearer. The point is
+  the one a press uses (`panelHit`).
+- **Here:** "While you're here": Reload (every world; the person stays where they stand and the menu shuts), Build (only for a
+  world loaded from a local file) and Fly (only in Build mode). The world's own choices have no row yet, because a world
+  can't declare them.
+- **Travel:** the world strip carries a small compass, for "this takes you places". Back, forward, the address field and the Favorite star; tabs Favorites, History (newest first), Home and Showcase;
   cards in two rows of four that the stick or wheel scrolls. A card travels there. Its world's picture fills it inside its edge,
   with the name and one line at the bottom over a darkening; without a picture the tile shows.
 - **You:** tabs Me and Buttons and keys, plus Settings (Full view, Quit) on the desktop only.
