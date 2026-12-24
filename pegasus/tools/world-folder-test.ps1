@@ -26,7 +26,8 @@ function Save($folder, $name, $text) {
 
 # One headless run (or, with -AsShot, a shot) of the world at $world, with whatever else in $more
 function Open-World($world, $run, [string[]]$more = @(), [int]$steps = 900, [switch]$AsShot) {
-  $env:PEGASUS_MESH_HASHES = '1'
+  # (a shot is taken as a person sees it: the hash lines make one worker do all the building, and the picture differs for it)
+  $env:PEGASUS_MESH_HASHES = if ($AsShot) { '' } else { '1' }
   $env:PEGASUS_MESH_CACHE = Join-Path $dir "cache-$run"
   $arg = @('--world', $world, '--no-audio') + $more
   $bmp = Join-Path $dir "$run.bmp"
