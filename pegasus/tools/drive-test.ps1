@@ -161,7 +161,9 @@ try {
     'wait-log could not be fetched', 'key w up', 'wait 2000')
   $l = Run-Script 'local-door' "https://127.0.0.1:$port/local-door.ddd" @() $empty $steps
   Check "web world's door to a local file: fetched from the web, which fails" ((Lines $l 'https://127\.0\.0\.1:\d+/.*there\.ddd could not be fetched').Count -ge 1)
-  Check "web world's door to a local file: the file on this computer was not opened" ((Lines $l '(^|\s)[A-Za-z]:[\\/].*there\.ddd').Count -eq 0 -and (Lines $l '^player: the person inhabits zone').Count -eq 0)
+  # (the sim's own line names the door's 'to' as written; what matters is what the loader and the zone were given)
+  $asked = @(Lines $l '^(player: zone|loader:|fetch:).*there\.ddd')
+  Check "web world's door to a local file: the file on this computer was not opened" ($asked.Count -ge 1 -and @($asked | Where-Object { $_ -notmatch 'https://127\.0\.0\.1' }).Count -eq 0 -and (Lines $l '^player: the person inhabits zone').Count -eq 0)
 } finally {
   Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
   Remove-Item Env:PEGASUS_TEST_TRUST_CA -ErrorAction SilentlyContinue
