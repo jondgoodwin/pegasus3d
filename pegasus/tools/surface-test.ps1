@@ -35,6 +35,32 @@ try {
     foreach ($f in 'planks.bmp', 'planks-island.bmp') { Remove-Item -LiteralPath (Join-Path $out $f) -ErrorAction SilentlyContinue }
     $env:PEGASUS_SURFACE_SHOTS = $out; $s = Run-Checks 'shots'; Remove-Item Env:PEGASUS_SURFACE_SHOTS
     Check 'surface: the two pictures are drawn' ($s.rc -eq 0 -and (Test-Path (Join-Path $out 'planks.bmp')) -and (Test-Path (Join-Path $out 'planks-island.bmp')))
+    # W554: pegasus.exe itself gives its Loader the chain builder, and a shot waits for a world function's set: a cold pattern cache and
+    # no --shot-after, so the shot has only the Loader's picture count to wait by. surface-plate.ddd is a grey sheet with holes cut
+    # out over an orange board; without its set the sheet is solid white.
+    $py = Join-Path $out 'holes.py'
+    Set-Content $py @'
+import sys
+from PIL import Image
+px = Image.open(sys.argv[1]).convert('RGB').crop((260, 150, 380, 250)).tobytes()
+n = len(px) // 3
+print(round(sum(1 for i in range(n) if px[3 * i] > 120 and px[3 * i] > 2 * px[3 * i + 2]) / n, 3))
+'@
+    function Shoot-Plate($name) {
+      $env:PEGASUS_MESH_CACHE = Join-Path $out "surface-cache-$name"
+      Remove-Item -Recurse -Force -LiteralPath $env:PEGASUS_MESH_CACHE -ErrorAction SilentlyContinue
+      $bmp = Join-Path $out "surface-$name.bmp"
+      Remove-Item -LiteralPath $bmp -ErrorAction SilentlyContinue
+      $p = Start-Process -FilePath $exe -ArgumentList @('--no-audio', '--world', 'worlds\surface-plate.ddd', '--shot', "`"$bmp`"") -WorkingDirectory $pg -RedirectStandardOutput "$bmp.log" -RedirectStandardError "$bmp.err" -PassThru -WindowStyle Hidden
+      $null = $p.Handle
+      if (-not $p.WaitForExit(600000)) { & taskkill /T /F /PID $p.Id *> $null }
+      Remove-Item Env:PEGASUS_MESH_CACHE
+      if (Test-Path $bmp) { [double](& python $py $bmp) } else { -1.0 }
+    }
+    $h = Shoot-Plate 'plate'
+    Check "surface: pegasus.exe shows the baked plate with its holes (orange share $h)" ($h -gt 0.1 -and $h -lt 0.6)
+    $env:PEGASUS_MUTANT = 'sets-unchained'; $u = Shoot-Plate 'plate-unchained'; Remove-Item Env:PEGASUS_MUTANT
+    Check "surface: with the sets-unchained mutant the plate is solid (orange share $u)" ($u -ge 0 -and $u -lt 0.01)
   } else {
     Write-Host 'told: no GPU here, so the maps were not checked and the mutant cannot fail'
   }

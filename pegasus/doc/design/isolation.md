@@ -49,7 +49,7 @@ Each row is a per-structure decision `[design choice]`. Parts are Sim's and mesh
 | Content on disk: worlds, assets, the bake cache (open) | The Loader, the only writer | The Loader's messages |
 | Large immutable inputs: the island's heightfield, fonts, a world's embedded data | Nobody | By reference |
 | Sound: mixer state, decoded samples, listener | Audio | Samples moved in from the Loader; the listener's pose is open ([Audio](../actors/audio.md)) |
-| A world's image files and the texture sets made from them (W552) | The Loader's `SetMaker`, off the Loader's loop: the PNG is decoded there (bounded: 4096 pixels a side, 16 MB, header read first) and the set is moved to Render once per key | `TextureSetContent` moved in a message; Render holds a landed set for good |
+| A world's image files and the texture sets made from them (W552) | The Loader's `SetMaker`, off the Loader's loop: the PNG is decoded there (bounded: 4096 pixels a side, 16 MB, header read first) its mip chains are built there (W554), and the set is moved to Render once per key and cut-off | `TextureSetContent` moved in a message; Render holds a landed set for good |
 | The microphone device and its stream (open) | Audio | Player decides who may hear it |
 | A web page's picture | Its surface | A latest value to Render |
 | The desktop picture (open: the lock) | Its surface | The capture thread's three buffers swapped under a lock; a latest value to Render |
