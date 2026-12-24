@@ -63,3 +63,27 @@ NEXT
 5. Cheap if possible: "no part of that name is beside this loop" gets no wall explanation.
 6. Then quality-pass.md, merge-checks -Since master.
 Watch: with imports only the main file is watched (judgement call).
+
+---- lane 6176 (24 Dec) ---- (read this over the NEXT lists above)
+DONE since 6169
+- Branch lane-6176-code-a-world-brings-in-other-f = 6169's 0beda23c merged onto origin/master 2302fac4.
+- pegasus/tools/import-test.ps1 replaces world-folder-test.ps1: acceptance 1, 2, 4, 6, 7, 8 and the refusals, all PASS
+  (C:\src\zz-lanes\6176\import-test.log, run on the build before the loop-message commit). Acc 6: lodge cut in main + 4 pieces (2 in a
+  subfolder), same keys and mesh hashes, 0 pixels differ (the shots share a warm cache: a cold one draws rocks before textures
+  are baked), opening times in the log. Acc 8's real case: wt-644 copied to C:\src\zz-lanes\6176\real; island/island.ddd 272 parts,
+  0 problems, 0 left out; all 27 try worlds 0 problems (tries-pre.txt, run with 6169's exe: rerun tries.ps1 -Exe with this tree's).
+- A loop through parts beyond the wall says so (the old open item); conescript/test.ps1 26/26, leaves ok (ct.log; failing before: ct-loop-before.log).
+
+NEXT
+1. Rebuild (C:\src\zz-lanes\6176\build.ps1 through loaded-run) if build-peg.log / build-srv.log are older than 85e9b51f; rerun import-test.ps1
+   and `pwsh -File C:\src\zz-lanes\6176\tries.ps1 -Exe C:\src\pegasus3d-wt-6176\pegasus\build\release\pegasus.exe` (its refus filter also matches the audio line: ignore).
+2. Acc 9: tools\meshhash --dump on three one-file worlds (e.g. pegasus/worlds lodge.ddd, island.ddd, halfbroken.ddd, which tells problems),
+   built at origin/master (temp worktree) and on this branch; outputs identical. Then pegasus/tools uses-test.ps1, manifest-test.ps1,
+   drive-address-test.ps1. Set PEGASUS_BROWSER_FILE to a file in the lane folder.
+3. Docs: pegasus/doc/actors/loader.md line ~110 (the W615 "a folder is one world" entry is false now: rewrite it as W636, naming import-test.ps1
+   and mutant import-workers-main-only); content-language.md (new section after "A thing written only to be copied" W637: the written form,
+   rules 1-9 of the brief, refusals); arrival.md "What exists today" (imports are read from disk before anything; not over https yet);
+   isolation.md only if a sentence fits (it is about actors and data, not names: likely nothing; say so).
+4. merge-checks -Since master (-List first), quality pass, result.json (checks, tests, left). Report BA additions and judgement calls
+   (above and in row-636-design.md), and new public names (WorldFiles.addAt, importsIn, importPlace, normalPlace, importKey, isFullUrl,
+   relativeFolder, sourceOf, hasImports, importsRefusal, goesUp; WorldSource.imports, WorldSourceFile.place).
