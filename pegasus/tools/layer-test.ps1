@@ -1,6 +1,6 @@
 # W571: light layers, driven through `pegasus.exe --checks` (src\layercheck.cone).
-# The check passes; with the layers-ignored mutant (applyLights leaves a lamp's mask out) it FAILS. With no GPU the check says so and the
-# mutant cannot fail: that case is told, not failed.
+# The check passes; with the layers-ignored mutant (applyLights leaves a lamp's mask out) or look-layers-ignored (sceneLook leaves a
+# look's layers out, W601) it FAILS. With no GPU the check says so and no mutant can fail: that case is told, not failed.
 # Run from the repository root:  pwsh -NoProfile -File pegasus\tools\layer-test.ps1   (after pegasus\build.ps1)
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
@@ -26,6 +26,8 @@ try {
   if ($gpu) {
     $env:PEGASUS_MUTANT = 'layers-ignored'; $m = Run-Checks 'mutant'; Remove-Item Env:PEGASUS_MUTANT
     Check 'layers: with the layers-ignored mutant the checks FAIL' ($m.rc -ne 0 -and $m.line -match 'FAILED')
+    $env:PEGASUS_MUTANT = 'look-layers-ignored'; $n = Run-Checks 'mutant-look'; Remove-Item Env:PEGASUS_MUTANT
+    Check 'layers: with the look-layers-ignored mutant the checks FAIL' ($n.rc -ne 0 -and $n.line -match 'FAILED')
   } else {
     Write-Host 'told: no GPU here, so the layers were not checked and the mutant cannot fail'
   }
