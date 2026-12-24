@@ -69,7 +69,7 @@ switch ($Scenario) {
   "crowd" { $srvArgs += @("--steps", "1800", "--until-empty") }   # W518: eight clients walk at once (the server's step time with 8 walkers)
   "fly" { $srvArgs += @("--steps", "1500", "--until-empty") }  # W200: A flies (PEGASUS_FLY_AT) and lands; B stands and watches
   "refuse" { $srvArgs += @("--steps", "400") }
-  "run" { $srvArgs += @("--steps", "1500", "--until-empty", "--impair", "10", "20", "10") }   # W635: a tenth of the packets lost
+  "run" { $srvArgs += @("--steps", "1500", "--until-empty", "--impair", "10", "20", "10") }   # W635: 1 packet in 100 lost
 }
 $srv = Start-P "server" $srvArgs
 Remove-Item Env:PEGASUS_LIGHT_CHANGE -ErrorAction SilentlyContinue   # only the server changes a light
