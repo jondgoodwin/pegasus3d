@@ -11,7 +11,7 @@ $snap = & {
   $file = [IO.Path]::GetFullPath("$PSScriptRoot\..\cone-toolchain.toml")
   if (-not (Test-Path $file)) { return 'C:\src\cone' }
   # the one place that turns the value of cone into a version folder
-  $value = if ((Get-Content -Raw $file) -cmatch '(?m)^[ \t]*cone[ \t]*=[ \t]*"([^"]*)"') { $Matches[1] } else { '' }
+  $value = if ((Get-Content -Raw $file) -cmatch '(?m)^[ \t]*cone[ \t]*=[ \t]*["'']?([^"''#\r\n]*)') { $Matches[1].Trim() } else { '' }
   if ($value -notmatch '^[0-9a-f]{40}$') { throw "${file}: cone = `"$value`" is not a 40-digit commit" }
   $dir = "C:\src\cone-official\$($value.Substring(0, 9))"
   if (-not (Test-Path "$dir\version.json")) { throw "${file}: Cone $value is not installed: $dir is missing or has no version.json" }
