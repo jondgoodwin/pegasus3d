@@ -24,7 +24,7 @@ FIRST_EIGHT = ["box", "plain", "srgb", "color", "rotation", "sunLight", "physica
 
 NUMBERS = {"Pure", "Length", "Angle", "Illuminance", "Duration", "Intensity", "Luminance", "Temperature", "PerLength", "Text", "TexelRate"}
 # Ty -> slots
-SLOTS = {"Truth": 1, "SimTime": 1, "Point": 3, "Direction": 3, "Point2": 2, "LengthRange": 2, "Color": 4, "Rotation": 4}
+SLOTS = {"Truth": 1, "SimTime": 1, "Point": 3, "Direction": 3, "Point2": 2, "LengthRange": 2, "Color": 4, "Rotation": 4, "TexelGrid": 2}
 # list and handle types: one slot, read through the handles
 HANDLES = {
     "Shape": "readPieces", "Shapes": "readShapes", "Outline": "readOutline", "Outlines": "readOutlines", "Spine": "readSpine",
@@ -134,6 +134,10 @@ def rows():
                 # W556: the world writes p => ... p.x ... p.z (or two names); the tool calls with two numbers (x, z).
                 # conescript's FN_PLAN_POINT: the flag 0x200 and the two
                 ty, arity = "Function", 0x202
+            elif ty == "Fn(FlatPoint) Texel":
+                # W555: uv => ... uv.x ... uv.y (or two names), giving a color or patternTexel(...).
+                # conescript's FN_FLAT_POINT | FN_TEXEL_FLAG: the flags 0x400 and 0x1000 and the two
+                ty, arity = "Function", 0x1402
             elif ty not in NUMBERS and ty not in SLOTS and ty not in HANDLES:
                 sys.exit(f"{where}: unknown parameter type {ty} for {pname}")
             plist.append({"name": pname, "ty": ty, "cast": cast, "arity": arity, "words": words,
@@ -163,7 +167,7 @@ def unpack(p, offset):
         return "bool", f"slots[{o}usize] != 0u64"
     if ty in ("Point", "Direction"):
         return "Vec3", f"Vec3(f32.from({num(o)}), f32.from({num(o + 1)}), f32.from({num(o + 2)}))"
-    if ty in ("Point2", "LengthRange"):
+    if ty in ("Point2", "LengthRange", "TexelGrid"):
         return "Vec2", f"Vec2(f32.from({num(o)}), f32.from({num(o + 1)}))"
     if ty == "Color":
         return "Color", f"Color(f32.from({num(o)}), f32.from({num(o + 1)}), f32.from({num(o + 2)}), f32.from({num(o + 3)}))"
