@@ -90,12 +90,12 @@ try {
   Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue
   $srvOut = Join-Path $tmp 'srv.out'
   $u = New-Object System.Net.Sockets.UdpClient 0; $udp = $u.Client.LocalEndPoint.Port; $u.Close()   # a free port: two lanes may run this at once
-  $srvPegasus = Start-Process $serverExe -ArgumentList @('--port', "$udp",'--world-dir', (Join-Path $worlds 'split'), '--world-url', "$base/split/first.world", '--loopback', '--dev-names', '--until-empty', '--steps', '900') `
+  $srvPegasus = Start-Process $serverExe -ArgumentList @('--port', "$udp", '--world-dir', (Join-Path $worlds 'split'), '--world-url', "$base/split/first.world", '--loopback', '--dev-names', '--until-empty', '--steps', '900') `
     -RedirectStandardOutput $srvOut -RedirectStandardError (Join-Path $tmp 'srv.err') -PassThru -WindowStyle Hidden
   Start-Sleep -Seconds 4
   if (-not ((Test-Path $srvOut) -and (Select-String -Path $srvOut -Pattern 'Serving on UDP port' -Quiet))) { Write-Output "FAIL: the server did not start: $serverExe"; exit 1 }
   $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache-client'
-  $c = & $exe --no-audio --join "127.0.0.1:$udp"--world-from-server --steps 400 2>&1 | Out-String
+  $c = & $exe --no-audio --join "127.0.0.1:$udp" --world-from-server --steps 400 2>&1 | Out-String
   Check 'connected: the client (no copy of the world) was told the address, fetched from there, and joined' (($c -match "the server runs the world at $([regex]::Escape($base))/split/first.world") -and ($c -match 'answered over') -and ($c -match 'sim: joined as person 1') -and ($c -match 'check join: .*: ok'))
   Check 'connected: the client opened no file on its disk (no --world was given)' (-not ($c -match 'cannot be read'))
 }
