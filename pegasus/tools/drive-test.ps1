@@ -122,7 +122,16 @@ foreach ($card in 'showcase', 'home') {
 $certs = Join-Path $out 'certs'
 $null = & (Join-Path $here 'selfsigned.ps1') $certs
 $sOut = Join-Path $out 'serve.out'
-$server = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), (Join-Path $here 'fixtures'), '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
+$there = Join-Path $out 'a world\there.ddd'     # a world on this computer, in a folder with a space in its name
+New-Item -ItemType Directory -Force (Split-Path $there) | Out-Null
+Copy-Item (Join-Path $here 'fixtures\portalb.ddd') $there -Force
+$typed = $there -replace '\\', '/'
+# the served folder: first.ddd, and portala.ddd with its door's 'to' naming that file on this computer
+$webRoot = Join-Path $out 'webroot'
+New-Item -ItemType Directory -Force $webRoot | Out-Null
+Copy-Item (Join-Path $here 'fixtures\first*.ddd') $webRoot -Force
+(Get-Content (Join-Path $here 'fixtures\portala.ddd') -Raw).Replace('to: portalb', "to: `"$typed`"") | Set-Content (Join-Path $webRoot 'local-door.ddd')
+$server = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), $webRoot, '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
   -RedirectStandardOutput $sOut -RedirectStandardError (Join-Path $out 'serve.err') -PassThru -NoNewWindow
 try {
   $port = $null
@@ -132,10 +141,6 @@ try {
   $l = Run-Script 'showcase-web' $web @() $empty (Join-Path $here 'drive\showcase.drive')
   Check 'showcase from a web world: the doorway is to the island file on this computer, and through it' ((Door $l) -match 'opens to [A-Za-z]:.*island\.ddd' -and (Lines $l '^player: through the doorway').Count -ge 1)
   # A: a full path, in a folder with a space in its name, typed in the menu's address field; then Back
-  $there = Join-Path $out 'a world\there.ddd'
-  New-Item -ItemType Directory -Force (Split-Path $there) | Out-Null
-  Copy-Item (Join-Path $here 'fixtures\portalb.ddd') $there -Force
-  $typed = $there -replace '\\', '/'
   $steps = Join-Path $out 'typed-path.drive'
   Set-Content $steps @('wait-log arrival: all parts drawn', 'wait 300', 'key esc', 'wait-log shell: menu open', 'wait 400', 'key ctrl-l', 'wait 500',
     "type $typed", 'wait 300', 'shot typed-path.bmp', 'key enter', 'wait-log player: the person inhabits zone 1', 'wait 2000',
@@ -144,6 +149,19 @@ try {
   $went = Lines $l "browser's panel travels to"
   Check 'typed path: the person went to the local world and arrived' (($went -join ',') -match ([regex]::Escape($typed)) -and (Lines $l '^player: the person inhabits zone 1').Count -ge 1)
   Check 'typed path: Back returned to the web world' ($went.Count -eq 2 -and $went[-1] -match [regex]::Escape($web))
+  # a typed path that is not there says what a missing local world says
+  $steps = Join-Path $out 'typed-missing.drive'
+  Set-Content $steps @('wait-log arrival: all parts drawn', 'wait 300', 'key esc', 'wait-log shell: menu open', 'wait 400', 'key ctrl-l', 'wait 500',
+    "type $($typed -replace 'there\.ddd', 'gone.ddd')", 'wait 300', 'key enter', 'wait-log cannot be opened', 'wait 1000')
+  $l = Run-Script 'typed-missing' $web @() $empty $steps
+  Check 'typed path that is not there: it cannot be opened' ((Lines $l 'loader: .*gone\.ddd cannot be opened').Count -ge 1)
+  # a web world's own door to a file on this computer (it is there): the loader asks the web for it and opens no local file
+  $steps = Join-Path $out 'local-door.drive'
+  Set-Content $steps @('wait-log arrival: all parts drawn', 'wait 1500', 'key right down', 'wait 800', 'key right up', 'wait 500', 'key w down',
+    'wait-log could not be fetched', 'key w up', 'wait 2000')
+  $l = Run-Script 'local-door' "https://127.0.0.1:$port/local-door.ddd" @() $empty $steps
+  Check "web world's door to a local file: fetched from the web, which fails" ((Lines $l 'https://127\.0\.0\.1:\d+/.*there\.ddd could not be fetched').Count -ge 1)
+  Check "web world's door to a local file: the file on this computer was not opened" ((Lines $l '(^|\s)[A-Za-z]:[\\/].*there\.ddd').Count -eq 0 -and (Lines $l '^player: the person inhabits zone').Count -eq 0)
 } finally {
   Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
   Remove-Item Env:PEGASUS_TEST_TRUST_CA -ErrorAction SilentlyContinue
