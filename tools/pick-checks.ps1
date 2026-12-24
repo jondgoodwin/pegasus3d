@@ -7,9 +7,51 @@
 function Get-CheckPicks([string[]]$Changed, [string]$Root) {
   $new = { , [Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
   # Whole: today's default merge check. Worlds: pegasus\worlds names to open. Conformance: guidebrowser\worlds names to compare.
-  # Tests: scripts to run. ByHand: scripts a person runs. Build: the programs those need. Why: the lines to print.
-  $picks = [pscustomobject]@{ Whole = $false; Worlds = & $new; Conformance = & $new; Tests = & $new; ByHand = & $new; Build = & $new
-    Why = [Collections.Generic.List[string]]::new() }
+  # Tests: scripts to run. ByHand: scripts a person runs. Libs: libraries whose own tests to run. Checks: programs whose --checks
+  # to run. Build: the programs to build. Why: the lines to print.
+  $picks = [pscustomobject]@{ Whole = $false; Worlds = & $new; Conformance = & $new; Tests = & $new; ByHand = & $new; Libs = & $new
+    Checks = & $new; Build = & $new; Why =[Collections.Generic.List[string]]::new() }
+
+  # the programs by folder, and what checks each
+  $programs = @{ pegasus = 'pegasus'; pegasusserver = 'server'; accountservice = 'accountservice'; guidebrowser = 'guide'; browser = 'browser' }
+  # a package is a folder at the root with a congo.toml; true: a library
+  $library = @{}
+  Get-ChildItem -LiteralPath $Root -Directory | Where-Object { Test-Path -LiteralPath "$($_.FullName)/congo.toml" } | ForEach-Object {
+    $library[$_.Name] = [string](Get-Content -LiteralPath "$($_.FullName)/congo.toml" -Raw) -match '(?m)^\s*output\s*=\s*"library"' }
+  # the packages that use this one, directly or through another, by the import lines of each one's src (tests\ do not count); '?' if any
+  # package's cannot be read. The island browser is left out: only its own changes build it (-Full covers the rest).
+  $graph = @{}   # package -> the packages it imports
+  function Get-Users([string]$name) {
+    if (-not $graph.Count) {
+      foreach ($k in @($library.Keys) -ne 'browser') {
+        $graph[$k] = @(@(try {
+              $files = @(Get-ChildItem -LiteralPath "$Root/$k/src" -Filter *.cone -Recurse -File -ErrorAction Stop)
+              if (-not $files) { '?' }
+              foreach ($f in $files) {
+                foreach ($m in [regex]::Matches([IO.File]::ReadAllText($f.FullName), '(?m)(^|;)[ \t]*(?:pub[ \t]+)?import\b[ \t]*([A-Za-z_]\w*)?')) {
+                  $w = $m.Groups[2].Value
+                  if (-not $w) { if ($m.Groups[1].Value -ne ';') { '?' } } elseif ($library.ContainsKey($w) -and $w -ne $k) { $w }
+                }
+              }
+            } catch { '?' }) | Sort-Object -Unique)
+      }
+    }
+    if (@($graph.Values | Where-Object { $_ -contains '?' }).Count) { return '?' }
+    $reach = @($name)
+    do {
+      $more = @($graph.Keys | Where-Object { $_ -notin $reach -and @($graph[$_] | Where-Object { $_ -in $reach }).Count })
+      $reach += $more
+    } while ($more)
+    $reach | Where-Object { $_ -ne $name } | Sort-Object
+  }
+  # (door-mail-test.ps1 takes over a minute: it runs only when it or its fake relay changes)
+  $accountTests = 'approved', 'device', 'register' | ForEach-Object { "accountservice/$_-live-test.ps1" }
+  function Add-Program([string]$key) {
+    [void]$picks.Build.Add($key)
+    if ($key -eq 'guide') { [void]$picks.Tests.Add('tools/checkhashes.py') }
+    elseif ($key -eq 'accountservice') { $accountTests | ForEach-Object { [void]$picks.Tests.Add($_) } }
+    else { [void]$picks.Checks.Add($key) }
+  }
 
   $scripts = @(Get-ChildItem -LiteralPath "$Root/pegasus/tools" -File -ErrorAction SilentlyContinue | Where-Object Extension -in '.ps1', '.py', '.bat' | ForEach-Object {
       $head = @(Get-Content -LiteralPath $_.FullName -TotalCount 10)
@@ -31,16 +73,24 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
     $tests | Where-Object { $_.Path -ne $p -and $_.Text -match $rx }
   }
 
-  $machinery = 'tools/merge-checks.ps1', 'tools/pick-checks.ps1', 'tools/coneenv.ps1', 'pegasus/tools/testenv.ps1'
+  $machinery = 'tools/merge-checks.ps1', 'tools/pick-checks.ps1', 'tools/coneenv.ps1', 'pegasus/tools/testenv.ps1', 'tools/checkhashes.py',
+    'tools/timedrun.py'
+  # paths nothing builds or tests: the old C++ program and its files, lanes' own scripts, benches and tools run by hand
+  $untested = '^(src/|(build-w\d+|mutant-(lib|w\d+))\.ps1$|pegasus3d\.(vcxproj|conf)$|resources\.rc$|pegicon2\.ico$|\.git(ignore|attributes)$)',
+    '^(guidebrowser/(tools|testdocs|webdocs)|browser/(server|shots|tools)|tools/(release|interpbench|meshhash|meshprobe|scryptbench|nativecheck))/',
+    '^(browser/\.git|tools/behaviour-logs\.py$)' -join '|'
   foreach ($p in @($Changed | Where-Object { $_ } | ForEach-Object { $_.Replace('\', '/') } | Sort-Object -Unique)) {
-    if ($p -match '\.md$|(^|/)doc/|^examples/|(^|/)(COPYRIGHT|LICENSE)$') { $picks.Why.Add("${p}: a document: nothing to run"); continue }
+    if ($p -match '\.md$|(^|/)doc/|^examples/|(^|/)(COPYRIGHT|LICENSE|ICONS-CREDIT\.txt)$') { $picks.Why.Add("${p}: a document: nothing to run"); continue }
     $there = Test-Path -LiteralPath "$Root/$p" -PathType Leaf
     $mine = @($tests | Where-Object { $c = $_.Covers; @($c | Where-Object { $p -like $_ }).Count })   # this path's test scripts
     $what = @()
+    $top, $rest = $p -split '/', 2
+    $plain = $false   # a rule that says all there is to say: no "no test of its own"
     if ($p -like 'pegasus/tools/*') { [void]$picks.Tests.Add('pegasus/tools/window-away-check.ps1') }
     if ($p -in $machinery -or $p -eq 'tools/pick-checks-test.ps1') {
       $picks.Whole = $true; $what += 'the check machinery: the whole default check'
       if ($p -like 'tools/pick-checks*') { [void]$picks.Tests.Add('tools/pick-checks-test.ps1'); $what += 'tools/pick-checks-test.ps1' }
+      if ($p -in 'tools/checkhashes.py', 'tools/timedrun.py') { Add-Program 'guide'; $plain = $true; $what += "the guide browser's checks" }
     } elseif ($p -like 'pegasus/worlds/*') {
       $rel = $p.Substring('pegasus/worlds/'.Length)
       $open = @()
@@ -53,13 +103,60 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
       if ($open) { $what += "open $($open -join ', ')" }
       elseif ($rel -match '\.ddd$' -and -not $there) { $what += 'deleted: no world to open' }
       else { $picks.Whole = $true; $what += 'no world names it: the whole default check' }
-    } elseif ($p -like 'guidebrowser/worlds/*.ddd' -or $p -like 'tools/mesh-hashes/*.txt') {   # (the guide's saved shapes: their world)
-      if ($there) { $n = [IO.Path]::GetFileNameWithoutExtension($p); [void]$picks.Conformance.Add($n); $what += "a guide world: conformance of $n" }
-      else { $mine += @(Get-Naming $p); $what += 'a guide world, deleted: nothing to compare' }
+    } elseif ($p -like 'guidebrowser/worlds/*.ddd' -or
+        $p -match '^tools/(mesh-hashes|checkworlds-expected)/[^/]+\.txt$|^tools/behaviour-baseline/[^/]+\.log$') {   # (saved results: their world)
+      $n = [IO.Path]::GetFileNameWithoutExtension($p)
+      if (-not $there) { $mine += @(Get-Naming $p); $what += 'a guide world, deleted: nothing to compare' }
+      elseif (Test-Path -LiteralPath "$Root/guidebrowser/worlds/$n.ddd") { [void]$picks.Conformance.Add($n); $what += "a guide world: conformance of $n" }
+      else { $what += 'no guide world of that name: nothing to compare' }
     } elseif ($p -like 'pegasus/tools/*') {
       $self = @($tests | Where-Object Path -eq $p)
       if ($self) { $mine += $self; $what += 'a test script' } else { $mine += @(Get-Naming $p); $what += 'a tool or fixture' }
       if (-not $there) { $what += 'deleted' }
+    } elseif ($programs.ContainsKey("$top") -and $rest -match '^((src|data|fonts|shaders|gpu)/|(congo\.toml|build\.ps1)$)') {
+      Add-Program $programs[$top]; $plain = $true; $what += "$top's own source: build it and run its checks"
+    } elseif ($top -eq 'guidebrowser' -and $rest -match '^(cef|shim)/') {
+      Add-Program 'guide'; $plain = $true; $what += 'a shim of the guide browser, built by hand: its checks run with the shim already built'
+    } elseif ($p -match '^accountservice/([^/]+-test\.ps1|tools/fake-smtp\.py)$') {
+      $plain = $true; $t = if ($p -like '*.py') { 'accountservice/door-mail-test.ps1' } else { $p }
+      if (Test-Path -LiteralPath "$Root/$t") { [void]$picks.Build.Add('accountservice'); [void]$picks.Tests.Add($t); $what += "tests: $t" }
+      else { Add-Program 'accountservice'; $what += "no such test: the account service's checks" }
+    } elseif ($library["$top"] -and $rest) {
+      $plain = $true
+      if ($rest -eq '.gitignore' -or $rest -like 'examples/*') { $what += 'nothing builds or tests this' }
+      elseif ($rest -eq 'killtest.ps1') { [void]$picks.ByHand.Add($p); $what += 'a test run by hand' }
+      else {
+        if ((Test-Path -LiteralPath "$Root/$top/test.ps1") -or (Test-Path -LiteralPath "$Root/$top/tests")) {
+          [void]$picks.Libs.Add($top); $what += "$top's tests"
+        } else { $what += "$top has no tests of its own" }
+        if ($rest -notmatch '^(tests/|test\.ps1$)') {
+          $users = @(Get-Users $top)
+          $unknown = @($users | Where-Object { $_ -eq '?' -or (-not $library[$_] -and -not $programs.ContainsKey($_)) })
+          if ($unknown) { $picks.Whole = $true; $what += "who uses $top cannot be told (imports, or a program with no checks): the whole default check" }
+          else {
+            $used = @($users | Where-Object { $programs.ContainsKey($_) })
+            foreach ($u in $used) { Add-Program $programs[$u] }
+            $what += if ($used) { "used by $($used -join ', '): build and check" } else { 'no program uses it' }
+          }
+        }
+      }
+    } elseif ($p -eq 'build.ps1') {
+      Add-Program 'guide'; $plain = $true; $what += "the guide browser's build script: its checks"
+    } elseif ($p -like 'tools/mesh-hashes-pegasus/*') {
+      Add-Program 'guide'; $plain = $true; $what += "saved shapes checkhashes.py reads: the guide browser's checks"
+    } elseif ($p -eq 'tools/checkworlds.py') {
+      [void]$picks.Build.Add('guide'); [void]$picks.Tests.Add($p); $plain = $true; $what += 'a check of the guide browser: run it'
+    } elseif ($p -eq 'tools/check-reference-local.ps1' -or $p -like 'tools/deploy/*') {
+      $t = if ($p -like 'tools/deploy/*') { 'tools/deploy/test-deploy.ps1' } else { $p }
+      [void]$picks.Tests.Add($t); $plain = $true; $what += "tests: $t"
+    } elseif ($p -eq 'pegasus/strip-test.ps1') {
+      $plain = $true
+      if ($there) {
+        [void]$picks.Build.Add('pegasus'); $what += 'a test script'
+        $p, 'pegasus/tools/window-away-check.ps1' | ForEach-Object { [void]$picks.Tests.Add($_) }
+      } else { $what += 'deleted' }
+    } elseif ($p -match $untested) {
+      $plain = $true; $what += 'nothing builds or tests this'
     } else {
       $picks.Whole = $true; $what += 'the whole default check'
     }
@@ -68,15 +165,18 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
       if ($t.ByHand) { [void]$picks.ByHand.Add($t.Path); $names += "$($t.Path) (by hand)" }
       else { [void]$picks.Tests.Add($t.Path); $names += $t.Path }
     }
-    if ($p -like '*live-test*' -and -not $names) { [void]$picks.ByHand.Add($p); $names += "$p (by hand)" }
-    if ($names) { $what += "tests: $($names -join ', ')" } elseif ($p -ne 'tools/pick-checks.ps1') { $what += 'no test of its own' }
+    if (-not $plain -and $p -like '*live-test*' -and -not $names) { [void]$picks.ByHand.Add($p); $names += "$p (by hand)" }
+    if ($names) { $what += "tests: $($names -join ', ')" } elseif (-not $plain -and $p -ne 'tools/pick-checks.ps1') { $what += 'no test of its own' }
     $picks.Why.Add("${p}: $($what -join '; ')")
   }
   if ($picks.Tests.Contains('pegasus/tools/window-away-check.ps1')) { $picks.Why.Add('a change under pegasus/tools: pegasus/tools/window-away-check.ps1') }
 
   if ($picks.Worlds.Count -or $picks.Conformance.Count) { [void]$picks.Build.Add('pegasus') }
   if ($picks.Conformance.Count) { [void]$picks.Build.Add('guide') }
-  if ($picks.Whole) { 'pegasus', 'server', 'accountservice' | ForEach-Object { [void]$picks.Build.Add($_) } }
+  if ($picks.Whole) {
+    'pegasus', 'server', 'accountservice' | ForEach-Object { [void]$picks.Build.Add($_) }
+    'pegasus', 'server' | ForEach-Object { [void]$picks.Checks.Add($_) }
+  }
   foreach ($t in $scripts | Where-Object { $picks.Tests.Contains($_.Path) -and $_.Path -match '\.ps1$' -and $_.Path -notmatch '-check\.' }) {
     if ($t.Text -match 'pegasus\.exe') { [void]$picks.Build.Add('pegasus') }
     if ($t.Text -match 'pegasusserver\.exe|pegasus-server') { [void]$picks.Build.Add('server') }
