@@ -3,6 +3,11 @@
 // declaration records the names it uses, and goes through when what it needs has: those that need each other together. A
 // table by name says who declares it and who waits for it, so an arrival looks only at what waited for the names it
 // brought. At the end they are copied out and checked, in the order they went through, as one world.
+//
+// W616: given a vocabulary ('checkAs'), 'added' copies and checks what has gone through since it was last asked and adds it
+// to the world already read; 'finish' does the same for the rest. A declaration goes in only with all it needs, with the
+// world's own line if it has rules, and with any part of its own file a dotted derive sets. A part inside another part
+// goes with the outermost declaration that holds it.
 
 // The kinds of an outermost declaration: which list of its file's body holds it
 const D_PART = 0u8;
@@ -26,6 +31,9 @@ struct Item {
   low: usize;
   stacked: bool;
   left: bool;                    // another file declares its name, so it is left out of the world
+  checked: bool;                 // it is in the world 'added' has made
+  rules: bool;                   // it has a rule at some depth, so it waits for the world's own file
+  derives: List[u32];            // the first names of the dotted paths its derives set, other than 'self'
 }
 
 // A name: the declarations of it, and those that use it, which wait for it until it has gone through
@@ -36,12 +44,39 @@ struct Named {
 
 // Rules, at any depth, fire in the order one file of the same text would give: the world's own first, then by the outermost
 // declaration whose lines they are on, those written by their files' names and places and after them those a loop made,
-// in the order the loops are in. These say where a rule's declaration stands: 0 the world's own, 1 written, 2 made by a loop
-struct Stand {
-  group: u32;
-  file: u32;
-  line: u32;
-  column: u32;
+// in the order the loops are in.
+
+/// Where a rule stands in the order rules fire in: `firesBefore` compares two. `group` is 0 for a rule of the world's own, 1
+/// for one a loop made there, 2 for one on a part a file writes and 3 for one on a part a loop made.
+pub struct RuleStand {
+  pub group: u32;
+  pub file: u32;
+  pub line: u32;
+  pub column: u32;
+}
+
+/// Which list of the world a rule that was added is in.
+pub const RULE_ANIMATOR = 0u8;
+pub const RULE_CLICK = 1u8;
+pub const RULE_STEPPER = 2u8;
+
+/// A rule added to the world: its list (`RULE_ANIMATOR` for `rules`, `RULE_CLICK` for `moves`, `RULE_STEPPER` for
+/// `steppers`), its place in that list, and where it stands in the firing order, which may be before one already in.
+pub struct AddedRule {
+  pub which: u8;
+  pub index: usize;
+  pub stand: RuleStand;
+}
+
+/// What one call of `added` put into the world: the outermost declarations that went in, by name (a rule or a loop by its
+/// file and line), and the places of what they made in the lists of the world (`soFar`): `parts` in `nodes`, and
+/// `functions` in `functions`. Nothing already in moves.
+pub struct WorldAdded {
+  pub declarations: List[String];
+  pub parts: List[usize];
+  pub fields: List[usize];
+  pub functions: List[usize];
+  pub rules: List[AddedRule];
 }
 
 /// A world made of files that are read one at a time, in any order. `add` each file as it arrives, then `finish` once.
@@ -59,17 +94,350 @@ pub struct WorldFiles {
   lookedAt: u64;
   parses: u64;                   // texts parsed
   problems: List[Problem];
+  copier: Copier;                // what the copying has gathered, for 'added'
+  growing: Growing;              // the world 'added' has made
+  grows: bool;                   // 'checkAs' has been called
+  lent: bool;                    // the lists of the world are with 'growing.w', for 'soFar'
+  worldUses: List[u32];          // the names the world's own line uses
+  lineIn: bool;                  // the world's own line is in
+  found: List[Problem];          // the mistakes the copying and checking have told
+  forgotten: List[u32];          // names not recorded as needed, to test that a missed need is caught
+  missedNeeds: List[String];
 
   /// Makes an empty world to read files into. `names` is as `read` takes it.
   pub fn make(names: Names) WorldFiles {
-    let known = names.count;
-    WorldFiles(names, known, List[String](), List[PartDecl](), List[u32](), List[Item](), List[Need](), List[usize](),
-      List[Named](), 0u32, 0u64, 0u64, List[Problem]())
+    var table = names;
+    let copier = newCopier(&uni table);
+    let known = table.count;
+    WorldFiles(table, known, List[String](), List[PartDecl](), List[u32](), List[Item](), List[Need](), List[usize](),
+      List[Named](), 0u32, 0u64, 0u64, List[Problem](), copier, newGrowing(Names.empty(), Vocabulary.empty()), false, false,
+      List[u32](), false, List[Problem](), List[u32](), List[String]())
+  }
+
+  /// Says to check against `vocab` as the files arrive, so that `added` may be asked after each. Call it once, before the
+  /// first `added`; `finish` then checks against this vocabulary too.
+  pub fn checkAs(self: &uni, vocab: Vocabulary) {
+    var v = vocab;
+    self.growing.c.vocab <-> v;
+    if self.copier.looped.len() == 0usize { self.copier.looped.push(emptyPart(N_NONE)); }
+    self.grows = true;
+  }
+
+  /// Copies and checks what has gone through since the last call, adds it to the world already made, and says what was
+  /// added. Nothing already in is read again.
+  pub fn added(self: &uni) WorldAdded {
+    self.takeBack();
+    var out = WorldAdded(List[String](), List[usize](), List[usize](), List[usize](), List[AddedRule]());
+    var again = self.grows;
+    while again {
+      again = self.addOnce(&uni out);
+    }
+    out
+  }
+
+  // One batch in, into 'out'; true if a need was missed and the batch is to be made again
+  fn addOnce(self: &uni, out: &uni WorldAdded) bool {
+      var line = false;
+      let batch = self.pending(&uni line);
+      if batch.len() == 0usize && !line { return false; }
+      let was = self.growing.mark();
+      let copied = self.copier.state();
+      let checked = self.growing.checked;
+      let from = self.found.len();
+      self.checkBatch(&batch, line);
+      if self.missedNeed(&batch, from) {
+        self.growing.rewind(&was);
+        self.copier.rewind(&copied);
+        self.growing.checked = checked;
+        cut(&uni self.found, from);
+        self.sendBack(&batch);
+        return true;
+      }
+      if line {
+        self.lineIn = true;
+        out.declarations.push(String.from(self.names.text(self.copier.looped[0].name)));
+        out.parts.push(0usize);
+      }
+      var i = 0usize;
+      while i < batch.len() {
+        let x = *batch[i];
+        (&uni self.items.viewUni()[x]).checked = true;
+        out.declarations.push(self.declaration(x));
+        i = i + 1usize;
+      }
+      var s = if was.nodes == 0usize { 1usize } else { was.nodes };
+      while s < self.growing.c.nodes.len() { out.parts.push(s); s = s + 1usize; }
+      s = was.fields;
+      while s < self.growing.c.fields.len() { out.fields.push(s); s = s + 1usize; }
+      s = was.fns;
+      while s < self.growing.c.fns.len() { out.functions.push(s); s = s + 1usize; }
+      s = was.rules;
+      while s < self.growing.c.rules.len() {
+        let r = &self.growing.c.rules[s];
+        out.rules.push(AddedRule(RULE_ANIMATOR, s, self.stand(&self.growing.c.nodes, r.written, r.at)));
+        s = s + 1usize;
+      }
+      s = was.moves;
+      while s < self.growing.c.moves.len() {
+        let r = &self.growing.c.moves[s];
+        out.rules.push(AddedRule(RULE_CLICK, s, self.stand(&self.growing.c.nodes, r.written, r.at)));
+        s = s + 1usize;
+      }
+      s = was.steppers;
+      while s < self.growing.c.steppers.len() {
+        let r = &self.growing.c.steppers[s];
+        out.rules.push(AddedRule(RULE_STEPPER, s, self.stand(&self.growing.c.nodes, r.written, r.at)));
+        s = s + 1usize;
+      }
+      false
+  }
+
+  /// The world as far as `added` has made it, to read what it said was added. Its names are in `nameTable`, not in the world's
+  /// own table, and its rules are in the order they went in: `AddedRule.stand` says the order they fire in.
+  pub fn soFar(self: &uni) &Understood {
+    if !self.lent {
+      swapLists(&uni self.growing.c, &uni self.growing.w);
+      self.lent = true;
+    }
+    &self.growing.w
+  }
+
+  /// The table of names the files were read with.
+  pub fn nameTable(self: &) &Names { &self.names }
+
+  /// How many declarations have been copied: each once.
+  pub fn copies(self: &) u64 { self.copier.copies }
+
+  /// How many declarations have been checked: each once.
+  pub fn checks(self: &) u64 { self.growing.checked }
+
+  /// The needs found missing as declarations were checked, one line each. Each declaration named waited for what it needed.
+  pub fn missed(self: &) &List[String] { &self.missedNeeds }
+
+  /// A test switch: from here on no declaration records a need of `name`, so that a need that is missed can be shown.
+  pub fn forgetNeed(self: &uni, name: &str) {
+    let n = self.names.intern(name);
+    self.forgotten.push(n);
+  }
+
+  // The lists of the world go back to the checker
+  fn takeBack(self: &uni) {
+    if self.lent {
+      swapLists(&uni self.growing.c, &uni self.growing.w);
+      self.lent = false;
+    }
+  }
+
+  // What item 'x' is called: its name, or where it is written
+  fn declaration(self: &, x: usize) String {
+    let it = &self.items[x];
+    if it.name != N_NONE { return String.from(self.names.text(it.name)); }
+    var out = String.from(if it.kind == D_RULE { "rule " } else { "loop " });
+    out.append(self.fileName(it.file));
+    out.append(":");
+    out.appendInt(i64.from(self.itemAt(x).line));
+    out
+  }
+
+  // Does every declaration of each of 'uses' go in now, or is it in?
+  fn met(self: &, uses: &List[u32], taking: &List[bool]) bool {
+    var u = 0usize;
+    while u < uses.len() {
+      let at = usize.from(*uses[u]);
+      var d = 0usize;
+      while at < self.named.len() && d < self.named[at].declarers.len() {
+        let y = *self.named[at].declarers[d];
+        if !self.items[y].checked && !self.items[y].left && !*taking[y] { return false; }
+        d = d + 1usize;
+      }
+      u = u + 1usize;
+    }
+    true
+  }
+
+  // The declarations to copy and check now, in the order they went through; 'line' is set if the world's own line goes
+  // with them. Each goes with all it needs
+  fn pending(self: &uni, line: &uni bool) List[usize] {
+    self.refuseDoubles();
+    var taking = List[bool]();
+    var i = 0usize;
+    while i < self.items.len() {
+      let it = &self.items[i];
+      taking.push(it.gone && !it.checked && !it.left);
+      i = i + 1usize;
+    }
+    var world = false;                       // the world's line is in or goes in now
+    var more = true;
+    while more {
+      more = false;
+      world = self.lineIn || (self.world.len() > 0usize && self.met(&self.worldUses, &taking));
+      i = 0usize;
+      while i < self.items.len() {
+        if *taking[i] && ((self.items[i].rules && !world) || !self.met(&self.items[i].uses, &taking)) {
+          taking.set(i, false);
+          more = true;
+        }
+        i = i + 1usize;
+      }
+      // a part a derive of its file sets by a dotted path goes in with the derive
+      i = 0usize;
+      while i < self.items.len() {
+        let it = &self.items[i];
+        var k = 0usize;
+        while !it.checked && !it.left && k < it.derives.len() {
+          let at = usize.from(*it.derives[k]);
+          var d = 0usize;
+          while at < self.named.len() && d < self.named[at].declarers.len() {
+            let y = *self.named[at].declarers[d];
+            if y != i && self.items[y].file == it.file && !self.items[y].checked && *taking[y] != *taking[i] {
+              taking.set(if *taking[y] { y } else { i }, false);
+              more = true;
+            }
+            d = d + 1usize;
+          }
+          k = k + 1usize;
+        }
+        i = i + 1usize;
+      }
+    }
+    *line = world && !self.lineIn;
+    var batch = List[usize]();
+    i = 0usize;
+    while i < self.order.len() {
+      if *taking[*self.order[i]] { batch.push(*self.order[i]); }
+      i = i + 1usize;
+    }
+    batch
+  }
+
+  // Copies and checks 'batch' and, with 'line', the world's own line, onto the world already made
+  fn checkBatch(self: &uni, batch: &List[usize], line: bool) {
+    if line { self.copier.worldLine(&self.bodies[usize.from(*self.world[0usize])]); }
+    let part = self.batchPart(batch, line);
+    var table = Names.empty();
+    table <-> self.names;
+    if self.bodies.len() > 1usize {
+      table.files.clear();
+      var f = 0usize;
+      while f < self.fileNames.len() { table.files.push(String.from(self.fileNames[f].view())); f = f + 1usize; }
+    }
+    // the world's fields already in that hold a material or a shape, which a spine is not
+    var above = List[u32]();
+    var i = 0usize;
+    while i < self.items.len() {
+      let it = &self.items[i];
+      if it.checked && it.kind == D_FIELD {
+        let ty = table.text(self.bodies[usize.from(it.file)].fields[it.index].ty);
+        if ty == "material" || ty == "shape" { above.push(it.name); }
+      }
+      i = i + 1usize;
+    }
+    paintAsSpine(&part, &above, &table, &uni self.found);
+    var under = List[Addition]();
+    let out = self.copier.more(&part, &uni table, &uni self.found, &uni under);
+    var parts = List[PartDecl]();
+    parts.push(out);
+    var holders = List[usize]();
+    holders.push(0usize);
+    var lines = List[bool]();
+    lines.push(line);
+    table <-> self.growing.c.names;
+    i = 0usize;
+    while i < under.len() {
+      var slot = 0usize;
+      var found = true;
+      var k = 0usize;
+      while k < under[i].path.len() {
+        match self.growing.c.childNamed(slot, *under[i].path[k]) {
+          case let Some(c) { slot = c; }
+          case is None { found = false; }
+        }
+        k = k + 1usize;
+      }
+      if found {
+        parts.push(cloneDecl(&under[i].decl));
+        holders.push(slot);
+        lines.push(false);
+      }
+      i = i + 1usize;
+    }
+    self.growing.grow(&parts, &holders, &lines, &uni self.found);
+    table <-> self.growing.c.names;
+    self.names <-> table;
+  }
+
+  // Did the checking of 'batch' look for a name a declaration that is not yet in has? Then the declaration that should
+  // have waited for it now does, and that is logged: our own fault, which must not leave a part out
+  fn missedNeed(self: &uni, batch: &List[usize], from: usize) bool {
+    var p = from;
+    while p < self.found.len() {
+      var n = 0usize;
+      while n < self.named.len() {
+        var coming = false;
+        var d = 0usize;
+        while d < self.named[n].declarers.len() {
+          let y = *self.named[n].declarers[d];
+          if !self.items[y].checked && !self.items[y].left && !batch.contains(&y) { coming = true; }
+          d = d + 1usize;
+        }
+        if coming && namesQuoted(self.found[p].message.view(), self.names.text(u32.from(n))) && batch.len() > 0usize {
+          let culprit = self.culprit(batch, self.found[p].at);
+          let name = u32.from(n);
+          if !self.items[culprit].uses.contains(&name) {
+            var m = String.from("a need was missed: ");
+            m.append(self.declaration(culprit).view());
+            m.append(" in ");
+            m.append(self.fileName(self.items[culprit].file));
+            m.append(" uses '");
+            m.append(self.names.text(name));
+            m.append("', which was not recorded; it waits for it");
+            self.missedNeeds.push(m);
+            (&uni self.items.viewUni()[culprit]).uses.push(name);
+            (&uni self.named.viewUni()[n]).waiters.push(culprit);
+            return true;
+          }
+        }
+        n = n + 1usize;
+      }
+      p = p + 1usize;
+    }
+    false
+  }
+
+  // The declaration of 'batch' that a mistake at 'at' is in: the one of its file that starts nearest above it, or the first
+  fn culprit(self: &, batch: &List[usize], at: Spot) usize {
+    var best = *batch[0usize];
+    var line = 0u32;
+    var i = 0usize;
+    while i < batch.len() {
+      let x = *batch[i];
+      if self.items[x].file == at.file {
+        let l = self.itemAt(x).line;
+        if l <= at.line && l >= line { best = x; line = l; }
+      }
+      i = i + 1usize;
+    }
+    best
+  }
+
+  // The declarations of 'batch' go through again, what they use now being known
+  fn sendBack(self: &uni, batch: &List[usize]) {
+    var kept = List[usize]();
+    var i = 0usize;
+    while i < self.order.len() {
+      if !batch.contains(&*self.order[i]) { kept.push(*self.order[i]); }
+      i = i + 1usize;
+    }
+    self.order <-> kept;
+    i = 0usize;
+    while i < batch.len() { (&uni self.items.viewUni()[*batch[i]]).gone = false; i = i + 1usize; }
+    self.goThrough(batch);
   }
 
   /// Reads one file, named `name`: it is parsed now, and what can go through does. A file's number in `Spot.file` is the
   /// count of files added before it.
   pub fn add(self: &uni, name: &str, text: &Array[u8]) {
+    self.takeBack();
     let number = u32.from(self.bodies.len());
     self.fileNames.push(String.from(name));
     var table = Names.empty();
@@ -121,45 +489,55 @@ pub struct WorldFiles {
     while i < body.children.len() {
       let first = self.records.len();
       _ = needDecl(&body.children[i], self.items.len(), NO_NEED, &uni self.records);
-      self.item(file, D_PART, i, body.children[i].name, first);
+      self.item(file, D_PART, i, body.children[i].name, first, body);
       i = i + 1usize;
     }
     i = 0usize;
     while i < body.fields.len() {
       let first = self.records.len();
       needField(&body.fields[i], self.items.len(), NO_NEED, &uni self.records);
-      self.item(file, D_FIELD, i, body.fields[i].name, first);
+      self.item(file, D_FIELD, i, body.fields[i].name, first, body);
       i = i + 1usize;
     }
     i = 0usize;
     while i < body.functions.len() {
       let first = self.records.len();
       needFn(&body.functions[i], self.items.len(), NO_NEED, &uni self.records);
-      self.item(file, D_FN, i, body.functions[i].name, first);
+      self.item(file, D_FN, i, body.functions[i].name, first, body);
       i = i + 1usize;
     }
     i = 0usize;
     while i < body.behaviors.len() {
       let first = self.records.len();
       needRule(&body.behaviors[i], self.items.len(), NO_NEED, &uni self.records);
-      self.item(file, D_RULE, i, N_NONE, first);
+      self.item(file, D_RULE, i, N_NONE, first, body);
       i = i + 1usize;
     }
     i = 0usize;
     while i < body.eaches.len() {
       let first = self.records.len();
       needEach(&body.eaches[i], self.items.len(), NO_NEED, &uni self.records);
-      self.item(file, D_EACH, i, N_NONE, first);
+      self.item(file, D_EACH, i, N_NONE, first, body);
       i = i + 1usize;
     }
   }
 
-  fn item(self: &uni, file: u32, kind: u8, index: usize, name: u32, first: usize) {
-    let uses = matchUses(&uni self.records, first, name);
-    self.items.push(Item(file, kind, index, name, uses, false, 0u32, 0u32, false, 0usize, 0usize, false, false));
+  fn item(self: &uni, file: u32, kind: u8, index: usize, name: u32, first: usize, body: &PartDecl) {
+    var uses = matchUses(&uni self.records, first, name);
+    var i = 0usize;
+    while i < uses.len() {
+      if self.forgotten.contains(&*uses[i]) { _ = uses.remove(i); } else { i = i + 1usize; }
+    }
+    var rules = kind == D_RULE;
+    var derives = List[u32]();
+    if kind == D_PART { rules = hasRules(&body.children[index]); derivesOfPart(&body.children[index], &uni derives); }
+    else if kind == D_EACH { rules = eachHasRules(&body.eaches[index]); derivesOfEach(&body.eaches[index], &uni derives); }
+    else if kind == D_RULE { derivesOfRule(&body.behaviors[index], &uni derives); }
+    self.items.push(Item(file, kind, index, name, uses, false, 0u32, 0u32, false, 0usize, 0usize, false, false, false, rules,
+      derives));
   }
 
-  // The record of the world's own line, whose kind and settings may use names too. Nothing waits for it yet
+  // The record of the world's own line, whose kind and settings may use names too. It goes in once what it uses has
   fn recordWorld(self: &uni, body: &PartDecl) {
     let first = newNeed(&uni self.records, NO_NEED, NO_NEED, D_PART, body.name, body.at);
     var uses = List[Use]();
@@ -167,7 +545,8 @@ pub struct WorldFiles {
     match &body.kind { case let Some(e) { usesExpr(e, &uni uses, &uni local); } case is None {} }
     usesArgs(&body.options, &uni uses, &uni local);
     give(&uni self.records, first, uses, local);
-    _ = matchUses(&uni self.records, first, body.name);
+    var named = matchUses(&uni self.records, first, body.name);
+    if self.world.len() == 1usize { self.worldUses <-> named; }
   }
 
   /// What is recorded of each declaration at any depth, one line each in the order the files arrived: its file and line,
@@ -413,24 +792,28 @@ pub struct WorldFiles {
     x.index < y.index
   }
 
-  // The world's part with every declaration in the order it went through. The rules and the loops are put in the order of
-  // their files' names and places, as one file of the same text would have them
-  fn merged(self: &, world: u32) PartDecl {
+  // The world's part holding the declarations of 'items', in their order, with the world's own line if 'line'. The rules
+  // and the loops are put in the order of their files' names and places, as one file of the same text would have them
+  fn batchPart(self: &, items: &List[usize], line: bool) PartDecl {
     let none = List[Bound]();
-    let w = &self.bodies[usize.from(world)];
-    var kind: Option[Expr] = None;
-    match &w.kind {
-      case let Some(e) { kind = Some[Expr](fold(e, &none)); }
-      case is None {}
+    var out = emptyPart(N_NONE);
+    if line {
+      let w = &self.bodies[usize.from(*self.world[0usize])];
+      out.name = w.name;
+      out.at = w.at;
+      out.kindWord = w.kindWord;
+      var options = foldArgs(&w.options, &none);
+      out.options <-> options;
+      match &w.kind {
+        case let Some(e) { out.kind = Some[Expr](fold(e, &none)); }
+        case is None {}
+      }
     }
-    var out = PartDecl(w.at, w.name, None, kind, foldArgs(&w.options, &none), List[PartDecl](), List[FieldDecl](),
-      List[FnDecl](), List[Expr](), List[EachDecl]());
-    out.kindWord = w.kindWord;
     var rules = List[usize]();
     var loops = List[usize]();
     var i = 0usize;
-    while i < self.order.len() {
-      let n = *self.order[i];
+    while i < items.len() {
+      let n = *items[i];
       let it = &self.items[n];
       let body = &self.bodies[usize.from(it.file)];
       if it.left {}
@@ -463,41 +846,60 @@ pub struct WorldFiles {
     l.insert(k, n);
   }
 
-  // Where the outermost declaration that holds the part at 'slot' stands
-  fn stand(self: &, u: &Understood, slot: usize) Stand {
-    if slot == 0usize { return Stand(0u32, 0u32, 0u32, 0u32); }
+  // Where the rule written at 'at' on the part at 'slot' stands
+  fn stand(self: &, nodes: &List[Node], slot: usize, at: Spot) RuleStand {
+    if slot == 0usize {
+      var i = 0usize;
+      while i < self.items.len() {
+        let it = &self.items[i];
+        if it.kind == D_RULE && sameSpot(self.itemAt(i), at) { return RuleStand(0u32, at.file, at.line, at.column); }
+        i = i + 1usize;
+      }
+      return self.loopStand(1u32, at);
+    }
     var s = slot;
-    while u.nodes[s].parent != 0usize { s = u.nodes[s].parent; }
-    let at = u.nodes[s].at;
+    while nodes[s].parent != 0usize { s = nodes[s].parent; }
+    let p = nodes[s].at;
     var i = 0usize;
     while i < self.items.len() {
-      let it = &self.items[i];
-      if it.kind == D_PART {
-        let w = self.bodies[usize.from(it.file)].children[it.index].at;
-        if w.file == at.file && w.line == at.line && w.column == at.column { return Stand(1u32, at.file, at.line, at.column); }
+      if self.items[i].kind == D_PART && sameSpot(self.itemAt(i), p) { return RuleStand(2u32, p.file, p.line, p.column); }
+      i = i + 1usize;
+    }
+    self.loopStand(3u32, p)
+  }
+
+  // Where the loop that made what is written at 'at' stands: the nearest loop of that file at or above it
+  fn loopStand(self: &, group: u32, at: Spot) RuleStand {
+    var out = RuleStand(group, at.file, 0u32, 0u32);
+    var i = 0usize;
+    while i < self.items.len() {
+      if self.items[i].kind == D_EACH && self.items[i].file == at.file {
+        let l = self.itemAt(i);
+        if (l.line < at.line || (l.line == at.line && l.column <= at.column)) && (l.line > out.line || (l.line == out.line && l.column > out.column)) {
+          out = RuleStand(group, at.file, l.line, l.column);
+        }
       }
       i = i + 1usize;
     }
-    Stand(2u32, 0u32, 0u32, 0u32)
+    out
   }
 
-  fn standsBefore(self: &, a: Stand, b: Stand) bool {
+  /// Does a rule standing at `a` fire before one standing at `b`? Rules that stand together keep the order they went in.
+  pub fn firesBefore(self: &, a: RuleStand, b: RuleStand) bool {
     if a.group != b.group { return a.group < b.group; }
     if a.file != b.file { return byteLess(self.fileNames[usize.from(a.file)].view(), self.fileNames[usize.from(b.file)].view()); }
     if a.line != b.line { return a.line < b.line; }
     a.column < b.column
   }
 
-  // The order the rules on the parts 'owners' are to take: their places, sorted by where they stand, keeping the order of
-  // those that stand together
-  fn firingOrder(self: &, u: &Understood, owners: &List[usize]) List[usize] {
-    var stands = List[Stand]();
+  // The order the rules standing at 'stands' are to take: their places, sorted, keeping the order of those that stand
+  // together
+  fn firingOrder(self: &, stands: &List[RuleStand]) List[usize] {
     var order = List[usize]();
     var i = 0usize;
-    while i < owners.len() {
-      stands.push(self.stand(u, *owners[i]));
+    while i < stands.len() {
       var k = order.len();
-      while k > 0usize && self.standsBefore(*stands[i], *stands[*order[k - 1usize]]) { k = k - 1usize; }
+      while k > 0usize && self.firesBefore(*stands[i], *stands[*order[k - 1usize]]) { k = k - 1usize; }
       order.insert(k, i);
       i = i + 1usize;
     }
@@ -506,20 +908,20 @@ pub struct WorldFiles {
 
   // Puts the rules, click moves and steppers of the understood world in the order they fire
   fn orderRules(self: &, u: &uni Understood) {
-    var owners = List[usize]();
+    var stands = List[RuleStand]();
     var i = 0usize;
-    while i < u.rules.len() { owners.push(u.rules[i].written); i = i + 1usize; }
-    var order = self.firingOrder(&*u, &owners);
+    while i < u.rules.len() { stands.push(self.stand(&u.nodes, u.rules[i].written, u.rules[i].at)); i = i + 1usize; }
+    var order = self.firingOrder(&stands);
     reorder(&uni u.rules, &order);
-    owners = List[usize]();
+    stands = List[RuleStand]();
     i = 0usize;
-    while i < u.moves.len() { owners.push(u.moves[i].written); i = i + 1usize; }
-    order = self.firingOrder(&*u, &owners);
+    while i < u.moves.len() { stands.push(self.stand(&u.nodes, u.moves[i].written, u.moves[i].at)); i = i + 1usize; }
+    order = self.firingOrder(&stands);
     reorder(&uni u.moves, &order);
-    owners = List[usize]();
+    stands = List[RuleStand]();
     i = 0usize;
-    while i < u.steppers.len() { owners.push(u.steppers[i].written); i = i + 1usize; }
-    order = self.firingOrder(&*u, &owners);
+    while i < u.steppers.len() { stands.push(self.stand(&u.nodes, u.steppers[i].written, u.steppers[i].at)); i = i + 1usize; }
+    order = self.firingOrder(&stands);
     reorder(&uni u.steppers, &order);
   }
 
@@ -571,7 +973,9 @@ pub struct WorldFiles {
     let body = &self.bodies[usize.from(it.file)];
     if it.kind == D_PART { body.children[it.index].at }
     else if it.kind == D_FIELD { body.fields[it.index].at }
-    else { body.functions[it.index].at }
+    else if it.kind == D_FN { body.functions[it.index].at }
+    else if it.kind == D_RULE { body.behaviors[it.index].spot() }
+    else { body.eaches[it.index].at }
   }
 
   // Refuses an outermost name that two files declare: the file first by name keeps it, and each other declaration is told,
@@ -607,26 +1011,61 @@ pub struct WorldFiles {
     var i = 0usize;
     while i < twice.len() {
       let other = *twice[i];
-      let keeper = *keeps[i];
-      var m = String.from("'");
-      m.append(self.names.text(self.items[other].name));
-      m.append("' is declared in two files: ");
-      m.append(self.fileName(self.items[keeper].file));
-      m.append(" line ");
-      m.appendInt(i64.from(self.itemAt(keeper).line));
-      m.append(" and ");
-      m.append(self.fileName(self.items[other].file));
-      m.append(" line ");
-      m.appendInt(i64.from(self.itemAt(other).line));
-      problems.push(Problem(self.itemAt(other), m, true));
+      problems.push(self.declaredTwice(other, *keeps[i]));
       (&uni self.items.viewUni()[other]).left = true;
       i = i + 1usize;
+    }
+  }
+
+  // The refusal of 'other', whose name 'keeper', in another file, has
+  fn declaredTwice(self: &, other: usize, keeper: usize) Problem {
+    var m = String.from("'");
+    m.append(self.names.text(self.items[other].name));
+    m.append("' is declared in two files: ");
+    m.append(self.fileName(self.items[keeper].file));
+    m.append(" line ");
+    m.appendInt(i64.from(self.itemAt(keeper).line));
+    m.append(" and ");
+    m.append(self.fileName(self.items[other].file));
+    m.append(" line ");
+    m.appendInt(i64.from(self.itemAt(other).line));
+    Problem(self.itemAt(other), m, true)
+  }
+
+  // As 'refuseTwice', as the files arrive: a declaration already in keeps the name, else the first by its file's name of
+  // those there are
+  fn refuseDoubles(self: &uni) {
+    var n = 0usize;
+    while n < self.named.len() {
+      let count = self.named[n].declarers.len();
+      if count > 1usize {
+        var keeper = *self.named[n].declarers[0usize];
+        var d = 1usize;
+        while d < count {
+          let y = *self.named[n].declarers[d];
+          if self.items[y].checked && !self.items[keeper].checked
+            || self.items[y].checked == self.items[keeper].checked
+              && byteLess(self.fileName(self.items[y].file), self.fileName(self.items[keeper].file)) { keeper = y; }
+          d = d + 1usize;
+        }
+        d = 0usize;
+        while d < count {
+          let y = *self.named[n].declarers[d];
+          if !self.items[y].checked && !self.items[y].left && self.items[y].file != self.items[keeper].file {
+            self.found.push(self.declaredTwice(y, keeper));
+            (&uni self.items.viewUni()[y]).left = true;
+          }
+          d = d + 1usize;
+        }
+      }
+      n = n + 1usize;
     }
   }
 
   /// The last file is in: everything left goes through, and the world is expanded and understood against `vocab`, as `read`
   /// does. Call it once. The result has no `src`.
   pub fn finish(self: &uni, vocab: Vocabulary) Reading {
+    self.takeBack();
     // every file is in: a name none of them declared is waited for no longer
     var left = List[usize]();
     var n = 0usize;
@@ -641,10 +1080,23 @@ pub struct WorldFiles {
       problems.push(Problem(self.problems[i].at, self.problems[i].message.clone(), self.problems[i].leftOut));
       i = i + 1usize;
     }
+    // with no world, or two, nothing is a world, whatever 'added' has made of it
+    if self.grows && self.world.len() == 1usize {
+      _ = self.added();
+      i = 0usize;
+      while i < self.found.len() {
+        problems.push(Problem(self.found[i].at, self.found[i].message.clone(), self.found[i].leftOut));
+        i = i + 1usize;
+      }
+      var grown = self.growing.take();
+      grown.names <-> self.names;
+      self.orderRules(&uni grown);
+      return Reading(grown, problems, String());
+    }
     var written = List[PartDecl]();
     self.refuseWorlds(&uni problems);
     self.refuseTwice(&uni problems);
-    if self.world.len() == 1usize { written.push(self.merged(*self.world[0usize])); }
+    if self.world.len() == 1usize { written.push(self.batchPart(&self.order, true)); }
     var table = Names.empty();
     table <-> self.names;
     if self.bodies.len() > 1usize {
@@ -658,6 +1110,58 @@ pub struct WorldFiles {
     self.orderRules(&uni understood);
     Reading(understood, problems, String())
   }
+}
+
+// Is there a rule in 'd', at any depth?
+fn hasRules(d: &PartDecl) bool {
+  if d.behaviors.len() > 0usize { return true; }
+  var i = 0usize;
+  while i < d.children.len() { if hasRules(&d.children[i]) { return true; } i = i + 1usize; }
+  i = 0usize;
+  while i < d.eaches.len() { if eachHasRules(&d.eaches[i]) { return true; } i = i + 1usize; }
+  false
+}
+
+fn eachHasRules(l: &EachDecl) bool {
+  if l.behaviors.len() > 0usize { return true; }
+  var i = 0usize;
+  while i < l.children.len() { if hasRules(&l.children[i]) { return true; } i = i + 1usize; }
+  i = 0usize;
+  while i < l.eaches.len() { if eachHasRules(&l.eaches[i]) { return true; } i = i + 1usize; }
+  false
+}
+
+// The first names of the dotted paths, other than 'self', that a derive in 'd' sets
+fn derivesOfRule(e: &Expr, out: &uni List[u32]) {
+  match e {
+    case let Call(c) {
+      if c.callee.len() == 1usize && *c.callee[0] == N_DERIVE && c.args.len() > 0usize {
+        match &c.args[0].value {
+          case let Path(p) { if p.names.len() > 1usize && *p.names[0] != N_SELF { out.push(*p.names[0]); } }
+          else {}
+        }
+      }
+    }
+    else {}
+  }
+}
+
+fn derivesOfPart(d: &PartDecl, out: &uni List[u32]) {
+  var i = 0usize;
+  while i < d.behaviors.len() { derivesOfRule(&d.behaviors[i], out); i = i + 1usize; }
+  i = 0usize;
+  while i < d.children.len() { derivesOfPart(&d.children[i], out); i = i + 1usize; }
+  i = 0usize;
+  while i < d.eaches.len() { derivesOfEach(&d.eaches[i], out); i = i + 1usize; }
+}
+
+fn derivesOfEach(l: &EachDecl, out: &uni List[u32]) {
+  var i = 0usize;
+  while i < l.behaviors.len() { derivesOfRule(&l.behaviors[i], out); i = i + 1usize; }
+  i = 0usize;
+  while i < l.children.len() { derivesOfPart(&l.children[i], out); i = i + 1usize; }
+  i = 0usize;
+  while i < l.eaches.len() { derivesOfEach(&l.eaches[i], out); i = i + 1usize; }
 }
 
 // Is the text 'a' before 'b', byte by byte?
