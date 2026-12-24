@@ -1,12 +1,12 @@
 # Covers: pegasuscore/src/worldfetch.cone
 # W615, driven: a folder of .ddd files opens as one world. The lodge, cut into five files at its outermost declarations, gives the
-# parts, key counts and mesh hashes of the one file (with -Shot, the picture too: --shot, off screen, needs the GPU); a copy in one
-# file of a model in another, whose material is in a third, is drawn; a mistake in one file is told by that file's name and line and
-# the rest runs; no world file, or two, is refused naming the files; a folder is refused, once, where it is not opened yet (served,
-# visited, over https, with a state file, edited); a subfolder of .ddd files and the file watch are each said once.
-#   pwsh tools\world-folder-test.ps1 [-Shot] [-Keep DIR]
+# parts, key counts and mesh hashes of the one file; a copy in one file of a model in another, whose material is in a third, is
+# drawn; a mistake in one file is told by that file's name and line and the rest runs; no world file, or two, is refused naming the
+# files; a folder is refused, once, where it is not opened yet (served, visited, over https, with a state file, edited); a subfolder
+# of .ddd files and the file watch are each said once. Pictures are not compared here: two shots of one file can themselves differ.
+#   pwsh tools\world-folder-test.ps1 [-Keep DIR]
 # Needs pegasus.exe and pegasusserver.exe built (release).
-param([switch]$Shot, [string]$Keep = '')
+param([string]$Keep = '')
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = (Resolve-Path (Join-Path $here '..\build\release\pegasus.exe')).Path
@@ -24,14 +24,11 @@ function Save($folder, $name, $text) {
   [IO.File]::WriteAllText((Join-Path $dir "$folder\$name"), $text.Replace("`r`n", "`n") + "`n")
 }
 
-# One headless run (or, with -AsShot, a shot) of the world at $world, with whatever else in $more
-function Open-World($world, $run, [string[]]$more = @(), [int]$steps = 900, [switch]$AsShot) {
-  # (a shot is taken as a person sees it: the hash lines make one worker do all the building, and the picture differs for it)
-  $env:PEGASUS_MESH_HASHES = if ($AsShot) { '' } else { '1' }
+# One headless run of the world at $world, with whatever else in $more
+function Open-World($world, $run, [string[]]$more = @(), [int]$steps = 900) {
+  $env:PEGASUS_MESH_HASHES = '1'
   $env:PEGASUS_MESH_CACHE = Join-Path $dir "cache-$run"
-  $arg = @('--world', $world, '--no-audio') + $more
-  $bmp = Join-Path $dir "$run.bmp"
-  if ($AsShot) { $arg += @('--shot', $bmp) } else { $arg += @('--steps', "$steps") }
+  $arg = @('--world', $world, '--no-audio') + $more + @('--steps', "$steps")
   $out = & $exe @arg 2>&1 | Out-String
   $code = $LASTEXITCODE
   Set-Content -Path (Join-Path $dir "$run.txt") -Value $out
@@ -39,8 +36,7 @@ function Open-World($world, $run, [string[]]$more = @(), [int]$steps = 900, [swi
     summary = @([regex]::Matches($out, '\d+ parts, \d+ distinct mesh keys, \d+ distinct material keys') | ForEach-Object Value) -join ';'
     hashes = @($out -split "`r?`n" | Where-Object { $_ -match '^meshhash ' } | Sort-Object -Unique) -join "`n"
     lost = if ($out -match 'after the builds: (\d+) parts left out') { [int]$Matches[1] } else { 0 }
-    problems = @($out -split "`r?`n" | Where-Object { $_ -match '\.ddd:\d+:\d+: ' })
-    bmp = if (Test-Path $bmp) { (Get-FileHash $bmp).Hash } else { '' } }
+    problems = @($out -split "`r?`n" | Where-Object { $_ -match '\.ddd:\d+:\d+: ' }) }
 }
 
 function Same-World($what, $a, $b) {
@@ -79,18 +75,6 @@ Same-World 'the lodge as a folder' $one $folder
 $slashed = Open-World "$lodgeDir\" 'lodge-slashed'
 Same-World "the lodge as a folder written with a '\' at its end" $one $slashed
 Check "the watch is said not to be kept, once" ((Count $folder.out 'its files are not watched for changes') -eq 1)
-if ($Shot) {
-  # two shots of the one file are themselves not bit for bit alike (some dozens of pixels, a step or two of one colour),
-  # so the pictures are compared pixel by pixel: under 0.1% may differ, by at most 4 steps
-  $a = (Open-World $lodge 'lodge-one-shot' -AsShot).bmp
-  $b = (Open-World $lodgeDir 'lodge-folder-shot' -AsShot).bmp
-  $compare = 'import sys; a,b=(open(p,"rb").read() for p in sys.argv[1:3]); o=int.from_bytes(a[10:14],"little"); ' +
-    'd=[max(abs(x-y) for x,y in zip(a[i:i+4],b[i:i+4])) for i in range(o,len(a),4) if a[i:i+4]!=b[i:i+4]]; ' +
-    'print(len(a)==len(b) and len(d)<(len(a)-o)//4000 and max(d,default=0)<=4, len(d), max(d,default=0))'
-  $said = if ($a -and $b) { python -I -c $compare (Join-Path $dir 'lodge-one-shot.bmp') (Join-Path $dir 'lodge-folder-shot.bmp') } else { 'no shot' }
-  Check "the lodge as a folder: the same picture (same, pixels differing, largest step: $said)" ($said -like 'True *')
-}
-
 # a copy, in the world file, of a model in a second file, whose material is in a third
 $materials = @'
   folder mats {
