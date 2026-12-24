@@ -70,6 +70,7 @@ Check 'click MUTANT pick-centre: the run does not press the boxes (the test sees
 $l = Run-Script 'back' 'tools\fixtures\portala.ddd' @()
 Check 'back: the person crossed to portalb' ((Lines $l 'player: crossing to').Count -ge 1)
 Check 'back: the menu opened Travel, where Back is' ((Lines $l 'browser: menu Travel').Count -ge 1)
+Check 'back: arriving shut the menu' ((Lines $l '^shell: menu shut').Count -ge 1)   # (anchored: the run's own "drive: FAILED: ... shell: menu shut" line must not count)
 Check 'back: Ctrl+L in the open menu opened no portal' ((Lines $l 'browser: portal opened').Count -eq 0)
 Check 'back: Alt+Right and Alt+Left crossed again (four crossings in all)' ((Lines $l 'player: crossing to').Count -eq 4)
 Check 'back: and the person came back to portala' ((Lines $l 'player: crossing to') -join ',' -match 'portalb.*portala')
