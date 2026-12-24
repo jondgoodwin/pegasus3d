@@ -14,7 +14,14 @@ No separate review agent. Reports under 300 words, numbers and head commit. Comm
 - Suite 24 passed, 0 failed, test.ps1 exit 0 (C:\src\zz-lanes\w613a\suite.log).
 - One test only: `C:\src\zz-lanes\w613a\test.ps1 files`.
 
-## To do, the coordinator's words, in this order; commit after each; stop and report at once if any order differs
+## Stopped 23 Dec after item 3: an order differs
+- Items 1-3 done and committed. Items 4-7 and the kit mend's questions are not started.
+- Animators of rules written inside parts of two different files fire in the order the files arrived, not the one-file
+  order: orders 02, 20 and 21 of six differ. Test: C:\src\zz-lanes\w613a\files.inparts.cone (fn inParts), log probe.log.
+  `merged` sorts only outermost rules by file name and place; rules inside parts follow their part's going-through order.
+- `usesDecl`/`usesFn` in src/files.cone now come from the need records (`needs()`).
+
+## The list as given (1-3 done)
 1. Who waits for whom, first: for each declaration a record of what it still waits for and who waits for it, so an arrival
    looks only at what waited for the names it brought. Add a count of declarations looked at, and a test with many files
    showing it grows with what was waiting, not with everything already in.
