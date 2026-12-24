@@ -171,7 +171,7 @@ try {
   }
   # the mutant portal-opens-local (a portal's 'to' is taken as written): the loader is given the file on this computer, and the check above sees it
   $steps = Join-Path $out 'local-door-mutant.drive'
-  Set-Content $steps @('wait-log arrival: all parts drawn', 'wait 1500', 'key right down', 'wait 800', 'key right up', 'wait 500', 'key w down', 'wait 5000', 'key w up')
+  Set-Content $steps @('wait-log arrival: all parts drawn', 'wait 1500', 'key right down', 'wait 800', 'key right up', 'wait 500', 'key w down', 'wait-log player: crossing to', 'wait 5000', 'key w up')
   $env:PEGASUS_MUTANT = 'portal-opens-local'
   $keep = $fail
   $l = Run-Script 'local-door-mutant' "https://127.0.0.1:$port/local-door.ddd" @() $empty $steps
