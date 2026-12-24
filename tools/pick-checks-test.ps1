@@ -18,18 +18,19 @@ Add-File 'pegasus/tools/window-away-check.ps1'
 Add-File 'pegasus/tools/helper.py'
 Add-File 'pegasus/tools/alone.py'
 Add-File 'pegasus/tools/fixtures/f.ddd'
+Add-File 'accountservice/door-mail-test.ps1'
 
 $script:bad = 0
 # the picks as one line, empty parts left out
 function Format-Picks($p) {
   @(if ($p.Whole) { 'whole' }
-    foreach ($k in 'Worlds', 'Conformance', 'Tests', 'ByHand', 'Build') { if ($p.$k.Count) { "$k=$(@($p.$k | ForEach-Object { ($_ -split '/')[-1] }) -join ',')" } }) -join ' '
+    foreach ($k in 'Worlds', 'Conformance', 'Tests', 'ByHand', 'Checks', 'Build') { if ($p.$k.Count) { "$k=$(@($p.$k | ForEach-Object { ($_ -split '/')[-1] }) -join ',')" } }) -join ' '
 }
 function Check([string]$Name, [string[]]$Changed, [string]$Want) {
   $got = Format-Picks (Get-CheckPicks $Changed $tree)
   if ($got -ceq $Want) { "ok    $Name" } else { "FAIL  ${Name}: picked '$got', expected '$Want'"; $script:bad++ }
 }
-$all = 'Build=accountservice,pegasus,server'
+$all = 'Checks=pegasus,server Build=accountservice,pegasus,server'
 Check 'no change picks nothing' @() ''
 Check 'documents pick nothing' @('README.md', 'pegasus/doc/x.txt', 'examples/old.acn', 'LICENSE') ''
 Check 'a world with a test' @('pegasus\worlds\a.ddd') 'Worlds=a Tests=a-test.ps1 Build=pegasus'
@@ -43,10 +44,20 @@ Check 'a test script runs itself' @('pegasus/tools/b-test.ps1') 'Tests=b-test.ps
 Check 'a helper: the tests that name it' @('pegasus/tools/helper.py') 'Tests=b-test.ps1,window-away-check.ps1 Build=pegasus,server'
 Check 'a helper no test names' @('pegasus/tools/alone.py') 'Tests=window-away-check.ps1'
 Check 'a fixture, with a live test by hand' @('pegasus/tools/fixtures/f.ddd') 'Tests=a-test.ps1,window-away-check.ps1 ByHand=x-live-test.ps1 Build=pegasus'
-Check 'an unknown path' @('pegasus/src/pegasus.cone') "whole $all"
+Check 'an unknown path' @('pegasus/new-thing.txt') "whole $all"
+$acct = 'approved-live-test.ps1,device-live-test.ps1,register-live-test.ps1'
+Check 'pegasus source' @('pegasus/src/pegasus.cone') 'Checks=pegasus Build=pegasus'
+Check 'its data, fonts and build files too' @('pegasus/data/x.map', 'pegasus/fonts/f.ttf', 'pegasus/congo.toml', 'pegasus/build.ps1') 'Checks=pegasus Build=pegasus'
+Check 'server source' @('pegasusserver/src/s.cone') 'Checks=server Build=server'
+Check 'account service source' @('accountservice/src/a.cone') "Tests=$acct Build=accountservice"
+Check 'an account test runs itself' @('accountservice/door-mail-test.ps1') 'Tests=door-mail-test.ps1 Build=accountservice'
+Check 'its fake relay' @('accountservice/tools/fake-smtp.py') 'Tests=door-mail-test.ps1 Build=accountservice'
+Check 'guide browser source' @('guidebrowser/src/g.cone') 'Tests=checkhashes.py Build=guide'
+Check 'a guide shim' @('guidebrowser/shim/deskshim.c') 'Tests=checkhashes.py Build=guide'
+Check 'island browser source' @('browser/src/b.cone') 'Checks=browser Build=browser'
 Check 'the picker itself' @('tools/pick-checks.ps1') "whole Tests=pick-checks-test.ps1 $all"
 Check 'testenv is machinery' @('pegasus/tools/testenv.ps1') "whole Tests=window-away-check.ps1 $all"
-Check 'a mixed change: nothing lowers the whole check' @('README.md', 'conescript/src/x.cone', 'pegasus/worlds/a.ddd', 'guidebrowser/worlds/g.ddd') "whole Worlds=a Conformance=g Tests=a-test.ps1 Build=accountservice,guide,pegasus,server"
+Check 'a mixed change: nothing lowers the whole check' @('README.md', 'conescript/src/x.cone', 'pegasus/worlds/a.ddd', 'guidebrowser/worlds/g.ddd') "whole Worlds=a Conformance=g Tests=a-test.ps1 Checks=pegasus,server Build=accountservice,guide,pegasus,server"
 Remove-Item -LiteralPath $tree -Recurse -Force
 if ($script:bad) { "pick-checks-test: $($script:bad) FAILED"; exit 1 }
 'pick-checks-test: ok'

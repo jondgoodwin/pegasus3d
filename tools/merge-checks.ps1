@@ -3,8 +3,8 @@
 # tests are the ones its builder hands in, which the merge runs beside this. -Full adds the end-to-end scripts, the
 # conformance run and the island browser's build and checks, for a run of everything.
 # -Since runs only what covers the change since a git ref (the ref to the working tree, and the untracked files), as picked by
-# tools\pick-checks.ps1: nothing for documents, the changed worlds opened off screen, the test scripts that cover the change, and
-# the default check above for anything else.
+# tools\pick-checks.ps1: nothing for documents, the changed worlds opened off screen, the test scripts that cover the change, a
+# changed program built and checked, and the default check above for anything else.
 # Usage: pwsh -NoProfile -File tools\merge-checks.ps1 [-Compiler <cone tree>] [-LogDir <dir>] [-Full | -Since <git ref> [-List]]
 #   -Compiler  the Cone tree whose conec, conestd and congo build (default: what tools\coneenv.ps1 decides)
 #   -LogDir    one log per step (default <tree>\build\merge-checks)
@@ -33,6 +33,7 @@ if ($Since) {
   Write-Output "since ${Since}: $(if ($picks.Why.Count) { 'picked' } else { 'nothing changed' })"
   $picks.Why | ForEach-Object { "  $_" }
   foreach ($t in $picks.ByHand) { "  by hand, not run: $t" }
+  "  to build: $($picks.Build -join ', '); --checks: $($picks.Checks -join ', '); scripts: $($picks.Tests -join ', ')"
   if ($List) { exit 0 }
 }
 if ($Compiler) { $env:CONE_ROOT = [IO.Path]::GetFullPath($Compiler).TrimEnd('\') }
@@ -107,7 +108,7 @@ function Test-Opened([string]$World, [string]$Log, [int]$Rc) {
 }
 
 # 1. builds (the build scripts' own settings; congo's exit code is the step's; no hub refresh). An up-to-date program is only checked.
-$whole = -not $picks -or $picks.Whole
+$checks = if ($picks) { $picks.Checks } else { 'pegasus', 'server' }
 $build = if ($picks) { $picks.Build } else { 'pegasus', 'server', 'accountservice' }
 if ('pegasus' -in $build) {
   Step 'build-pegasus' $congo $py @($congo, 'build', '--release') "$tree\pegasus"
@@ -117,8 +118,9 @@ if ('server' -in $build) {
   Step 'build-server' $congo $py @($congo, 'build', '--release') "$tree\pegasusserver"
   if (Test-Path $srvExe) { Copy-Item $srvExe "$tree\pegasusserver\build\release\pegasus-server.exe" -Force }
 }
-if ($Full) { Step 'build-browser' $congo $py @($congo, 'build', '--release') "$tree\browser" }
-if (($Full -or 'guide' -in $build) -and -not $env:GUIDE_EXE) {
+if ($Full -or 'browser' -in $build) { Step 'build-browser' $congo $py @($congo, 'build', '--release') "$tree\browser" }
+# (checkhashes.py checks this tree's own guide browser, so it is built even when GUIDE_EXE names another for conformance)
+if (($Full -or 'guide' -in $build) -and (-not $env:GUIDE_EXE -or ($picks -and $picks.Tests.Contains('tools/checkhashes.py')))) {
   # its two C shims are built by hand (cef\build-shim.ps1, shim\build-shim.ps1) and not kept in git: a fresh worktree takes the main checkout's
   foreach ($d in 'cef\bin', 'shim\out') {
     if (-not (Test-Path "$tree\guidebrowser\$d\*.lib")) { New-Item -ItemType Directory -Force "$tree\guidebrowser\$d" | Out-Null; Copy-Item "C:\src\pegasus3d\guidebrowser\$d\*shim.*" "$tree\guidebrowser\$d\" }
@@ -126,11 +128,13 @@ if (($Full -or 'guide' -in $build) -and -not $env:GUIDE_EXE) {
   Step 'build-guide' $congo $py @($congo, 'build', '--release') "$tree\guidebrowser"
 }
 if ('accountservice' -in $build) { Step 'build-accountservice' $congo $py @($congo, 'build') "$tree\accountservice" }     # debug: signin-test starts build\debug\accountservice.exe
-# 2. the programs' own checks, by exit code
-if ($whole) {
-  Step 'checks-pegasus' $pegExe $pegExe @('--checks', '--no-audio') "$tree\pegasus"
-  Step 'checks-server' $srvExe $srvExe @('--checks') "$tree\pegasusserver"
-}
+# 2. the programs' own checks, by exit code. The island browser's: any NO line, a timeout or a missing exe fails (the W389
+# ragdoll-landing exception is gone: the line passes on master, W535).
+$brExe = "$tree\browser\build\release\browser.exe"
+$browserChecks = { Step 'checks-browser' $brExe $brExe @('--checks') "$tree\browser" }
+if ('pegasus' -in $checks) { Step 'checks-pegasus' $pegExe $pegExe @('--checks', '--no-audio') "$tree\pegasus" }
+if ('server' -in $checks) { Step 'checks-server' $srvExe $srvExe @('--checks') "$tree\pegasusserver" }
+if ('browser' -in $checks) { & $browserChecks }
 if ($picks) {
   if ($picks.Worlds.Count) {
     $person = $env:PEGASUS_BROWSER_FILE
@@ -159,23 +163,7 @@ foreach ($t in 'gallery-test', 'chess-test', 'store-test', 'gallery-store-test',
   Step $t "$tree\pegasus\tools\$t.ps1" $pwsh @('-NoProfile', '-File', "$tree\pegasus\tools\$t.ps1") $tree
 }
 Step 'conformance' $guideExe $py @('-I', "$tree\pegasus\tools\conformance.py", '--pegasus', $pegExe, '--guide', $guideExe) $tree
-# 4. last: the island browser's own checks, by exit code: any NO line, a timeout or a missing exe fails (the W389 ragdoll-landing
-# exception is gone: the line passes on master, W535).
-$brExe = "$tree\browser\build\release\browser.exe"
-$script:n++
-$log = Join-Path $LogDir ('{0:D2}-checks-browser.log' -f $script:n)
-$sw = [Diagnostics.Stopwatch]::StartNew()
-$rc = 1
-if (-not (Test-Path -LiteralPath $brExe -PathType Leaf)) { "FAIL: missing $brExe" | Set-Content $log }
-else {
-  $p = Start-Process -FilePath $brExe -ArgumentList @('--checks') -WorkingDirectory "$tree\browser" -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden
-  $null = $p.Handle
-  if ($p.WaitForExit($limitMin * 60000)) { $p.WaitForExit(); $rc = $p.ExitCode }
-  else { & taskkill /T /F /PID $p.Id *> $null; $rc = 124; "TIMEOUT after $limitMin min, stopped pid $($p.Id)" | Add-Content $log }
-  if (Test-Path "$log.err") { $e = Get-Content "$log.err" -Raw; if ($e) { "--- stderr ---`n$e" | Add-Content $log }; Remove-Item "$log.err" -Force }
-  if ($null -eq $rc) { $rc = 1 }
-}
-Write-Output ('{0,-22} exit {1,-4} {2,6:N1}s  {3}' -f 'checks-browser', $rc, $sw.Elapsed.TotalSeconds, $log)
-if ($rc -ne 0) { Write-Output 'merge-checks: FAIL at checks-browser'; exit 1 }
+# 4. last: the island browser's own checks
+& $browserChecks
 Write-Output ('merge-checks: PASS ({0:N0}s)' -f ((Get-Date) - $t0).TotalSeconds)
 exit 0
