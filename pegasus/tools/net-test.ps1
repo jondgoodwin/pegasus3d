@@ -2,6 +2,8 @@
 param([string]$Scenario = "loop", [string]$World = "tools\fixtures\first.ddd", [string]$Tag = "", [string]$AfterSteps = "60", [string]$ServerExe = "", [switch]$NoCache)
 # -NoCache (NB7): no mesh cache, so each client builds every part itself (with PEGASUS_NATIVE=1, as native code) instead of reading what
 # the server's or another client's build left. PEGASUS_NATIVE and PEGASUS_MESH_HASHES in the environment reach every process.
+# run (W635): A walks, runs, walks and runs (PEGASUS_RUN_AT) with packets lost, B only walks; A's prediction must agree with the server
+# and it must be corrected no more often than B. The mutant server-ignores-run (PEGASUS_MUTANT) must fail it. Exit 1 when the check fails.
 # The server is pegasus-server (W149; ..\..\pegasusserver\build.ps1 builds it); -ServerExe names another (a pegasus.exe is run as `--serve`, the old way)
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $pg = Split-Path -Parent $here
@@ -67,11 +69,12 @@ switch ($Scenario) {
   "crowd" { $srvArgs += @("--steps", "1800", "--until-empty") }   # W518: eight clients walk at once (the server's step time with 8 walkers)
   "fly" { $srvArgs += @("--steps", "1500", "--until-empty") }  # W200: A flies (PEGASUS_FLY_AT) and lands; B stands and watches
   "refuse" { $srvArgs += @("--steps", "400") }
+  "run" { $srvArgs += @("--steps", "1500", "--until-empty", "--impair", "10", "20", "10") }   # W635: a tenth of the packets lost
 }
 $srv = Start-P "server" $srvArgs
 Remove-Item Env:PEGASUS_LIGHT_CHANGE -ErrorAction SilentlyContinue   # only the server changes a light
 if (-not (Wait-Line "$out\server.log" "Serving on UDP port" 20)) { Write-Host "server did not start"; Stop-Process -Id $srv.Id -Force; exit 1 }
-if ($Scenario -eq "loss" -or $Scenario -eq "glideloss") {
+if ($Scenario -eq "loss" -or $Scenario -eq "glideloss" -or $Scenario -eq "run") {
   if (-not (Wait-Line "$out\server.log" "Relay: port" 5)) { Write-Host "no relay"; exit 1 }
   $rp = (Select-String -Path "$out\server.log" -Pattern "Relay: port (\d+)").Matches[0].Groups[1].Value
   $target = "127.0.0.1:$rp"
@@ -109,6 +112,13 @@ if ($Scenario -eq "glide" -or $Scenario -eq "glideloss") {
   $env:PEGASUS_FLY_AT = "100"
   $a = Start-P "clientA" ($cl + @("--steps", "800", "--stand"))
   Remove-Item Env:PEGASUS_FLY_AT -ErrorAction SilentlyContinue
+  Wait-Exit $a 90; Wait-Exit $b 90; Wait-Exit $srv 90
+} elseif ($Scenario -eq "run") {
+  $b = Start-P "clientB" ($cl + @("--steps", "600"))
+  Start-Sleep -Milliseconds 1500
+  $env:PEGASUS_RUN_AT = "100"
+  $a = Start-P "clientA" ($cl + @("--steps", "520", "--stand"))
+  Remove-Item Env:PEGASUS_RUN_AT -ErrorAction SilentlyContinue
   Wait-Exit $a 90; Wait-Exit $b 90; Wait-Exit $srv 90
 } elseif ($Scenario -eq "crowd") {
   # eight clients each walk forward from the start (they do not collide with each other); the server's summary line gives its step time
@@ -186,3 +196,13 @@ if ($Scenario -eq "lamp") {
   }
 }
 Remove-Item -Recurse -Force $cacheDir -ErrorAction SilentlyContinue
+if ($Scenario -eq "run") {
+  # W635: each client's line says whether its prediction agreed with the server, and how often it was corrected
+  $said = @{}
+  foreach ($n in "clientA", "clientB") {
+    $said[$n] = (Get-Content "$out\$n.log" -ErrorAction SilentlyContinue | Select-String -Pattern "^check prediction: .*?(\d+) corrections.*: (ok|FAILED)$").Matches | Select-Object -First 1
+  }
+  $good = $said.clientA -and $said.clientB -and ($said.clientA.Groups[2].Value -eq "ok") -and ([int]$said.clientA.Groups[1].Value -le [int]$said.clientB.Groups[1].Value)
+  Write-Host "RUN-CHECK runner $($said.clientA.Groups[1].Value) corrections, walker $($said.clientB.Groups[1].Value): $(if ($good) { 'MATCH' } else { 'DIFFER' })"
+  if (-not $good) { exit 1 }
+}
