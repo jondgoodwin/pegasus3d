@@ -42,12 +42,15 @@ fn dropMaterialFrom(materials: &uni MaterialResidents, gfx: &uni Option[Gfx], re
   }
 }
 
-// Where the held set `key` is in `sets` (sets.len() if none). A function of the fields it uses, so that the arrivals can be drained meanwhile
-fn heldSetIndex(sets: &SetArrivals, key: ContentKey) usize {
+// Where the held set `key`, built for the cut-off `cutoff`, is in `sets` (sets.len() if none). A function of the fields it uses, so that the arrivals can be drained meanwhile
+fn heldSetIndex(sets: &SetArrivals, key: ContentKey, cutoff: f32) usize {
   var i = 0usize;
-  while i < sets.len() && sets[i].key != key { i = i + 1usize; }
+  while i < sets.len() && !(sets[i].key == key && sets[i].cutoff == cutoff) { i = i + 1usize; }
   i
 }
+
+// The cut-off a record's set is built for: the record's, or 0 for none (the Loader's `setToSend` keys the same way)
+fn setCutoff(look: &MaterialRec) f32 { if look.surface.cutoff > 0. { look.surface.cutoff } else { 0. } }
 
 // The material `i`, made again from its record with the maps of the held set `at` (a GPU only; no GPU: it is only marked)
 fn uploadWithSet(materials: &uni MaterialResidents, gfx: &uni Option[Gfx], sets: &SetArrivals, i: usize, at: usize) {
@@ -111,6 +114,7 @@ struct Gfx {
   water: PipelineHandle;            // W446: the one pipeline all water (a fall, a pool, mist) is drawn with (waterfx.cone), made at the first
   waterMade: bool;                  // water part's look
   clouds: CloudDraw;                // W567: the two static cloud layers, if a record is set (cloudfx.cone); none otherwise
+  mapChainsBuilt: u64;              // W554: mip chains built on the render thread by a set's upload; always 0 (the mutant 'mips-on-frame' counts)
 }
 
 // One lamp as Render sets it, standing where its part stands this frame (the world's frame): the guide browser's LampInfo
@@ -616,14 +620,15 @@ pub struct RenderCore {
     }
     each arrivedSet in setArrivals.drain(0usize, taken) {
       let key = arrivedSet.key;
-      let old = heldSetIndex(&setsHeld, key);
+      let cutoff = arrivedSet.cutoff;
+      let old = heldSetIndex(&setsHeld, key, cutoff);
       if old < setsHeld.len() { _ = setsHeld.remove(old); }
       setsHeld.push(arrivedSet);
       setsLanded = setsLanded + 1u64;
-      let held = heldSetIndex(&setsHeld, key);
+      let held = heldSetIndex(&setsHeld, key, cutoff);
       var i = 0usize;
       while i < materials.len() {
-        if materials[i].look.surface.setKey == key { uploadWithSet(&uni materials, &uni gfx, &setsHeld, i, held); }
+        if materials[i].look.surface.setKey == key && setCutoff(&materials[i].look) == cutoff { uploadWithSet(&uni materials, &uni gfx, &setsHeld, i, held); }
         i = i + 1usize;
       }
     }
@@ -1172,7 +1177,7 @@ pub struct RenderCore {
         if materials[gone].key == c.key { dropMaterialFrom(&uni materials, &uni gfx, &uni released, c.key); gone = 0usize; } else { gone = gone + 1usize; }
       }
       // a material that names a set already held is made with its maps; else plain, until the set lands
-      let held = if c.look.surface.setKey != 0u64 { heldSetIndex(&setsHeld, c.look.surface.setKey) } else { setsHeld.len() };
+      let held = if c.look.surface.setKey != 0u64 { heldSetIndex(&setsHeld, c.look.surface.setKey, setCutoff(&c.look)) } else { setsHeld.len() };
       let hasSet = held < setsHeld.len();
       match &uni gfx {
         case var &uni Some(g) {
@@ -2145,6 +2150,23 @@ fn makeFx(renderer: &uni Renderer, post: &uni Post, device: &uni Device) ImageFx
   fx
 }
 
+// A set's map as a texture: its chain was built by the Loader's `SetMaker`, so this is an upload and builds nothing (W554). The mutant
+// 'mips-on-frame' builds the chain here instead, from the base level, as the island's `addTexture` family does, and counts each build
+fn mapTexture(g: &uni Gfx, m: &MapChain, cutoff: f32) TextureHandle {
+  if !mutantIs("mips-on-frame") {
+    return g.renderer.addPrebuiltTexture(&uni g.device, u32.from(m.width), u32.from(m.height), &m.chain, m.kind);
+  }
+  var base = List[u8].withCapacity(usize.from(m.width * m.height * 4));
+  var i = 0usize;
+  while i < usize.from(m.width * m.height * 4) { base.push(*m.chain[i]); i = i + 1usize; }
+  let img = Image(m.width, m.height, 4, base);
+  g.mapChainsBuilt = g.mapChainsBuilt + 1u64;
+  if m.kind == MIP_CUTOUT { return g.renderer.addCutoutTexture(&uni g.device, &img, cutoff); }
+  if m.kind == MIP_NORMAL { return g.renderer.addNormalTexture(&uni g.device, &img); }
+  if m.kind == MIP_LINEAR { return g.renderer.addLinearTexture(&uni g.device, &img); }
+  g.renderer.addTexture(&uni g.device, &img)
+}
+
 // A map's texels as render's image (a map with no texels gives an empty image, which `surfacePbr` leaves out)
 fn mapImage(m: &MapImage) Image {
   Image(m.width, m.height, m.channels, m.pixels.clone())
@@ -2167,17 +2189,10 @@ fn surfacePbr(g: &uni Gfx, look: &MaterialRec, s: &TextureSetContent) PbrMateria
   pbr.transmission = surface.backlit;
   if surface.specular >= 0. { pbr.specularScale = surface.specular; }
   if mutantIs("surface-drop-maps") { return pbr; }
-  if s.colour.width > 0 {
-    let paint = mapImage(&s.colour);
-    if surface.cutoff > 0. { pbr.texture = g.renderer.addCutoutTexture(&uni g.device, &paint, surface.cutoff); }
-    else { pbr.texture = g.renderer.addTexture(&uni g.device, &paint); }
-  }
-  if s.normal.width > 0 {
-    let normal = mapImage(&s.normal);
-    pbr.normalTexture = g.renderer.addNormalTexture(&uni g.device, &normal);
-  }
+  if s.colour.width > 0 { pbr.texture = mapTexture(g, &s.colour, surface.cutoff); }
+  if s.normal.width > 0 { pbr.normalTexture = mapTexture(g, &s.normal, surface.cutoff); }
   if s.orm.width > 0 {
-    let orm = g.renderer.addLinearTexture(&uni g.device, &mapImage(&s.orm));
+    let orm = mapTexture(g, &s.orm, surface.cutoff);
     pbr.metallicRoughnessTexture = orm;
     pbr.occlusionTexture = orm;
   }
@@ -2282,7 +2297,7 @@ fn makeGfx(window: usize, w: u32, h: u32) Option[Gfx] {
   let light = worldLook(&uni renderer, &uni device);
   let target = standInTarget(&uni device, 2u32, 2u32, TEXTURE_FORMAT_RGBA8_UNORM);
   Some[Gfx](Gfx(DrawList(), renderer, post, fx, swapchain, color, depth, w, h, false, target, Headset.none(), light, None[groundcover.CoverRenderer], false, device, adapter,
-    surface, instance, PipelineHandle.none(), false, cloudHook()))
+    surface, instance, PipelineHandle.none(), false, cloudHook(), 0u64))
 }
 
 // The eye's format with a depth texture: what the XR target is until an eye's images are swapped into it
@@ -2335,7 +2350,7 @@ fn makeGfxXr(window: usize, w: u32, h: u32) Option[Gfx] {
   let light = worldLook(&uni renderer, &uni gpu.device);
   let target = standInTarget(&uni gpu.device, 16u32, 16u32, headset.colorFormat);
   var made = Gfx(DrawList(), renderer, post, fx, None[SwapChain], None[Texture], None[Texture], w, h, true, target, Headset.none(), light, None[groundcover.CoverRenderer], false,
-    Device.none(), Adapter.none(), Surface.none(), Instance.none(), PipelineHandle.none(), false, cloudHook());
+    Device.none(), Adapter.none(), Surface.none(), Instance.none(), PipelineHandle.none(), false, cloudHook(), 0u64);
   made.headset <-> headset;
   made.device <-> gpu.device;
   made.adapter <-> gpu.adapter;
