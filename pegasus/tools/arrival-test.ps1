@@ -1,3 +1,4 @@
+# By hand: a measuring run that needs -World, a world cut for it
 # Arrival over a slowed loopback link: serve a world with tools\worldserve.py, run pegasus headless against its URL, and print
 # the arrival marks in milliseconds from the world's opening. Run from anywhere:
 #   pwsh tools\arrival-test.ps1 -World PATH\first.world (cut with tools\splitworld.py)[-Mbit 1] [-LatencyMs 100] [-Cache cold|warm] [-Runs 3]

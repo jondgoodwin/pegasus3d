@@ -1,3 +1,4 @@
+# Covers: pegasus/worlds/gallery.ddd, pegasus/worlds/gallery.state.ddd
 # The boids shooting gallery's server comes back where it was, from its SQLite store (W311): gallery.ddd run by pegasus-server --store.
 #   pwsh tools\gallery-store-test.ps1 [-Mutant NAME]
 # gallery-store-test.ps1 ported to --store, with one part first:

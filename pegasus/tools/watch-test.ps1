@@ -1,3 +1,4 @@
+# Covers: pegasus/worlds/room.ddd
 # W450: a world opened from a local file follows the file. Run from anywhere:  pwsh -NoProfile -File pegasus\tools\watch-test.ps1
 # 1. one run (a real window, --drive walks the person a little): a file written by another program (a temporary file renamed into place)
 #    is shown within a second, in the same process, the person's feet and yaw as they were; a file that cannot be read is refused

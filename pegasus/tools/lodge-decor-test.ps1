@@ -1,3 +1,4 @@
+# Covers: pegasus/worlds/lodge-decor.ddd
 # W582: worlds\lodge-decor.ddd opens with 0 problems, 0 parts dropped and 0 parts left out by the builds, and its parts are
 # drawn. Usage: pwsh -NoProfile -File pegasus\tools\lodge-decor-test.ps1 [-Exe <pegasus.exe>]   (exit 0 = pass)
 param([string]$Exe = '')

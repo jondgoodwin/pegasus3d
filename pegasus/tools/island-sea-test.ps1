@@ -1,3 +1,4 @@
+# Covers: pegasus/worlds/island.ddd
 # W447: does the island's sea move? Two shots of the same view one second apart (--shot-after 60 and 120: the shot clock is the step over
 # the fixed 60 Hz rate, W442) must differ over the sea. PEGASUS_MUTANT=sea-frozen (the clock never reaches the water) must make them equal,
 # so this fails. Usage: pwsh -NoProfile -File tools\island-sea-test.ps1 [-Exe <pegasus.exe>] [-OutDir <dir>]   (exit 0 = the sea moves)

@@ -1,3 +1,4 @@
+# Covers: pegasus/worlds/room.ddd
 # Runs pegasus.exe --checks --no-audio headless (no window on the screen, no test world in the person's history) and passes its exit code back.
 #   pwsh -NoProfile -File pegasus\tools\checks-run.ps1
 $here = Split-Path -Parent $PSCommandPath
