@@ -37,7 +37,7 @@ try {
     $env:PEGASUS_MUTANT = 'mips-on-frame'; $c = Run-Checks 'mutant-mips'; Remove-Item Env:PEGASUS_MUTANT
     Check 'surface: with the mips-on-frame mutant the checks FAIL (3 chains built on the frame)' ($c.rc -ne 0 -and $c.line -match 'chains built on the frame 3')
     # W630: a set is uploaded once however many materials name it, and freed with the zones that brought it
-    Check 'surface: with a GPU the sharing and freeing of a set was checked' ($a.line -match 'textures uploaded 3; a second world keeps them true, the last world.s going frees them true; three reloads hold what the first load held true; a gone world.s set is not kept true')
+    Check 'surface: with a GPU the sharing and freeing of a set was checked' ($a.line -match 'textures uploaded 3; a second world keeps them true, the last world.s going frees them true; three reloads hold what the first load held true; a gone world.s set is not kept true; a drawn set stays until its material goes true')
     $env:PEGASUS_MUTANT = 'set-per-material'; $sp = Run-Checks 'mutant-per-material'; Remove-Item Env:PEGASUS_MUTANT
     Check 'surface: with the set-per-material mutant the checks FAIL (more than 3 textures uploaded)' ($sp.rc -ne 0 -and $sp.line -match 'textures uploaded (?!3;)\d+;')
     $env:PEGASUS_MUTANT = 'sets-never-freed'; $nf = Run-Checks 'mutant-never-freed'; Remove-Item Env:PEGASUS_MUTANT
