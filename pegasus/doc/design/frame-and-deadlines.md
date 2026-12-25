@@ -26,6 +26,10 @@ This note covers the picture and the sound on time: who may wait for whom and fo
 - No pause stops every actor. Memory cleanup in one actor never stops the picture.
 - A world's code runs on a time budget under a watchdog, as JavaScript does in a web browser. The budget is a named quantity, unmeasured. A handler that overruns it is dropped and reported, and the rest of the step runs ([Sim](../actors/sim.md)).
 
+### A world's own deadlines
+
+- A world reacts to a value with `when` (W591, [Actions and triggers](actions-and-triggers.md)), and `held(c, for: d)` is a deadline on the world's clock: it keeps the time `c` became true, and Sim's step compares the clock with it while it waits, so no timer and no wake of another actor is needed. The clock is read only while a `held` is waiting. A world nobody is in rests and runs no step, so a `held` that falls due in the rest is met on the first step after someone arrives, as the clock itself counts the rest ([Sim](../actors/sim.md)). Its state is not stored: after a restart it starts again. `[design choice]`
+
 ### The head pose
 
 - The head pose is a latest value: one writer overwrites, readers take the newest and never wait. Render reads it last, just before it composes the eye.

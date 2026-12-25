@@ -44,6 +44,16 @@ const RULE_STEP_WRITES = 9usize;
 const RULE_NOW = 10usize;
 /// The handle of the arguments of the message a handler is answering, one value each, as f64 bits.
 const RULE_ARGS = 11usize;
+// W591.
+/// The handle of the `held`s: the number of times the clock was read for one, then by `held` number two words, its state
+/// (HELD_IDLE, HELD_PENDING or HELD_DONE) and, while pending or done, the world time it began to hold, as f64 bits.
+const RULE_HELD = 12usize;
+/// A `held` whose formula is false.
+const HELD_IDLE = 0u64;
+/// A `held` whose formula is true and whose time has not passed.
+const HELD_PENDING = 1u64;
+/// A `held` that is true: its formula has stayed true for its time.
+const HELD_DONE = 2u64;
 /// The unit number that means no unit, so no rule runs.
 const NO_UNIT = 0xFFFFFFFFu32;
 
@@ -247,6 +257,28 @@ fn hostNow(hs: &mut RuleHandles, slots: &mut Array[u64]) bool {
   true
 }
 
+// W591. `held(c, for: d)`: its deadline is on the world's clock, which is read only while it is pending.
+/// The import host.held: (held number, c, seconds) gives 1 once c has been true for that long on the world's clock, else
+/// 0. It reads the clock only while c is true and the time has not passed.
+fn hostHeld(hs: &mut RuleHandles, slots: &mut Array[u64]) bool {
+  let at = 1usize + 2usize * usize.from(slots[0usize]);
+  let holds = f64.fromBits(slots[1usize]) != 0.0f64;
+  let secs = f64.fromBits(slots[2usize]);
+  while hs.payload(RULE_HELD).len() < at + 2usize { (&mut hs.data[RULE_HELD]).push(0u64); }
+  var state = *hs.payload(RULE_HELD)[at];
+  if !holds { state = HELD_IDLE; }
+  else if state != HELD_DONE {
+    (&mut hs.data[RULE_HELD]).set(0usize, *hs.payload(RULE_HELD)[0usize] + 1u64);
+    let now = f64.fromBits(*hs.payload(RULE_NOW)[0usize]);
+    if state == HELD_IDLE { (&mut hs.data[RULE_HELD]).set(at + 1usize, now.bits()); }
+    // a step's length is added to the clock as whole nanoseconds, so a time of exactly `secs` steps may fall a hair short
+    state = if now - f64.fromBits(*hs.payload(RULE_HELD)[at + 1usize]) >= secs - 1.0e-6f64 { HELD_DONE } else { HELD_PENDING };
+  }
+  (&mut hs.data[RULE_HELD]).set(at, state);
+  slots[0usize] = (if state == HELD_DONE { 1.0f64 } else { 0.0f64 }).bits();
+  true
+}
+
 /// The import host.child: replaces a slot number and an index with the slot of that part's k-th held part. It fails the
 /// run if there is no such part or it holds fewer parts.
 fn hostChild(hs: &mut RuleHandles, slots: &mut Array[u64]) bool {
@@ -357,6 +389,9 @@ fn ruleImports() ImportTables[u8] {
   t.add(NS_HOST, HOST_CHILD, c, false, 1u32, &hostChild);
   let nw = levelSignature(&uni t.types);
   t.add(NS_HOST, HOST_NOW, nw, false, 1u32, &hostNow);
+  // W591: not an acting import: it stages nothing, and a derive or a trigger's value may ask it
+  let hd = heldSignature(&uni t.types);
+  t.add(NS_HOST, HOST_HELD, hd, false, 1u32, &hostHeld);
   let sp = setPlaceSignature(&uni t.types);
   t.add(NS_HOST, HOST_SET_PLACE, sp, true, 1u32, &hostSetPlace);
   let spf = setPlaceFieldSignature(&uni t.types);
@@ -431,6 +466,9 @@ pub struct RuleHost {
         clock.push(0u64); clock.push(0u64); clock.push(0u64);
         hs.alloc(HANDLE_HOST, clock);
         hs.alloc(HANDLE_HOST, List[u64]());                                 // the message's arguments (RULE_ARGS)
+        var held = List[u64]();
+        held.push(0u64);
+        hs.alloc(HANDLE_HOST, held);                                        // the `held`s (RULE_HELD)
         var it = Interpreter.make();
         // PEGASUS_PROFILE_RULES set: the interpreter times its runs (W136); `profileReport` says what it found
         it.profiling = (libc.getenv("PEGASUS_PROFILE_RULES") as usize) != 0usize;
@@ -823,12 +861,39 @@ pub struct SimRules {
   pub messages: SimMessages;
   /// What each field holds (FIELD_NUMBER, FIELD_TRUTH or FIELD_PART), by field number, for the line that says it changed.
   fieldKinds: List[u8];
+  // W591: triggers (`when`). A write only marks a watched field; `fireWhens` is the one place a body runs.
+  /// The triggers the world declares, in the order they run.
+  whens: WhenDecls;
+  /// Three units for each trigger: the value it watches, what it does as that becomes true, and as it becomes false.
+  whenUnits: List[u32];
+  /// For each trigger, the value it had when last worked out.
+  whenLast: List[bool];
+  /// For each trigger, whether a field it reads has changed since it was last worked out.
+  whenDue: List[bool];
+  /// For each field, whether a trigger reads it. It is empty for a world with no triggers.
+  watched: List[bool];
+  /// For each field, whether it is in `changed`.
+  queued: List[bool];
+  /// The watched fields written since triggers were last run.
+  changed: List[u32];
+  /// For each field, the value a watched one had when triggers were last run.
+  seen: List[f64];
+  /// For each field, the triggers that read it.
+  readers: List[List[u32]];
+  /// Whether each trigger's first value has been taken.
+  whensBegun: bool;
+  /// How many comparisons the triggers have made: a written watched field with its last value, and a trigger's value with its
+  /// last.
+  pub whenCompares: u64;
+  /// How many writes have queued a watched field to be compared.
+  pub whenPushes: u64;
 
   /// Returns rules with nothing to run, no frames and no fields.
   pub fn none() SimRules {
     SimRules(None[RuleHost], Slots.none(), List[String](), MoveDecls(), List[u32](), DeriveDecls(), List[u32](),
       KeysDecls(), List[u32](), AreaDecls(), SimAnim.make(), false, 0u64, NO_UNIT, 0u64, 0u64, StepStats.none(), TintNows(), TintNows(), false, false, 0u32,
-      List[StagedWrite](), List[u32](), GlideAsks(), FieldDecls(), List[PlayerRow](), List[u32](), NO_BY, List[bool](), 0u64, List[bool](), List[f64](), List[usize](), SimMessages.none(), List[u8]())
+      List[StagedWrite](), List[u32](), GlideAsks(), FieldDecls(), List[PlayerRow](), List[u32](), NO_BY, List[bool](), 0u64, List[bool](), List[f64](), List[usize](), SimMessages.none(), List[u8](),
+      WhenDecls(), List[u32](), List[bool](), List[bool](), List[bool](), List[bool](), List[u32](), List[f64](), List[List[u32]](), false, 0u64, 0u64)
   }
 
   /// Notes that slot `s` can be moved.
@@ -916,8 +981,9 @@ pub struct SimRules {
     handlers <-> behaviour.handlers;
     var sends = SendDecls();
     sends <-> behaviour.sends;
+    if runState { r.whens <-> behaviour.whens; }                 // W591: only the state program's Sim runs triggers
     if r.moves.len() == 0usize && r.derives.len() == 0usize && r.keys.len() == 0usize && !anySteps
-        && (!runState || handlers.len() == 0usize) {
+        && r.whens.len() == 0usize && (!runState || handlers.len() == 0usize) {
       // no rules to run, but a `var` in a placement still makes its part movable
       if behaviour.varPlaced.len() > 0usize { r.findMovable(&behaviour.fields, &behaviour.varPlaced); }
       return r;
@@ -955,6 +1021,7 @@ pub struct SimRules {
           i = i + 1usize;
         }
         r.messages.load(handlers, units, sends);
+        r.loadWhens(&h, behaviour.fields.len());
         if anySteps { h.stepSetup(&r.slots, &uni r.steps.units, &uni r.steps.parts); }
         r.findMovable(&behaviour.fields, &behaviour.varPlaced);
         i = 0usize;
@@ -983,9 +1050,161 @@ pub struct SimRules {
         r.moves = MoveDecls();
         r.derives = DeriveDecls();
         r.keys = KeysDecls();
+        r.whens = WhenDecls();
       }
     }
     r
+  }
+
+  // W591.
+  /// Finds each trigger's units and notes, for each of the 'fields' fields, which triggers read it: the watched bits.
+  fn loadWhens(self: &uni, h: &RuleHost, fields: usize) {
+    if whens.len() == 0usize { return; }
+    watched = List[bool].withCapacity(fields); queued = List[bool].withCapacity(fields);
+    seen = List[f64].withCapacity(fields); readers = List[List[u32]].withCapacity(fields);
+    whenUnits = List[u32].withCapacity(3usize * whens.len());
+    whenLast = List[bool].withCapacity(whens.len()); whenDue = List[bool].withCapacity(whens.len());
+    var f = 0usize;
+    while f < fields {
+      watched.push(false); queued.push(false); seen.push(0.); readers.push(List[u32]());
+      f = f + 1usize;
+    }
+    var i = 0usize;
+    while i < whens.len() {
+      let n = ENTRY_WHEN_FLAG | whens[i].number;
+      whenUnits.push(unitOrNone(h.unitFor(ENTRY_DERIVE, n, 0u32)));
+      whenUnits.push(unitOrNone(h.unitFor(ENTRY_HANDLER, n, 0u32)));
+      whenUnits.push(unitOrNone(h.unitFor(ENTRY_HANDLER, n, 1u32)));
+      whenLast.push(false);
+      whenDue.push(false);
+      var k = 0usize;
+      while k < whens[i].reads.len() {
+        let r = usize.from(*whens[i].reads[k]);
+        if r < fields { watched.set(r, true); (&uni readers[r]).push(u32.from(i)); }
+        k = k + 1usize;
+      }
+      i = i + 1usize;
+    }
+    if mutantIs("when-watches-all") {                     // the check's mutant: a write to any field is queued and compared
+      f = 0usize;
+      while f < fields { watched.set(f, true); f = f + 1usize; }
+    }
+  }
+
+  /// Notes that field 'f' was written: a watched one is compared with its last value when triggers next run. A world with no
+  /// trigger that reads it pays one test.
+  fn markField(self: &uni, f: usize) {
+    if f >= watched.len() || !*watched[f] || *queued[f] { return; }
+    queued.set(f, true);
+    changed.push(u32.from(f));
+    whenPushes = whenPushes + 1u64;
+  }
+
+  /// How many times the clock has been read for a `held`: none while none is pending.
+  pub fn heldReads(self: &) u64 {
+    match &host { case let Some(h) { *h.hs.payload(RULE_HELD)[0usize] } else { 0u64 } }
+  }
+
+  /// Whether one of the `held`s numbered in 'sites' is waiting for its time.
+  fn heldPending(self: &, sites: &List[u32]) bool {
+    if sites.len() == 0usize { return false; }
+    match &host {
+      case let Some(h) {
+        let p = h.hs.payload(RULE_HELD);
+        var i = 0usize;
+        while i < sites.len() {
+          let at = 1usize + 2usize * usize.from(*sites[i]);
+          if at < p.len() && *p[at] == HELD_PENDING { return true; }
+          i = i + 1usize;
+        }
+        false
+      }
+      else { false }
+    }
+  }
+
+  /// Works out the value trigger 'i' watches, or None if it has no unit or its run was stopped.
+  fn whenValue(self: &uni, i: usize, step: u64) Option[bool] {
+    let unit = *whenUnits[3usize * i];
+    if unit == NO_UNIT { return None[bool]; }
+    var got = None[bool];
+    match &uni host {
+      case var &uni Some(h) {
+        match h.derive(false, unit) {
+          case let Ok(x) { got = Some[bool](x != 0.); }
+          case let Err(why) {
+            stopped = stopped + 1u64;
+            print <- "sim: step "; print <- step; print <- ", a trigger was stopped: "; printStr(why.view()); print <- "\n";
+          }
+        }
+      }
+      else {}
+    }
+    got
+  }
+
+  /// Runs the triggers, once a step, after the derives have settled: the one place a `when`'s body runs. The first call takes
+  /// each trigger's value and runs nothing. After that, a trigger is worked out when a field it reads has changed since the
+  /// last call, when it reads the world, or while a `held` in it is pending, and it runs a body when its value differs from
+  /// its last. The triggers run in their order, and what their bodies set is applied together when they are all done, so a
+  /// trigger's writes are seen in the next step.
+  pub fn fireWhens(self: &uni, step: u64) {
+    if whens.len() == 0usize { return; }
+    if !whensBegun {
+      whensBegun = true;
+      var i = 0usize;
+      while i < whens.len() {
+        match self.whenValue(i, step) {
+          case let Some(v) {
+            whenLast.set(i, v);
+            // the check's mutant: a value true at load counts as becoming true
+            if v && mutantIs("when-at-load") { self.runHandler(*whenUnits[3usize * i + 1usize], step, 0u32); }
+          }
+          case is None {}
+        }
+        i = i + 1usize;
+      }
+      if pending.len() > 0usize { self.settle(step); }
+      var f = 0usize;
+      while f < watched.len() {
+        if *watched[f] { seen.set(f, self.fieldValue(f)); queued.set(f, false); }
+        f = f + 1usize;
+      }
+      changed.clear();
+      return;
+    }
+    var k = 0usize;
+    while k < changed.len() {
+      let f = usize.from(*changed[k]);
+      queued.set(f, false);
+      whenCompares = whenCompares + 1u64;
+      let v = self.fieldValue(f);
+      if v != *seen[f] {
+        seen.set(f, v);
+        var r = 0usize;
+        while r < readers[f].len() { whenDue.set(usize.from(*readers[f][r]), true); r = r + 1usize; }
+      }
+      k = k + 1usize;
+    }
+    changed.clear();                                  // what the bodies write below is compared next step
+    var i = 0usize;
+    while i < whens.len() {
+      if *whenDue[i] || whens[i].world || self.heldPending(&whens[i].helds) {
+        whenDue.set(i, false);
+        match self.whenValue(i, step) {
+          case let Some(v) {
+            whenCompares = whenCompares + 1u64;
+            if v != *whenLast[i] {
+              whenLast.set(i, v);
+              self.runHandler(*whenUnits[3usize * i + (if v { 1usize } else { 2usize })], step, 0u32);
+            }
+          }
+          case is None {}
+        }
+      }
+      i = i + 1usize;
+    }
+    if pending.len() > 0usize { self.settle(step); }
   }
 
   /// Returns whether the rules have a verified code to run.
@@ -1070,6 +1289,7 @@ pub struct SimRules {
   /// Sets the value of field 'i'.
   pub fn setField(self: &uni, i: usize, v: f64) {
     match &uni host { case var &uni Some(h) { h.setValue(i, v); } else {} }
+    self.markField(i);
   }
   /// Returns how many words the place fields hold in all.
   pub fn pfieldCount(self: &) usize {
@@ -1488,6 +1708,7 @@ pub struct SimRules {
         let f = usize.from(w.a);
         let v = f64.fromBits(w.b);
         match &uni host { case var &uni Some(h) { h.setValue(f, v); } else {} }
+        self.markField(f);
         print <- "sim: step "; print <- step; print <- ", ";
         printStr(fieldNames[f].view()); print <- " is now ";
         if *fieldKinds[f] != FIELD_PART { print <- v; }      // W590: a handler sets numbers and truths too
@@ -1708,7 +1929,8 @@ pub struct SimRules {
       let mine = if derives[d].client { clients || clientEverywhere } else { servers };
       // W587: a derive that reads the world (the clock, an area) is worked out each step. One that reads only fields, or nothing,
       // is worked out at the first step and then when a field it reads has changed. A cyclic one reads as the pass began: each step.
-      let done = *derivedOnce[d] && !derives[d].world && !derives[d].cyclic && !self.readsChanged(d);
+      // W591: and each step while a `held` in it is waiting for its time
+      let done = *derivedOnce[d] && !derives[d].world && !derives[d].cyclic && !self.readsChanged(d) && !self.heldPending(&derives[d].helds);
       if mine && !done && derives[d].client == rendering && unit != NO_UNIT && (derives[d].prop == P_FIELD || derives[d].prop == P_TINT || formulaPoses(derives[d].prop)) {
         derivedOnce.set(d, true);
         self.noteRead(d);
@@ -1781,6 +2003,7 @@ pub struct SimRules {
   fn deriveSet(self: &uni, i: usize, v: f64, step: u64) {
     if v != self.fieldValue(i) {
       match &uni host { case var &uni Some(h) { h.setValue(i, v); } else {} }
+      self.markField(i);
       print <- "sim: step "; print <- step; print <- ", "; printStr(fieldNames[i].view()); print <- " is now "; print <- v; print <- "\n";
     }
   }
