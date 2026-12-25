@@ -1,5 +1,6 @@
 # W433: the headset's sign-in driven with no headset (PEGASUS_XR_SIM, src\xrsim.cone). Scripted controller rays and trigger pulls reach
 # Player's real headset path (chromeStep, sheetStep, xsPixel, the keyboard) in an away window, against a local account service and a
+# Covers: pegasus/src/xrpanel.cone, pegasus/src/xrscreens.cone, pegasus/src/xrsim.cone, pegasus/data/xrpanel.slang
 # server that takes guests: Menu, "Sign in", the register sheet (name and email typed on the keyboard with the beam, the date picked from
 # the drop-downs with the stick), Continue, the code (typed on the keyboard), the signed-in toast.
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\xrsim-test.ps1
