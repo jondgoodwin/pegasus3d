@@ -165,6 +165,156 @@ fn buildKeyboard(s: &uni KitSurface, keys: &VKeyList, hot: i32, shift: bool) {
 fn kbPanelW() u32 { u32.from(((f32.from(KB_COLS) + 1.) * XR_KEY_UNIT).ceil()) }
 fn kbPanelH() u32 { u32.from(((f32.from(KB_ROWS) + 1.) * XR_KEY_UNIT).ceil()) }
 
+// ---- where a beam stops on a screen ----
+
+const XR_DOT_PX = 32u32;            // the beam's dot's texture, in texels
+const XR_DOT_WIDTH: f32 = 0.012;    // the dot is 12 mm across at the menu's distance, and the same angle farther away
+const XR_DOT_DIST: f32 = 0.8;
+const XR_STRIP_PX = 8u32;           // the beam's strip's texture, in texels: one flat colour
+const XR_STRIP_WIDTH: f32 = 0.008;  // as wide as the beam drawn with the world (xrhands.cone's beamPlace)
+const XR_STRIP_LEAD: f32 = 0.1;     // the strip starts this far ahead of the hand, so it isn't painted over the controller
+const XR_STRIP_UNPAINTED = 0xffffffffu32; // a strip's texture has been painted in no colour yet
+const XR_BEAM_LIT: f32 = 3.0;       // what daylight adds to a beam's surface, after the exposure (fitted to the world beam at noon)
+
+// The headset eye's tone mapping (the render package's post.slang: AgX, its default), then sRGB, as 8 bits
+fn xrTone(c: f32) f32 { ((c.max(1.0e-10).ln() / 0.69314718 + 12.47393) / 16.5).max(0.).min(1.) }
+fn xrCurve(v: f32) f32 {
+  let v2 = v * v;
+  let v4 = v2 * v2;
+  15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232
+}
+fn xrByte(y: f32) u32 {
+  let lin = y.max(0.).min(1.).pow(2.2);
+  let v = if lin <= 0.0031308 { lin * 12.92 } else { 1.055 * lin.pow(1. / 2.4) - 0.055 };
+  u32.from((v.max(0.).min(1.) * 255. + 0.5).floor())
+}
+fn xrAgx(r: f32, g: f32, b: f32) u32 {
+  let x = xrCurve(xrTone(0.842479062253094 * r + 0.0784335999999992 * g + 0.0792237451477643 * b));
+  let y = xrCurve(xrTone(0.0423282422610123 * r + 0.878468636469772 * g + 0.0791661274605434 * b));
+  let z = xrCurve(xrTone(0.0423756549057051 * r + 0.0784336 * g + 0.879142973793104 * b));
+  xrByte(1.19687900512017 * x - 0.0980208811401368 * y - 0.0990297440797205 * z) * 65536u32
+    + xrByte(0. - 0.0528968517574562 * x + 1.15190312990417 * y - 0.0989611768448433 * z) * 256u32
+    + xrByte(0. - 0.0529716355144438 * x - 0.0980434501171241 * y + 1.15107367264116 * z)
+}
+
+// The strip's colour (0xRRGGBB), as the beam drawn with the world shows at 'exposure': 0 the beam's pale yellow, 1 the
+// marker's magenta, 2 Building's green (the colours and glows of XrArt.make, xrhands.cone). 'fixed' (the mutant
+// strip-colour-fixed) ignores the exposure
+fn xrStripColour(colour: u32, exposure: f32, fixed: bool) u32 {
+  if fixed { return 0xb3e3b9u32; }
+  var r: f32 = 1.;
+  var g: f32 = 0.9;
+  var b: f32 = 0.4;
+  var glow: f32 = 12000.;
+  if colour == 1u32 { g = 0.15; b = 0.7; glow = 6000.; }
+  if colour == 2u32 { r = 0.2; g = 0.85; b = 0.25; glow = 6000.; }
+  let k = glow * exposure + XR_BEAM_LIT;
+  xrAgx(r * k, g * k, b * k)
+}
+
+// Each channel of 'a' within 4 of 'b'
+fn xrNear(a: u32, b: u32) bool {
+  var ok = true;
+  var s = 1u32;
+  var i = 0usize;
+  while i < 3usize {
+    let x = i32.from((a / s) % 256u32);
+    let y = i32.from((b / s) % 256u32);
+    if x - y > 4i32 || y - x > 4i32 { ok = false; }
+    s = s * 256u32;
+    i = i + 1usize;
+  }
+  ok
+}
+
+// The strip is the colour the world beam was measured to show: at noon (exposure 1 / (1.2 * 2^15)) a pale yellow, in an
+// evening world (exposure 0.06) white. PEGASUS_MUTANT=strip-colour-fixed must fail it
+fn checkBeamColour(fixed: bool) bool {
+  var ok = true;
+  if !xrNear(xrStripColour(0u32, 1. / 39321.6, fixed), 0xedead6u32) { ok = xrFail("the beam's strip is not the beam's colour at noon"); }
+  if !xrNear(xrStripColour(0u32, 0.06, fixed), 0xffffffu32) { ok = xrFail("the beam's strip is not the beam's colour in the evening"); }
+  ok
+}
+
+// Where the strip stands that is drawn over the screens for a beam from the hand at 'from' to its stop at 'at': a flat band
+// from XR_STRIP_LEAD ahead of the hand to 'at', turned about its own length to face 'eye'. 'long' (the mutant
+// strip-drawn-long) makes it twice as long
+fn beamStripPlace(from: Vec3, at: Vec3, eye: Vec3, long: bool) PanelPlace {
+  let along = (at - from).normalize();
+  let start = from + along * XR_STRIP_LEAD;
+  let len = (at - start).length();
+  let mid = start + along * (len * 0.5);
+  var r = xrCross(along, (eye - mid).normalize());
+  if r.length() < 0.001 { r = xrCross(along, Vec3(0., 1., 0.)); }
+  let right = r.normalize();
+  PanelPlace(mid, right, along, xrCross(right, along), XR_STRIP_WIDTH * 0.5, if long { len } else { len * 0.5 })
+}
+
+// The strip's end and the dot's middle are one point, and it starts XR_STRIP_LEAD ahead of the hand (checked in --checks).
+// PEGASUS_MUTANT=strip-drawn-long must fail it
+fn checkBeamStrip(long: bool) bool {
+  let eye = Vec3(0., 1.6, 0.);
+  let from = Vec3(0.2, 1.2, -0.1);
+  let at = Vec3(-0.1, 1.45, -0.8);
+  let place = beamStripPlace(from, at, eye, long);
+  var dot = XrPanel.make(KitSurface.make(XR_DOT_PX, XR_DOT_PX, 1.0, false), XR_DOT_DIST);
+  dot.place(at, eye);
+  var ok = true;
+  if (place.centre + place.up * place.halfH - dot.centre).length() > 0.001 { ok = xrFail("the beam's strip does not end at the dot's middle"); }
+  let start = from + (at - from).normalize() * XR_STRIP_LEAD;
+  if (place.centre - place.up * place.halfH - start).length() > 0.001 { ok = xrFail("the beam's strip does not start 10 cm ahead of the hand"); }
+  if place.normal.dot(eye - place.centre) <= 0. { ok = xrFail("the beam's strip has its back to the eye"); }
+  ok
+}
+
+// How far along the beam (unit direction) from 'from' it meets a screen that is open: the menu, portal list or sheet at 'screen', or the
+// keyboard under it when 'keysOn'. The test is `panelHit`, the one Player uses for the press. -1: it meets none, or `ignore`
+// is set (the mutant beam-ignores-screens)
+pub fn beamOnScreens(screen: &PanelPlace, kind: u32, screenOn: bool, keysOn: bool, from: Vec3, along: Vec3, ignore: bool = false) f32 {
+  var best: f32 = -1.;
+  if ignore || !screenOn { return best; }
+  if panelHit(from, along, screen).hit { best = (screen.centre - from).dot(screen.normal) / along.dot(screen.normal); }
+  if keysOn {
+    let keys = xsKeysPlace(screen, kind);
+    if panelHit(from, along, &keys).hit {
+      let t = (keys.centre - from).dot(keys.normal) / along.dot(keys.normal);
+      if best < 0. || t < best { best = t; }
+    }
+  }
+  best
+}
+
+// The beam against the screens (checked in --checks): at a menu tile, a key of the keyboard and a sheet it stops within 5 mm of the point the
+// press uses; past a screen's edge it meets none. PEGASUS_MUTANT=beam-ignores-screens must fail it
+fn checkBeamStops(mutant: bool) bool {
+  var ok = true;
+  let eye = Vec3(0., 1.6, 0.);
+  let from = Vec3(0.2, 1.2, -0.1);
+  var k = 0u32;
+  while k < 3u32 {
+    let kind = if k == 2u32 { XS_SHEET } else { XS_MENU };
+    let screen = xsPlace(eye, 0., kind);
+    var target = xsPoint(&screen, xsWidth(kind), xsHeight(kind), 80., 168.);
+    var keysOn = false;
+    if k == 1u32 {
+      keysOn = true;
+      let keys = kbLayout();
+      let r = xsKeyRect(&keys[3usize]);
+      let at = xsKeysPlace(&screen, kind);
+      target = xsPoint(&at, kbPanelW(), kbPanelH(), r.x + r.w * 0.5, r.y + r.h * 0.5);
+    }
+    let along = (target - from).normalize();
+    let t = beamOnScreens(&screen, kind, true, keysOn, from, along, mutant);
+    if t < 0. || (from + along * t - target).length() > 0.005 { ok = xrFail("a beam at a screen does not stop within 5 mm of the point the press uses"); }
+    let past = screen.centre + screen.right * (screen.halfW + 0.05);
+    let pastAlong = (past - from).normalize();
+    if beamOnScreens(&screen, kind, true, false, from, pastAlong) >= 0. { ok = xrFail("a beam past a screen's edge stopped on it"); }
+    if beamOnScreens(&screen, kind, false, false, from, along) >= 0. { ok = xrFail("a beam stopped on a screen that is not open"); }
+    k = k + 1u32;
+  }
+  ok
+}
+
 // ---- the panel in the world ----
 
 pub struct XrPanel {
@@ -253,6 +403,9 @@ struct XrPanelGpu {
   kit: Kit;
   kitScreen: Kit;                    // W422: the menu, sign-in sheet or portal's own
   kitKeys: Kit;                      // the keyboard's own: a Kit's text slots are written at record time, so two surfaces in one encoder need two
+  kitDot: Kit;                       // the beam's dot's own, for the same reason
+  kitStripL: Kit;                    // and each hand's strip's own: the two can differ in colour in one frame
+  kitStripR: Kit;
   shader: ShaderModule;
   layout: BindGroupLayout;
   pipelineLayout: PipelineLayout;
@@ -293,6 +446,23 @@ fn xrSay(name: &str, p: &XrPanel) {
   print <- p.surface.textureBytes(); print <- " bytes\n";
 }
 
+// Paint a hand's strip in 'colour' (0xRRGGBB), when its texture isn't that colour already
+fn paintStrip(kit: &uni Kit, p: &uni XrPanel, colour: u32, painted: u32, device: &uni Device, encoder: &uni CommandEncoder) u32 {
+  if painted == colour && p.surface.renders > 0u32 { return painted; }
+  p.surface.begin(XR_STRIP_PX, XR_STRIP_PX, 1.0);
+  p.surface.roundRect(0., 0., f32.from(XR_STRIP_PX), f32.from(XR_STRIP_PX), 0., colour, 1.);
+  _ = kit.render(&uni p.surface, device, encoder);
+  colour
+}
+
+// One hand's strip onto the picture, over the screens: only for a beam long enough to have one
+fn drawStrip(g: &XrPanelGpu, p: &uni XrPanel, from: Vec3, at: Vec3, long: bool, eye: Vec3, encoder: &uni CommandEncoder,
+    target: &Texture, depth: &Texture, viewProj: Mat4) {
+  if (at - from).length() <= XR_STRIP_LEAD { return; }
+  p.setPlace(&beamStripPlace(from, at, eye, long));
+  drawPanel(g, p, encoder, target, depth, viewProj, 1.);
+}
+
 pub struct XrPanels {
   proof: u32;                       // --panel-proof: 1 wrist, 2 keys, 3 both, drawn on the desktop's frame; 0: only in a headset
   tried: bool;
@@ -313,12 +483,31 @@ pub struct XrPanels {
   viewKind: u32;
   viewVersion: u32;
   viewSeen: u32;
+  dot: Option[XrPanel];              // the dot where a beam stops on a screen, drawn after the screens (with no depth, so it shows over them)
+  dotAt: Array[Vec3, 2];             // where each hand's beam stops, when dotOn
+  dotOn: Array[bool, 2];
+  stripL: Option[XrPanel];           // W647: the beam again, from the hand to the dot, over the screens (left and right hand)
+  stripR: Option[XrPanel];
+  dotFrom: Array[Vec3, 2];           // where each hand's beam starts, when dotOn
+  dotColour: Array[u32, 2];          // each beam's colour (xrStripColour)
+  painted: Array[u32, 2];            // the colour (0xRRGGBB) each strip's texture was painted in
+  exposure: f32;                     // the eye's exposure (setExposure): the strips' colour follows it
+  colourFixed: bool;                 // PEGASUS_MUTANT=strip-colour-fixed (the check must catch it)
+  stripLong: bool;                   // PEGASUS_MUTANT=strip-drawn-long (the check must catch it)
+  pub sim: bool;                     // PEGASUS_XR_SIM: a headset's screens and beam are drawn on the desktop's frame (test only)
+  ignoreScreens: bool;               // PEGASUS_MUTANT=beam-ignores-screens: a beam runs through the screens (the check must catch it)
   scale: f32;                        // W523: the texture density (xrPanelScale); set from the display before the first frame the panels are drawn
 
   pub fn make(proof: u32) XrPanels {
     XrPanels(proof, false, None[XrPanelGpu], None[XrPanel], None[XrPanel], kbLayout(), WristInfo(String.from("Pegasus"), String.from(""),
-      String.from("Guest")), 0u32, 1u32, -1, false, false, 0u32, None[XrPanel], blankView(), false, 0u32, 0u32, 0u32, 1.0)
+      String.from("Guest")), 0u32, 1u32, -1, false, false, 0u32, None[XrPanel], blankView(), false, 0u32, 0u32, 0u32, None[XrPanel],
+      [Vec3(0., 0., 0.), Vec3(0., 0., 0.)], [false, false], None[XrPanel], None[XrPanel],
+      [Vec3(0., 0., 0.), Vec3(0., 0., 0.)], [0u32, 0u32], [XR_STRIP_UNPAINTED, XR_STRIP_UNPAINTED],
+      1. / 39321.6, mutantIs("strip-colour-fixed"), mutantIs("strip-drawn-long"), (libc.getenv("PEGASUS_XR_SIM") as usize) != 0usize, mutantIs("beam-ignores-screens"), 1.0)
   }
+
+  // The exposure the eye's picture is drawn at
+  pub fn setExposure(self: &uni, e: f32) { exposure = e; }
 
   // W523: the display's pixels per degree is known (the first located view): the panels' textures are made at its scale. Only before they are made.
   // True when it took it (the first call before they are made).
@@ -329,6 +518,23 @@ pub struct XrPanels {
   }
 
   pub fn density(self: &) f32 { scale }
+
+  // How far along a beam it meets a screen that is open (-1: none)
+  pub fn screenStop(self: &, from: Vec3, along: Vec3) f32 {
+    beamOnScreens(&view.place, viewKind, viewOn, keysUp, from, along, ignoreScreens)
+  }
+
+  // Hand h's beam, from 'from', stops on a screen at 'at' (on), or on none; 'colour' is the beam's (xrStripColour)
+  pub fn setDot(self: &uni, h: usize, on: bool, from: Vec3, at: Vec3, colour: u32) {
+    if sim && on && (!dotOn[h] || (dotAt[h] - at).length() > 0.001) {
+      print <- "xr: beam on a screen at "; print <- at.x; print <- " "; print <- at.y; print <- " "; print <- at.z; print <- "\n";
+    }
+    if sim && !on && dotOn[h] { print <- "xr: beam on no screen\n"; }
+    dotOn[h] = on;
+    dotAt[h] = at;
+    dotFrom[h] = from;
+    dotColour[h] = colour;
+  }
 
 
   // Player's view of the open menu, sheet or portal (Render's chrome()): painted when it changes, off when it is closed
@@ -400,7 +606,22 @@ pub struct XrPanels {
         };
         let ss = kitScreen.surface(xrTexPx(MENU_PX_W, scale), xrTexPx(MENU_PX_H, scale), scale);
         screen = Some[XrPanel](XrPanel.make(ss, 0.8));
-        gpu = Some[XrPanelGpu](XrPanelGpu(kit, kitScreen, kitKeys, shader, layout, pipelineLayout, pipeline, depthTest));
+        var kitDot = match loadFaces() {
+          case let Some(f4) { Kit.makeWith(device, f4, format, true) }
+          else { return; }
+        };
+        dot = Some[XrPanel](XrPanel.make(kitDot.surface(XR_DOT_PX, XR_DOT_PX, 1.0), XR_DOT_DIST));
+        var kitStripL = match loadFaces() {
+          case let Some(f5) { Kit.makeWith(device, f5, format, true) }
+          else { return; }
+        };
+        var kitStripR = match loadFaces() {
+          case let Some(f6) { Kit.makeWith(device, f6, format, true) }
+          else { return; }
+        };
+        stripL = Some[XrPanel](XrPanel.make(kitStripL.surface(XR_STRIP_PX, XR_STRIP_PX, 1.0), XR_DOT_DIST));
+        stripR = Some[XrPanel](XrPanel.make(kitStripR.surface(XR_STRIP_PX, XR_STRIP_PX, 1.0), XR_DOT_DIST));
+        gpu = Some[XrPanelGpu](XrPanelGpu(kit, kitScreen, kitKeys, kitDot, kitStripL, kitStripR, shader, layout, pipelineLayout, pipeline, depthTest));
       }
       else { print <- "xrpanel: Inter could not be read (pegasus/fonts)\n"; }
     }
@@ -443,6 +664,26 @@ pub struct XrPanels {
             }
             if g.kitKeys.render(&uni p.surface, device, encoder) && p.surface.renders == 1u32 { xrSay("keys", p); }
           }
+          else {}
+        }
+        match &uni dot {
+          case var &uni Some(p) {
+            if p.surface.renders == 0u32 {       // a white middle in a dark ring: it shows on the navy and on the gold
+              p.surface.begin(XR_DOT_PX, XR_DOT_PX, 1.0);
+              let mid = f32.from(XR_DOT_PX) * 0.5;
+              p.surface.disc(mid, mid, mid, 0x000000u32, 1.);
+              p.surface.disc(mid, mid, mid * 0.62, 0xffffffu32, 1.);
+              _ = g.kitDot.render(&uni p.surface, device, encoder);
+            }
+          }
+          else {}
+        }
+        match &uni stripL {
+          case var &uni Some(p) { painted[0usize] = paintStrip(&uni g.kitStripL, p, xrStripColour(dotColour[0usize], exposure, colourFixed), painted[0usize], device, encoder); }
+          else {}
+        }
+        match &uni stripR {
+          case var &uni Some(p) { painted[1usize] = paintStrip(&uni g.kitStripR, p, xrStripColour(dotColour[1usize], exposure, colourFixed), painted[1usize], device, encoder); }
           else {}
         }
       }
@@ -511,6 +752,35 @@ pub struct XrPanels {
                 p.place(eye + fwd * XR_KEYS_DIST + Vec3(0., 0. - 0.3, 0.), eye);
               }
               drawPanel(g, p, encoder, target, depth, viewProj, 1.);
+            }
+          }
+          else {}
+        }
+        // W647: a beam that stops on a screen is seen over it: the strips after the screens, before the dots
+        match &uni stripL {
+          case var &uni Some(p) {
+            if dotOn[0usize] { drawStrip(g, p, dotFrom[0usize], dotAt[0usize], stripLong, eye, encoder, target, depth, viewProj); }
+          }
+          else {}
+        }
+        match &uni stripR {
+          case var &uni Some(p) {
+            if dotOn[1usize] { drawStrip(g, p, dotFrom[1usize], dotAt[1usize], stripLong, eye, encoder, target, depth, viewProj); }
+          }
+          else {}
+        }
+        match &uni dot {
+          case var &uni Some(p) {
+            var h = 0usize;
+            while h < 2usize {
+              if dotOn[h] {
+                p.place(dotAt[h], eye);
+                let m = XR_DOT_WIDTH * (dotAt[h] - eye).length() / XR_DOT_DIST;
+                p.widthM = m;
+                p.heightM = m;
+                drawPanel(g, p, encoder, target, depth, viewProj, 1.);
+              }
+              h = h + 1usize;
             }
           }
           else {}
@@ -681,6 +951,10 @@ fn checkXrPanels(depthMutant: bool, wristMutant: bool) bool {
   if smp.mipmapFilter != FILTER_MODE_LINEAR || smp.minFilter != FILTER_MODE_LINEAR || smp.magFilter != FILTER_MODE_LINEAR {
     ok = xrFail("the panel sampler is not trilinear");
   }
+  if !checkBeamStops(mutantIs("beam-ignores-screens")) { ok = false; }
+  if !checkBeamDrawn(mutantIs("beam-drawn-long")) { ok = false; }
+  if !checkBeamStrip(mutantIs("strip-drawn-long")) { ok = false; }
+  if !checkBeamColour(mutantIs("strip-colour-fixed")) { ok = false; }
   if ok { print <- "xrpanel: sizes by angle, layouts, the wrist's 45 degrees, the beam to a key, the no-depth pass, the display's density and the mips hold\n"; }
   ok
 }

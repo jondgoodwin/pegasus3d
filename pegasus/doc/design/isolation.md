@@ -77,6 +77,7 @@ How memory is chosen for a structure follows from how long it lives and who chan
 - The studio's desktop capture runs on its own thread with three buffers swapped under a lock and taken by the frame without waiting (`guidebrowser/shim/deskshim.c`, `guidebrowser/src/desk.cone`).
 - The studio's World actor holds part values by slot and publishes copies (`guidebrowser/src/world.cone`, `guidebrowser/src/scene.cone`). Its frame package passes a scratch arena that nothing uses (`guidebrowser/src/guidebrowser.cone`).
 - The studio's documents write their own file through a temporary file and a rename (`guidebrowser/src/docpanel.cone`).
+- A world's imported files (W636) run as the world's own: the wall between an outside file and its importer keeps names apart, and isolates no code, data or resources.
 
 ## Open
 

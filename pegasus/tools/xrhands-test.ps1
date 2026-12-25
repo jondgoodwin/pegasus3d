@@ -8,8 +8,10 @@
 #   2 Jon's path: marker on with B, the Elsewhere card pulled and held (left hand away): it crosses, no stroke is drawn, the marker is
 #              off on the far side, and a pull on the bird there brings it down (the server logs `shot is now`)
 #   3 building: the Build row on, then a crossing: the mode is Using
+#   4 reload:   the menu's Reload in a shared world (W635): the menu shuts and the person is joined to the server again
+#   5 keep:     the menu's Reload in a local world keeps where the person stands
 # -Mutant NAME runs the client with PEGASUS_MUTANT=NAME (pen-takes-cards, marker-stays, build-follows, summon-not-a-pull,
-# pointer-one-frame): the run must then FAIL. Every run is --no-audio and the window is away. Exit 0 only if all passed.
+# pointer-one-frame, reload-forgets-place): the run must then FAIL. Every run is --no-audio and the window is away. Exit 0 only if all passed.
 param([string]$Mutant = '')
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path $here 'testenv.ps1')
@@ -27,7 +29,7 @@ $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
 $failed = 0
 $procs = @()
 $checked = 0
-$wantChecks = 10      # a run that breaks off part-way must not read as a pass
+$wantChecks = 12     # a run that breaks off part-way must not read as a pass
 function Check($what, $ok) { $script:checked++; if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
 function Wait-Text($file, $pattern, $secs, $proc = $null) {
   $end = (Get-Date).AddSeconds($secs)
@@ -80,13 +82,13 @@ try {
     [pscustomobject]@{ proc = $p; out = $so }
   }
   # One client run: the script's steps, the hub as its world, the headset simulator on. Returns the log's path.
-  function Run-Case($tag, [string[]]$steps) {
+  function Run-Case($tag, [string[]]$steps, [string]$world = 'hub.ddd') {
     $sc = Join-Path $tmp "c-$tag.txt"; $log = Join-Path $tmp "c-$tag.out"
     Set-Content $sc (@('wait 3000') + $steps)      # the end of the script quits Pegasus; a `done` line stops the script and does not
     $env:PEGASUS_XR_SIM = $sc
     $env:PEGASUS_BROWSER_FILE = Join-Path $tmp "person-$tag.txt"      # never the person's own bookmarks and history
     if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
-    $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', (Join-Path $dir 'hub.ddd')) -WorkingDirectory $pg `
+    $p = Start-Process -NoNewWindow $exe -ArgumentList @('--no-audio', '--world', (Join-Path $dir $world)) -WorkingDirectory $pg `
       -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
     Remove-Item Env:PEGASUS_XR_SIM; Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
     $script:procs += $p
@@ -113,7 +115,7 @@ try {
     'aim at 0 120 -150', 'pull', 'wait 6000')
   Check '1d Pamela''s garden is pulled in Showcase without scrolling, its doorway opens, and a pull on that goes in' ((Ran $l) -and (Has $l 'a doorway opens to .*pamela\.ddd') -and (Has $l 'player: crossing to .*pamela\.ddd') -and (Has $l 'player: the person inhabits zone 1'))
   # (e) Travel's star keeps the world as a favourite and leaves the menu open
-  $l = Run-Case 'mark' @('button x', 'wait 800', 'expect menu', 'aim menu Travel', 'pull', 'wait 800', 'aim menu Favourite this world', 'pull', 'wait 800', 'expect menu')
+  $l = Run-Case 'mark' @('button x', 'wait 800', 'expect menu', 'aim menu Travel', 'pull', 'wait 800', 'aim menu Favorite this world', 'pull', 'wait 800', 'expect menu')
   Check '1e the star keeps the world and leaves the menu open' ((Ran $l) -and (Has $l 'browser: bookmarked'))
 
   # --- 2: Jon's path
@@ -128,6 +130,29 @@ try {
   # --- 3: Building on, then a crossing
   $l = Run-Case 'build' @('button x', 'wait 800', 'aim menu Build', 'pull', 'wait 800', 'button x', 'wait 800', 'aim at 28 112 -100', 'pull', 'wait 6000')
   Check '3 Building on, then a crossing: the mode is Using' (Has $l 'browser: mode Using \(a crossing ends Building\)')
+
+  # --- 4: the menu's Reload in a shared world (W635): the person crosses in, walks, pulls Reload, and is joined again
+  # (the card's crossing is what joins the server: a world opened with --world runs by itself)
+  $l = Run-Case 'reload' @('aim at 28 112 -100', 'pull', 'wait 6000', 'stick up 700', 'wait 2500', 'button x', 'wait 800', 'expect menu', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500')
+  # Where they stand is not asserted: the server places a joined person at the arrival, and a client cannot ask for another place
+  Check '4 Reload in a shared world shuts the menu (expect closed) and joins the server again' ((Ran $l) -and ((Count $l 'sim: joined as person') -ge 2))
+
+  # --- 5: the menu's Reload in a local world (W635) keeps where the person stands. (Not their facing: the sim cannot turn them)
+  Copy-Item (Join-Path $dir 'pamela.ddd') (Join-Path $dir 'reload.ddd')
+  $l = Run-Case 'keep' @('stick up 1500', 'wait 2500', 'say before', 'button x', 'wait 800', 'expect menu', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500') 'reload.ddd'
+  $kept = $false
+  $lines = @(Get-Content $l)
+  $said = [Array]::IndexOf($lines, 'xrsim: before')
+  if ($said -gt 0) {
+    $placeRx = '^step \d+ feet \(([^)]*)\)'
+    $a = @($lines[0..$said] -match $placeRx)[-1] -replace "$placeRx.*", '$1' -split ', '
+    $b = @($lines -match $placeRx)[-1] -replace "$placeRx.*", '$1' -split ', '
+    $moved = [Math]::Sqrt([Math]::Pow([double]$a[0] - [double]$b[0], 2) + [Math]::Pow([double]$a[2] - [double]$b[2], 2))
+    $walked = [Math]::Abs([double]$a[2] - 3.3)      # (they left pamela's arrival, so staying put is not arriving again)
+    Write-Host "   Reload: moved $moved m, from $walked m past the arrival"
+    $kept = $moved -le 0.05 -and $walked -gt 0.5
+  }
+  Check '5 Reload in a local world keeps the person within 5 cm, with the menu shut' ((Ran $l) -and $kept -and (Has $l 'placed where they left'))
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }

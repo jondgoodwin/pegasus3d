@@ -6,6 +6,9 @@
 # G. a clean stop commits what was queued: the server ends at its step 600 while a commit of a late move (3 s each) is still on;
 #    after a restart on the same store the move stands. Mutant (server writer-skip-close): it does not, and the move is lost.
 # Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
+# -Mutants adds the runs broken on purpose (sim-waits-for-commit, writer-skip-close), which the test must see. A merge does not run them:
+# whoever changes this test runs it once with -Mutants and puts the log in their report.
+param([switch]$Mutants)
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
@@ -146,9 +149,11 @@ try {
   Write-Output "   F: dropped as late: no delay $($r0.late), 200 ms per commit $($r1.late)"
   Check 'F: both runs ended with their step count line' ($r0.late -ge 0 -and $r1.late -ge 0)
   Check 'F: a 200 ms commit does not stall the step (no more than 2 more steps dropped than without it)' ($r1.late -le $r0.late + 2)
-  $r2 = Run-Steady 'f2' @{ PEGASUS_STORE_SLOW_MS = '200'; PEGASUS_MUTANT = 'sim-waits-for-commit' } 120
-  Write-Output "   F mutant: dropped as late $($r2.late)"
-  Check 'F mutant (the step waits for the commit): steps are dropped, so this test sees it' ($r2.late -gt $r0.late + 2)
+  if ($Mutants) {
+    $r2 = Run-Steady 'f2' @{ PEGASUS_STORE_SLOW_MS = '200'; PEGASUS_MUTANT = 'sim-waits-for-commit' } 120
+    Write-Output "   F mutant: dropped as late $($r2.late)"
+    Check 'F mutant (the step waits for the commit): steps are dropped, so this test sees it' ($r2.late -gt $r0.late + 2)
+  }
 
   function Run-Stop($name, $vars) {
     $r = Run-Steady $name $vars 470
@@ -161,9 +166,11 @@ try {
   Say-Board 'G' $r.board $want
   Check 'G: the server said its store was closed' (@(Select-String -Path $r.server.out -Pattern 'sim: store closed, \d+ commits').Count -eq 1)
   Check 'G: after a clean stop with a commit still on, the move stands' (Same $r.board $want)
-  $r = Run-Stop 'gm' @{ PEGASUS_STORE_SLOW_MS = '3000'; PEGASUS_MUTANT = 'writer-skip-close' }
-  Say-Board 'G mutant writer-skip-close' $r.board $want
-  Check 'G mutant (no commit at close): the move is lost, so this test sees it' (-not (Same $r.board $want))
+  if ($Mutants) {
+    $r = Run-Stop 'gm' @{ PEGASUS_STORE_SLOW_MS = '3000'; PEGASUS_MUTANT = 'writer-skip-close' }
+    Say-Board 'G mutant writer-skip-close' $r.board $want
+    Check 'G mutant (no commit at close): the move is lost, so this test sees it' (-not (Same $r.board $want))
+  }
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }

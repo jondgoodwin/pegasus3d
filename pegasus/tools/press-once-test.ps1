@@ -10,6 +10,10 @@
 # C. the server is down longer than the press may be held: not sent again, the notice is said, the move does not happen.
 #    Mutant (client press-resend-stale): it is sent again and the move happens.
 # Prints PASS or FAIL for each; stops what it started; exit 0 only if all passed.
+# -Mutants adds the runs broken on purpose (press-no-resend, created-no-wait, press-no-dedupe, press-resend-stale, writer-ack-early,
+# press-mark-early), which the test must see. A merge does not run them: whoever changes this test runs it once with -Mutants and puts the
+# log in their report. (press-resend-all, on the client of B's second run, is not one of them: it is how the server's drop is checked.)
+param([switch]$Mutants)
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')   # W408: the test window stays off the screen
 $exe = Join-Path $here '..\build\release\pegasus.exe'
@@ -140,14 +144,16 @@ try {
   Say-Board 'A' $r.board $want
   Check 'A: after a crash before the commit, the rejoined client sends the press again and the move stands' (Same $r.board $want)
   Check 'A: the put-down was applied once (one "press applied seq=2" in the two servers'' logs)' ((Applied-Count $r.servers 2) -eq 1)
-  $m = @{ PEGASUS_PRESS_TOO_LATE_MS = '120000'; PEGASUS_MUTANT = 'press-no-resend' }
-  $r = Run-Case 'am' @{ PEGASUS_PRESS_DIE_BEFORE = '2' } $m 1 $long
-  Say-Board 'A mutant press-no-resend' $r.board $want
-  Check 'A mutant (no resend): the move is lost, so this test sees the loss' (-not (Same $r.board $want))
+  if ($Mutants) {
+    $m = @{ PEGASUS_PRESS_TOO_LATE_MS = '120000'; PEGASUS_MUTANT = 'press-no-resend' }
+    $r = Run-Case 'am' @{ PEGASUS_PRESS_DIE_BEFORE = '2' } $m 1 $long
+    Say-Board 'A mutant press-no-resend' $r.board $want
+    Check 'A mutant (no resend): the move is lost, so this test sees the loss' (-not (Same $r.board $want))
 
-  $r = Run-Case 'an' @{ PEGASUS_PRESS_DIE_BEFORE = '2' } $long 1 @{ PEGASUS_MUTANT = 'created-no-wait'; PEGASUS_PRESS_TOO_LATE_MS = '120000' }
-  Say-Board 'A mutant created-no-wait' $r.board $want
-  Check 'A mutant (created rules at once after the restart): the held piece is put back, the re-sent put-down finds nothing held, the move is lost' (-not (Same $r.board $want))
+    $r = Run-Case 'an' @{ PEGASUS_PRESS_DIE_BEFORE = '2' } $long 1 @{ PEGASUS_MUTANT = 'created-no-wait'; PEGASUS_PRESS_TOO_LATE_MS = '120000' }
+    Say-Board 'A mutant created-no-wait' $r.board $want
+    Check 'A mutant (created rules at once after the restart): the held piece is put back, the re-sent put-down finds nothing held, the move is lost' (-not (Same $r.board $want))
+  }
 
   # --- B: die after the commit, before the acknowledgement
   $r = Run-Case 'b' @{ PEGASUS_PRESS_DIE_AFTER = '2' } $long 1 $long
@@ -157,9 +163,11 @@ try {
   $m = @{ PEGASUS_PRESS_TOO_LATE_MS = '120000'; PEGASUS_MUTANT = 'press-resend-all' }
   $r = Run-Case 'bs' @{ PEGASUS_PRESS_DIE_AFTER = '2' } $m 1 $long
   Check 'B: a client that sends every held press again, the server drops the repeat: applied once, the move stands' ((Applied-Count $r.servers 2) -eq 1 -and (Same $r.board $want))
-  $r = Run-Case 'bm' @{ PEGASUS_PRESS_DIE_AFTER = '2' } $m 1 @{ PEGASUS_MUTANT = 'press-no-dedupe'; PEGASUS_PRESS_TOO_LATE_MS = '120000' }
-  Write-Output "   B mutant: put-down applied $(Applied-Count $r.servers 2) times"
-  Check 'B mutant (no duplicate check): the put-down is applied twice, so this test sees it' ((Applied-Count $r.servers 2) -eq 2)
+  if ($Mutants) {
+    $r = Run-Case 'bm' @{ PEGASUS_PRESS_DIE_AFTER = '2' } $m 1 @{ PEGASUS_MUTANT = 'press-no-dedupe'; PEGASUS_PRESS_TOO_LATE_MS = '120000' }
+    Write-Output "   B mutant: put-down applied $(Applied-Count $r.servers 2) times"
+    Check 'B mutant (no duplicate check): the put-down is applied twice, so this test sees it' ((Applied-Count $r.servers 2) -eq 2)
+  }
 
   # --- C: a press held too long is not sent again, and the person is told
   $short = @{ PEGASUS_PRESS_TOO_LATE_MS = '1500' }
@@ -167,9 +175,11 @@ try {
   Say-Board 'C' $r.board $want
   Check 'C: a press older than its limit is not sent again: no press applied, no piece moved' ((Applied-Count $r.servers 1) -eq 0 -and $r.board.Count -eq 0)
   Check 'C: the client says the last action did not go through' ($r.text -match "notice: your last action didn't go through")
-  $m = @{ PEGASUS_PRESS_TOO_LATE_MS = '1500'; PEGASUS_MUTANT = 'press-resend-stale' }
-  $r = Run-Case 'cm' @{ PEGASUS_PRESS_DIE_BEFORE = '1' } $m 5
-  Check 'C mutant (resend a stale press): it is sent and the move happens, so this test sees it' (Same $r.board $want)
+  if ($Mutants) {
+    $m = @{ PEGASUS_PRESS_TOO_LATE_MS = '1500'; PEGASUS_MUTANT = 'press-resend-stale' }
+    $r = Run-Case 'cm' @{ PEGASUS_PRESS_DIE_BEFORE = '1' } $m 5
+    Check 'C mutant (resend a stale press): it is sent and the move happens, so this test sees it' (Same $r.board $want)
+  }
 
   # --- D (W394): the holder does not come back. The store has an `applied` row (the pick-up), so after the restart the world's
   # `created` rules wait out the resume window, then put the held piece back on its square. A client that comes after the window
@@ -193,9 +203,11 @@ try {
   Check 'D: the restarted server says its created rules wait for people to come back' (@(Select-String -Path $r.servers[1].out -Pattern 'created rules wait 3000 ms for people to come back').Count -eq 1)
   Check 'D: the holder did not come back, so after the window the created rules ran' (@(Select-String -Path $r.servers[1].out -Pattern 'created rules run: the window has passed').Count -eq 1)
   Check 'D: the held piece is back on its square (nothing moved)' ($r.board.Count -eq 0)
-  $win2 = @{ PEGASUS_PRESS_TOO_LATE_MS = '3000'; PEGASUS_MUTANT = 'created-no-wait' }
-  $r = Run-Holder 'dm' $win2
-  Check 'D mutant (created at once): no wait is logged, so this test sees it' (@(Select-String -Path $r.servers[1].out -Pattern 'created rules wait').Count -eq 0)
+  if ($Mutants) {
+    $win2 = @{ PEGASUS_PRESS_TOO_LATE_MS = '3000'; PEGASUS_MUTANT = 'created-no-wait' }
+    $r = Run-Holder 'dm' $win2
+    Check 'D mutant (created at once): no wait is logged, so this test sees it' (@(Select-String -Path $r.servers[1].out -Pattern 'created rules wait').Count -eq 0)
+  }
 
   # --- E (W386): the commit is slow (PEGASUS_STORE_SLOW_MS=3000), and the server dies 3 steps after the put-down was applied, before its
   # commit landed (PEGASUS_PRESS_DIE_LATE=2). Nobody was told it was kept, so the client sends it again: the move stands, once.
@@ -204,9 +216,11 @@ try {
   Say-Board 'E' $r.board $want
   Check 'E: a crash after the press was applied but before its commit: the press is sent again and the move stands' (Same $r.board $want)
   Check 'E: the put-down was acknowledged once only (after its commit)' ((Applied-Count $r.servers 2) -eq 1)
-  $r = Run-Case 'em' @{ PEGASUS_PRESS_DIE_LATE = '2'; PEGASUS_STORE_SLOW_MS = '3000'; PEGASUS_MUTANT = 'writer-ack-early' } $long 1 $long
-  Say-Board 'E mutant writer-ack-early' $r.board $want
-  Check 'E mutant (told before the commit): the move is lost, so this test sees it' (-not (Same $r.board $want))
+  if ($Mutants) {
+    $r = Run-Case 'em' @{ PEGASUS_PRESS_DIE_LATE = '2'; PEGASUS_STORE_SLOW_MS = '3000'; PEGASUS_MUTANT = 'writer-ack-early' } $long 1 $long
+    Say-Board 'E mutant writer-ack-early' $r.board $want
+    Check 'E mutant (told before the commit): the move is lost, so this test sees it' (-not (Same $r.board $want))
+  }
 
   # --- H (W402): the pick-up and the put-down leave the client in the same step; the server admits one press of a person a step, so the
   # put-down waits for the next one. The server dies after the pick-up's commit (PEGASUS_PRESS_DIE_AFTER=1), while the put-down waits:
@@ -220,9 +234,11 @@ try {
   Say-Board 'H' $r.board $want
   Check 'H: a crash right after the pick-up'' commit, while the put-down waits for its step: it is sent again and the move stands' (Same $r.board $want)
   Check 'H: the server died by the hook (not by luck)' (@(Select-String -Path $r.servers[0].out -Pattern 'right after its commit \(PEGASUS_PRESS_DIE_COMMIT\)').Count -eq 1)
-  $r = Run-Case 'hm' @{ PEGASUS_PRESS_DIE_COMMIT = '1'; PEGASUS_PRESS_LAG = '3'; PEGASUS_MUTANT = 'press-mark-early' } $long 1 $long $true
-  Say-Board 'H mutant press-mark-early' $r.board $want
-  Check 'H mutant (a waiting press marked applied on arrival): the move is lost, so this test sees it' (-not (Same $r.board $want))
+  if ($Mutants) {
+    $r = Run-Case 'hm' @{ PEGASUS_PRESS_DIE_COMMIT = '1'; PEGASUS_PRESS_LAG = '3'; PEGASUS_MUTANT = 'press-mark-early' } $long 1 $long $true
+    Say-Board 'H mutant press-mark-early' $r.board $want
+    Check 'H mutant (a waiting press marked applied on arrival): the move is lost, so this test sees it' (-not (Same $r.board $want))
+  }
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
