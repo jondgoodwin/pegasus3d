@@ -168,7 +168,12 @@ Check "drawn in both places: the floor, the house's body and its tower, and the 
 
 # ---- acceptance 3: a rule in one piece reads a var in a neighbouring piece, and follows it when it changes: the gauge's step rule
 # rises once the hearth's var passes a half, which the hearth's own rule does after 8 s of the world's clock (or never, in the
-# control, where the pictures of the same two steps must not differ). Both shots come after the key hints have faded.
+# control, where the pictures of the same two steps must not differ). Only the upper two thirds are compared: the key hints at the
+# bottom fade by the wall clock.
+function Differing-Above($a, $b) {
+  $code = "import struct,sys`ndef rows(f):`n b=open(f,'rb').read(); o=struct.unpack_from('<I',b,10)[0]; w,h=struct.unpack_from('<ii',b,18); n=struct.unpack_from('<H',b,28)[0]//8; s=(w*n+3)//4*4`n return [[b[o+(y if h<0 else h-1-y)*s+x*n:o+(y if h<0 else h-1-y)*s+x*n+3] for x in range(w)] for y in range(abs(h)*2//3)]`nprint(sum(1 for r,t in zip(rows(sys.argv[1]),rows(sys.argv[2])) for p,q in zip(r,t) if max(abs(i-j) for i,j in zip(p,q))>8))"
+  [int](python -I -c $code $a $b)
+}
 $gaugeView = '150,100,0,150,30,-200,40'
 foreach ($c in @(@('changes', '8'), @('stands', '100000'))) {
   $name = $c[0]
@@ -187,9 +192,9 @@ foreach ($name in 'changes', 'stands') {
     $out = & $exe --world (Join-Path $dir "rule-$name\w.ddd") --no-audio --shot $bmp --shot-view $gaugeView --shot-after $after 2>&1 | Out-String
     Set-Content -Path (Join-Path $dir "rule-$name-$after.txt") -Value $out
   }
-  $d[$name] = Differing (Join-Path $dir "rule-$name-420.bmp") (Join-Path $dir "rule-$name-720.bmp")
+  $d[$name] = Differing-Above (Join-Path $dir "rule-$name-420.bmp") (Join-Path $dir "rule-$name-720.bmp")
 }
-Check "a rule in one piece follows a var of the next when it changes (pixels differing: $($d.changes); with the var standing: $($d.stands))" ($d.changes -gt 5000 -and $d.stands -ge 0 -and $d.stands -lt 500)
+Check "a rule in one piece follows a var of the next when it changes (pixels differing: $($d.changes); with the var standing: $($d.stands))" ($d.changes -gt 5000 -and $d.stands -lt 500 -and (Test-Path (Join-Path $dir 'rule-stands-720.bmp')))
 
 # ---- acceptance 3, 5 and 7: mistakes told once each with file and line, and the rest runs
 Save 'bad\market\walled.ddd' "  part w: box(width: size, height: 1, depth: 1), material: matte(color(0.7, 0.6, 0.5));"
