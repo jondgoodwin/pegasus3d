@@ -73,13 +73,17 @@ world hopstore {
   $c = Start-P $exe 'c' ($join + @('--steps', '360', '--press-part', '120,ball', '--press-part', '220,ball'))
   if (-not $c.proc.WaitForExit(90000)) { Write-Output "   TIMEOUT pid $($c.proc.Id)"; Stop-Process -Id $c.proc.Id -Force }
   Kill-Server $s
+  # the step the second press was applied at, at 60 steps a second: what `hoppedAt` was written with
+  $pressed = 0
+  foreach ($l in Get-Content $s.out) { if ($l -match '^sim: press applied .* seq=2 step=(\d+)') { $pressed = [int]$Matches[1] } }
 
   $s = Start-Server $world $udp $db
   $first = Stored $s
   Write-Output "   read back: $(Shown $first)"
   Kill-Server $s
   Check 'both clicks were kept' ($first['ball.clicks'] -eq '2' -or $first['ball.clicks'] -eq '2.0')
-  Check 'the moment of the second hop is read back' ($first['ball.hoppedAt'] -match '^\d' -and [double]$first['ball.hoppedAt'] -gt 0)
+  Check "the moment of the second hop is read back (pressed at step $pressed)" ($pressed -gt 0 -and $first['ball.hoppedAt'] -match '^\d' -and
+    [Math]::Abs([double]$first['ball.hoppedAt'] - $pressed / 60.0) -lt 0.05)
   Check 'a `never` is read back as `never`' ($first['ball.mark'] -eq '-inf')
 
   $s = Start-Server $world $udp $db
