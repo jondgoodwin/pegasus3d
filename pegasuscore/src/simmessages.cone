@@ -1,0 +1,214 @@
+// Messages (Guide 2 C): the handlers a world's parts declare (`on NAME(params)`), the queue of messages, and what is
+// logged. `SimRules` (simrules.cone) owns one `SimMessages` and runs the handlers; this file says which handler a message
+// reaches and keeps what waits to be run.
+//
+// THE ORDER. A handler's sends are staged with its writes, so a trapped handler sends nothing, and `settle` puts them on the
+// queue in the order made: they are run after the sender has returned, and in the order sent. `SimRules.deliver` runs the
+// queue in rounds, and a round's writes apply together when it ends (the one write rule, W192), so a later round reads what
+// an earlier one set, and the messages of one round read the world as that round began.
+
+/// The most rounds a chain of messages takes in one step, and the most messages one step runs. What is left is dropped.
+const MESSAGE_ROUNDS = 16usize;
+const MESSAGE_LIMIT = 256usize;
+
+/// One message waiting to be run.
+pub struct SimMessage {
+  /// The send that made it, by its number in the world's sends, or NO_UNIT for the engine's `entered`.
+  pub site: u32;
+  /// The slot of the part it goes to.
+  pub target: u32;
+  /// For `entered`, the zone entered, by its number in the world's areas; else NO_UNIT.
+  pub zone: u32;
+  /// What it carries, one value as f64 bits for each parameter.
+  pub args: List[u64];
+  /// The connection of the visitor it came from, or NO_BY.
+  pub by: u32;
+}
+
+/// A visitor's eye, for the zones it enters.
+pub struct EyeAt {
+  /// The visitor's connection, or NO_BY for the person of a whole world.
+  pub conn: u32;
+  /// Where the eye is, in the world.
+  pub eye: Vec3;
+}
+
+// An unknown message that was said, so a loop sending it says it once
+struct SaidUnknown {
+  sender: u32;
+  target: u32;
+  verb: String;
+}
+
+// Which of the watched zones a visitor was inside at the last step
+struct ZonesOf {
+  conn: u32;
+  inside: List[bool];
+}
+
+/// The handlers of a world, its sends, and what waits to be run.
+pub struct SimMessages {
+  /// The handlers the world's parts declare.
+  pub handlers: HandlerDecls;
+  /// The unit of each handler, or NO_UNIT if it has none.
+  pub units: List[u32];
+  /// The sends those handlers make, by their number.
+  pub sends: SendDecls;
+  /// The messages waiting to be run, in the order sent.
+  pub queue: List[SimMessage];
+  /// The zones that some handler hears `entered` for, by their number.
+  watched: List[u32];
+  /// The unknown messages said already.
+  said: List[SaidUnknown];
+  /// What each visitor was inside at the last step, for the watched zones.
+  visitors: List[ZonesOf];
+  /// Whether the step's limit has been said.
+  overSaid: bool;
+  /// How many lines about an unknown message have been said, for the checks.
+  pub unknownLines: u32;
+
+  /// Returns messages with no handlers and nothing waiting.
+  pub fn none() SimMessages {
+    SimMessages(HandlerDecls(), List[u32](), SendDecls(), List[SimMessage](), List[u32](), List[SaidUnknown](), List[ZonesOf](), false, 0u32)
+  }
+
+  /// Takes a world's handlers and sends, with the units of the handlers in the order given.
+  pub fn load(self: &uni, handlers: HandlerDecls, sends: SendDecls) {
+    var h = handlers;
+    var s = sends;
+    self.handlers <-> h;
+    self.sends <-> s;
+    self.watched.clear();
+    var i = 0usize;
+    while i < self.handlers.len() {
+      var z = 0usize;
+      while z < self.handlers[i].zones.len() {
+        let zone = *self.handlers[i].zones[z];
+        var k = 0usize;
+        var have = false;
+        while k < self.watched.len() { if *self.watched[k] == zone { have = true; } k = k + 1usize; }
+        if !have { self.watched.push(zone); }
+        z = z + 1usize;
+      }
+      i = i + 1usize;
+    }
+  }
+
+  /// Returns how many zones some handler hears `entered` for.
+  pub fn watchedCount(self: &) usize { self.watched.len() }
+  /// Returns the `i`th of those zones, by its number in the world's areas.
+  pub fn watchedZone(self: &, i: usize) u32 { *self.watched[i] }
+
+  /// Returns the unit of the handler that a message `verb` to the part at `target` reaches: the part's own, else the
+  /// nearest holder's. `zone` is the zone of an `entered`, else NO_UNIT. None if none answers it.
+  pub fn receiver(self: &, slots: &Slots, verb: &str, target: u32, zone: u32) Option[u32] {
+    var s = target;
+    var guard = slots.count();
+    while guard > 0usize {
+      var i = 0usize;
+      while i < self.handlers.len() {
+        if self.handlers[i].slot == s && self.handlers[i].verb.view() == verb && (zone == NO_UNIT || self.heard(i, zone)) {
+          return Some[u32](*self.units[i]);
+        }
+        i = i + 1usize;
+      }
+      let p = slots.parentOf(s);
+      if p == s { break; }
+      s = p;
+      guard = guard - 1usize;
+    }
+    None
+  }
+
+  // Does the handler at `i` answer for the zone?
+  fn heard(self: &, i: usize, zone: u32) bool {
+    var z = 0usize;
+    while z < self.handlers[i].zones.len() {
+      if *self.handlers[i].zones[z] == zone { return true; }
+      z = z + 1usize;
+    }
+    false
+  }
+
+  /// Returns the unit that answers the message `m`, or None, saying once that a verb nobody knows was sent.
+  pub fn answer(self: &uni, slots: &Slots, step: u64, m: &SimMessage) Option[u32] {
+    if m.site == NO_UNIT { return self.receiver(slots, "entered", m.target, m.zone); }
+    let i = usize.from(m.site);
+    if i >= self.sends.len() { return None; }
+    let unit = self.receiver(slots, self.sends[i].verb.view(), m.target, NO_UNIT);
+    if unit is None && !self.sends[i].known { self.sayUnknown(slots, step, i, m.target); }
+    unit
+  }
+
+  // One line in the builder's log for each distinct sender, part and verb nobody knows
+  fn sayUnknown(self: &uni, slots: &Slots, step: u64, i: usize, target: u32) {
+    let sender = self.sends[i].slot;
+    var k = 0usize;
+    while k < self.said.len() {
+      if self.said[k].sender == sender && self.said[k].target == target && self.said[k].verb.view() == self.sends[i].verb.view()
+          && !mutantIs("unknown-said-each-time") { return; }
+      k = k + 1usize;
+    }
+    self.said.push(SaidUnknown(sender, target, self.sends[i].verb.clone()));
+    self.unknownLines = self.unknownLines + 1u32;
+    print <- "sim: step "; print <- step; print <- ", line "; print <- self.sends[i].line; print <- ", column "; print <- self.sends[i].column;
+    print <- ": unknown message '"; printStr(self.sends[i].verb.view()); print <- "' sent by "; printStr(slots.nameOf(sender));
+    print <- " to "; printStr(slots.nameOf(target)); print <- ": no part answers it and nothing was done\n";
+  }
+
+  /// Puts the message of a send on the queue. `target` is the value the send gives its part: a slot, or -1 for None, which
+  /// sends nothing.
+  pub fn post(self: &uni, site: u32, target: f64, args: &List[u64], by: u32) {
+    if target < 0. { return; }
+    self.queue.push(SimMessage(site, u32.from(u64.from(target)), NO_UNIT, args.clone(), by));
+  }
+
+  /// Notes what each of `eyes` is inside, of the watched zones (`insides` holds, for each eye in order, one value per
+  /// watched zone), and queues `entered` for each zone an eye is inside now and was not at the last step. A visitor no
+  /// longer among the eyes is forgotten.
+  pub fn entries(self: &uni, eyes: &List[EyeAt], insides: &List[bool], zoneSlots: &List[u32]) {
+    let n = self.watched.len();
+    if n == 0usize { return; }
+    var now = List[ZonesOf]();
+    var e = 0usize;
+    while e < eyes.len() {
+      let conn = eyes[e].conn;
+      var inside = List[bool]();
+      var w = 0usize;
+      while w < n {
+        let here = *insides[e * n + w];
+        var was = false;
+        var v = 0usize;
+        while v < self.visitors.len() {
+          if self.visitors[v].conn == conn && w < self.visitors[v].inside.len() { was = *self.visitors[v].inside[w]; }
+          v = v + 1usize;
+        }
+        if here && !was {
+          self.queue.push(SimMessage(NO_UNIT, *zoneSlots[w], *self.watched[w], List[u64](), conn));
+        }
+        inside.push(here);
+        w = w + 1usize;
+      }
+      now.push(ZonesOf(conn, inside));
+      e = e + 1usize;
+    }
+    self.visitors <-> now;
+  }
+
+  /// Takes the queue to run its round, leaving it empty.
+  pub fn take(self: &uni) List[SimMessage] {
+    var out = List[SimMessage]();
+    out <-> self.queue;
+    out
+  }
+
+  /// Drops what waits, saying so once, when a step has run its limit of rounds or messages.
+  pub fn overflow(self: &uni, step: u64) {
+    if !self.overSaid {
+      self.overSaid = true;
+      print <- "sim: step "; print <- step; print <- ": a chain of messages went past "; print <- u64.from(MESSAGE_ROUNDS);
+      print <- " rounds or "; print <- u64.from(MESSAGE_LIMIT); print <- " messages in one step: the rest are dropped\n";
+    }
+    self.queue.clear();
+  }
+}
