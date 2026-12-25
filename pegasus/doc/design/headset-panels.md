@@ -83,7 +83,8 @@ desktop places the same card in the window (`menuDeskSheet`).
   across at the menu's distance, drawn over the panel; a screen counts even when a part of the world is nearer. The point is
   the one a press uses (`panelHit`). Since the panels are painted over the world without depth, the beam is drawn a second
   time over them: a flat strip 8 mm wide from 10 cm ahead of the hand to the dot, turned to face the eye
-  (`beamStripPlace`), in one fixed colour for each of the beam's three colours.
+  (`beamStripPlace`), in the colour the beam drawn with the world shows at the eye's exposure (`xrStripColour`: the headset
+  eye's tone mapping worked on the CPU, plus a fitted share for daylight on the beam's surface).
 - **Here:** "While you're here": Reload (every world; the menu shuts, and the person stays where they stand, except in a shared world,
   where the server places a person who joins at the arrival), Build (only for a world loaded from a local file) and Fly (only in
   Build mode). The world's own choices have no row yet, because a world can't declare them.
