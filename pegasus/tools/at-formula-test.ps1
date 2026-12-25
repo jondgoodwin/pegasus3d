@@ -3,7 +3,9 @@
 #   pwsh tools\at-formula-test.ps1 [-Mutant first-derive-late|formula-place-unsent|client-body-at-once]
 # A. a whole run on the island: a solid part placed by the clock, one by a `var` and one by a `calc` on its zone. Each body is made where
 #    the formula puts it (none is moved there at a great speed), and a scripted visitor who walks into the zone and out again takes the
-#    calc's block up from 0.4 to 0.9 and back to 0.4 (PEGASUS_TRACE_BODY tells each body's place and speed).
+#    calc's block up from 0.4 to 0.9 and back to 0.4 (PEGASUS_TRACE_BODY tells each body's place and speed). (W652) Also parts whose line
+#    reads a value from outside them: a child of a group, a copy, a design's part, a path, a calc under a copy, and a child of the block
+#    that follows its holder's bool.
 # B. a server and a client: a part whose formula place or formula turn stays still after load is at that place on the client, and
 #    (W649) its solid body is made there once, after the first shared snapshot, and is never moved.
 # C. a server with a store: after more than 60 steps a part placed by the clock has no offset and no place stored.
@@ -56,10 +58,14 @@ function Box($name, $at, $rest) { "  part ${name}: box(width: 1, height: 1, dept
 # brings them, after Sim's first value anyway)
 $solid = ', solid: box(width: 1, height: 1, depth: 1)'
 # (the block stands in a group on the beach, so its own line is the brief's: at: (0, 0.4 + hop, 0))
-$riser = "  part stand, at: (-19, 0, 497.6) {`n" + (Box 'riser' '(0, 0.4 + hop, 0)' "$solid {`n    calc hop: length = if occupied(nearby, by: visitors) { 0.5 m } else { 0 m };`n    zone nearby: sphere(radius: 0.8 m), at: (-3, 1.45, 0);`n  }") + "  }`n"
+$riser = "  part stand, at: (-19, 0, 497.6) {`n" + (Box 'riser' '(0, 0.4 + hop, 0)' ("$solid {`n    calc hop: length = if occupied(nearby, by: visitors) { 0.5 m } else { 0 m };`n    zone nearby: sphere(radius: 0.8 m), at: (-3, 1.45, 0);`n    calc inz: bool = occupied(nearby, by: visitors);`n  " + (Box 'flag' '(3, if inz { 3 } else { 0 }, 0)' "$solid;") + "  }")) + "  }`n"
 $clocked = Box 'clocked' '(-16, 2 m + now(world) * 0.001 m, 495)' "$solid;"
 $held = Box 'held' '(-28, base, 495)' "$solid { var base: length = 3 m; }"
-$whole = Write-World 'atwhole' ($island + $clocked + $held + $riser)
+# (W652) a child of a group reads the world's own `var` on its line: it is followed, not put in as the world is read
+$gate = "  var open: bool = true;`n  part gate, at: (-20, 0, 493) {`n" + (Box 'leaf' '(0, if open { 3 } else { 1 }, 0)' "$solid;") + "  }`n"
+# ... and follows it as it changes, on an ordinary child, a copy and a part inside a design: a world 'calc' climbs 0.1 m a second
+$climbers = "  calc rise: length = 3 m + now(world) * 0.1 m;`n  template tile: box(width: 1, height: 1, depth: 1), material: stone;`n  template pair {`n  " + (Box 'stepone' '(9, rise, 0)' "$solid;") + "  }`n  part yard, at: (-20, 0, 489) {`n" + (Box 'climbone' '(3, rise, 0)' "$solid;") + "    part liftone: tile, at: (5, rise, 0)$solid;`n    part d: pair;`n    part post {`n      calc up: length = 3 m + now(world) * 0.1 m;`n    }`n" + (Box 'bypath' '(11, post.up, 0)' "$solid;") + "    part lifttwo: tile, at: (13, 0, 0)$solid {`n      calc own: length = rise;`n  " + (Box 'undercalc' '(0, own, 0)' "$solid;") + "    }`n  }`n"
+$whole = Write-World 'atwhole' ($island + $clocked + $held + $riser + $gate + $climbers)
 $env:PEGASUS_TRACE_BODY = '1'
 $run = Start-P $exe 'whole' @('--no-audio', '--world', "`"$whole`"", '--steps', '300')
 $out = Finish $run 120
@@ -74,13 +80,23 @@ function Bodies($what, $name) {
   }
 }
 function Near($a, $b) { [Math]::Abs($a - $b) -lt 0.01 }
-foreach ($case in @(@('clocked', -16, 2.0, 495, 'the part placed by the clock'), @('held', -28, 3.0, 495, 'the part placed by a var'))) {
+foreach ($case in @(@('clocked', -16, 2.0, 495, 'the part placed by the clock'), @('held', -28, 3.0, 495, 'the part placed by a var'), @('leaf', -20, 3.0, 493, 'the part placed by the world''s var, in a group'))) {
   $name, $x, $y, $z, $what = $case
   $made = @(Bodies 'made' $name)
   $fast = @(Bodies 'moving' $name | Where-Object { $_.speed -gt 1 })
   Check "$what has its body made at the formula's place ($x, $y, $z)" ($made.Count -ge 1 -and (Near $made[0].x $x) -and (Near $made[0].y $y) -and (Near $made[0].z $z))
   Check "$what is never moved at a great speed ($($fast.Count) moves over 1 m/s)" ($made.Count -ge 1 -and $fast.Count -eq 0)
 }
+foreach ($case in @(@('climbone', 'an ordinary child'), @('liftone', 'a copy'), @('stepone', 'a part inside a design'), @('bypath', 'a path to a holder''s calc, on an ordinary child,'), @('undercalc', 'a calc written under a copy, itself'))) {
+  $name, $what = $case
+  $made = @(Bodies 'made' $name)
+  $last = @(Bodies 'moving' $name | Select-Object -Last 1)
+  Check "$what reading the world's calc is made where it says and climbs after it" ($made.Count -ge 1 -and $last.Count -eq 1 -and (Near $made[0].y 3.0) -and $last[0].y -gt 3.2)
+}
+# (W652) a child reading a holder's bool that changes (the zone is taken, then left): it goes up 3 with the block's 0.9, and comes back
+$flags = @(Bodies 'made' 'flag') + @(Bodies 'moving' 'flag')
+$top = ($flags | Measure-Object y -Maximum).Maximum
+Check "a child reading its holder's bool follows it up and down again (first $($flags[0].y), top $top, last $($flags[-1].y))" ($flags.Count -ge 2 -and (Near $flags[0].y 0.4) -and (Near $top 3.9) -and (Near $flags[-1].y 0.4))
 $made = @(Bodies 'made' 'riser')
 $moves = @(Bodies 'moving' 'riser')
 $heights = @()
