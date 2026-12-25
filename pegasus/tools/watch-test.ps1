@@ -172,7 +172,8 @@ try {
     Start-Sleep -Milliseconds 300
     "s$n.bmp"
   }
-  # 'change' is made, one reload follows, the picture differs from the last by more than $min pixels, the person stands as before
+  # 'change' is made, one reload follows, the picture differs from the last by more than $min pixels (with $min 0, for a file the
+  # world no longer draws: by no more than two shots of one scene do), the person stands as before
   function Step-Change($what, $change, $min = 3000) {
     $last = "s$($script:step).bmp"
     & $change
@@ -184,7 +185,8 @@ try {
     $said = Lines $log 'player: the world.s file changed'
     Check "imports: $what makes exactly one reload ($($said.Count) of $n)" ($said.Count -eq $n)
     $d = Differs $last $new
-    Check "imports: $what is drawn ($d pixels differ)" ($d -ge $min)
+    if ($min -gt 0) { Check "imports: $what is drawn ($d pixels differ)" ($d -ge $min) }
+    else { Check "imports: $what changes nothing drawn ($d pixels differ)" ($d -ge 0 -and $d -lt 1000) }
     if ($said.Count -eq $n -and $ms -ge 0) {
       $a = [regex]::Match($said[$n - 1], 'stands at \(([-\d.e]+), ([-\d.e]+)\)')
       $b = [regex]::Match((Lines $log 'sim: the person is placed where they left')[$n - 1], 'left \(([-\d.e]+), ([-\d.e]+)\)')
