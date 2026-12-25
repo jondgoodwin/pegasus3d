@@ -53,6 +53,7 @@ Inherits: [Strangers' worlds](strangers-worlds.md) (a world learns only what Pla
   are sent. When the response is code in the world's language it is a handler.
 - Triggers belong to the content language. They fire on parts inside the scene's Sim.
 - A handler that overruns its budget is stopped and its changes dropped, so a person's own movement never waits for a world's code. The step answers triggers in a reactive order, decided in [Sim](../actors/sim.md).
+- **A world reacts to a value with `when` (W591).** `when c { ... } else { ... }` runs its first body as the formula `c` becomes true and its second as it becomes false; `held(c, for: d)` is true once `c` has been true for `d` on the world's clock. The stimulus is a change of a value, not a message, and nothing subscribes: Sim compares the values the conditions read once a step, after the derives settle, so it never acts on a value part-way through being worked out. `when` is for actions; state belongs in a `calc`. `[design choice]`
 - A click shows the chain. Player sends an action: pressed, along this ray, at the time of the frame the person saw,
   addressed to the person's avatar's hand. Only Sim knows what lies under the ray, so Sim turns it into the trigger
   `Clicked` on the part hit. Actions go from Player to Sim; triggers fire inside Sim, on parts.
