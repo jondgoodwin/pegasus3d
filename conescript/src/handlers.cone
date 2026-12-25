@@ -1,0 +1,572 @@
+// Messages (Guide 2 C): `on NAME(params) { ... }` declares a message a part handles, and `part.verb(args);` in a handler
+// sends one. Sends are queued and run later in the order sent (the engine's Sim). The handlers are checked here, after
+// every part is read, so a send or a `var` may name what is written later. A mistake leaves out the handler it is in.
+//
+// A handler's parameters: a message of the world's own declares them as a function's are, `NAME: TYPE`. The messages the
+// engine sends are written as the manual writes them: `on created()`, `on clicked()` or `on clicked(by: v)`, and
+// `on entered(ZONE, by: v)`, where ZONE names a zone of the part or of a part inside it and `v` names the visitor, whose
+// player fields the handler may set.
+
+/// A parameter of a message of the world's own, as its handler declares it.
+pub struct HandlerParam {
+  /// The parameter's name, as a name number.
+  pub name: u32;
+  /// The type written for it, as a name number.
+  pub word: u32;
+  /// The type of the value it takes. A part (`part`) is `Ty.Shape`, as a field that holds one is.
+  pub ty: Ty;
+}
+
+/// One thing a handler does.
+pub enum HandlerStmt {
+  /// `name = value;`: sets a `var` field. A part is its slot, and `None` is -1.
+  pub struct Set {
+    /// The number of the field.
+    pub field: usize;
+    /// The value it is given.
+    pub value: Calc;
+  }
+  /// `v.name = value;` or `v.name = v.name + value;`: sets a player field of the visitor the message came from.
+  pub struct PlayerSet {
+    /// The number of the player field.
+    pub field: usize;
+    /// The value, or what is added.
+    pub value: Calc;
+    /// True if the value is added.
+    pub add: bool;
+  }
+  /// `part.verb(args);`: a send, by its number in `Understood.sends`.
+  Send(usize);
+}
+
+/// A handler, `on NAME(params) { ... }`, checked.
+pub struct HandlerInfo {
+  /// Where it is written.
+  pub at: Spot;
+  /// The slot of the part it is declared in.
+  pub slot: usize;
+  /// The message it handles, as a name number.
+  pub verb: u32;
+  /// For `entered`, the name of the zone, else `N_NONE`.
+  pub zone: u32;
+  /// For `entered`, the zones (`Understood.areas`) of that name in the part and the parts inside it.
+  pub areas: List[usize];
+  /// The name given to the visitor that sent the message (`by: v`), or `N_NONE`.
+  pub sender: u32;
+  /// The parameters of a message of the world's own.
+  pub params: List[HandlerParam];
+  /// What it does, in order.
+  pub body: List[HandlerStmt];
+  /// False if it is left out for a mistake.
+  pub live: bool;
+}
+
+/// A send in a handler.
+pub struct SendSite {
+  /// Where it is written.
+  pub at: Spot;
+  /// The slot of the sender, the part whose handler sends it.
+  pub slot: usize;
+  /// The message, as a name number.
+  pub verb: u32;
+  /// The part it goes to: a number (the part's slot), or one of the sender's parameters.
+  pub target: Calc;
+  /// The arguments, in the order the receiving handler declares its parameters.
+  pub args: List[Calc];
+  /// True if the verb is one of the action and event standard's: it is dropped in silence where no part answers it, and any
+  /// other verb, a world's own included, is told.
+  pub known: bool;
+}
+
+// A handler waiting to be checked: a copy of the behavior that stands for it
+struct PendingHandler {
+  slot: usize;
+  call: Expr;
+}
+
+const SAYS_CALC = "a calc is worked out from what it reads; a value a handler changes is a `var`";
+const SAYS_SEND_VALUE = "a message gives nothing back: send it on a line of its own in a handler";
+
+// The verbs of the action and event standard (the manual's actions.html and events.html), the ones the engine sends
+// (`created`, `clicked` and `entered`) among them
+fn standardVerb(c: &uni Checker, verb: u32) bool {
+  let text = c.names.text(verb);
+  text == "created" || text == "clicked" || text == "entered" || text == "struck" || text == "cameToRest"
+    || text == "hardLanding" || text == "arrived" || text == "joined" || text == "departed" || text == "refused"
+    || text == "overBudget" || text == "spoke" || text == "spawn" || text == "remove" || text == "say" || text == "show"
+    || text == "play" || text == "holdIntents" || text == "throw" || text == "sleep" || text == "wake" || text == "offer"
+}
+
+// The messages only the engine sends
+fn engineSends(c: &uni Checker, verb: u32) bool { verb == N_CREATED || verb == N_CLICKED || c.names.text(verb) == "entered" }
+
+fn typeNamed(word: u32) Option[Ty] {
+  if word == N_BOOL { return Some[Ty](Ty.Truth); }
+  if word == N_NUMBER || word == N_FRACTION { return Some[Ty](Ty.Pure); }
+  if word == N_LENGTH { return Some[Ty](Ty.Length); }
+  if word == N_ANGLE { return Some[Ty](Ty.Angle); }
+  if word == N_TURNRATE { return Some[Ty](Ty.TurnRate); }
+  if word == N_SPEED { return Some[Ty](Ty.Speed); }
+  if word == N_ACCELERATION { return Some[Ty](Ty.Acceleration); }
+  if word == N_DURATION { return Some[Ty](Ty.Duration); }
+  if word == N_PART { return Some[Ty](Ty.Shape); }
+  None
+}
+
+// A problem of a handler goes to 'later', which leaves no part out
+fn moveLater(c: &uni Checker, from: usize) {
+  var moved = List[Problem]();
+  while c.problems.len() > from {
+    match c.problems.pop() { case let Some(p) { moved.push(p); } case is None {} }
+  }
+  while moved.len() > 0usize {
+    match moved.pop() { case let Some(p) { c.later.push(p); } case is None {} }
+  }
+}
+
+fn withinSlot(c: &uni Checker, slot: usize, holder: usize) bool {
+  var s = slot;
+  while true {
+    if s == holder { return true; }
+    if s == 0usize { return false; }
+    s = c.nodes[s].parent;
+  }
+  false
+}
+
+// The handler for 'verb' that a message to the part at 'slot' reaches: the part's own, else the nearest holder's
+fn receiver(c: &uni Checker, slot: usize, verb: u32) Option[usize] {
+  var s = slot;
+  while true {
+    var i = 0usize;
+    while i < c.handlers.len() {
+      if c.handlers[i].live && c.handlers[i].verb == verb && c.handlers[i].slot == s { return Some[usize](i); }
+      i = i + 1usize;
+    }
+    if s == 0usize { break; }
+    s = c.nodes[s].parent;
+  }
+  None
+}
+
+// The declared parameters of the message, as a send is told them: `launch(size: number)`
+fn declared(c: &uni Checker, verb: u32, params: &List[HandlerParam]) String {
+  var s = String.from(c.names.text(verb));
+  s.append("(");
+  var i = 0usize;
+  while i < params.len() {
+    if i > 0usize { s.append(", "); }
+    s.append(c.names.text(params[i].name));
+    s.append(": ");
+    s.append(c.names.text(params[i].word));
+    i = i + 1usize;
+  }
+  s.append(")");
+  s
+}
+
+fn sameParams(a: &List[HandlerParam], b: &List[HandlerParam]) bool {
+  if a.len() != b.len() { return false; }
+  var i = 0usize;
+  while i < a.len() {
+    if a[i].name != b[i].name || a[i].word != b[i].word { return false; }
+    i = i + 1usize;
+  }
+  true
+}
+
+fn copyParams(l: &List[HandlerParam]) List[HandlerParam] {
+  var out = List[HandlerParam].withCapacity(l.len());
+  var i = 0usize;
+  while i < l.len() { out.push(HandlerParam(l[i].name, l[i].word, l[i].ty)); i = i + 1usize; }
+  out
+}
+
+// Which of the parameters of the handler being checked has this name
+fn argNamed(c: &uni Checker, name: u32) Option[usize] {
+  var i = 0usize;
+  while i < c.args.len() {
+    if c.args[i].name == name { return Some[usize](i); }
+    i = i + 1usize;
+  }
+  None
+}
+
+// The value of kind 'want' written in a handler: a formula, or for a part its slot, `None`, a field or a parameter
+fn handlerValue(c: &uni Checker, e: &Expr, want: Ty, slot: usize) Option[Calc] {
+  if want == Ty.Shape {
+    if isName(e, N_NOTHING) { return Some[Calc](Calc.Num(-1.)); }
+    match e {
+      case let Path(p) {
+        var field = false;
+        if p.names.len() == 1usize {
+          match argNamed(c, *p.names[0]) {
+            case let Some(i) {
+              if c.args[i].ty != Ty.Shape { c.failName(p.at, "'", *p.names[0], "' is not a part"); return None; }
+              return Some[Calc](Calc.Arg(i));
+            }
+            case is None {}
+          }
+          match c.fieldRead(*p.names[0], p.at, slot) { case let Some(f) { field = true; } case is None {} }
+        }
+        if !field {
+          match c.partOf(e, slot) { case let Some(s) { return Some[Calc](Calc.Num(f64.from(u64.from(s)))); } case is None { return None; } }
+        }
+      }
+      else {}
+    }
+  }
+  var reads = List[usize]();
+  var uses = List[usize]();
+  let zones = c.zoneReads.len();
+  let value = c.calc(e, want, slot, &uni reads, &uni uses);
+  if c.zoneReads.len() != zones {
+    while c.zoneReads.len() > zones { _ = c.zoneReads.pop(); }
+    c.fail(e.spot(), "a handler reads fields and numbers, not occupied(...), for now", "", "");
+    return None;
+  }
+  value
+}
+
+// Checks the header of a handler and keeps it, without what it does; false after a mistake
+fn handlerHeader(c: &uni Checker, call: &Expr, slot: usize) bool {
+  var verb = N_NONE;
+  var verbAt = call.spot();
+  var params: List[HandlerParam] = List[HandlerParam]();
+  var zone = N_NONE;
+  var sender = N_NONE;
+  var areas = List[usize]();
+  match call {
+    case let Call(k) {
+      match &k.args[0usize].value { case let Text(t) { verb = t.text; verbAt = t.at; } else {} }
+      var list = List[List[u32]]();
+      var spots = List[Spot]();
+      match &k.args[1usize].value {
+        case let Items(l) {
+          var i = 0usize;
+          while i < l.items.len() {
+            match &l.items[i] { case let Path(p) { list.push(copyNames(&p.names)); spots.push(p.at); } else {} }
+            i = i + 1usize;
+          }
+        }
+        else {}
+      }
+      let text = c.names.text(verb);
+      let entered = text == "entered";
+      let engine = verb == N_CREATED || verb == N_CLICKED || entered;
+      if !engine && (text == "struck" || text == "cameToRest" || text == "hardLanding" || text == "arrived" || text == "joined"
+          || text == "departed" || text == "refused" || text == "overBudget") {
+        c.failName(verbAt, "the engine does not send '", verb, "' yet");
+        return false;
+      }
+      if engine {
+        var first = 0usize;
+        if entered {
+          if list.len() != 2usize || list[0usize].len() != 1usize {
+            c.fail(verbAt, "'entered' is written on entered(zone, by: v)", "", "");
+            return false;
+          }
+          zone = *list[0usize][0usize];
+          first = 1usize;
+          var a = 0usize;
+          while a < c.areas.len() {
+            let zoneSlot = c.areas[a].slot;
+            if c.areas[a].name == zone && withinSlot(c, zoneSlot, slot) { areas.push(a); }
+            a = a + 1usize;
+          }
+          if areas.len() == 0usize {
+            c.failName(spots[0usize], "no zone named '", zone, "' is in this part or a part inside it");
+            return false;
+          }
+        }
+        if list.len() > first {
+          if verb == N_CREATED || list.len() != first + 1usize || list[first].len() != 2usize || *list[first][0usize] != N_BY {
+            c.fail(verbAt, if verb == N_CREATED { "'created' gives nothing: on created()" }
+              else if entered { "'entered' is written on entered(zone, by: v)" } else { "'clicked' is written on clicked() or on clicked(by: v)" }, "", "");
+            return false;
+          }
+          sender = *list[first][1usize];
+        }
+        else if entered {
+          c.fail(verbAt, "'entered' is written on entered(zone, by: v)", "", "");
+          return false;
+        }
+      }
+      else {
+        params = List[HandlerParam].withCapacity(list.len());
+        var i = 0usize;
+        while i < list.len() {
+          if list[i].len() != 2usize {
+            c.fail(spots[i], "a parameter is written NAME: TYPE, such as size: number", "", "");
+            return false;
+          }
+          let name = *list[i][0usize];
+          let word = *list[i][1usize];
+          match typeNamed(word) {
+            case let Some(ty) {
+              var k = 0usize;
+              while k < params.len() {
+                if params[k].name == name { c.failName(spots[i], "'", name, "' is a parameter twice"); return false; }
+                k = k + 1usize;
+              }
+              params.push(HandlerParam(name, word, ty));
+            }
+            case is None {
+              c.failName(spots[i], "a parameter's type is 'bool', 'number', 'fraction', 'length', 'angle', 'turnRate', 'speed', 'acceleration', 'duration' or 'part', not '", word, "'");
+              return false;
+            }
+          }
+          i = i + 1usize;
+        }
+      }
+    }
+    else { return false; }
+  }
+  var h = 0usize;
+  while h < c.handlers.len() {
+    if c.handlers[h].slot == slot && c.handlers[h].verb == verb && c.handlers[h].zone == zone {
+      c.failName(call.spot(), "this part has a handler for '", verb, "' already: a part handles a message once");
+      return false;
+    }
+    h = h + 1usize;
+  }
+  c.handlers.push(HandlerInfo(call.spot(), slot, verb, zone, areas, sender, params, List[HandlerStmt](), true));
+  true
+}
+
+// `name = value;`
+fn assignment(c: &uni Checker, args: &List[Arg], slot: usize, body: &uni List[HandlerStmt]) bool {
+  var names = List[u32]();
+  var at = args[0usize].value.spot();
+  match &args[0usize].value { case let Path(p) { names = copyNames(&p.names); } else {} }
+  if c.byName != N_NONE && names.len() == 2usize && *names[0usize] == c.byName {
+    var pf = 0usize;
+    match c.byField(&args[0usize].value, at) { case let Some(x) { pf = x; } case is None { return false; } }
+    match &args[1usize].value {
+      case let Number(n) { body.push(HandlerStmt.PlayerSet(pf, Calc.Num(n.value), false)); return true; }
+      case let Binary(b) {
+        if (b.op == '+' || b.op == '-') && c.isByPath(&b.operands[0usize]) {
+          var same = false;
+          match c.byField(&b.operands[0usize], at) { case let Some(y) { same = y == pf; } case is None { return false; } }
+          match &b.operands[1usize] {
+            case let Number(n) {
+              if same { body.push(HandlerStmt.PlayerSet(pf, Calc.Num(if b.op == '-' { 0. - n.value } else { n.value }), true)); return true; }
+            }
+            else {}
+          }
+        }
+      }
+      else {}
+    }
+    c.fail(args[1usize].value.spot(), "a player field is set to a number, or to itself plus or minus a number: v.f = v.f + 1, for now", "", "");
+    return false;
+  }
+  match c.member(&names, slot, at) {
+    case let Some(t) {
+      var derived = false;
+      var d = 0usize;
+      while d < c.derives.len() {
+        if c.derives[d].target.prop == t.prop && c.derives[d].target.index == t.index { derived = true; }
+        d = d + 1usize;
+      }
+      if derived || (t.prop == P_FIELD && (containsIndex(&c.calcFields, t.index) || containsIndex(&c.letFields, t.index))) {
+        c.fail(at, SAYS_CALC, "", "");
+        return false;
+      }
+      if t.prop != P_FIELD { c.fail(at, "a handler changes a `var`, not a built-in setting of a part, for now", "", ""); return false; }
+      let f = t.index;
+      let name = c.fields[f].name;
+      if !c.fields[f].mutable { c.failName(at, "'", name, "' is not a `var`: only a `var` can be changed"); return false; }
+      if c.fields[f].client { c.failName(at, "'", name, "' is kept by each visitor (lives: client), which a handler does not change yet"); return false; }
+      if c.fields[f].isText { c.failName(at, "'", name, "' holds text, which a handler does not change yet"); return false; }
+      let ty = c.fields[f].ty;
+      match handlerValue(c, &args[1usize].value, ty, slot) {
+        case let Some(v) { body.push(HandlerStmt.Set(f, v)); return true; }
+        case is None { return false; }
+      }
+    }
+    case is None { return false; }
+  }
+}
+
+// `part.verb(args);`
+fn send(c: &uni Checker, callee: &List[u32], args: &List[Arg], at: Spot, slot: usize, body: &uni List[HandlerStmt]) bool {
+  let verb = *callee[callee.len() - 1usize];
+  if engineSends(c, verb) {
+    c.failName(at, "only the browser sends '", verb, "': a world answers it with on, and cannot send it");
+    return false;
+  }
+  var names = List[u32]();
+  var i = 0usize;
+  while i + 1usize < callee.len() { names.push(*callee[i]); i = i + 1usize; }
+  var target: Calc = Calc.Num(0.);
+  var dynamic = false;
+  var to = 0usize;
+  if names.len() == 1usize && c.byName != N_NONE && *names[0usize] == c.byName {
+    c.failName(at, "a message to a visitor, '", c.byName, "', is not built yet");
+    return false;
+  }
+  var param: Option[usize] = None;
+  if names.len() == 1usize { param = argNamed(c, *names[0usize]); }
+  match param {
+    case let Some(p) {
+      if c.args[p].ty != Ty.Shape { c.failName(at, "'", c.args[p].name, "' is not a part"); return false; }
+      target = Calc.Arg(p);
+      dynamic = true;
+    }
+    case is None {
+      let path = Expr.Path(at, names);
+      match c.partOf(&path, slot) { case let Some(s) { to = s; } case is None { return false; } }
+      target = Calc.Num(f64.from(u64.from(to)));
+    }
+  }
+  // the handlers the message may reach: a part's own or a holder's, or, for a part not known until it runs, any
+  var wanted: Option[usize] = None;
+  if dynamic {
+    var k = 0usize;
+    while k < c.handlers.len() {
+      if c.handlers[k].live && c.handlers[k].verb == verb {
+        match wanted {
+          case let Some(w) {
+            if !sameParams(&c.handlers[w].params, &c.handlers[k].params) {
+              c.failName(at, "the parts that handle '", verb, "' take different parameters: send it to a part by its name");
+              return false;
+            }
+          }
+          case is None { wanted = Some[usize](k); }
+        }
+      }
+      k = k + 1usize;
+    }
+  }
+  else { wanted = receiver(c, to, verb); }
+  var values = List[Calc].withCapacity(args.len());
+  match wanted {
+    case let Some(w) {
+      var params = copyParams(&c.handlers[w].params);
+      var given = List[usize].withCapacity(params.len());   // for each parameter, the argument that gives it, or the number of arguments
+      var p = 0usize;
+      while p < params.len() { given.push(args.len()); p = p + 1usize; }
+      var a = 0usize;
+      var wrong = String();
+      while a < args.len() {
+        var place = a;
+        if args[a].label != N_NONE {
+          place = params.len();
+          p = 0usize;
+          while p < params.len() { if params[p].name == args[a].label { place = p; } p = p + 1usize; }
+        }
+        if place >= params.len() {
+          if args[a].label != N_NONE { wrong = String.from("there is no parameter '"); wrong.append(c.names.text(args[a].label)); wrong.append("'"); }
+          else { wrong = String.from("too many arguments"); }
+          break;
+        }
+        given.set(place, a);
+        a = a + 1usize;
+      }
+      p = 0usize;
+      while p < params.len() && wrong.len() == 0usize {
+        if *given[p] == args.len() { wrong = String.from("'"); wrong.append(c.names.text(params[p].name)); wrong.append("' is not given"); }
+        p = p + 1usize;
+      }
+      if wrong.len() > 0usize {
+        let want = declared(c, verb, &params);
+        c.fail(at, wrong.view(), ": the message is declared ", want.view());
+        return false;
+      }
+      p = 0usize;
+      while p < params.len() {
+        let before = c.problems.len();
+        match handlerValue(c, &args[*given[p]].value, params[p].ty, slot) {
+          case let Some(v) { values.push(v); }
+          case is None {
+            // the mistake is told, and then what the message takes
+            let want = declared(c, verb, &params);
+            if c.problems.len() > before { c.failName(at, "'", verb, "' is given the wrong value: the message is declared "); (&uni c.problems[c.problems.len() - 1usize]).message.append(want.view()); }
+            return false;
+          }
+        }
+        p = p + 1usize;
+      }
+    }
+    case is None {}       // nothing answers it: what it carries goes nowhere
+  }
+  body.push(HandlerStmt.Send(c.sends.len()));
+  let known = standardVerb(c, verb);
+  c.sends.push(SendSite(at, slot, verb, target, values, known));
+  true
+}
+
+// What the handler at 'h' does, checked
+fn handlerBody(c: &uni Checker, call: &Expr, h: usize) {
+  let slot = c.handlers[h].slot;
+  c.args = copyParams(&c.handlers[h].params);
+  c.byName = c.handlers[h].sender;
+  var body = List[HandlerStmt]();
+  var ok = true;
+  match call {
+    case let Call(k) {
+      match &k.args[2usize].value {
+        case let Items(l) {
+          body = List[HandlerStmt].withCapacity(l.items.len());
+          var i = 0usize;
+          while i < l.items.len() {
+            match &l.items[i] {
+              case let Call(st) {
+                if st.callee.len() == 1usize && c.names.text(*st.callee[0usize]) == N_ON_ASSIGN {
+                  if !assignment(c, &st.args, slot, &uni body) { ok = false; }
+                }
+                else if !send(c, &st.callee, &st.args, st.at, slot, &uni body) { ok = false; }
+              }
+              else {}
+            }
+            i = i + 1usize;
+          }
+        }
+        else {}
+      }
+    }
+    else {}
+  }
+  c.args = List[HandlerParam]();
+  c.byName = N_NONE;
+  let handler = &uni c.handlers[h];
+  handler.live = ok;
+  handler.body <-> body;
+}
+
+// Does a handler's body set a `var` or a player field, or does it only send?
+fn writesState(body: &List[HandlerStmt]) bool {
+  var i = 0usize;
+  while i < body.len() {
+    match &body[i] {
+      case is HandlerStmt.Send {}
+      else { return true; }
+    }
+    i = i + 1usize;
+  }
+  false
+}
+
+// Checks every handler read since 'since': the headers first, so a send may name a message a part declares later
+fn settleHandlers(c: &uni Checker, since: &Since) {
+  var pending = List[PendingHandler]();
+  pending <-> c.pendingHandlers;
+  var calls = List[Expr].withCapacity(pending.len());
+  var kept = List[usize].withCapacity(pending.len());   // the handler each kept call became
+  var i = 0usize;
+  while i < pending.len() {
+    let from = c.problems.len();
+    let n = c.handlers.len();
+    if handlerHeader(c, &pending[i].call, pending[i].slot) { kept.push(n); calls.push(fold(&pending[i].call, &List[Bound]())); }
+    moveLater(c, from);
+    i = i + 1usize;
+  }
+  i = 0usize;
+  while i < kept.len() {
+    let from = c.problems.len();
+    handlerBody(c, &calls[i], *kept[i]);
+    moveLater(c, from);
+    i = i + 1usize;
+  }
+}
