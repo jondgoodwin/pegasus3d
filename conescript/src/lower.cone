@@ -433,13 +433,81 @@ struct Lowering {
         self.calc(&parts[2usize]);
         self.cw.op(OP_END);
       }
+      case let Test(t) {
+        // a truth is 1 or 0: `!` is 1 - x, `&&` the product, `||` whether the sum is over 0; both sides are always worked out
+        if t.op == '!' {
+          self.cw.f64Const(1.);
+          self.calc(&t.parts[0usize]);
+          self.cw.op(OP_F64_SUB);
+        }
+        else {
+          self.calc(&t.parts[0usize]);
+          self.calc(&t.parts[1usize]);
+          if t.op == 'A' { self.cw.op(OP_F64_MUL); }
+          else if t.op == 'O' {
+            self.cw.op(OP_F64_ADD);
+            self.cw.f64Const(0.);
+            self.cw.op(OP_F64_GT);
+            self.cw.op(OP_F64_FROM_BOOL);
+          }
+          else {
+            self.cw.op(if t.op == '<' { OP_F64_LT } else if t.op == '>' { OP_F64_GT } else if t.op == 'l' { OP_F64_LE }
+              else if t.op == 'g' { OP_F64_GE } else if t.op == 'E' { OP_F64_EQ } else { OP_F64_NE });
+            self.cw.op(OP_F64_FROM_BOOL);
+          }
+        }
+      }
+      case let Held(h) {
+        self.cw.i64Const(i64.from(h.site));
+        self.calc(&h.parts[0usize]);
+        self.cw.f64Const(h.secs);
+        let sig = heldSignature(&uni self.cw.code.types);
+        let n = self.imp(NS_HOST, HOST_HELD, sig);
+        self.cw.opU(OP_IMPORT, n);
+      }
     }
+  }
+
+  // Works out each `held` of a formula, inner ones first, and drops the value: one in a side of an `if` that is not taken
+  // still starts, ends and keeps its time as what it watches changes
+  fn helds(self: &uni, c: &Calc) {
+    match c {
+      case let Choose(parts) { var i = 0usize; while i < parts.len() { self.helds(&parts[i]); i = i + 1usize; } }
+      case let Arith(a) { var i = 0usize; while i < a.parts.len() { self.helds(&a.parts[i]); i = i + 1usize; } }
+      case let Test(t) { var i = 0usize; while i < t.parts.len() { self.helds(&t.parts[i]); i = i + 1usize; } }
+      case let Held(h) {
+        self.helds(&h.parts[0usize]);
+        self.calc(c);
+        self.cw.op(OP_DROP);
+      }
+      else {}
+    }
+  }
+
+  // A trigger's units: the value it watches, and what it does as that becomes true (`b` 0) and false (`b` 1)
+  fn trigger(self: &uni, w: &Understood, n: usize) {
+    let none = List[u32]();
+    let sig = self.cw.code.types.sig(none.view(), &[TY_F64]);
+    let u = self.cw.beginUnit(sig, "when");
+    self.helds(&w.whens[n].cond);
+    self.calc(&w.whens[n].cond);
+    self.cw.endUnit();
+    self.cw.addEntry(ENTRY_DERIVE, u, ENTRY_WHEN_FLAG | u32.from(n), 0u32);
+    let then = self.beginHandler("then");
+    self.statements(w, &w.whens[n].then);
+    self.cw.endUnit();
+    self.cw.addEntry(ENTRY_HANDLER, then, ENTRY_WHEN_FLAG | u32.from(n), 0u32);
+    let otherwise = self.beginHandler("else");
+    self.statements(w, &w.whens[n].otherwise);
+    self.cw.endUnit();
+    self.cw.addEntry(ENTRY_HANDLER, otherwise, ENTRY_WHEN_FLAG | u32.from(n), 1u32);
   }
 
   fn derive(self: &uni, w: &Understood, d: usize) {
     let none = List[u32]();
     let sig = self.cw.code.types.sig(none.view(), &[TY_F64]);
     let u = self.cw.beginUnit(sig, "derive");
+    self.helds(&w.derives[d].calc);
     self.calc(&w.derives[d].calc);
     self.cw.endUnit();
     self.cw.addEntry(ENTRY_DERIVE, u, u32.from(d), 0u32);
@@ -467,9 +535,16 @@ struct Lowering {
   // send itself, so what a run sends is kept with what it sets and dropped with it if the run is stopped
   fn handler(self: &uni, w: &Understood, h: usize) {
     let u = self.beginHandler("on");
+    self.statements(w, &w.handlers[h].body);
+    self.cw.endUnit();
+    self.cw.addEntry(ENTRY_HANDLER, u, ENTRY_ON_FLAG | u32.from(h), 0u32);
+  }
+
+  // The statements of a handler's or a trigger's body, in order
+  fn statements(self: &uni, w: &Understood, body: &List[HandlerStmt]) {
     var k = 0usize;
-    while k < w.handlers[h].body.len() {
-      match &w.handlers[h].body[k] {
+    while k < body.len() {
+      match &body[k] {
         case let Set(s) {
           self.cw.i64Const(i64.from(s.field));
           self.calc(&s.value);
@@ -503,8 +578,6 @@ struct Lowering {
       }
       k = k + 1usize;
     }
-    self.cw.endUnit();
-    self.cw.addEntry(ENTRY_HANDLER, u, ENTRY_ON_FLAG | u32.from(h), 0u32);
   }
 
   // A pick-and-place rule: its actions in the order written
@@ -629,6 +702,14 @@ pub const HOST_ARG = "arg";
 pub const HOST_SEND_ARG = "send_arg";
 /// The name of the host import that sends a message: (i64 send, f64 the part's slot it goes to). It is queued, and runs after the handler returns.
 pub const HOST_SEND = "send";
+/// The flag set in the first number of an entry that holds a trigger's units (`when c { ... }`); the rest of that number is the
+/// trigger's place in `Understood.whens`. The entry of kind `ENTRY_DERIVE` gives the value it watches; the two of kind
+/// `ENTRY_HANDLER` are what it does, the second number 0 for becoming true and 1 for becoming false.
+pub const ENTRY_WHEN_FLAG = 0x20000000u32;
+/// The name of the host import behind `held(c, for: d)`: (i64 the number of the `held`, f64 `c` now, f64 `d` in seconds), giving 1 once `c` has been 1 for `d` on the world's clock and 0 otherwise.
+pub const HOST_HELD = "held";
+/// Gives the type number of the signature of `HOST_HELD`.
+pub fn heldSignature(tt: &uni TypeTable) u32 { tt.sig(&[TY_I64, TY_F64, TY_F64], &[TY_F64]) }
 /// Gives the type number of the signature of `HOST_SEND_ARG`: a value in, nothing out.
 pub fn sendArgSignature(tt: &uni TypeTable) u32 { let none = List[u32](); tt.sig(&[TY_F64], none.view()) }
 /// The name of the host import that makes the part a field holds glide to another part's place.
@@ -708,6 +789,11 @@ fn lowerSimOf(w: &Understood, only: u8) Code {
     while h < w.handlers.len() {
       if w.handlers[h].live && *w.alive[w.handlers[h].slot] { lw.handler(w, h); }
       h = h + 1usize;
+    }
+    var t = 0usize;
+    while t < w.whens.len() {
+      if w.whens[t].live && *w.alive[w.whens[t].slot] { lw.trigger(w, t); }
+      t = t + 1usize;
     }
     lowerSteps(&uni lw, w);           // step functions, steppers, place fields (steplower.cone; W148, for review)
   }

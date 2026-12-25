@@ -219,7 +219,13 @@ fn handlerValue(c: &uni Checker, e: &Expr, want: Ty, slot: usize) Option[Calc] {
   var reads = List[usize]();
   var uses = List[usize]();
   let zones = c.zoneReads.len();
+  let helds = c.heldSites;
   let value = c.calc(e, want, slot, &uni reads, &uni uses);
+  if c.heldSites != helds {
+    c.heldSites = helds;
+    c.fail(e.spot(), "a handler reads fields and numbers, not held(...), for now", "", "");
+    return None;
+  }
   if c.zoneReads.len() != zones {
     while c.zoneReads.len() > zones { _ = c.zoneReads.pop(); }
     c.fail(e.spot(), "a handler reads fields and numbers, not occupied(...), for now", "", "");
@@ -505,27 +511,7 @@ fn handlerBody(c: &uni Checker, call: &Expr, h: usize) {
   var body = List[HandlerStmt]();
   var ok = true;
   match call {
-    case let Call(k) {
-      match &k.args[2usize].value {
-        case let Items(l) {
-          body = List[HandlerStmt].withCapacity(l.items.len());
-          var i = 0usize;
-          while i < l.items.len() {
-            match &l.items[i] {
-              case let Call(st) {
-                if st.callee.len() == 1usize && c.names.text(*st.callee[0usize]) == N_ON_ASSIGN {
-                  if !assignment(c, &st.args, slot, &uni body) { ok = false; }
-                }
-                else if !send(c, &st.callee, &st.args, st.at, slot, &uni body) { ok = false; }
-              }
-              else {}
-            }
-            i = i + 1usize;
-          }
-        }
-        else {}
-      }
-    }
+    case let Call(k) { ok = statements(c, &k.args[2usize].value, slot, &uni body); }
     else {}
   }
   c.args = List[HandlerParam]();
@@ -533,6 +519,144 @@ fn handlerBody(c: &uni Checker, call: &Expr, h: usize) {
   let handler = &uni c.handlers[h];
   handler.live = ok;
   handler.body <-> body;
+}
+
+// The statements of a handler's or a trigger's body, checked and added to 'body'; false after a mistake
+fn statements(c: &uni Checker, items: &Expr, slot: usize, body: &uni List[HandlerStmt]) bool {
+  var ok = true;
+  match items {
+    case let Items(l) {
+      var i = 0usize;
+      while i < l.items.len() {
+        match &l.items[i] {
+          case let Call(st) {
+            if st.callee.len() == 1usize && c.names.text(*st.callee[0usize]) == N_ON_ASSIGN {
+              if !assignment(c, &st.args, slot, body) { ok = false; }
+            }
+            else if !send(c, &st.callee, &st.args, st.at, slot, body) { ok = false; }
+          }
+          else {}
+        }
+        i = i + 1usize;
+      }
+    }
+    else {}
+  }
+  ok
+}
+
+// Checks one `when`, written in the part at 'slot', and keeps it
+fn checkWhen(c: &uni Checker, call: &Expr, slot: usize) {
+  match call {
+    case let Call(k) {
+      var reads = List[usize]();
+      var uses = List[usize]();
+      uses.push(slot);
+      var cond = match c.calc(&k.args[0usize].value, Ty.Truth, slot, &uni reads, &uni uses) {
+        case let Some(f) { f }
+        case is None { return; }
+      };
+      var zoneReads = List[usize]();
+      occupiedIn(&cond, &uni zoneReads);
+      if zoneReads.len() > 0usize {
+        var zones = List[usize]();
+        if !c.zoneNumbers(&zoneReads, k.at, &uni zones, &uni uses) { return; }
+        cond = zonesIn(&cond, &zoneReads, &zones);
+      }
+      // the server works it out, where there is no `me`
+      var onClient = readsBy(&cond, false);
+      var i = 0usize;
+      while i < reads.len() { if c.fields[*reads[i]].client { onClient = true; } i = i + 1usize; }
+      if onClient {
+        c.fail(k.args[0usize].value.spot(), "a `when` is worked out on the server: what it watches cannot read me or a field that lives on a visitor's machine", "", "");
+        return;
+      }
+      var then = List[HandlerStmt]();
+      var otherwise = List[HandlerStmt]();
+      var ok = statements(c, &k.args[1usize].value, slot, &uni then);
+      if !statements(c, &k.args[2usize].value, slot, &uni otherwise) { ok = false; }
+      if ok { c.whens.push(WhenInfo(k.at, slot, cond, reads, uses, then, otherwise, 0u32, true)); }
+    }
+    else {}
+  }
+}
+
+// Checks every `when` read since the last check, then orders all the triggers of the world
+fn settleWhens(c: &uni Checker) {
+  var pending = List[PendingHandler]();
+  pending <-> c.pendingWhens;
+  var i = 0usize;
+  while i < pending.len() {
+    let from = c.problems.len();
+    checkWhen(c, &pending[i].call, pending[i].slot);
+    moveLater(c, from);
+    i = i + 1usize;
+  }
+  orderWhens(c);
+}
+
+// The one place the order triggers run in is decided: by the height of what each watches (a `var` is 0, and a `calc` or a
+// `held` one more than what it reads), and at one height by where each is written, then the order read
+fn orderWhens(c: &uni Checker) {
+  c.whenOrder.clear();
+  if c.whens.len() == 0usize { return; }
+  var heights = List[u32].withCapacity(c.fields.len());
+  var f = 0usize;
+  while f < c.fields.len() { heights.push(0u32); f = f + 1usize; }
+  var d = 0usize;
+  while d < c.deriveOrder.len() {
+    let n = *c.deriveOrder[d];
+    let target = c.derives[n].target;
+    if target.prop == P_FIELD { heights.set(target.index, heightOf(&c.derives[n].calc, &heights) + 1u32); }
+    d = d + 1usize;
+  }
+  var w = 0usize;
+  while w < c.whens.len() {
+    let h = heightOf(&c.whens[w].cond, &heights) + 1u32;
+    (&uni c.whens[w]).height = h;
+    // put in order by insertion: worlds hold few triggers, and they are mostly read in order
+    if c.whens[w].live {
+      c.whenOrder.push(w);
+      var k = c.whenOrder.len() - 1usize;
+      while k > 0usize && runsBefore(&c.whens[w], &c.whens[*c.whenOrder[k - 1usize]]) {
+        let before = *c.whenOrder[k - 1usize];
+        c.whenOrder.set(k, before);
+        k = k - 1usize;
+      }
+      c.whenOrder.set(k, w);
+    }
+    w = w + 1usize;
+  }
+}
+
+fn runsBefore(a: &WhenInfo, b: &WhenInfo) bool {
+  if a.height != b.height { return a.height < b.height; }
+  if a.at.file != b.at.file { return a.at.file < b.at.file; }
+  if a.at.line != b.at.line { return a.at.line < b.at.line; }
+  a.at.column < b.at.column
+}
+
+// How far a formula stands above the values nothing works out, given the height of each field
+fn heightOf(f: &Calc, heights: &List[u32]) u32 {
+  match f {
+    case let Field(n) { *heights[*n] }
+    case let Choose(parts) { heightOfAll(parts, heights) }
+    case let Arith(a) { heightOfAll(&a.parts, heights) }
+    case let Test(t) { heightOfAll(&t.parts, heights) }
+    case let Held(h) { heightOfAll(&h.parts, heights) + 1u32 }
+    else { 0u32 }
+  }
+}
+
+fn heightOfAll(parts: &List[Calc], heights: &List[u32]) u32 {
+  var top = 0u32;
+  var i = 0usize;
+  while i < parts.len() {
+    let h = heightOf(&parts[i], heights);
+    if h > top { top = h; }
+    i = i + 1usize;
+  }
+  top
 }
 
 // Does a handler's body set a `var` or a player field, or does it only send?
