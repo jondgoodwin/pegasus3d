@@ -1,4 +1,4 @@
-# Covers: pegasus/marketplace/*, pegasus/worlds/island/*
+# Covers: pegasus/marketplace/*, pegasus/worlds/island/*, conescript/src/expand.cone, conescript/src/imports.cone, conescript/src/worldfiles.cone, conescript/src/understand.cone, pegasuscore/src/loaderactor.cone, pegasuscore/src/worldfetch.cone
 # W650: the island made of marketplace items, and every item's try-it world (marketplace\*\*\try\try.ddd, found, not listed), open off
 # screen with 0 problems, 0 parts dropped, 0 parts left out and no picture that could not be read. One line each.
 #   pwsh -NoProfile -File pegasus\tools\marketplace-test.ps1      (needs pegasus.exe built, release)
