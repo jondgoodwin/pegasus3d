@@ -91,6 +91,9 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
       $picks.Whole = $true; $what += 'the check machinery: the whole default check'
       if ($p -like 'tools/pick-checks*') { [void]$picks.Tests.Add('tools/pick-checks-test.ps1'); $what += 'tools/pick-checks-test.ps1' }
       if ($p -in 'tools/checkhashes.py', 'tools/timedrun.py') { Add-Program 'guide'; $plain = $true; $what += "the guide browser's checks" }
+    } elseif ($p -like 'pegasus/marketplace/*' -or $p -like 'pegasus/worlds/island/*') {
+      $plain = $true   # (items and the island made of them: the test whose Covers line names them opens them)
+      if (-not $mine) { $picks.Whole = $true; $what += 'no test covers it: the whole default check' }
     } elseif ($p -like 'pegasus/worlds/*') {
       $rel = $p.Substring('pegasus/worlds/'.Length)
       $open = @()
