@@ -48,16 +48,25 @@ Changing a world's code reloads the world: the running instance ends and a new i
 - **Who may edit.** On a shared world the server Sim accepts edits only from a person with the privilege to edit that world. Recommended: an edit carries the person's standing with it, and a world's own rules cannot give themselves it.
 - **Editing by an AI companion.** Whether a companion edits through the person's tools and grants, or as a character of the world. Recommended: through a few tools, changing data rather than writing code in the live loop.
 
-## A local world follows its file (W450)
+## A local world follows its files (W450, W644)
 
-A world opened from a local `.ddd` file (never a server's or an https world) is looked at by Player about four times a second: a stat of
-the file, and, when its size or time changed (or it is under three seconds old, since the time counts whole seconds), a read of its text.
-A text that differs from the text the world has, and has held the same for 150 ms (so a half-saved file is never taken), makes Player run
+A world opened from a local `.ddd` file (never a server's or an https world) is followed by Player, which watches every file the world
+was read from: the main file, what it imports, however deep, the designs it `use`s, its materials' pictures and its portal cards'
+previews, including an imported file that is not there yet. The Loader, which reads them, tells Player the list
+(`BrowserSink.worldReads`), so there is no second rule for finding them; a reload takes the list afresh. A reading with a problem keeps
+the list from before and adds to it, so that mending a broken edit reloads.
+
+About four times a second each file gets a stat, and, when its size or time changed (or it is under three seconds old, since the time
+counts whole seconds, or it is being waited on), a read and a hash of its bytes. Once a hash differs from what the world has, and
+every file has held the same for 150 ms (so a half-saved file is never taken, and an edit of several files is one reload), Player runs
 its ordinary `reload`, which keeps the person's feet and yaw: no new process or window. Sim tells Player the text of the file after its own
-write (a move put down, an undo: `BrowserSink.wrote`), so the browser never reloads for its own write. What Player remembers is one world's
-text: a crossing into a world with a different address forgets it, so the first look takes that file as the world has it (going to
-another local world, or coming back to one whose file changed meanwhile, is not a change); a reload of the same world keeps it. `--no-watch` turns it off. The
-world's included files are not watched yet (the Loader does not record which local files it read).
+write (a move put down, an undo: `BrowserSink.wrote`), so the browser never reloads for its own write. What Player remembers is one
+world's files: a crossing into a world with a different address forgets them, so the first look takes them as the world has them (going
+to another local world, or coming back to one whose files changed meanwhile, is not a change); a reload of the same world keeps them.
+`--no-watch` turns it off.
+
+Not watched: files over the internet, a `.world` manifest's pieces (their hashes would refuse an edit), sounds, and state files. A file
+newly added to the list takes its first look as what the world has, so a save between the Loader's read and that look is not seen.
 
 ## What lives elsewhere
 
