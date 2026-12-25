@@ -319,6 +319,8 @@ pub actor Sim {
   /// A test switch: when it is true the simulation alters each snapshot after publishing it, so that the snapshot check
   /// can show it notices.
   mutateAfterPublish: bool; // the snapshot check's mutant (PEGASUS_MUTANT=mutate-snapshot)
+  /// A test switch (PEGASUS_TRACE_BODY): each solid part's body is told as it is made and moved.
+  traceBodies: bool;
   /// The snapshot the latest step published, if there is one.
   lastPublished: Option[Published];
   /// The state of connected play: a server's rows of clients, or a client's link, predictor and interpolator.
@@ -494,7 +496,7 @@ pub actor Sim {
   pub fn init(self: &new, role: u32, render: RenderSink, audio: AudioSink, loader: Loader, start: SimStart, mutant: bool) {
     let prep = start.prepared;
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
-      Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), Walker.make(Vec3(0., 0., 0.), EYE_HEIGHT), String(), 0u64, false, 0u64, 0., 0u64, mutant, None[Published],
+      Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), Walker.make(Vec3(0., 0., 0.), EYE_HEIGHT), String(), 0u64, false, 0u64, 0., 0u64, mutant, (libc.getenv("PEGASUS_TRACE_BODY") as usize) != 0usize, None[Published],
       NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
       PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Physics.none(), List[SolidMesh](), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied](), List[u64](), 0u64, List[Applied](), 0u64, 1u32, List[HeldPress](), SocketAddr.localhost(0u16), 0u64, false, false, 0i64, 0i64, 0u64, false, 0i64, PieceEdit.none());
   }
@@ -731,7 +733,13 @@ pub actor Sim {
       let tr = libc.getenv("PEGASUS_TRACE_PART");
       if (tr as usize) != 0usize { rules.traceFor(tr); }
     }
+    // W624: the image holds 0 on an axis of a part's place that a formula gives, so the formulas are worked out before the
+    // parts are declared and given bodies (a client runs none: it is shown the server's). PEGASUS_MUTANT=first-derive-late
+    // works them out after, which at-formula-test must catch
+    let lateDerive = mutantIs("first-derive-late");
+    if role != SIM_CLIENT && !lateDerive { self.workOut(); rules.slots.refresh(); }
     self.declareParts(&img.parts, person.feet);
+    if role != SIM_CLIENT && lateDerive { self.workOut(); rules.slots.refresh(); }
     var keys = List[ContentKey]();
     each p in &parts {
       let sk = simKeyOf(p.key, &p.levels);
@@ -746,7 +754,13 @@ pub actor Sim {
       // step sees each recovered part as changed and a joiner is told)
       var recovered = false;
       match &named { case var &Some(s) { recovered = true; } else {} }
-      each p in &parts { defined.push(if recovered { p.placement } else { self.placeOf(p) }); definedMat.push(p.material); definedLook.push(p.look); }
+      // (and a part a formula places or turns is where a client, which runs no formula, has it in its own copy.
+      // PEGASUS_MUTANT=formula-place-unsent takes where it stands, so a still one is never sent: at-formula-test must catch it)
+      let posed = if mutantIs("formula-place-unsent") { List[bool]() } else { rules.placedByFormula() };
+      each p in &parts {
+        let formula = usize.from(p.slot) < posed.len() && *posed[usize.from(p.slot)];
+        defined.push(if recovered || formula { p.placement } else { self.placeOf(p) }); definedMat.push(p.material); definedLook.push(p.look);
+      }
       net.tracker = PartTracker.make(&defined, &definedMat, &definedLook, mutantIs("delta-vs-sent"));
       haveImage = true;
     }
@@ -811,6 +825,7 @@ pub actor Sim {
         } else if phys.moves(id) {
           phys.movePart(id, at, STEP_SECONDS);
           any = true;
+          if traceBodies && phys.partSpeed(id) > 0.01 { self.tellBody("moving", i, &at, phys.partSpeed(id)); }
         }
       }
       i = i + 1usize;
@@ -834,8 +849,9 @@ pub actor Sim {
       while j < solidMeshes.len() {
         if solidMeshes[j].key == key {
           let t0 = Instant.now().nanos();
-          _ = phys.addPart(id, &spec, key, at, &solidMeshes[j].mesh, kin);
+          let made = phys.addPart(id, &spec, key, at, &solidMeshes[j].mesh, kin);
           phys.buildNs = phys.buildNs + (Instant.now().nanos() - t0);
+          if made && traceBodies { self.tellBody("made", i, &at, phys.partSpeed(id)); }
           return;
         }
         j = j + 1usize;
@@ -844,8 +860,16 @@ pub actor Sim {
     }
     let none = MeshShape.none();
     let t0 = Instant.now().nanos();
-    _ = phys.addPart(id, &spec, key, at, &none, kin);
+    let made = phys.addPart(id, &spec, key, at, &none, kin);
     phys.buildNs = phys.buildNs + (Instant.now().nanos() - t0);
+    if made && traceBodies { self.tellBody("made", i, &at, phys.partSpeed(id)); }
+  }
+
+  // The trace of a solid part's body (PEGASUS_TRACE_BODY): where it is, and how fast it is being moved
+  fn tellBody(self: &, what: &str, i: usize, at: &Mat4, speed: f32) {
+    let t = at.translation();
+    print <- "sim: step "; print <- step; print <- ", body "; print <- what; print <- ": "; printStr(parts[i].name.view());
+    print <- " at ("; printF(t.x); print <- ", "; printF(t.y); print <- ", "; printF(t.z); print <- "), speed "; printF(speed); print <- "\n";
   }
 
   /// Told by Player of an action, such as a pointer press. The next step admits it.
@@ -2634,17 +2658,7 @@ pub actor Sim {
   /// Derives, in dependency order, the values the world's derives define, then moves what is moving, such as a glide's
   /// step. A server also notes what changed for its clients.
   fn derive(self: &uni) {
-    // what the animators moved stands before the derives read it; the areas, then, say who is inside them
-    rules.slots.refresh();
-    // `me` is the person driven at this machine: a whole Sim's and a client Sim's own avatar. A server has no `me`: its areas
-    // are inside for the visitors it holds (`by: visitors`), and it runs only the derives that do not read `me`
-    if role == SIM_SERVER {
-      rules.senseNobody();
-      each r in &net.clients { if r.declared { rules.senseMore(r.person.feet + Vec3(0., EYE_HEIGHT, 0.)); } }
-    } else {
-      rules.sense(person.feet + Vec3(0., EYE_HEIGHT, 0.));
-    }
-    rules.deriveFor(step, role != SIM_SERVER, role != SIM_CLIENT);
+    self.workOut();
     self.applyTints();
     rules.slots.tick();
     rules.trace(step);
@@ -2662,6 +2676,22 @@ pub actor Sim {
         i = i + 1usize;
       }
     }
+  }
+
+  /// Senses who is inside the areas and runs the derives this Sim runs, in dependency order: a tint is left waiting for
+  /// `applyTints`.
+  fn workOut(self: &uni) {
+    // what the animators moved stands before the derives read it; the areas, then, say who is inside them
+    rules.slots.refresh();
+    // `me` is the person driven at this machine: a whole Sim's and a client Sim's own avatar. A server has no `me`: its areas
+    // are inside for the visitors it holds (`by: visitors`), and it runs only the derives that do not read `me`
+    if role == SIM_SERVER {
+      rules.senseNobody();
+      each r in &net.clients { if r.declared { rules.senseMore(r.person.feet + Vec3(0., EYE_HEIGHT, 0.)); } }
+    } else {
+      rules.sense(person.feet + Vec3(0., EYE_HEIGHT, 0.));
+    }
+    rules.deriveFor(step, role != SIM_SERVER, role != SIM_CLIENT);
   }
 
   /// Sets part `id` to the material key `key` from now on. Only that key changes, and it reaches Render in the next

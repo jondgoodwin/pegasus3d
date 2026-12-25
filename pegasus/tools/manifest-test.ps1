@@ -14,6 +14,9 @@
 # 8. the last file is slow: the parts of the files that are in are declared and drawn before it arrives, and the world's rules and
 #    derives start only after it ("sim: world ..., rules verified" comes after "bytes of world in"). PEGASUS_MUTANT=rules-early starts
 #    them with the first file, and makes (8) FAIL.
+# 9. the parts declared early stop before the first part whose place a formula gives (its own 'at:', or that of a part it is inside):
+#    a world with a part before, a formula part (in a second world, a group with such an 'at:' holding one) and a part after, its last
+#    file slow, declares only the part before early. PEGASUS_MUTANT=formula-place-early declares them all, and makes (9) FAIL.
 # Tests 2 and 3 use a fresh cache each: a file kept by its hash is never fetched, so a cache that held the right file would hide
 # the wrong one. PEGASUS_MUTANT=manifest-skip-hash makes (2) FAIL (the file is not left out). Prints PASS or FAIL for each; stops
 # the server. Exit 0 only if every test passed.
@@ -211,6 +214,47 @@ try {
       ($early -and $drawn -and $textIn -and $rules -and ($early -lt $textIn) -and ($drawn -lt $textIn) -and ($textIn -lt $rules) -and (& $okRun $joined))
   }
   finally { Stop-Process -Id $slow.Id -Force -ErrorAction SilentlyContinue }
+
+  # 9. formula places and the parts declared early. splitworld.py cuts one file a part; the comment after 'part after' makes that file
+  # longer than all before it, so a read of the first files is sure to take in the formula part and the one after (checked below by the
+  # longest such read), and the last file, the arrivals, is slow
+  $box = 'box(width: 1, height: 1, depth: 1), material: stone'
+  $place = '(2, 2 m + now(world) * 0.001 m, 495)'
+  $padding = @('  // ' + ('x' * 100)) * 200                  # about 21 KB
+  $cases = [ordered]@{
+    own = @("  part moved: $box, at: $place;")
+    inside = @("  part stand, at: $place {", "    part inner: $box, at: (0, 0, 0);", '  }') }
+  $earlyServed = Join-Path $served 'early'
+  foreach ($case in $cases.Keys) {
+    $source = Join-Path $tmp "early-$case.ddd"
+    $text = @('world early {', '  material stone: plain(srgb(150, 140, 130));', "  part before: $box, at: (0, 1, 495);") + $cases[$case] +
+      @("  part after: $box, at: (4, 1, 495);") + $padding + @('  folder arrivals { arrival start, at: (0, 0, 499), facing: (0, 0, -1); }', '}')
+    Set-Content -Path $source -Encoding ascii -Value $text
+    python (Join-Path $here 'splitworld.py') $source (Join-Path $earlyServed $case) early | Out-Null
+  }
+  $lastEarly = @(Get-Content (Join-Path $earlyServed 'own\early.world') | Where-Object { $_ -match '^early-' })[-1].Split(' ')[0]
+  $earlyOut = Join-Path $tmp 'early.out'
+  $heldServer = Start-Process python -ArgumentList (@('-u', (Join-Path $here 'worldserve.py'), $earlyServed, '--port', '0', '--mbit', $Mbit, '--latency-ms', $LatencyMs, '--delay', "$lastEarly=1500") + $tlsArgs) `
+    -RedirectStandardOutput $earlyOut -RedirectStandardError (Join-Path $tmp 'early.err') -PassThru -WindowStyle Hidden
+  try {
+    $earlyPort = 0
+    for ($i = 0; $i -lt 50 -and $earlyPort -eq 0; $i++) {
+      Start-Sleep -Milliseconds 100
+      if ((Test-Path $earlyOut) -and ((Get-Content $earlyOut -Raw) -match 'on (\d+)')) { $earlyPort = [int]$Matches[1] }
+    }
+    $env:PEGASUS_READ_TIMES = '1'
+    foreach ($case in $cases.Keys) {
+      $env:PEGASUS_MESH_CACHE = Join-Path $tmp "cache9$case"
+      $o = & $exe --world "${scheme}://127.0.0.1:$earlyPort/$case/early.world" --keys-from (Join-Path $earlyServed "$case\early.world") --steps 300 2>&1 | Out-String
+      $declared = @([regex]::Matches($o, 'arrival: (\d+) parts declared early') | ForEach-Object { [int]$_.Groups[1].Value })
+      $longest = (@([regex]::Matches($o, 'reader: prefix read of (\d+) bytes') | ForEach-Object { [int]$_.Groups[1].Value }) | Measure-Object -Maximum).Maximum
+      Check "a formula place ($case): a read of the first files took in the parts after it ($longest bytes)" ($longest -gt 20000)
+      Check "a formula place ($case): only the part before it is declared early (parts declared early, in turn: $($declared -join ', '))" `
+        ($declared.Count -eq 1 -and $declared[0] -eq 1 -and -not ($o -match 'read differently') -and (& $okRun $o))
+    }
+    Remove-Item Env:\PEGASUS_READ_TIMES
+  }
+  finally { Stop-Process -Id $heldServer.Id -Force -ErrorAction SilentlyContinue }
 }
 finally {
   Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
