@@ -1,13 +1,14 @@
 # Covers: pegasuscore/src/simslots.cone
 # A formula on a part's place (W624), driven. Headless: no window. Build first (pegasus\build.ps1 and pegasusserver\build.ps1).
-#   pwsh tools\at-formula-test.ps1 [-Mutant first-derive-late]
+#   pwsh tools\at-formula-test.ps1 [-Mutant first-derive-late|formula-place-unsent]
 # A. a whole run on the island: a solid part placed by the clock, one by a `var` and one by a `calc` on its zone. Each body is made where
 #    the formula puts it (none is moved there at a great speed), and a scripted visitor who walks into the zone and out again takes the
 #    calc's block up from 0.4 to 0.9 and back to 0.4 (PEGASUS_TRACE_BODY tells each body's place and speed).
 # B. a server and a client: a part whose formula place or formula turn stays still after load is at that place on the client.
 # C. a server with a store: after more than 60 steps a part placed by the clock has no offset and no place stored.
 # -Mutant runs every program with PEGASUS_MUTANT=NAME and the run must then FAIL: first-derive-late works the formulas out after the
-# parts are declared, so the bodies are made at the written 0 and jump.
+# parts are declared, so the bodies are made at the written 0 and jump; formula-place-unsent gives the server where a formula put a part
+# as the place a client already has, so B fails: the client is never told of a still one.
 param([string]$Mutant = '')
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path $here 'testenv.ps1')   # W408: the test window stays off the screen
