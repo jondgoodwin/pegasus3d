@@ -56,7 +56,7 @@ function Box($name, $at, $rest) { "  part ${name}: box(width: 1, height: 1, dept
 # brings them, after Sim's first value anyway)
 $solid = ', solid: box(width: 1, height: 1, depth: 1)'
 # (the block stands in a group on the beach, so its own line is the brief's: at: (0, 0.4 + hop, 0))
-$riser = "  part stand, at: (-19, 0, 497.6) {`n" + (Box 'riser' '(0, 0.4 + hop, 0)' "$solid {`n    calc hop: length = if occupied(nearby, by: visitors) { 0.5 m } else { 0 m };`n    zone nearby: sphere(radius: 0.8 m), at: (-3, 1.45, 0);`n  }") + "  }`n"
+$riser = "  part stand, at: (-19, 0, 497.6) {`n" + (Box 'riser' '(0, 0.4 + hop, 0)' ("$solid {`n    calc hop: length = if occupied(nearby, by: visitors) { 0.5 m } else { 0 m };`n    zone nearby: sphere(radius: 0.8 m), at: (-3, 1.45, 0);`n    calc inz: bool = occupied(nearby, by: visitors);`n  " + (Box 'flag' '(3, if inz { 3 } else { 0 }, 0)' "$solid;") + "  }")) + "  }`n"
 $clocked = Box 'clocked' '(-16, 2 m + now(world) * 0.001 m, 495)' "$solid;"
 $held = Box 'held' '(-28, base, 495)' "$solid { var base: length = 3 m; }"
 # (W652) a child of a group reads the world's own `var` on its line: it is followed, not put in as the world is read
@@ -91,6 +91,10 @@ foreach ($case in @(@('climbone', 'an ordinary child'), @('liftone', 'a copy'), 
   $last = @(Bodies 'moving' $name | Select-Object -Last 1)
   Check "$what reading the world's calc is made where it says and climbs after it" ($made.Count -ge 1 -and $last.Count -eq 1 -and (Near $made[0].y 3.0) -and $last[0].y -gt 3.2)
 }
+# (W652) a child reading a holder's bool that changes (the zone is taken, then left): it goes up 3 with the block's 0.9, and comes back
+$flags = @(Bodies 'made' 'flag') + @(Bodies 'moving' 'flag')
+$top = ($flags | Measure-Object y -Maximum).Maximum
+Check "a child reading its holder's bool follows it up and down again (first $($flags[0].y), top $top, last $($flags[-1].y))" ($flags.Count -ge 2 -and (Near $flags[0].y 0.4) -and (Near $top 3.9) -and (Near $flags[-1].y 0.4))
 $made = @(Bodies 'made' 'riser')
 $moves = @(Bodies 'moving' 'riser')
 $heights = @()
