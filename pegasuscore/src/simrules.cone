@@ -47,7 +47,11 @@ const RULE_ARGS = 11usize;
 // W591.
 /// The handle of the `held`s: the number of times the clock was read for one, then by `held` number two words, its state
 /// (HELD_IDLE, HELD_PENDING or HELD_DONE) and, while pending or done, the world time it began to hold, as f64 bits.
+/// A `since` is kept in the same table by its number, its second word the moment, as f64 bits, it was last asked for.
 const RULE_HELD = 12usize;
+// W592.
+/// The handle of the world's curves, the words `curveValue` reads.
+const RULE_CURVES = 13usize;
 /// A `held` whose formula is false.
 const HELD_IDLE = 0u64;
 /// A `held` whose formula is true and whose time has not passed.
@@ -279,6 +283,40 @@ fn hostHeld(hs: &mut RuleHandles, slots: &mut Array[u64]) bool {
   true
 }
 
+// W592. `since(m)` is read only while it can still change what reads it: past `limit` its answer can't, until m is
+// written again. It takes `held`'s table and words, so a waiting one runs its derive each step as a waiting `held` does.
+/// The import host.since: (`since` number, the moment m, the limit) gives the seconds since m on the world's clock, or
+/// infinity, for `never` and from `limit` on. The clock is read only while the answer can change.
+fn hostSince(hs: &mut RuleHandles, slots: &mut Array[u64]) bool {
+  let at = 1usize + 2usize * usize.from(slots[0usize]);
+  let bits = slots[1usize];
+  let moment = f64.fromBits(bits);
+  let limit = f64.fromBits(slots[2usize]);
+  while hs.payload(RULE_HELD).len() < at + 2usize { (&mut hs.data[RULE_HELD]).push(0u64); }
+  var state = *hs.payload(RULE_HELD)[at];
+  let done = state == HELD_DONE && *hs.payload(RULE_HELD)[at + 1usize] == bits;
+  var elapsed = f64.fromBits(0x7FF0000000000000u64);      // infinity
+  // written so that `never`, infinitely long ago, is done without a read
+  if !done && moment > f64.fromBits(0xFFF0000000000000u64) {
+    (&mut hs.data[RULE_HELD]).set(0usize, *hs.payload(RULE_HELD)[0usize] + 1u64);
+    let since = f64.fromBits(*hs.payload(RULE_NOW)[0usize]) - moment;
+    // a step's length is added to the clock as whole nanoseconds, as for a `held`
+    // the check's mutant `since-reads-on`: a finished `since` is never done, and goes on reading the clock
+    if since >= limit - 1.0e-6f64 && !mutantIs("since-reads-on") { state = HELD_DONE; } else { state = HELD_PENDING; elapsed = since; }
+  }
+  else { state = HELD_DONE; }
+  (&mut hs.data[RULE_HELD]).set(at, state);
+  (&mut hs.data[RULE_HELD]).set(at + 1usize, bits);
+  slots[0usize] = elapsed.bits();
+  true
+}
+
+/// The import host.curve: (curve number, time in seconds) gives the curve's value there.
+fn hostCurve(hs: &mut RuleHandles, slots: &mut Array[u64]) bool {
+  slots[0usize] = curveValue(hs.payload(RULE_CURVES), usize.from(slots[0usize]), f64.fromBits(slots[1usize])).bits();
+  true
+}
+
 /// The import host.child: replaces a slot number and an index with the slot of that part's k-th held part. It fails the
 /// run if there is no such part or it holds fewer parts.
 fn hostChild(hs: &mut RuleHandles, slots: &mut Array[u64]) bool {
@@ -353,6 +391,8 @@ fn clientImports() ImportTables[u8] {
   let o = occupiedSignature(&uni t.types);
   t.add(NS_HOST, HOST_OCCUPIED, o, false, 1u32, &hostOccupied);
   t.add(NS_HOST, HOST_OCCUPIED_ME, o, false, 1u32, &hostOccupied);
+  let cv = curveSignature(&uni t.types);
+  t.add(NS_HOST, HOST_CURVE, cv, false, 1u32, &hostCurve);
   t
 }
 
@@ -392,6 +432,9 @@ fn ruleImports() ImportTables[u8] {
   // W591: not an acting import: it stages nothing, and a derive or a trigger's value may ask it
   let hd = heldSignature(&uni t.types);
   t.add(NS_HOST, HOST_HELD, hd, false, 1u32, &hostHeld);
+  t.add(NS_HOST, HOST_SINCE, hd, false, 1u32, &hostSince);      // W592: `held`'s signature
+  let cv = curveSignature(&uni t.types);
+  t.add(NS_HOST, HOST_CURVE, cv, false, 1u32, &hostCurve);
   let sp = setPlaceSignature(&uni t.types);
   t.add(NS_HOST, HOST_SET_PLACE, sp, true, 1u32, &hostSetPlace);
   let spf = setPlaceFieldSignature(&uni t.types);
@@ -469,6 +512,7 @@ pub struct RuleHost {
         var held = List[u64]();
         held.push(0u64);
         hs.alloc(HANDLE_HOST, held);                                        // the `held`s (RULE_HELD)
+        hs.alloc(HANDLE_HOST, List[u64]());                                 // the curves (RULE_CURVES)
         var it = Interpreter.make();
         // PEGASUS_PROFILE_RULES set: the interpreter times its runs (W136); `profileReport` says what it found
         it.profiling = (libc.getenv("PEGASUS_PROFILE_RULES") as usize) != 0usize;
@@ -483,6 +527,14 @@ pub struct RuleHost {
     }
       }
     }
+  }
+
+  /// Gives the curves, as `curveWords` wrote them, that `host.curve` reads.
+  pub fn setCurves(self: &uni, words: &List[u64]) {
+    let c = &uni self.hs.data[RULE_CURVES];
+    c.clear();
+    var i = 0usize;
+    while i < words.len() { c.push(*words[i]); i = i + 1usize; }
   }
 
   /// Gives the arguments that the next handler run reads with `host.arg`.
@@ -991,6 +1043,7 @@ pub struct SimRules {
     match RuleHost.make(&behaviour.state, &behaviour.rendering, behaviour.fields.len(), r.areas.len(), applyOnTrap) {
       case let Ok(host) {
         var h = host;
+        h.setCurves(&behaviour.curves);
         var i = 0usize;
         while i < behaviour.fields.len() {
           h.setValue(i, behaviour.fields[i].value);
@@ -1100,12 +1153,12 @@ pub struct SimRules {
     whenPushes = whenPushes + 1u64;
   }
 
-  /// How many times the clock has been read for a `held`: none while none is pending.
+  /// How many times the clock has been read for a `held` or a `since`: none while none is waiting.
   pub fn heldReads(self: &) u64 {
     match &host { case let Some(h) { *h.hs.payload(RULE_HELD)[0usize] } else { 0u64 } }
   }
 
-  /// Whether one of the `held`s numbered in 'sites' is waiting for its time.
+  /// Whether one of the `held`s or `since`s numbered in 'sites' is waiting for its time.
   fn heldPending(self: &, sites: &List[u32]) bool {
     if sites.len() == 0usize { return false; }
     match &host {
