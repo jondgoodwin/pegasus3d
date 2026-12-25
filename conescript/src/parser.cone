@@ -166,6 +166,9 @@ pub enum Expr {
 
 /// The callee name of the behavior that stands for `on NAME(params) { ... }` (no world can write it).
 pub const N_ON_HANDLER = "on()";
+/// The callee name of the behavior that stands for `when c { ... } else { ... }` (no world can write it).
+pub const N_WHEN_HANDLER = "when()";
+
 /// The callee name of an assignment inside such a handler (no world can write it).
 pub const N_ON_ASSIGN = "on()=";
 
@@ -1119,6 +1122,16 @@ struct Parser['a] {
             case is None { self.bad(from, start); }
           }
         }
+        else if self.isName(N_WHEN) && self.opensWhen() {
+          match self.whenLine() {
+            case let Some(t) {
+              self.note(MarkKind.Behavior, N_WHEN, start);
+              behaviors.push(t);
+              self.advance();
+            }
+            case is None { self.bad(from, start); }
+          }
+        }
         else if self.isName(N_ZONE) && self.ahead.kind == TokKind.Name {
           match self.zoneLine() {
             case let Some(z) {
@@ -1210,7 +1223,51 @@ struct Parser['a] {
       else if !self.isSymbol(')') { self.fail("expected ',' or ')' after a parameter"); self.skipLine(); return None; }
     }
     self.advance();
-    if !self.isSymbol('{') { self.fail("expected '{' and what the part does"); self.skipLine(); return None; }
+    let body = match self.statementBlock("expected '{' and what the part does") { case let Some(b) { b } case is None { return None; } };
+    if self.kind() != TokKind.Newline { self.fail("expected the line's end after the handler"); self.skipLine(); return None; }
+    var args = List[Arg]();
+    args.push(Arg(N_NONE, Expr.Text(verbAt, verb)));
+    args.push(Arg(N_NONE, Expr.Items(at, params)));
+    args.push(Arg(N_NONE, Expr.Items(at, body)));
+    var callee = List[u32]();
+    callee.push(self.lex.names.intern(N_ON_HANDLER));
+    Some[Expr](Expr.Call(at, callee, args))
+  }
+
+  // Does the `when` at the current token open a trigger? Not where the word is a name given a value
+  fn opensWhen(self: &) bool {
+    let a = &self.ahead;
+    !(a.kind == TokKind.Newline || a.kind == TokKind.Symbol && (a.sym == ':' || a.sym == '=' || a.sym == '.'))
+  }
+
+  // when COND { stmts } [else { stmts }]: a trigger, the line's end left for the caller. It is kept as the call
+  // when()(COND, [stmts], [stmts]), a behavior the checker reads (N_WHEN_HANDLER names it, which no world can write); the
+  // second list is empty with no `else`. A statement is a handler's. None, the line skipped, after a mistake
+  fn whenLine(self: &uni) Option[Expr] {
+    let at = self.at();
+    self.advance();                                   // 'when'
+    let cond = match self.expr() { case let Some(e) { e } case is None { self.skipLine(); return None; } };
+    let then = match self.statementBlock("expected '{' and what happens when this becomes true") { case let Some(b) { b } case is None { return None; } };
+    var otherwise = List[Expr]();
+    // the older form, read by lines, may write `else` on the line after the '}'
+    if self.kind() == TokKind.Newline && self.ahead.kind == TokKind.Name && self.ahead.name == N_ELSE { self.advance(); }
+    if self.isName(N_ELSE) {
+      self.advance();
+      otherwise = match self.statementBlock("expected '{' and what happens when it becomes false") { case let Some(b) { b } case is None { return None; } };
+    }
+    if self.kind() != TokKind.Newline { self.fail("expected the line's end after the `when`"); self.skipLine(); return None; }
+    var args = List[Arg]();
+    args.push(Arg(N_NONE, cond));
+    args.push(Arg(N_NONE, Expr.Items(at, then)));
+    args.push(Arg(N_NONE, Expr.Items(at, otherwise)));
+    var callee = List[u32]();
+    callee.push(self.lex.names.intern(N_WHEN_HANDLER));
+    Some[Expr](Expr.Call(at, callee, args))
+  }
+
+  // '{', the statements of a handler or a trigger, and '}'; None, told, after a mistake
+  fn statementBlock(self: &uni, expected: &str) Option[List[Expr]] {
+    if !self.isSymbol('{') { self.fail(expected); self.skipLine(); return None; }
     self.advance();
     var body = List[Expr]();
     while !self.isSymbol('}') {
@@ -1221,14 +1278,7 @@ struct Parser['a] {
       }
     }
     self.advance();                                   // '}'
-    if self.kind() != TokKind.Newline { self.fail("expected the line's end after the handler"); self.skipLine(); return None; }
-    var args = List[Arg]();
-    args.push(Arg(N_NONE, Expr.Text(verbAt, verb)));
-    args.push(Arg(N_NONE, Expr.Items(at, params)));
-    args.push(Arg(N_NONE, Expr.Items(at, body)));
-    var callee = List[u32]();
-    callee.push(self.lex.names.intern(N_ON_HANDLER));
-    Some[Expr](Expr.Call(at, callee, args))
+    Some[List[Expr]](body)
   }
 
   // One statement of a handler, its ';' consumed; None, told, after a mistake
@@ -1742,9 +1792,25 @@ struct Parser['a] {
   }
 
   // Operators by how tightly they bind, loosest first: || then && then the
-  // comparisons, then + -, then * / %; each level's operands are the next's
+  // comparisons, then + -, then * / %; each level's operands are the next's.
+  // As Cone ranks them: a '!' where a comparison starts negates the whole of it
+  // (`!a == b` is `!(a == b)`), and there is one comparison: `a < b == c` is refused
   fn binary(self: &uni, level: u32) Option[Expr] {
     if level > 4u32 { return self.unary(); }
+    if level == 2u32 && self.pending.len() == 0usize && self.isSymbol('!') {
+      let notAt = self.at();
+      self.advance();
+      match self.binary(level) {
+        case let Some(e) {
+          let name = self.opName('!');
+          self.note(MarkKind.Operation, name, notAt);
+          var one = List[Expr]();
+          one.push(e);
+          return Some[Expr](Expr.Not(notAt, one));
+        }
+        case is None { return None; }
+      }
+    }
     let at = self.at();
     let start = self.startSpot();
     var left: Expr;
@@ -1770,6 +1836,10 @@ struct Parser['a] {
         }
         case is None { return None; }
       }
+      if level == 2u32 && self.kind() == TokKind.Symbol && opLevel(self.cur.sym) == level {
+        // told, and read on, so the rest of the line says nothing more
+        self.lex.problems.push(problem(self.at(), "one comparison at a time: put brackets round one, as in `(a < b) == c`"));
+      }
     }
     Some[Expr](left)
   }
@@ -1778,7 +1848,10 @@ struct Parser['a] {
   fn unary(self: &uni) Option[Expr] {
     if self.pending.len() > 0usize { return self.postfix(); }   // the token here follows a value already read
     if self.isSymbol('!') {
+      // a '!' that starts a condition is read by 'binary'; one met here is the operand of a tighter operator (`a == !b`),
+      // which Cone refuses: told, and read on, so the rest of the line says nothing more
       let at = self.at();
+      self.lex.problems.push(problem(at, "'!' starts a condition: put brackets round it here, as in `a == (!b)`"));
       self.advance();
       match self.unary() {
         case let Some(e) {
