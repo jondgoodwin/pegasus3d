@@ -79,9 +79,12 @@ desktop places the same card in the window (`menuDeskSheet`).
   a reopened menu shows); the world strip (the world's picture in a circle over its tile, its name and address) opens **Travel**;
   the person's circle opens **You**. The circle shows their picture (`personPicturePath()`) when it can be read, else the first
   letter of their name (`nameInitial`) on a colour the name chooses (`nameColour`).
-- **The beam** ends on whatever screen it meets (the menu, the portal list, a sheet, the keyboard), with a dot about 5 mm
+- **The beam** ends on whatever screen it meets (the menu, the portal list, a sheet, the keyboard), with a dot about 12 mm
   across at the menu's distance, drawn over the panel; a screen counts even when a part of the world is nearer. The point is
-  the one a press uses (`panelHit`).
+  the one a press uses (`panelHit`). Since the panels are painted over the world without depth, the beam is drawn a second
+  time over them: a flat strip 8 mm wide from 10 cm ahead of the hand to the dot, turned to face the eye
+  (`beamStripPlace`), in the colour the beam drawn with the world shows at the eye's exposure (`xrStripColour`: the headset
+  eye's tone mapping worked on the CPU, plus a fitted share for daylight on the beam's surface).
 - **Here:** "While you're here": Reload (every world; the menu shuts, and the person stays where they stand, except in a shared world,
   where the server places a person who joins at the arrival), Build (only for a world loaded from a local file) and Fly (only in
   Build mode). The world's own choices have no row yet, because a world can't declare them.
