@@ -23,6 +23,10 @@ $accExe = Join-Path $root 'accountservice\build\debug\accountservice.exe'
 $worlds = Join-Path $pg 'worlds'
 $fixtures = Join-Path $worlds '..\tools\fixtures'
 
+# a program not built fails the run: without it nothing is checked
+$missing = @($exe, $srvExe, $accExe | Where-Object { -not (Test-Path $_) })
+if ($missing) { $missing | ForEach-Object { Write-Output "FAIL: $_ is missing: build it first" }; exit 1 }
+
 $tmp = Join-Path $env:TEMP "gallery-player-test-$PID"
 $certs = Join-Path $tmp 'certs'
 New-Item -ItemType Directory -Force $tmp | Out-Null

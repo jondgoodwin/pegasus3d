@@ -3,17 +3,25 @@
 // reaches and keeps what waits to be run.
 //
 // THE ORDER. A handler's sends are staged with its writes, so a trapped handler sends nothing, and `settle` puts them on the
-// queue in the order made: they are run after the sender has returned, and in the order sent. `SimRules.deliver` runs the
-// queue in rounds, and a round's writes apply together when it ends (the one write rule, W192), so a later round reads what
-// an earlier one set, and the messages of one round read the world as that round began.
+// queue in the order made: they are run after the sender has returned, and in the order sent. `SimRules.deliver` runs one
+// message at a time and applies what it set before the next, so each reads what the one before it set. The queue goes in
+// rounds (a round is what waited when it began), which measure how long a chain of messages is. The engine's `clicked`,
+// `created` and `entered` wait in the same queue, for declared handlers only.
 
-/// The most rounds a chain of messages takes in one step, and the most messages one step runs. What is left is dropped.
+/// The most rounds a chain of messages takes in one step, and the most of a world's own sends one step runs. What is left is
+/// dropped. The engine's messages are not counted: there is one for a part that was made, clicked or entered.
 const MESSAGE_ROUNDS = 16usize;
 const MESSAGE_LIMIT = 256usize;
 
+// Which of the engine's messages one is; ENGINE_NONE for a world's send
+const ENGINE_NONE = 0u8;
+const ENGINE_ENTERED = 1u8;
+const ENGINE_CLICKED = 2u8;
+const ENGINE_CREATED = 3u8;
+
 /// One message waiting to be run.
 pub struct SimMessage {
-  /// The send that made it, by its number in the world's sends, or NO_UNIT for the engine's `entered`.
+  /// The send that made it, by its number in the world's sends, or NO_UNIT for one of the engine's.
   pub site: u32;
   /// The slot of the part it goes to.
   pub target: u32;
@@ -23,6 +31,7 @@ pub struct SimMessage {
   pub args: List[u64];
   /// The connection of the visitor it came from, or NO_BY.
   pub conn: u32;
+  engine: u8;       // which of the engine's messages, or ENGINE_NONE
 }
 
 /// A visitor's eye, for the zones it enters.
@@ -74,11 +83,13 @@ pub struct SimMessages {
   pub insides: List[bool];
   /// The list of the last round, empty, for the next to use.
   spare: List[SimMessage];
+  /// Whether the world declares a `created()` handler whose message is not yet queued.
+  createdDue: bool;
 
   /// Returns messages with no handlers and nothing waiting.
   pub fn none() SimMessages {
     SimMessages(HandlerDecls(), List[u32](), SendDecls(), List[SimMessage](), List[u32](), List[SaidUnknown](), List[ZonesOf](), false, 0u32,
-      List[EyeAt](), List[u32](), List[bool](), List[SimMessage]())
+      List[EyeAt](), List[u32](), List[bool](), List[SimMessage](), false)
   }
 
   /// Takes a world's handlers and sends, with the units of the handlers in the order given.
@@ -90,8 +101,10 @@ pub struct SimMessages {
     self.units <-> u;
     self.sends <-> s;
     self.watched.clear();
+    self.createdDue = false;
     var i = 0usize;
     while i < self.handlers.len() {
+      if self.handlers[i].verb.view() == "created" { self.createdDue = true; }
       var z = 0usize;
       while z < self.handlers[i].zones.len() {
         let zone = *self.handlers[i].zones[z];
@@ -143,7 +156,9 @@ pub struct SimMessages {
 
   /// Returns the unit that answers the message `m`, or None, saying once that a verb nobody knows was sent.
   pub fn answer(self: &uni, slots: &Slots, step: u64, m: &SimMessage) Option[u32] {
-    if m.site == NO_UNIT { return self.receiver(slots, "entered", m.target, m.zone); }
+    if m.engine == ENGINE_ENTERED { return self.receiver(slots, "entered", m.target, m.zone); }
+    if m.engine == ENGINE_CLICKED { return self.receiver(slots, "clicked", m.target, NO_UNIT); }
+    if m.engine == ENGINE_CREATED { return self.receiver(slots, "created", m.target, NO_UNIT); }
     let i = usize.from(m.site);
     if i >= self.sends.len() { return None; }
     let unit = self.receiver(slots, self.sends[i].verb.view(), m.target, NO_UNIT);
@@ -171,8 +186,41 @@ pub struct SimMessages {
   /// sends nothing.
   pub fn post(self: &uni, site: u32, target: f64, args: &List[u64], conn: u32) {
     if target < 0. { return; }
-    self.queue.push(SimMessage(site, u32.from(u64.from(target)), NO_UNIT, args.clone(), conn));
+    self.queue.push(SimMessage(site, u32.from(u64.from(target)), NO_UNIT, args.clone(), conn, ENGINE_NONE));
   }
+
+  /// Puts the engine's `clicked` on the queue, for a click on the part at `target` by the visitor `conn`. Returns false,
+  /// with nothing queued, if neither the part nor a holder declares a handler for it.
+  pub fn postClicked(self: &uni, slots: &Slots, target: u32, conn: u32) bool {
+    if self.receiver(slots, "clicked", target, NO_UNIT) is None { return false; }
+    self.queue.push(SimMessage(NO_UNIT, target, NO_UNIT, List[u64](), conn, ENGINE_CLICKED));
+    true
+  }
+
+  /// Puts the engine's `created` on the queue for each part that declares a handler for it, ahead of anything that waits,
+  /// so that a part's own runs before any other message to it. Sim calls this once, at the world's first step.
+  pub fn postCreated(self: &uni) {
+    self.createdDue = false;
+    let waiting = self.take();
+    var h = 0usize;
+    while h < self.handlers.len() {
+      if self.handlers[h].verb.view() == "created" {
+        self.queue.push(SimMessage(NO_UNIT, self.handlers[h].slot, NO_UNIT, List[u64](), NO_BY, ENGINE_CREATED));
+      }
+      h = h + 1usize;
+    }
+    var i = 0usize;
+    while i < waiting.len() {
+      let m = &waiting[i];
+      self.queue.push(SimMessage(m.site, m.target, m.zone, m.args.clone(), m.conn, m.engine));
+      i = i + 1usize;
+    }
+    self.giveBack(waiting);
+  }
+
+  /// Returns whether the world declares a `created()` handler whose message is not yet queued: until it is, no message
+  /// may run.
+  pub fn createdUnsent(self: &) bool { self.createdDue }
 
   /// Notes what each of `eyes` is inside, of the watched zones (`insides` holds, for each eye in order, one value per
   /// watched zone), and queues `entered` for each zone an eye is inside now and was not at the last step. A visitor no
@@ -196,7 +244,7 @@ pub struct SimMessages {
       while w < n {
         let here = *insides[e * n + w];
         if here && !*self.visitors[at].inside[w] {
-          self.queue.push(SimMessage(NO_UNIT, *zoneSlots[w], *self.watched[w], List[u64](), conn));
+          self.queue.push(SimMessage(NO_UNIT, *zoneSlots[w], *self.watched[w], List[u64](), conn, ENGINE_ENTERED));
         }
         (&uni self.visitors[at]).inside[w] = here;
         w = w + 1usize;

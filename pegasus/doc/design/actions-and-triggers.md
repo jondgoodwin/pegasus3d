@@ -104,9 +104,10 @@ The island is `C:\src\pegasus3d` master (`browser/src/`); the studio is the bran
   decided design are actions, events, subscriptions, behaviors and visitors.
 - **Pegasus's world has declared messages (W590).** `on NAME(params) { ... }` in a part's block declares a message the
   part handles, and a handler sends one as a method call, `part.verb(args);`. A send is queued, runs after the sender
-  returns, in the order sent, and gives nothing back; `fn` runs at once and returns a value. The engine sends the targeted
-  messages `clicked(by:)` to the clicked part, `created()`, and `entered(zone, by:)` to the zone's part; a world answers
-  them with `on` and cannot send them. `on(trigger, action)`, the older form, is still read and runs as before: its rules
+  returns, in the order sent, each seeing what the one before set, and gives nothing back; `fn` runs at once and returns a
+  value. A world's own message that no part answers is written to the log. The engine sends the targeted
+  messages `clicked(by:)` to the clicked part, `created()`, and `entered(zone, by:)` to the zone's part, through the same
+  queue; a world answers them with `on` and cannot send them. `on(trigger, action)`, the older form, is still read and runs as before: its rules
   run when the trigger happens, ahead of the queue, and are not lowered into it. How Sim runs the queue is in
   [Sim](../actors/sim.md), "What exists today".
 
