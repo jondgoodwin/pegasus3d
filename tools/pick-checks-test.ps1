@@ -66,6 +66,9 @@ Check 'a test script runs itself' @('pegasus/tools/b-test.ps1') 'Tests=b-test.ps
 Check 'a helper: the tests that name it' @('pegasus/tools/helper.py') 'Tests=b-test.ps1,window-away-check.ps1 Build=pegasus,server'
 Check 'a helper no test names' @('pegasus/tools/alone.py') 'Tests=window-away-check.ps1'
 Check 'a fixture, with a live test by hand' @('pegasus/tools/fixtures/f.ddd') 'Tests=a-test.ps1,window-away-check.ps1 ByHand=x-live-test.ps1 Build=pegasus'
+Check 'a marketplace item no test covers' @('pegasus/marketplace/s/i/i.ddd') "whole $all"
+Add-File 'pegasus/tools/m-test.ps1' "# Covers: pegasus/marketplace/*, pegasus/worlds/island/*`n& pegasus.exe"
+Check 'a marketplace item, or the island made of them: their test, not the whole check' @('pegasus/marketplace/s/i/i.ddd', 'pegasus/marketplace/s/i/picture.png', 'pegasus/worlds/island/island.ddd') 'Tests=m-test.ps1 Build=pegasus'
 Check 'an unknown path' @('pegasus/new-thing.txt') "whole $all"
 $acct = 'approved-live-test.ps1,device-live-test.ps1,register-live-test.ps1'
 Check 'pegasus source' @('pegasus/src/pegasus.cone') 'Checks=pegasus Build=pegasus'
