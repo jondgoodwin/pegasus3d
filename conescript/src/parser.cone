@@ -612,6 +612,26 @@ pub fn parseState(src: &Array[u8], names: &uni Names, problems: &uni List[Proble
 // The one form of 'if let' (W608), shown by every refusal near it
 const NEAR_FORM = "the form is: if let Some(n) = walkway.nearest(here, within: 16 m) { n.0 } else { 16 m }";
 
+// How deep a text may nest (W657). Whatever reads a world walks its tree by recursion on stacks of 1 MB, so what is deeper
+// than this is told and left out where the tree is made, never walked.
+//
+// MAX_NEST counts what stands inside what in an expression or a function: brackets, calls, `-` and `!`, the operators of a
+// sum (a long sum is a tall tree), 'else if' and the blocks of statements.
+/// The deepest an expression or a function's blocks may nest.
+pub const MAX_NEST = 100u32;
+// MAX_PART_NEST counts the parts (and loops) a part stands inside, under the world, designs put in place included.
+/// The most parts that may stand one inside another, under the world.
+pub const MAX_PART_NEST = 20u32;
+
+/// What a text nested past `limit` is told.
+pub fn tooDeep(at: Spot, limit: u32) Problem { Problem(at, tooDeepText(limit)) }
+
+fn tooDeepText(limit: u32) String {
+  var m = String.from("this is nested too deeply: at most ");
+  m.appendInt(i64.from(limit));
+  m
+}
+
 // Is this the callee the condition of an 'if let' is made as, a path of two of no name that no text spells?
 fn isNearCall(callee: &List[u32]) bool { callee.len() == 2usize && *callee[0usize] == N_NONE && *callee[1usize] == N_NONE }
 
@@ -630,6 +650,9 @@ struct Parser['a] {
   bound: List[u32];              // the names 'if let's bind, while their first values are read (W608)
   copyBlock: bool;               // the lines being read are a part's block, where a change may be written (W638)
   changes: List[Change];         // ... and the changes read in it
+  deep: u32;                     // how many unaries and statements are open, and ...
+  tall: u32;                     // ... the height of the tallest expression read since it was last set to 0 (W657)
+  holders: u32;                  // how many parts and loops are open
 
   // A mark from 'start' to the last byte consumed, or to 'end'; nothing unless recording
   fn note(self: &uni, kind: MarkKind, name: u32, start: Spot) { self.noteTo(kind, name, start, self.lastEnd); }
@@ -837,6 +860,18 @@ struct Parser['a] {
   // A part and the lines under it; None, all of it skipped, after a mistake
   // in its own line
   fn part(self: &uni) Option[PartDecl] {
+    if self.holders > MAX_PART_NEST {
+      self.lex.problems.push(tooDeep(self.at(), MAX_PART_NEST));
+      self.skipLine();
+      return None;
+    }
+    self.holders = self.holders + 1u32;
+    let read = self.partRead();
+    self.holders = self.holders - 1u32;
+    read
+  }
+
+  fn partRead(self: &uni) Option[PartDecl] {
     let at = self.at();
     let template = self.isName(N_TEMPLATE);
     let word = if !self.lex.newForm { 0u32 } else if template { N_PART } else { self.cur.name };
@@ -938,6 +973,18 @@ struct Parser['a] {
 
   // each NAME in EXPR {, the lines indented under it, and } on a line of its own
   fn loopDecl(self: &uni) Option[EachDecl] {
+    if self.holders > MAX_PART_NEST {
+      self.lex.problems.push(tooDeep(self.at(), MAX_PART_NEST));
+      self.skipLine();
+      return None;
+    }
+    self.holders = self.holders + 1u32;
+    let read = self.loopRead();
+    self.holders = self.holders - 1u32;
+    read
+  }
+
+  fn loopRead(self: &uni) Option[EachDecl] {
     let at = self.at();
     self.advance();                                   // 'each'
     if self.kind() != TokKind.Name { self.fail("expected the name each value is given"); self.skipLine(); return None; }
@@ -1467,7 +1514,14 @@ struct Parser['a] {
   // the position left where it was), at a block's '}', or after a mistake (failedHere set, the mistake told)
   fn statement(self: &uni, last: bool) Option[Stmt] {
     let start = self.at();
+    if self.deep > MAX_NEST {
+      self.lex.problems.push(tooDeep(start, MAX_NEST));
+      self.failedHere = true;
+      return None;
+    }
+    self.deep = self.deep + 1u32;
     var read = self.statementRead(last);
+    self.deep = self.deep - 1u32;
     if self.recording {
       match &read {
         case let Some(s) { self.note(if s.kind == STMT_EACH {MarkKind.Each} else {MarkKind.Statement}, s.name, start); }
@@ -1770,18 +1824,25 @@ struct Parser['a] {
   fn expr(self: &uni) Option[Expr] {
     let at = self.at();
     let start = self.startSpot();
+    let before = self.tall;
+    self.tall = 0u32;
     var low: Expr;
     match self.binary(0u32) {
       case let Some(e) { low = e; }
       case is None { return None; }
     }
-    if !self.isSymbol('R') && !self.isSymbol('L') { return Some[Expr](low); }
+    if !self.isSymbol('R') && !self.isSymbol('L') {
+      if before > self.tall { self.tall = before; }
+      return Some[Expr](low);
+    }
     let below = self.isSymbol('L');
     self.advance();
     match self.binary(0u32) {
       case let Some(high) {
         let name = self.opName(if below {'L'} else {'R'});
         self.note(MarkKind.Range, name, start);
+        self.tall = self.tall + 1u32;
+        if before > self.tall { self.tall = before; }
         var ends = List[Expr]();
         ends.push(low);
         ends.push(high);
@@ -1794,35 +1855,39 @@ struct Parser['a] {
   // Operators by how tightly they bind, loosest first: || then && then the
   // comparisons, then + -, then * / %; each level's operands are the next's.
   // As Cone ranks them: a '!' where a comparison starts negates the whole of it
-  // (`!a == b` is `!(a == b)`), and there is one comparison: `a < b == c` is refused
+  // (`!a == b` is `!(a == b)`), and there is one comparison: `a < b == c` is refused.
+  // One call takes every operator that binds as tightly as 'level' or tighter, so a bracket costs one frame here,
+  // not one for each level (W657)
   fn binary(self: &uni, level: u32) Option[Expr] {
-    if level > 4u32 { return self.unary(); }
-    if level == 2u32 && self.pending.len() == 0usize && self.isSymbol('!') {
-      let notAt = self.at();
-      self.advance();
-      match self.binary(level) {
-        case let Some(e) {
-          let name = self.opName('!');
-          self.note(MarkKind.Operation, name, notAt);
-          var one = List[Expr]();
-          one.push(e);
-          return Some[Expr](Expr.Not(notAt, one));
-        }
+    let at = self.at();
+    let start = self.startSpot();
+    let before = self.tall;
+    self.tall = 0u32;
+    var left: Expr;
+    if level <= 2u32 && self.pending.len() == 0usize && self.isSymbol('!') {
+      match self.negation() {
+        case let Some(e) { left = e; }
+        case is None { return None; }
+      }
+    } else {
+      match self.unary() {
+        case let Some(e) { left = e; }
         case is None { return None; }
       }
     }
-    let at = self.at();
-    let start = self.startSpot();
-    var left: Expr;
-    match self.binary(level + 1u32) {
-      case let Some(e) { left = e; }
-      case is None { return None; }
-    }
-    while self.kind() == TokKind.Symbol && opLevel(self.cur.sym) == level {
+    var height = self.tall;           // a chain of operators is a tree as tall as it is long
+    while self.kind() == TokKind.Symbol && opLevel(self.cur.sym) >= level && opLevel(self.cur.sym) < 5u32 {
       let op = self.cur.sym;
       self.advance();
-      match self.binary(level + 1u32) {
+      self.tall = 0u32;
+      match self.binary(opLevel(op) + 1u32) {
         case let Some(right) {
+          if self.tall > height { height = self.tall; }
+          height = height + 1u32;
+          if self.deep + height > MAX_NEST + 1u32 {
+            self.lex.problems.push(tooDeep(at, MAX_NEST));
+            return None;
+          }
           let name = self.opName(op);
           self.note(MarkKind.Operation, name, start);
           // W605: `1/2 m` is 1 divided by (2 m), as a unit binds to its number first; told, as a plain number over a unit is rarely meant
@@ -1836,16 +1901,65 @@ struct Parser['a] {
         }
         case is None { return None; }
       }
+      if opLevel(op) == 2u32 && self.kind() == TokKind.Symbol && opLevel(self.cur.sym) == 2u32 {
+        // told, and read on, so the rest of the line says nothing more
+        self.lex.problems.push(problem(self.at(), "one comparison at a time: put brackets round one, as in `(a < b) == c`"));
+      }
       if level == 2u32 && self.kind() == TokKind.Symbol && opLevel(self.cur.sym) == level {
         // told, and read on, so the rest of the line says nothing more
         self.lex.problems.push(problem(self.at(), "one comparison at a time: put brackets round one, as in `(a < b) == c`"));
       }
     }
+    self.tall = if before > height { before } else { height };
     Some[Expr](left)
   }
 
-  // -a, !a; a negative number is folded into the number
+  // A '!' where a comparison starts, and the comparison after it, which it negates. It doesn't pass through 'unary', so
+  // its depth and height are counted here (W657)
+  fn negation(self: &uni) Option[Expr] {
+    if self.deep > MAX_NEST {
+      self.lex.problems.push(tooDeep(self.at(), MAX_NEST));
+      return None;
+    }
+    let at = self.at();
+    self.advance();
+    let before = self.tall;
+    self.tall = 0u32;
+    self.deep = self.deep + 1u32;
+    let read = self.binary(2u32);
+    self.deep = self.deep - 1u32;
+    self.tall = self.tall + 1u32;
+    if before > self.tall { self.tall = before; }
+    match read {
+      case let Some(e) {
+        let name = self.opName('!');
+        self.note(MarkKind.Operation, name, at);
+        var one = List[Expr]();
+        one.push(e);
+        Some[Expr](Expr.Not(at, one))
+      }
+      case is None { None }
+    }
+  }
+
+  // Every nesting of a value passes through here once, so here the depth and the height are counted (W657)
   fn unary(self: &uni) Option[Expr] {
+    if self.deep > MAX_NEST {
+      self.lex.problems.push(tooDeep(self.at(), MAX_NEST));
+      return None;
+    }
+    let before = self.tall;
+    self.tall = 0u32;
+    self.deep = self.deep + 1u32;
+    let read = self.unaryRead();
+    self.deep = self.deep - 1u32;
+    self.tall = self.tall + 1u32;
+    if before > self.tall { self.tall = before; }
+    read
+  }
+
+  // -a, !a; a negative number is folded into the number
+  fn unaryRead(self: &uni) Option[Expr] {
     if self.pending.len() > 0usize { return self.postfix(); }   // the token here follows a value already read
     if self.isSymbol('!') {
       // a '!' that starts a condition is read by 'binary'; one met here is the operand of a tighter operator (`a == !b`),
@@ -2232,7 +2346,19 @@ struct Parser['a] {
   fn otherValue(self: &uni, at: Spot, parts: List[Expr]) Option[Expr] {
     if !self.isName(N_ELSE) { self.fail("an 'if' that gives a value needs 'else' and the other value in { }"); return None; }
     self.advance();
-    let other = if self.isName(N_IF) { self.choice() } else { self.braced() };
+    var other: Option[Expr] = None;
+    if self.isName(N_IF) {
+      // the next of an 'else if' chain nests in this one without passing through 'unary'
+      if self.deep > MAX_NEST {
+        self.lex.problems.push(tooDeep(self.at(), MAX_NEST));
+        return None;
+      }
+      self.deep = self.deep + 1u32;
+      other = self.choice();
+      self.deep = self.deep - 1u32;
+      self.tall = self.tall + 1u32;
+    }
+    else { other = self.braced(); }
     var all = parts;
     match other {
       case let Some(e) { all.push(e); }
@@ -2246,7 +2372,7 @@ struct Parser['a] {
 // A parser at the lexer's first token, recording nothing
 fn parserOn(lx: Lexer['a]) Parser['a] {
   let none = Spot(1u32, 1u32, lx.file);
-  var p = Parser(lx, token(TokKind.End, none), token(TokKind.End, none), false, List[Expr](), false, List[Mark](), none, none, false, List[u32](), false, List[Change]());
+  var p = Parser(lx, token(TokKind.End, none), token(TokKind.End, none), false, List[Expr](), false, List[Mark](), none, none, false, List[u32](), false, List[Change](), 0u32, 0u32, 0u32);
   p.cur = p.lex.next();
   p.ahead = p.lex.next();
   p
