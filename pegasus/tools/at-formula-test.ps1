@@ -5,7 +5,8 @@
 #    the formula puts it (none is moved there at a great speed), and a scripted visitor who walks into the zone and out again takes the
 #    calc's block up from 0.4 to 0.9 and back to 0.4 (PEGASUS_TRACE_BODY tells each body's place and speed). (W652) Also parts whose line
 #    reads a value from outside them: a child of a group, a copy, a design's part, a path, a calc under a copy, and a child of the block
-#    that follows its holder's bool.
+#    that follows its holder's bool. (W656) And a child of a group whose `at:` and `rotation:` multiply the world's `var` number: it moves
+#    and turns when the walk into the zone sets the number.
 # B. a server and a client: a part whose formula place or formula turn stays still after load is at that place on the client, and
 #    (W649) its solid body is made there once, after the first shared snapshot, and is never moved.
 # C. a server with a store: after more than 60 steps a part placed by the clock has no offset and no place stored.
@@ -65,7 +66,7 @@ $held = Box 'held' '(-28, base, 495)' "$solid { var base: length = 3 m; }"
 $gate = "  var raised: bool = true;`n  part gate, at: (-20, 0, 493) {`n" + (Box 'leaf' '(0, if raised { 3 } else { 1 }, 0)' "$solid;") + "  }`n"
 # (W656) a child of a group reads the world's own `var` number in its place and its turn: the visitor's walk into the riser's zone
 # makes it 2, so the slider goes 1 m along x and turns from 90 to 180 degrees, its own child going round with it
-$door = "  var open: number = 1;`n  part door, at: (-12, 0, 493) {`n" + (Box 'slider' '(open * 1 m, 5, 0)' ", rotation: rotation(open * 90 deg)$solid {`n  " + (Box 'tip' '(2, 0, 0)' "$solid;") + "  }") + "  }`n"
+$door = "  var open: number = 1;`n  part door, at: (-12, 0, 493) {`n" + (Box 'slider' '(open * 1 m, 5, 0)' (", rotation: rotation(open * 90 deg)$solid {`n  " + (Box 'tip' '(2, 0, 0)' "$solid;") + "  }")) + "  }`n"
 # ... and follows it as it changes, on an ordinary child, a copy and a part inside a design: a world 'calc' climbs 0.1 m a second
 $climbers = "  calc rise: length = 3 m + now(world) * 0.1 m;`n  template tile: box(width: 1, height: 1, depth: 1), material: stone;`n  template pair {`n  " + (Box 'stepone' '(9, rise, 0)' "$solid;") + "  }`n  part yard, at: (-20, 0, 489) {`n" + (Box 'climbone' '(3, rise, 0)' "$solid;") + "    part liftone: tile, at: (5, rise, 0)$solid;`n    part d: pair;`n    part post {`n      calc up: length = 3 m + now(world) * 0.1 m;`n    }`n" + (Box 'bypath' '(11, post.up, 0)' "$solid;") + "    part lifttwo: tile, at: (13, 0, 0)$solid {`n      calc own: length = rise;`n  " + (Box 'undercalc' '(0, own, 0)' "$solid;") + "    }`n  }`n"
 $whole = Write-World 'atwhole' ($island + $clocked + $held + $riser + $gate + $door + $climbers)
