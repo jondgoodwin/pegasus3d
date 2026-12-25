@@ -185,16 +185,19 @@ $env:PEGASUS_MESH_HASHES = ''
 $r = Open-World (Join-Path $dir 'rule-changes\w.ddd') 'rule' -steps 60
 Check "a rule across pieces: ok, no problem told, no step stopped" ($r.code -eq 0 -and $r.problems.Count -eq 0 -and $r.out -notmatch 'step function was stopped')
 $d = @{}
+$taken = 0
 foreach ($name in 'changes', 'stands') {
   foreach ($after in 420, 720) {
     $env:PEGASUS_MESH_CACHE = Join-Path $dir 'cache-rule'
     $bmp = Join-Path $dir "rule-$name-$after.bmp"
-    $out = & $exe --world (Join-Path $dir "rule-$name\w.ddd") --no-audio --shot $bmp --shot-view $gaugeView --shot-after $after 2>&1 | Out-String
+    Remove-Item $bmp -ErrorAction SilentlyContinue                   # (a kept folder holds the last run's)
+    $out =& $exe --world (Join-Path $dir "rule-$name\w.ddd") --no-audio --shot $bmp --shot-view $gaugeView --shot-after $after 2>&1 | Out-String
     Set-Content -Path (Join-Path $dir "rule-$name-$after.txt") -Value $out
+    if (Test-Path $bmp) { $taken++ }
   }
   $d[$name] = Differing-Above (Join-Path $dir "rule-$name-420.bmp") (Join-Path $dir "rule-$name-720.bmp")
 }
-Check "a rule in one piece follows a var of the next when it changes (pixels differing: $($d.changes); with the var standing: $($d.stands))" ($d.changes -gt 5000 -and $d.stands -lt 500 -and @(Get-ChildItem $dir -Filter 'rule-*.bmp').Count -eq 4)
+Check "a rule in one piece follows a var of the next when it changes (pixels differing: $($d.changes); with the var standing: $($d.stands))" ($d.changes -gt 5000 -and $d.stands -lt 500 -and $taken -eq 4)
 
 # ---- acceptance 3, 5 and 7: mistakes told once each with file and line, and the rest runs
 Save 'bad\market\walled.ddd' "  part w: box(width: size, height: 1, depth: 1), material: matte(color(0.7, 0.6, 0.5));"
