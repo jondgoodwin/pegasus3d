@@ -4,7 +4,8 @@
 # worlds, one item placed three times; two items with the same names and their own wood.png keep their own; an item imported by two
 # files is read once; two main files in one folder open as two worlds; each mistake of an import is told once with its file and
 # line and the rest runs; a world with imports is refused, once, where it is not opened yet (served, visited, over https, with a
-# state file, edited, a folder). The names and walls are also in the reader's tests (conescript\tests\files.cone).
+# state file, edited, a folder). A step rule in one piece follows a var of its neighbour when it changes, and a world from the web
+# may not name a picture above its own folder. The names and walls are also in the reader's tests (conescript\tests\files.cone).
 #   pwsh tools\import-test.ps1 [-Keep DIR]
 # Needs pegasus.exe and pegasusserver.exe built (release).
 param([string]$Keep = '')
@@ -164,6 +165,31 @@ $s = Open-World (Join-Path $dir 'shared\worlds\w\w.ddd') 'shared'
 Check "an item imported by an item and by the world: ok, $($s.parts) parts" (Good $s)
 Check "read once: two files imported, tower.ddd once" ((Count $s.out 'loader: imported ') -eq 2 -and (Count $s.out 'loader: imported ../../market/tower/tower.ddd') -eq 1)
 Check "drawn in both places: the floor, the house's body and its tower, and the world's tower" ($s.parts -eq 4)
+
+# ---- acceptance 3: a rule in one piece reads a var in a neighbouring piece, and follows it when it changes: the gauge's step rule
+# rises once the hearth's var passes a half, which the hearth's own rule does after 8 s of the world's clock (or never, in the
+# control, where the pictures of the same two steps must not differ). Both shots come after the key hints have faded.
+$gaugeView = '150,100,0,150,30,-200,40'
+foreach ($c in @(@('changes', '8'), @('stands', '100000'))) {
+  $name = $c[0]
+  Save "rule-$name\hearth.ddd" "part grate: box(width: 0.4, height: 0.4, depth: 0.4), material: matte(color(0.8, 0.2, 0.2)), at: (-2, 0, -2) {`n  field fire: place = (0.05, 0, 0), mutable: true;`n}`nfn heat(p: part, dt: duration) bool {`n  if now > $($c[1]) { set(p.fire, (1, 0, 0)); }`n  true`n}`non(created, start(stepAnimator(grate, step: heat)));"
+  Save "rule-$name\gauge.ddd" "part gauge: box(width: 0.8, height: 0.8, depth: 0.8), material: matte(color(0.9, 0.9, 0.9)), at: (1.5, 0, -2);`nfn follow(g: part, dt: duration) bool {`n  if hearth.grate.fire.x > 0.5 { set(g.place, (1.5, 1, -2)); }`n  true`n}`non(created, start(stepAnimator(gauge, step: follow)));"
+  Save "rule-$name\w.ddd" "world w {`n$floor`n$sun`n  import `"hearth`";`n  import `"gauge`";`n$arrive`n}"
+}
+$env:PEGASUS_MESH_HASHES = ''
+$r = Open-World (Join-Path $dir 'rule-changes\w.ddd') 'rule' -steps 60
+Check "a rule across pieces: ok, no problem told, no step stopped" ($r.code -eq 0 -and $r.problems.Count -eq 0 -and $r.out -notmatch 'step function was stopped')
+$d = @{}
+foreach ($name in 'changes', 'stands') {
+  foreach ($after in 420, 720) {
+    $env:PEGASUS_MESH_CACHE = Join-Path $dir 'cache-rule'
+    $bmp = Join-Path $dir "rule-$name-$after.bmp"
+    $out = & $exe --world (Join-Path $dir "rule-$name\w.ddd") --no-audio --shot $bmp --shot-view $gaugeView --shot-after $after 2>&1 | Out-String
+    Set-Content -Path (Join-Path $dir "rule-$name-$after.txt") -Value $out
+  }
+  $d[$name] = Differing (Join-Path $dir "rule-$name-420.bmp") (Join-Path $dir "rule-$name-720.bmp")
+}
+Check "a rule in one piece follows a var of the next when it changes (pixels differing: $($d.changes); with the var standing: $($d.stands))" ($d.changes -gt 5000 -and $d.stands -ge 0 -and $d.stands -lt 500)
 
 # ---- acceptance 3, 5 and 7: mistakes told once each with file and line, and the rest runs
 Save 'bad\market\walled.ddd' "  part w: box(width: size, height: 1, depth: 1), material: matte(color(0.7, 0.6, 0.5));"
