@@ -102,6 +102,13 @@ The island is `C:\src\pegasus3d` master (`browser/src/`); the studio is the bran
   being's verbs with `action(...)` and receives them as triggers; "message" is a named typed value sent between
   parts. `[differs: one structure, and a trigger is a stimulus with its response]` The pages that change with the
   decided design are actions, events, subscriptions, behaviors and visitors.
+- **Pegasus's world has declared messages (W590).** `on NAME(params) { ... }` in a part's block declares a message the
+  part handles, and a handler sends one as a method call, `part.verb(args);`. A send is queued, runs after the sender
+  returns, in the order sent, and gives nothing back; `fn` runs at once and returns a value. The engine sends the targeted
+  messages `clicked(by:)` to the clicked part, `created()`, and `entered(zone, by:)` to the zone's part; a world answers
+  them with `on` and cannot send them. `on(trigger, action)`, the older form, is still read and runs as before: its rules
+  run when the trigger happens, ahead of the queue, and are not lowered into it. How Sim runs the queue is in
+  [Sim](../actors/sim.md), "What exists today".
 
 ## Pegasus's menu choices are named actions (W584)
 
