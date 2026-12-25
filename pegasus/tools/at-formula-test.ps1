@@ -58,14 +58,17 @@ function Box($name, $at, $rest) { "  part ${name}: box(width: 1, height: 1, dept
 # brings them, after Sim's first value anyway)
 $solid = ', solid: box(width: 1, height: 1, depth: 1)'
 # (the block stands in a group on the beach, so its own line is the brief's: at: (0, 0.4 + hop, 0))
-$riser = "  part stand, at: (-19, 0, 497.6) {`n" + (Box 'riser' '(0, 0.4 + hop, 0)' ("$solid {`n    calc hop: length = if occupied(nearby, by: visitors) { 0.5 m } else { 0 m };`n    zone nearby: sphere(radius: 0.8 m), at: (-3, 1.45, 0);`n    calc inz: bool = occupied(nearby, by: visitors);`n  " + (Box 'flag' '(3, if inz { 3 } else { 0 }, 0)' "$solid;") + "  }")) + "  }`n"
+$riser = "  part stand, at: (-19, 0, 497.6) {`n" + (Box 'riser' '(0, 0.4 + hop, 0)' ("$solid {`n    calc hop: length = if occupied(nearby, by: visitors) { 0.5 m } else { 0 m };`n    zone nearby: sphere(radius: 0.8 m), at: (-3, 1.45, 0);`n    calc inz: bool = occupied(nearby, by: visitors);`n    on entered(nearby, by: v) { open = 2; }`n  "+ (Box 'flag' '(3, if inz { 3 } else { 0 }, 0)' "$solid;") + "  }")) + "  }`n"
 $clocked = Box 'clocked' '(-16, 2 m + now(world) * 0.001 m, 495)' "$solid;"
 $held = Box 'held' '(-28, base, 495)' "$solid { var base: length = 3 m; }"
 # (W652) a child of a group reads the world's own `var` on its line: it is followed, not put in as the world is read
-$gate = "  var open: bool = true;`n  part gate, at: (-20, 0, 493) {`n" + (Box 'leaf' '(0, if open { 3 } else { 1 }, 0)' "$solid;") + "  }`n"
+$gate = "  var raised: bool = true;`n  part gate, at: (-20, 0, 493) {`n" + (Box 'leaf' '(0, if raised { 3 } else { 1 }, 0)' "$solid;") + "  }`n"
+# (W656) a child of a group reads the world's own `var` number in its place and its turn: the visitor's walk into the riser's zone
+# makes it 2, so the slider goes 1 m along x and turns from 90 to 180 degrees, its own child going round with it
+$door = "  var open: number = 1;`n  part door, at: (-12, 0, 493) {`n" + (Box 'slider' '(open * 1 m, 5, 0)' ", rotation: rotation(open * 90 deg)$solid {`n  " + (Box 'tip' '(2, 0, 0)' "$solid;") + "  }") + "  }`n"
 # ... and follows it as it changes, on an ordinary child, a copy and a part inside a design: a world 'calc' climbs 0.1 m a second
 $climbers = "  calc rise: length = 3 m + now(world) * 0.1 m;`n  template tile: box(width: 1, height: 1, depth: 1), material: stone;`n  template pair {`n  " + (Box 'stepone' '(9, rise, 0)' "$solid;") + "  }`n  part yard, at: (-20, 0, 489) {`n" + (Box 'climbone' '(3, rise, 0)' "$solid;") + "    part liftone: tile, at: (5, rise, 0)$solid;`n    part d: pair;`n    part post {`n      calc up: length = 3 m + now(world) * 0.1 m;`n    }`n" + (Box 'bypath' '(11, post.up, 0)' "$solid;") + "    part lifttwo: tile, at: (13, 0, 0)$solid {`n      calc own: length = rise;`n  " + (Box 'undercalc' '(0, own, 0)' "$solid;") + "    }`n  }`n"
-$whole = Write-World 'atwhole' ($island + $clocked + $held + $riser + $gate + $climbers)
+$whole = Write-World 'atwhole' ($island + $clocked + $held + $riser + $gate + $door + $climbers)
 $env:PEGASUS_TRACE_BODY = '1'
 $run = Start-P $exe 'whole' @('--no-audio', '--world', "`"$whole`"", '--steps', '300')
 $out = Finish $run 120
@@ -97,6 +100,13 @@ foreach ($case in @(@('climbone', 'an ordinary child'), @('liftone', 'a copy'), 
 $flags = @(Bodies 'made' 'flag') + @(Bodies 'moving' 'flag')
 $top = ($flags | Measure-Object y -Maximum).Maximum
 Check "a child reading its holder's bool follows it up and down again (first $($flags[0].y), top $top, last $($flags[-1].y))" ($flags.Count -ge 2 -and (Near $flags[0].y 0.4) -and (Near $top 3.9) -and (Near $flags[-1].y 0.4))
+foreach ($case in @(@('slider', -11, 493, -10, 493, 'moves 1 m'), @('tip', -11, 491, -12, 493, 'goes round with the turn'))) {
+  $name, $x0, $z0, $x1, $z1, $what = $case
+  $made = @(Bodies 'made' $name)
+  $last = @(Bodies 'moving' $name | Select-Object -Last 1)
+  $seen = if ($made.Count -ge 1 -and $last.Count -eq 1) { "($($made[0].x), $($made[0].z)) then ($($last[0].x), $($last[0].z))" } else { 'not seen' }
+  Check "the $name $what when the world's var number changes from 1 to 2 $seen" ($made.Count -ge 1 -and $last.Count -eq 1 -and (Near $made[0].x $x0) -and (Near $made[0].z $z0) -and (Near $last[0].x $x1) -and (Near $last[0].z $z1))
+}
 $made = @(Bodies 'made' 'riser')
 $moves = @(Bodies 'moving' 'riser')
 $heights = @()
