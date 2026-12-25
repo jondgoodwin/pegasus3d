@@ -1,0 +1,133 @@
+# Covers: pegasuscore/src/simslots.cone
+# A formula on a part's place (W624), driven. Headless: no window. Build first (pegasus\build.ps1 and pegasusserver\build.ps1).
+#   pwsh tools\at-formula-test.ps1 [-Mutant first-derive-late|formula-place-unsent]
+# A. a whole run on the island: a solid part placed by the clock, one by a `var` and one by a `calc` on its zone. Each body is made where
+#    the formula puts it (none is moved there at a great speed), and a scripted visitor who walks into the zone and out again takes the
+#    calc's block up from 0.4 to 0.9 and back to 0.4 (PEGASUS_TRACE_BODY tells each body's place and speed).
+# B. a server and a client: a part whose formula place or formula turn stays still after load is at that place on the client.
+# C. a server with a store: after more than 60 steps a part placed by the clock has no offset and no place stored.
+# -Mutant runs every program with PEGASUS_MUTANT=NAME and the run must then FAIL: first-derive-late works the formulas out after the
+# parts are declared, so the bodies are made at the written 0 and jump; formula-place-unsent gives the server where a formula put a part
+# as the place a client already has, so B fails: the client is never told of a still one.
+param([string]$Mutant = '')
+$here = Split-Path -Parent $PSCommandPath
+. (Join-Path $here 'testenv.ps1')   # W408: the test window stays off the screen
+$exe = (Resolve-Path (Join-Path $here '..\build\release\pegasus.exe')).Path
+$srvExe = Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe'
+if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { Write-Output "FAIL: no server exe: looked for $([IO.Path]::GetFullPath($srvExe)) (build pegasusserver)"; exit 1 }
+$dir = Join-Path $env:TEMP "at-formula-test-$PID"
+$null = New-Item -ItemType Directory -Force $dir
+$env:PEGASUS_MESH_CACHE = Join-Path $dir 'cache'
+$failed = 0
+$procs = @()
+function Check($what, $ok) { if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
+function Start-P($program, $name, $argv) {
+  $so = Join-Path $dir "$name.out"
+  if ($Mutant -ne '') { $env:PEGASUS_MUTANT = $Mutant }
+  $p = Start-Process $program -ArgumentList $argv -WorkingDirectory (Join-Path $here '..') -RedirectStandardOutput $so -RedirectStandardError (Join-Path $dir "$name.err") -PassThru -WindowStyle Hidden
+  Remove-Item Env:\PEGASUS_MUTANT -ErrorAction SilentlyContinue
+  $script:procs += $p
+  [pscustomobject]@{ proc = $p; out = $so }
+}
+function Finish($c, $secs) {
+  if (-not $c.proc.WaitForExit($secs * 1000)) { Write-Host "TIMEOUT: pid $($c.proc.Id) did not exit in $secs s"; Stop-Process -Id $c.proc.Id -Force }
+  if (Test-Path $c.out) { Get-Content $c.out -Raw } else { '' }
+}
+function Wait-Text($file, $pattern, $secs) {
+  $end = (Get-Date).AddSeconds($secs)
+  while ((Get-Date) -lt $end) { if ((Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet)) { return $true }; Start-Sleep -Milliseconds 150 }
+  $false
+}
+function Free-Udp { $u = New-Object System.Net.Sockets.UdpClient 0; $p = $u.Client.LocalEndPoint.Port; $u.Close(); $p }
+function Write-World($name, $body) {
+  $path = Join-Path $dir "$name.ddd"
+  [IO.File]::WriteAllText($path, "world $name {`n  material stone: plain(srgb(150, 140, 130));`n$body  folder arrivals { arrival start, at: (-22, 0, 499), facing: (0, 0, -1); }`n}`n")
+  $path
+}
+$island = "  part land: islandLand();`n  part sea: islandSea(), solid: false;`n"
+function Box($name, $at, $rest) { "  part ${name}: box(width: 1, height: 1, depth: 1), material: stone, at: $at$rest`n" }
+
+# ---------- A: the bodies, and the visitor's walk ----------
+# The visitor walks 2.8 m from (-22, 499) toward -z in 2 s (steps 60 to 180). The zone is a ball of 0.8 m at z 497.6, centred 0.25 m below
+# the eye while the block is down and 0.25 m above it while it is up, so it is as wide both ways; it is a part of the block.
+# (solid as a stand-in box, whose body is made as soon as the part is declared: one solid in its own triangles is made only when the loader
+# brings them, after Sim's first value anyway)
+$solid = ', solid: box(width: 1, height: 1, depth: 1)'
+# (the block stands in a group on the beach, so its own line is the brief's: at: (0, 0.4 + hop, 0))
+$riser = "  part stand, at: (-19, 0, 497.6) {`n" + (Box 'riser' '(0, 0.4 + hop, 0)' "$solid {`n    calc hop: length = if occupied(nearby, by: visitors) { 0.5 m } else { 0 m };`n    zone nearby: sphere(radius: 0.8 m), at: (-3, 1.45, 0);`n  }") + "  }`n"
+$clocked = Box 'clocked' '(-16, 2 m + now(world) * 0.001 m, 495)' "$solid;"
+$held = Box 'held' '(-28, base, 495)' "$solid { var base: length = 3 m; }"
+$whole = Write-World 'atwhole' ($island + $clocked + $held + $riser)
+$env:PEGASUS_TRACE_BODY = '1'
+$run = Start-P $exe 'whole' @('--no-audio', '--world', "`"$whole`"", '--steps', '300')
+$out = Finish $run 120
+Remove-Item Env:\PEGASUS_TRACE_BODY -ErrorAction SilentlyContinue
+$lines = @($out -split "`r?`n")
+Write-Output ($lines | Where-Object { $_ -match 'body (made|moving)|loader: world|refused' } | Select-Object -First 30)
+function Bodies($what, $name) {
+  foreach ($l in $lines) {
+    if ($l -match "^sim: step (\d+), body ${what}: (?:[\w.]+\.)?$name at \(([-\d.]+), ([-\d.]+), ([-\d.]+)\), speed ([-\d.]+)") {
+      [pscustomobject]@{ step = [int]$Matches[1]; x = [double]$Matches[2]; y = [double]$Matches[3]; z = [double]$Matches[4]; speed = [double]$Matches[5] }
+    }
+  }
+}
+function Near($a, $b) { [Math]::Abs($a - $b) -lt 0.01 }
+foreach ($case in @(@('clocked', -16, 2.0, 495, 'the part placed by the clock'), @('held', -28, 3.0, 495, 'the part placed by a var'))) {
+  $name, $x, $y, $z, $what = $case
+  $made = @(Bodies 'made' $name)
+  $fast = @(Bodies 'moving' $name | Where-Object { $_.speed -gt 1 })
+  Check "$what has its body made at the formula's place ($x, $y, $z)" ($made.Count -ge 1 -and (Near $made[0].x $x) -and (Near $made[0].y $y) -and (Near $made[0].z $z))
+  Check "$what is never moved at a great speed ($($fast.Count) moves over 1 m/s)" ($made.Count -ge 1 -and $fast.Count -eq 0)
+}
+$made = @(Bodies 'made' 'riser')
+$moves = @(Bodies 'moving' 'riser')
+$heights = @()
+if ($made.Count -ge 1) { $heights += $made[0].y }
+foreach ($m in $moves) { if (-not (Near $m.y $heights[-1])) { $heights += $m.y } }
+Write-Output "riser heights in turn: $(($heights | ForEach-Object { $_.ToString('0.000') }) -join ', ')  (moves at steps $(($moves | ForEach-Object step) -join ', '))"
+Check 'the block is down at 0.4 before the visitor comes, up at 0.9 while they are in the zone, and down at 0.4 after' ($heights.Count -eq 3 -and (Near $heights[0] 0.4) -and (Near $heights[1] 0.9) -and (Near $heights[2] 0.4))
+
+# ---------- B: a server and a client ----------
+# The turn: 90 degrees about +y takes the arm, 2 m along +x from the turned part, to 2 m along -z of it
+$turned = "  part turned: box(width: 0.5, height: 0.5, depth: 0.5), material: stone, at: (-25, 3, 494), rotation: rotation(quarter) {`n    var quarter: angle = 90 deg;`n    part arm: box(width: 0.3, height: 0.3, depth: 0.3), material: stone, at: (2, 0, 0);`n  }`n"
+$netWorld = Write-World 'atnet' ($island + $held + $turned)
+$port = Free-Udp
+$srv = Start-P $srvExe 'server' @('--port', "$port", '--loopback', '--dev-names', '--world', "`"$netWorld`"", '--steps', '1800', '--until-empty')
+if (-not (Wait-Text $srv.out "Serving on UDP port $port" 60)) { Write-Output 'FAIL: the server did not start'; $failed++ }
+$cl = Start-P $exe 'client' @('--no-audio', '--join', "127.0.0.1:$port", '--world', "`"$netWorld`"", '--steps', '240', '--stand')
+$clOut = Finish $cl 90
+$srvOut = Finish $srv 60
+$clLines = @($clOut -split "`r?`n" | Where-Object { $_ -match 'final part' })
+Write-Output $clLines
+Write-Output @($srvOut -split "`r?`n" | Where-Object { $_ -match 'final part' })
+function Shown($name, $x, $y, $z) {
+  foreach ($l in $clLines) {
+    if ($l -match "final part (?:[\w.]+\.)?$name at \(([-\d.]+), ([-\d.]+), ([-\d.]+)\)") { return ((Near ([double]$Matches[1]) $x) -and (Near ([double]$Matches[2]) $y) -and (Near ([double]$Matches[3]) $z)) }
+  }
+  $false
+}
+Check 'the client shows the part a var places at (-28, 3, 495)' (Shown 'held' -28 3 495)
+Check 'the client shows the part a formula turns at (-25, 3, 494)' (Shown 'turned' -25 3 494)
+Check 'the client shows the turned part''s arm at (-25, 3, 492), so the turn arrived' (Shown 'arm' -25 3 492)
+
+# ---------- C: the store ----------
+# The part an animator moves is the control: its offset is stored, so the store was written
+$clock = Box 'clocked' '(-16, 2 m + now(world) * 0.001 m, 495)' ';'
+$mover = (Box 'mover' '(-30, 3, 495)' ';') + "  on(created, start(keys(mover.offset, [key(sim(0 s), (0, 0, 0)), key(sim(1 s), (0, 0.25, 0))])));`n"
+$storeWorld = Write-World 'atstore' ($island + $clock + $mover)
+$db = Join-Path $dir 'world.db'
+$port = Free-Udp
+$srv = Start-P $srvExe 'store' @('--port', "$port", '--loopback', '--dev-names', '--world', "`"$storeWorld`"", '--store', "`"$db`"", '--steps', '300')
+$srvOut = Finish $srv 90
+$ran = [regex]::Match($srvOut, 'sim: (\d+) steps').Groups[1].Value
+$rows = @(python (Join-Path $here 'store-dump.py') $db)
+Write-Output "store after $ran steps:"; Write-Output ($rows | ForEach-Object { "  $_" })
+Check 'the server ran more than 60 steps' ($ran -ne '' -and [int]$ran -gt 60)
+Check 'the store holds the offset an animator wrote (the control)' (@($rows | Where-Object { $_ -match '^offset mover ' }).Count -eq 1)
+Check 'the store holds no offset or place for the part the clock places' (@($rows | Where-Object { $_ -match '^(offset|pfield) clocked ' }).Count -eq 0)
+Check 'the store''s only field is the clock''s, so no place is stored as a value either' (@($rows | Where-Object { $_ -match '^field ' } | Where-Object { $_ -notmatch '^field clock\.now ' }).Count -eq 0)
+
+foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
+if ($failed -gt 0) { Write-Output "FAILED: $failed (logs in $dir)"; exit 1 }
+Remove-Item -Recurse -Force $dir
+Write-Output 'ok'
