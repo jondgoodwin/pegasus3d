@@ -62,7 +62,7 @@ $held = Box 'held' '(-28, base, 495)' "$solid { var base: length = 3 m; }"
 # (W652) a child of a group reads the world's own `var` on its line: it is followed, not put in as the world is read
 $gate = "  var open: bool = true;`n  part gate, at: (-20, 0, 493) {`n" + (Box 'leaf' '(0, if open { 3 } else { 1 }, 0)' "$solid;") + "  }`n"
 # ... and follows it as it changes, on an ordinary child, a copy and a part inside a design: a world 'calc' climbs 0.1 m a second
-$climbers = "  calc rise: length = 3 m + now(world) * 0.1 m;`n  template tile: box(width: 1, height: 1, depth: 1), material: stone;`n  template pair {`n  " + (Box 'stepone' '(9, rise, 0)' "$solid;") + "  }`n  part yard, at: (-20, 0, 489) {`n" + (Box 'climbone' '(3, rise, 0)' "$solid;") + "    part liftone: tile, at: (5, rise, 0)$solid;`n    part d: pair;`n  }`n"
+$climbers = "  calc rise: length = 3 m + now(world) * 0.1 m;`n  template tile: box(width: 1, height: 1, depth: 1), material: stone;`n  template pair {`n  " + (Box 'stepone' '(9, rise, 0)' "$solid;") + "  }`n  part yard, at: (-20, 0, 489) {`n" + (Box 'climbone' '(3, rise, 0)' "$solid;") + "    part liftone: tile, at: (5, rise, 0)$solid;`n    part d: pair;`n    part post {`n      calc up: length = 3 m + now(world) * 0.1 m;`n    }`n" + (Box 'bypath' '(11, post.up, 0)' "$solid;") + "    part lifttwo: tile, at: (13, 0, 0)$solid {`n      calc own: length = rise;`n  " + (Box 'undercalc' '(0, own, 0)' "$solid;") + "    }`n  }`n"
 $whole = Write-World 'atwhole' ($island + $clocked + $held + $riser + $gate + $climbers)
 $env:PEGASUS_TRACE_BODY = '1'
 $run = Start-P $exe 'whole' @('--no-audio', '--world', "`"$whole`"", '--steps', '300')
@@ -85,7 +85,7 @@ foreach ($case in @(@('clocked', -16, 2.0, 495, 'the part placed by the clock'),
   Check "$what has its body made at the formula's place ($x, $y, $z)" ($made.Count -ge 1 -and (Near $made[0].x $x) -and (Near $made[0].y $y) -and (Near $made[0].z $z))
   Check "$what is never moved at a great speed ($($fast.Count) moves over 1 m/s)" ($made.Count -ge 1 -and $fast.Count -eq 0)
 }
-foreach ($case in @(@('climbone', 'an ordinary child'), @('liftone', 'a copy'), @('stepone', 'a part inside a design'))) {
+foreach ($case in @(@('climbone', 'an ordinary child'), @('liftone', 'a copy'), @('stepone', 'a part inside a design'), @('bypath', 'a path to a holder''s calc, on an ordinary child,'), @('undercalc', 'a calc written under a copy, itself'))) {
   $name, $what = $case
   $made = @(Bodies 'made' $name)
   $last = @(Bodies 'moving' $name | Select-Object -Last 1)
