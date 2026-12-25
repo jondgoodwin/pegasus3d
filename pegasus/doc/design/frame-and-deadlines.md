@@ -28,7 +28,7 @@ This note covers the picture and the sound on time: who may wait for whom and fo
 
 ### A world's own deadlines
 
-- A `held(c, for: d)` in a world (W591) is a deadline on the world's clock: it keeps the time `c` became true, and Sim's step compares the clock with it while it waits, so no timer and no wake of another actor is needed. The clock is read only while a `held` is waiting. A world nobody is in rests and runs no step, so a `held` that falls due in the rest is met on the first step after someone arrives, as the clock itself counts the rest ([Sim](../actors/sim.md)). Its state is not stored: after a restart it starts again. `[design choice]`
+- A world reacts to a value with `when` (W591, [Actions and triggers](actions-and-triggers.md)), and `held(c, for: d)` is a deadline on the world's clock: it keeps the time `c` became true, and Sim's step compares the clock with it while it waits, so no timer and no wake of another actor is needed. The clock is read only while a `held` is waiting. A world nobody is in rests and runs no step, so a `held` that falls due in the rest is met on the first step after someone arrives, as the clock itself counts the rest ([Sim](../actors/sim.md)). Its state is not stored: after a restart it starts again. `[design choice]`
 
 ### The head pose
 
