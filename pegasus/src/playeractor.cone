@@ -150,8 +150,21 @@ pub struct Zone {
   pub url: String;                  // the address of its world (W198: a card's picture and site are read against it)
   pub server: String;               // W320: the server it is a client of ("" run whole here), and the audience its statements name
   pub worldId: String;
+  pub reads: List[String];          // W644: the files its world was read from besides its own, as its Loader told
+  pub readsClean: bool;             // ... true when that is the whole of a reading with no problem
 }
 alias Zones = List[Zone];
+
+// W644: one file of the watched world
+struct WatchedFile {
+  path: String;
+  size: i64;                        // as last read, with its whole-second time
+  secs: i64;
+  known: String;                    // the hash of its bytes as the world has them, "" for no file
+  seen: String;                     // ... and as last read
+  looked: bool;                     // false until it is first read, which is taken as what the world has
+}
+alias WatchedFiles = List[WatchedFile];
 
 // A scripted card press (`--card-press STEP,HOLD_MS,INDEX`): from 'step' the pointer is on card 'index' (as the world announced them)
 // with the button down for 'holdMs'
@@ -312,15 +325,12 @@ actor Player {
   spentHold: bool;                   // W479: the pull that opened the menu is spent until the trigger is let go
   xsim: XrSim;                       // W433: PEGASUS_XR_SIM: a script's rays stand in for Render's (xrsim.cone)
   hand: HandHold;                    // W443: the desktop's hold, take and undo
-  noWatch: bool;                    // W450 --no-watch: a local world is not reloaded when its file changes
-  watchOn: bool;                    // W450: 'watchText' is the file as the world has it
-  watchText: String;                // ... that text
-  watchSize: i64;                   // ... the file's size and whole-second time when last read
-  watchSecs: i64;
-  watchLast: u64;                   // when the file was last looked at (ns)
-  watchPending: bool;               // a different text is being waited on until it holds still
-  watchSeen: String;                // ... that text
-  watchSince: u64;                  // ... and since when it has been the same (ns)
+  noWatch: bool;                    // W450 --no-watch: a local world is not reloaded when its files change
+  watched: WatchedFiles;            // W450, W644: the files of the world the person is in, as the world has them
+  watchedAt: Dict[String, usize];   // ... and each one's place in that list, by path
+  watchLast: u64;                   // when they were last looked at (ns)
+  watchPending: bool;               // a difference is being waited on until every file holds still
+  watchSince: u64;                  // ... and since when they have all been the same (ns)
   runAt: u64 = 0u64;                // PEGASUS_RUN_AT=STEP (W635), a headless run: the person walks and runs from this step; 0: no
 
   fn init(self: &new, render: Render, loader: Loader, audio: Audio, moves: StateWriter[MoveIntent],
@@ -370,7 +380,7 @@ actor Player {
       0u64, String(), 0u64,
       false, 0u32, Doorway.shut(), 0u32, false, 0u64, slow, 0u32, 0u32, 0u64,
       false, kbLayout(), -1i32, false, Pen.none(), 0u32, false, xs, HandHold(0u64, false, false),
-      false, false, String(), 0i64, 0i64, 0u64, false, String(), 0u64);
+      false, WatchedFiles(), Dict[String, usize](), 0u64, false, 0u64);
     let re = libc.getenv("PEGASUS_RUN_AT");
     if (re as usize) != 0usize { self.runAt = argNumber(re); }
   }
@@ -932,12 +942,13 @@ actor Player {
     let worldId = st.net.worldId.clone();
     let s = self.startZoneSim(st);
     render.inhabit(NO_PART, NO_PART);   // the mock world has no avatar part yet: the eye is over the person's feet
+    loader.watchReads(selfactor, 0u32);
     if world.len() > 0usize { loader.sounds(world.clone(), audio); loader.openWorld(world.clone(), s, role); }   // none: a client told its world's address by the server (Sim opens it)
     self.worldUrl = world.clone();
     visited.push(originOf(world.view()));
     chrome.visit(world.view());
     self.armHint(world.view());
-    zones.push(Zone(0u32, String(), s, loader, true, true, world.clone(), server, worldId));
+    zones.push(Zone(0u32, String(), s, loader, true, true, world.clone(), server, worldId, List[String](), false));
     self.sim = Some[Sim](s);
   }
 
@@ -1112,7 +1123,7 @@ actor Player {
     printStr(line.view());
     ld.openWorld(url.clone(), s, role);
     mark(" zone start ends, world asked for\n", u64.from(id));
-    zones.push(Zone(id, to, s, ld, false, true, url.clone(), server, worldId));
+    zones.push(Zone(id, to, s, ld, false, true, url.clone(), server, worldId, List[String](), false));
     zones.len() - 1usize
   }
 
@@ -1391,18 +1402,73 @@ actor Player {
   // Sim -> Player (W450): the browser's own write to the world's file (a move put down, an undo) is the world as it now is
   pub async fn wrote(self, zone: u32, text: String) {
     if zone != current { return; }
-    watchText = text;
-    watchOn = true;
+    let url = self.urlOfZone(current);
+    let i = self.watchIndex(url.view());
+    let hash = contentHash(text.view());
+    watched[i].known = hash.clone();
+    watched[i].seen = hash;
+    watched[i].looked = true;
     watchPending = false;
+  }
+
+  // Loader -> Player (W644): files the zone's world was read from, some or all of them; more follow as its materials are built.
+  // One at the address the person is in is watched from now (a reload, before it is crossed into, and one refused). What is
+  // watched is cut to the zone's list once the person is in a zone whose reading had no problem ('clean'); until then what was
+  // watched stays, so that mending a broken edit reloads.
+  // PEGASUS_MUTANT=watch-main-only: the lists are dropped, as before W644 (watch-test.ps1 must fail)
+  pub async fn worldReads(self, zone: u32, files: List[String], clean: bool) {
+    let zi = self.zoneIndex(zone);
+    if zi >= zones.len() || mutantIs("watch-main-only") { return; }
+    each f in &files { zones[zi].reads.push(f.clone()); }
+    if clean { zones[zi].readsClean = true; }
+    if self.urlOfZone(zone).view() == self.urlOfZone(current).view() { self.takeReads(zi, clean && zone == current); }
+  }
+
+  // W644: watch what zone 'zi' was read from; with 'cut', nothing else but the world's own file
+  fn takeReads(self: &uni, zi: usize, cut: bool) {
+    var r = 0usize;
+    while r < zones[zi].reads.len() {
+      let path = zones[zi].reads[r].clone();
+      _ = self.watchIndex(path.view());
+      r = r + 1usize;
+    }
+    if !cut { return; }
+    var keep = Dict[String, bool]();
+    keep.insert(self.urlOfZone(current), true);
+    each p in &zones[zi].reads { keep.insert(p.clone(), true); }
+    var i = 0usize;
+    while i < watched.len() {
+      if keep.get(watched[i].path.view()) is None { _ = watched.remove(i); } else { i = i + 1usize; }
+    }
+    watchedAt = Dict[String, usize]();
+    i = 0usize;
+    while i < watched.len() {
+      watchedAt.insert(watched[i].path.clone(), i);
+      i = i + 1usize;
+    }
+  }
+
+  // W644: the place of 'path' in 'watched', where it is put, not yet looked at, if it is not there
+  fn watchIndex(self: &uni, path: &str) usize {
+    match watchedAt.get(path) {
+      case let Some(at) { return *at; }
+      else {}
+    }
+    let at = watched.len();
+    watched.push(WatchedFile(String.from(path), 0i64, 0i64, String(), String(), false));
+    watchedAt.insert(String.from(path), at);
+    at
   }
 
   pub async fn noWatching(self) { noWatch = true; }
 
-  // W450: a world opened from a local file follows the file. About four times a second the file's size and time are looked at (a
-  // stat); when they changed, or the file is a few seconds old (the time counts whole seconds, so a second save of the same size in
-  // the same second shows only in the text), its text is read and compared with the text the world has. A different text that has
-  // held still for WATCH_STILL_NS is reloaded in place, keeping the person's feet and yaw. Not for a server's or an https world.
-  // Of a world with imports (W636), the main file alone is watched
+  // W450, W644: a world opened from a local file follows the files it was read from: its own, what it imports and uses, and its
+  // pictures, as its Loader told (`worldReads`). About four times a second each file's size and time are looked at (a stat);
+  // when they changed, or the file is a few seconds old (the time counts whole seconds, so a second save of the same size in the
+  // same second shows only in the bytes), or it is being waited on, it is read and its hash compared with the one the world has.
+  // Once every file has held still for WATCH_STILL_NS after any differed, the world is reloaded in place, keeping the person's
+  // feet and yaw. A file that goes is a difference, but the world's own, which is waited for. Not for a server's or an https
+  // world
   fn watchFile(self: &uni) {
     if noWatch || cross.live || entering || reloading { return; }
     let now = u64.from(Instant.now().nanos());
@@ -1412,30 +1478,56 @@ actor Player {
     if url.len() == 0usize || url.view().contains("://") { return; }
     let here = self.zoneIndex(current);
     if here < zones.len() && zones[here].server.len() > 0usize { return; }
-    let path = Path.from(url.view());
-    var size = 0i64;
-    var secs = 0i64;
-    match fs.stat(&path) {
-      case let Ok(info) { size = info.size; secs = info.modified.unixSeconds(); }
-      else { return; }
+    _ = self.watchIndex(url.view());
+    let wall = time.Timestamp.now().unixSeconds();
+    var moved = false;                 // a file differs from the last look
+    var differs = false;               // ... from what the world has
+    var i = 0usize;
+    while i < watched.len() {
+      let path = Path.from(watched[i].path.view());
+      var there = false;
+      var size = 0i64;
+      var secs = 0i64;
+      match fs.stat(&path) {
+        case let Ok(info) { there = true; size = info.size; secs = info.modified.unixSeconds(); }
+        else {}
+      }
+      if !there && watched[i].path.view() == url.view() { return; }
+      var read = true;
+      var hash = String();
+      if there {
+        if !watched[i].looked || wall - secs < 3i64 || size != watched[i].size || secs != watched[i].secs || watched[i].seen.view() != watched[i].known.view() {
+          match fs.readFile(&path) { case let Ok(bytes) { hash = contentHash(bytes.view()); } else { read = false; } }
+        } else { hash = watched[i].seen.clone(); }
+      }
+      if read {
+        watched[i].size = size;
+        watched[i].secs = secs;
+        if !watched[i].looked {
+          watched[i].looked = true;
+          watched[i].known = hash.clone();
+          watched[i].seen = hash;
+        } else if hash.view() != watched[i].seen.view() {
+          watched[i].seen = hash;
+          moved = true;
+        }
+      }
+      if watched[i].seen.view() != watched[i].known.view() { differs = true; }
+      i = i + 1usize;
     }
-    let recent = time.Timestamp.now().unixSeconds() - secs < 3i64;
-    if watchOn && !watchPending && !recent && size == watchSize && secs == watchSecs { return; }
-    var text = String();
-    match fs.readFile(&path) { case let Ok(bytes) { text.appendBytes(bytes.view()); } else { return; } }
-    watchSize = size;
-    watchSecs = secs;
-    if !watchOn { watchOn = true; watchText = text; return; }
-    if text.view() == watchText.view() { watchPending = false; return; }
-    if !watchPending || text.view() != watchSeen.view() {
+    if !differs { watchPending = false; return; }
+    if !watchPending || moved {
       watchPending = true;
-      watchSeen = text;
       watchSince = now;
       return;
     }
     if now - watchSince < WATCH_STILL_NS { return; }
     watchPending = false;
-    watchText = text;
+    i = 0usize;
+    while i < watched.len() {
+      watched[i].known = watched[i].seen.clone();
+      i = i + 1usize;
+    }
     let b = self.standing();
     var said = String();
     said <- "player: the world's file changed: reloading it in place; the person stands at (", b.feet.x, ", ", b.feet.z, "), yaw ", b.yaw, "\n";
@@ -1494,14 +1586,16 @@ actor Player {
     if (d & DO_INHABIT) != 0u32 {
       mark(" Player inhabits the far zone, Render told\n", u64.from(crossTo));
       render.crossInto(crossTo);
-      // W450: what the watch remembers is one world's text; another address starts afresh (a reload of the same world keeps it)
+      // W450: what the watch remembers is one world's files; another address starts afresh (a reload of the same world keeps it)
       if self.urlOfZone(crossTo).view() != self.urlOfZone(crossFrom).view() {
-        watchOn = false;
+        watched = WatchedFiles();
+        watchedAt = Dict[String, usize]();
         watchPending = false;
         // arriving in another world closes the menu, however the person came; a reload of the same world leaves it open
         if chrome.open { chrome.open = false; chrome.fromPad = false; chrome.bump(); }
       }
       current = crossTo;
+      self.takeReads(to, zones[to].readsClean);
       chrome.visit(self.urlOfZone(crossTo).view());
       self.armHint(self.urlOfZone(crossTo).view());
       atSet = false;
