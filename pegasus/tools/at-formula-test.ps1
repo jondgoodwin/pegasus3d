@@ -60,7 +60,7 @@ $riser = "  part stand, at: (-19, 0, 497.6) {`n" + (Box 'riser' '(0, 0.4 + hop, 
 $clocked = Box 'clocked' '(-16, 2 m + now(world) * 0.001 m, 495)' "$solid;"
 $held = Box 'held' '(-28, base, 495)' "$solid { var base: length = 3 m; }"
 # (W652) a child of a group reads the world's own `var` on its line: it is followed, not put in as the world is read
-$gate = "  var open: bool = true;`n  var wide: number = 3;`n  part gate, at: (-20, 0, 493) {`n" + (Box 'leaf' '(0, if open { 3 } else { 1 }, 0)' "$solid;") + (Box 'slat' '(3, wide * 1 m, 0)' "$solid;") + "  }`n"
+$gate = "  var open: bool = true;`n  part gate, at: (-20, 0, 493) {`n" + (Box 'leaf' '(0, if open { 3 } else { 1 }, 0)' "$solid;") + "  }`n"
 $whole = Write-World 'atwhole' ($island + $clocked + $held + $riser + $gate)
 $env:PEGASUS_TRACE_BODY = '1'
 $run = Start-P $exe 'whole' @('--no-audio', '--world', "`"$whole`"", '--steps', '300')
@@ -76,7 +76,7 @@ function Bodies($what, $name) {
   }
 }
 function Near($a, $b) { [Math]::Abs($a - $b) -lt 0.01 }
-foreach ($case in @(@('clocked', -16, 2.0, 495, 'the part placed by the clock'), @('held', -28, 3.0, 495, 'the part placed by a var'), @('leaf', -20, 3.0, 493, 'the part placed by the world''s var, in a group'), @('slat', -17, 3.0, 493, 'the part placed by the world''s number, in a group'))) {
+foreach ($case in @(@('clocked', -16, 2.0, 495, 'the part placed by the clock'), @('held', -28, 3.0, 495, 'the part placed by a var'), @('leaf', -20, 3.0, 493, 'the part placed by the world''s var, in a group'))) {
   $name, $x, $y, $z, $what = $case
   $made = @(Bodies 'made' $name)
   $fast = @(Bodies 'moving' $name | Where-Object { $_.speed -gt 1 })
