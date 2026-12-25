@@ -32,9 +32,12 @@ if (-not (Test-Path $fonts)) { Write-Output "hub: no $fonts : the headset would 
 New-Item -ItemType Directory -Force (Join-Path $Hub 'fonts') | Out-Null
 try { Copy-Item (Join-Path $fonts '*') (Join-Path $Hub 'fonts') -Force } catch { Write-Output "hub: fonts NOT copied: $($_.Exception.Message)"; exit 1 }
 Write-Output "hub: $Hub refreshed ($($files.Count) files)"
-# W468: Find a world's list (worlds\directory.txt) and the worlds it names are found beside the executable, so the hub carries them too
-$worlds = Join-Path $Root 'pegasus\worlds'
-if (Test-Path $worlds) {
-  New-Item -ItemType Directory -Force (Join-Path $Hub 'worlds') | Out-Null
-  try { Copy-Item (Join-Path $worlds '*') (Join-Path $Hub 'worlds') -Recurse -Force } catch { Write-Output "hub: worlds NOT copied: $($_.Exception.Message)"; exit 1 }
+# W468: Find a world's list (worlds\directory.txt) and the worlds it names are found beside the executable, so the hub carries them too.
+# W653: and the marketplace beside them, which worlds import as ../../marketplace/... Added and overwritten, never deleted: the hub holds
+# worlds that master hasn't.
+foreach ($name in 'worlds', 'marketplace') {
+  $from = Join-Path $Root "pegasus\$name"
+  if (-not (Test-Path $from)) { continue }
+  New-Item -ItemType Directory -Force (Join-Path $Hub $name) | Out-Null
+  try { Copy-Item (Join-Path $from '*') (Join-Path $Hub $name) -Recurse -Force } catch { Write-Output "hub: $name NOT copied: $($_.Exception.Message)"; exit 1 }
 }
