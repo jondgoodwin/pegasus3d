@@ -3,7 +3,9 @@
 #   pwsh tools\at-formula-test.ps1 [-Mutant first-derive-late|formula-place-unsent|client-body-at-once]
 # A. a whole run on the island: a solid part placed by the clock, one by a `var` and one by a `calc` on its zone. Each body is made where
 #    the formula puts it (none is moved there at a great speed), and a scripted visitor who walks into the zone and out again takes the
-#    calc's block up from 0.4 to 0.9 and back to 0.4 (PEGASUS_TRACE_BODY tells each body's place and speed).
+#    calc's block up from 0.4 to 0.9 and back to 0.4 (PEGASUS_TRACE_BODY tells each body's place and speed). (W652) Also parts whose line
+#    reads a value from outside them: a child of a group, a copy, a design's part, a path, a calc under a copy, and a child of the block
+#    that follows its holder's bool.
 # B. a server and a client: a part whose formula place or formula turn stays still after load is at that place on the client, and
 #    (W649) its solid body is made there once, after the first shared snapshot, and is never moved.
 # C. a server with a store: after more than 60 steps a part placed by the clock has no offset and no place stored.
