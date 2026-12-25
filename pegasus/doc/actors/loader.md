@@ -248,7 +248,7 @@ That a failing part is dropped and the rest runs is decided above. Proposed in d
 - Load-time errors drop the part and its dependents and are reported to whoever is looking (the world's author in development, a console line otherwise).
 - A tool refusal is treated the same: the part is dropped and named, so one bad lantern does not blank a world. This changes the manual's page, which says it stops the world loading; the page changes with it.
 - A run-time failure in Sim code (an index out of range, a budget overrun, a failed library call) aborts the unit, its staged writes are dropped, and a report goes to the origin. The step goes on.
-- Reload, when a local world's file changes: the Loader re-reads that file, re-checks what depends on it, reuses every cached unit and mesh whose key is unchanged, and hands Sim a new world image; Sim starts a fresh instance from it. Nothing live is copied. Carrying a running scene's state across is persistence, deferred.
+- Reload, when a file a local world was read from changes: the Loader reads the world's files again, re-checks what depends on it, reuses every cached unit and mesh whose key is unchanged, and hands Sim a new world image; Sim starts a fresh instance from it. Nothing live is copied. Carrying a running scene's state across is persistence, deferred.
 
 Recommended: these.
 

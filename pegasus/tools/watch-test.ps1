@@ -136,7 +136,7 @@ try {
   function Sign($folder, $name, $picture, $x) {
     "  folder finishes$name { material face: [pbr(color: color(1, 1, 1), roughness: 1), textured(by: imageFile(`"$picture`"), size: 1 m)]; }`n  part ${name}: uvBox(box(width: 0.9, height: 1.2, depth: 0.1)), material: finishes$name.face, at: ($x, 0, -0.5);"
   }
-  $mainText = "world imp {`n  part floor: box(width: 40, height: 0.1, depth: 40), at: (0, -0.1, 0), material: matte(color(0.4, 0.5, 0.4));`n  light sun: sunLight(direction: (0.2, 0.6, 0.75), color: color(1, 0.95, 0.88), lux: 70000 lux, castsShadow: true);`n  import `"furniture`";`n  import `"lamps`";`n$(Sign '' 'flag' 'flag.png' 2)`n  folder arrivals {`n    arrival start, at: (0, 0, 6), facing: (0, 0, -1);`n  }`n}"
+  $mainText = "world imp {`n  part floor: box(width: 40, height: 0.1, depth: 40), at: (0, -0.1, 0), material: matte(color(0.4, 0.5, 0.4));`n  light sun: sunLight(direction: (0.2, 0.6, 0.75), color: color(1, 0.95, 0.88), lux: 70000 lux, castsShadow: true);`n  import `"furniture`";`n  import `"lamps`";`n$(Sign '' 'flag' 'flag.png' 2)`n  part card: box(width: 0.42, height: 0.3, depth: 0.024), material: matte(color(0.8, 0.8, 0.8)), at: (-0.7, 1.6, 2.5) {`n    portal(self, to: `"other.ddd`", as: card, title: `"Home`", preview: `"card.png`");`n  }`n  folder arrivals {`n    arrival start, at: (0, 0, 6), facing: (0, 0, -1);`n  }`n}"
   $table = "  import `"../parts/leg`";`n$(Box 'table' -2 '0.7, 0.2, 0.2')"
   $leg = "$(Box 'leg' -1 '0.2, 0.2, 0.7')`n$(Sign '' 'plank' 'wood.png' -3)"
   $lamp = Box 'lamp' 0.3 '0.9, 0.8, 0.2'
@@ -146,6 +146,7 @@ try {
   Put 'main\extra.ddd' (Box 'extra' 1 '0.1, 0.8, 0.8')
   Put 'parts\leg.ddd' $leg
   Png 'main\flag.png' 200 30 30
+  Png 'main\card.png' 200 200 30
   Png 'parts\wood.png' 30 160 30
   $step = 0
   $drive = Join-Path $tmp 'imp.drive'
@@ -195,6 +196,8 @@ try {
   Check "imports: two shots with nothing changed are the same ($(Differs 's0.bmp' $control) pixels differ)" ((Differs 's0.bmp' $control) -lt 1000)
   Step-Change 'the third file, in another folder' { Put 'parts\leg.ddd' "$(Box 'leg' -1 '0.2, 0.2, 0.7' 2.2)`n$(Sign '' 'plank' 'wood.png' -3)" }
   Step-Change 'the second imported file' { Put 'main\lamps.ddd' (Box 'lamp' 0.3 '0.9, 0.8, 0.2' 2) }
+  Step-Change 'the imported file that imports another' { Put 'main\furniture.ddd' $table.Replace('at: (-2, 0, 0)', 'at: (-1.3, 0, 0)') }
+  Step-Change 'the main file' { Put 'main\world.ddd' $mainText.Replace('color(0.4, 0.5, 0.4)', 'color(0.6, 0.3, 0.3)') }
   Step-Change 'two files at once' { Put 'main\furniture.ddd' $table.Replace('height: 1,', 'height: 1.8,'); Put 'main\lamps.ddd' (Box 'lamp' 0.3 '0.9, 0.4, 0.9' 2) }
   Step-Change 'an import added' { Put 'main\lamps.ddd' "  import `"extra`";`n$(Box 'lamp' 0.3 '0.9, 0.4, 0.9' 2)" }
   Step-Change 'the newly imported file' { Put 'main\extra.ddd' (Box 'extra' 1 '0.1, 0.8, 0.8' 2.5) }
@@ -204,8 +207,14 @@ try {
   Check 'imports: a file no longer imported is not watched' ((Lines $log 'player: the world.s file changed').Count -eq $reloads)
   Step-Change "a picture in the imported file's folder" { Png 'parts\wood.png' 220 220 40 }
   Step-Change "a picture in the main file's folder" { Png 'main\flag.png' 40 40 220 }
+  Step-Change "a card's preview picture" { Png 'main\card.png' 30 30 200 }
   Step-Change 'a mistake in an imported file' { Put 'parts\leg.ddd' "  part leg: nothing(1);`n$(Sign '' 'plank' 'wood.png' -3)" }
+  Check 'imports: the mistake is told, in its file' ((Lines $log 'leg\.ddd:\d+:\d+: ').Count -ge 1)
   Step-Change 'the mistake mended' { Put 'parts\leg.ddd' "$(Box 'leg' -1 '0.2, 0.2, 0.7' 2.2)`n$(Sign '' 'plank' 'wood.png' -3)" }
+  # a broken edit that loses an import: the file it imported stays watched
+  Step-Change 'a mistake that loses an import' { Put 'main\furniture.ddd' '  part table: nothing(1);' }
+  Step-Change 'the file the broken one imported' { Put 'parts\leg.ddd' "$(Box 'leg' -1 '0.2, 0.2, 0.7' 2.4)`n$(Sign '' 'plank' 'wood.png' -3)" } 0
+  Step-Change 'the lost import brought back' { Put 'main\furniture.ddd' $table }
   Step-Change 'an import of a file that is not there' { Put 'main\lamps.ddd' "  import `"gone`";`n$(Box 'lamp' 0.3 '0.9, 0.4, 0.9' 3)" }
   Check 'imports: the missing file is told' ((Lines $log 'gone').Count -ge 1)
   Step-Change 'the missing file saved' { Put 'main\gone.ddd' (Box 'gone' 3.2 '0.95, 0.95, 0.95' 2.5) }
@@ -228,7 +237,7 @@ try {
   Start-Sleep -Milliseconds 300
   Check 'menu reload: the imported files were read again' ((Lines $log 'loader: imported ').Count -eq 6)
   $d = Differs 'm0.bmp' 'm1.bmp'
-  Check "menu reload: the change to an imported file is drawn ($d pixels differ)" ($d -ge 300)
+  Check "menu reload: the change to an imported file is drawn ($d pixels differ)" ($d -ge 300 -and $d -lt 300000)   # (an open menu would differ in far more)
   Check 'menu reload: the watch did not do it' ((Lines $log 'player: the world.s file changed').Count -eq 0)
   if (-not $p.WaitForExit(30000)) { Stop-Process -Id $p.Id -Force }
   Remove-Item Env:PEGASUS_UI_SCALE
