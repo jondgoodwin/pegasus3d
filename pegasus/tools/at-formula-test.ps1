@@ -59,7 +59,7 @@ function Box($name, $at, $rest) { "  part ${name}: box(width: 1, height: 1, dept
 # brings them, after Sim's first value anyway)
 $solid = ', solid: box(width: 1, height: 1, depth: 1)'
 # (the block stands in a group on the beach, so its own line is the brief's: at: (0, 0.4 + hop, 0))
-$riser = "  part stand, at: (-19, 0, 497.6) {`n" + (Box 'riser' '(0, 0.4 + hop, 0)' ("$solid {`n    calc hop: length = if occupied(nearby, by: visitors) { 0.5 m } else { 0 m };`n    zone nearby: sphere(radius: 0.8 m), at: (-3, 1.45, 0);`n    calc inz: bool = occupied(nearby, by: visitors);`n    on entered(nearby, by: v) { open = 2; }`n  "+ (Box 'flag' '(3, if inz { 3 } else { 0 }, 0)' "$solid;") + "  }")) + "  }`n"
+$riser = "  part stand, at: (-19, 0, 497.6) {`n" + (Box 'riser' '(0, 0.4 + hop, 0)' ("$solid {`n    calc hop: length = if occupied(nearby, by: visitors) { 0.5 m } else { 0 m };`n    zone nearby: sphere(radius: 0.8 m), at: (-3, 1.45, 0);`n    calc inz: bool = occupied(nearby, by: visitors);`n    on entered(nearby, by: v) { open = 2; }`n  " + (Box 'flag' '(3, if inz { 3 } else { 0 }, 0)' "$solid;") + "  }")) + "  }`n"
 $clocked = Box 'clocked' '(-16, 2 m + now(world) * 0.001 m, 495)' "$solid;"
 $held = Box 'held' '(-28, base, 495)' "$solid { var base: length = 3 m; }"
 # (W652) a child of a group reads the world's own `var` on its line: it is followed, not put in as the world is read
