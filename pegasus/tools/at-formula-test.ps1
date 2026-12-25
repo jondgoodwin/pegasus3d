@@ -1,14 +1,16 @@
 # Covers: pegasuscore/src/simslots.cone
 # A formula on a part's place (W624), driven. Headless: no window. Build first (pegasus\build.ps1 and pegasusserver\build.ps1).
-#   pwsh tools\at-formula-test.ps1 [-Mutant first-derive-late|formula-place-unsent]
+#   pwsh tools\at-formula-test.ps1 [-Mutant first-derive-late|formula-place-unsent|client-body-at-once]
 # A. a whole run on the island: a solid part placed by the clock, one by a `var` and one by a `calc` on its zone. Each body is made where
 #    the formula puts it (none is moved there at a great speed), and a scripted visitor who walks into the zone and out again takes the
 #    calc's block up from 0.4 to 0.9 and back to 0.4 (PEGASUS_TRACE_BODY tells each body's place and speed).
-# B. a server and a client: a part whose formula place or formula turn stays still after load is at that place on the client.
+# B. a server and a client: a part whose formula place or formula turn stays still after load is at that place on the client, and
+#    (W649) its solid body is made there once, after the first shared snapshot, and is never moved.
 # C. a server with a store: after more than 60 steps a part placed by the clock has no offset and no place stored.
 # -Mutant runs every program with PEGASUS_MUTANT=NAME and the run must then FAIL: first-derive-late works the formulas out after the
 # parts are declared, so the bodies are made at the written 0 and jump; formula-place-unsent gives the server where a formula put a part
-# as the place a client already has, so B fails: the client is never told of a still one.
+# as the place a client already has, so B fails: the client is never told of a still one; client-body-at-once makes the client's
+# bodies before that snapshot, so B fails.
 param([string]$Mutant = '')
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path $here 'testenv.ps1')   # W408: the test window stays off the screen
@@ -89,13 +91,20 @@ Check 'the block is down at 0.4 before the visitor comes, up at 0.9 while they a
 
 # ---------- B: a server and a client ----------
 # The turn: 90 degrees about +y takes the arm, 2 m along +x from the turned part, to 2 m along -z of it
-$turned = "  part turned: box(width: 0.5, height: 0.5, depth: 0.5), material: stone, at: (-25, 3, 494), rotation: rotation(quarter) {`n    var quarter: angle = 90 deg;`n    part arm: box(width: 0.3, height: 0.3, depth: 0.3), material: stone, at: (2, 0, 0);`n  }`n"
-$netWorld = Write-World 'atnet' ($island + $held + $turned)
+$turned = "  part turned: box(width: 0.5, height: 0.5, depth: 0.5), material: stone, at: (-25, 3, 494), rotation: rotation(quarter) {`n    var quarter: angle = 90 deg;`n    part arm: box(width: 0.3, height: 0.3, depth: 0.3), material: stone, at: (2, 0, 0)$solid;`n  }`n"
+# (W649) on the client: a solid part a var places, one inside a part a var places, one in a turned part, and one whose formula gives
+# exactly the written 0
+$mount = "  part mount, at: (-27, rise, 492) {`n    var rise: length = 3 m;`n" + (Box 'peg' '(1, 0, 0)' "$solid;") + "  }`n"
+$flat = Box 'flat' '(-24, level, 497)' "$solid { var level: length = 0 m; }"
+$netWorld = Write-World 'atnet' ($island + $held + $turned + $mount + $flat)
 $port = Free-Udp
 $srv = Start-P $srvExe 'server' @('--port', "$port", '--loopback', '--dev-names', '--world', "`"$netWorld`"", '--steps', '1800', '--until-empty')
 if (-not (Wait-Text $srv.out "Serving on UDP port $port" 60)) { Write-Output 'FAIL: the server did not start'; $failed++ }
+$env:PEGASUS_TRACE_BODY = '1'
+$env:PEGASUS_PLACE_WAIT = '30'   # the bodies wait until step 30 at least, so the wait itself can be seen
 $cl = Start-P $exe 'client' @('--no-audio', '--join', "127.0.0.1:$port", '--world', "`"$netWorld`"", '--steps', '240', '--stand')
 $clOut = Finish $cl 90
+Remove-Item Env:\PEGASUS_TRACE_BODY, Env:\PEGASUS_PLACE_WAIT -ErrorAction SilentlyContinue
 $srvOut = Finish $srv 60
 $clLines = @($clOut -split "`r?`n" | Where-Object { $_ -match 'final part' })
 Write-Output $clLines
@@ -109,6 +118,18 @@ function Shown($name, $x, $y, $z) {
 Check 'the client shows the part a var places at (-28, 3, 495)' (Shown 'held' -28 3 495)
 Check 'the client shows the part a formula turns at (-25, 3, 494)' (Shown 'turned' -25 3 494)
 Check 'the client shows the turned part''s arm at (-25, 3, 492), so the turn arrived' (Shown 'arm' -25 3 492)
+
+$lines = @($clOut -split "`r?`n")
+Write-Output @($lines | Where-Object { $_ -match 'body (made|moving)' } | Select-Object -First 20)
+foreach ($case in @(@('held', -28, 3.0, 495, 'a part a var places'), @('peg', -26, 3.0, 492, 'a part inside one a var places'), @('arm', -25, 3.0, 492, 'a part in a turned one'), @('flat', -24, 0.0, 497, 'a part a formula puts at the written place'))) {
+  $name, $x, $y, $z, $what = $case
+  $made = @(Bodies 'made' $name)
+  $moves = @(Bodies 'moving' $name)
+  Check "on the client, $what has its body made once, at ($x, $y, $z) ($($made.Count) made)" ($made.Count -eq 1 -and (Near $made[0].x $x) -and (Near $made[0].y $y) -and (Near $made[0].z $z))
+  $hidden = @($lines | Where-Object { $_ -match "^sim: step \d+, not drawn: (?:[\w.]+\.)?$name$" })
+  Check "on the client, $what waits to step 30, not drawn till then ($($hidden.Count) steps)" ($hidden.Count -ge 1 -and $made.Count -ge 1 -and $made[0].step -ge 30)
+  Check "on the client, $what is never moved ($($moves.Count) moves)" ($made.Count -ge 1 -and $moves.Count -eq 0)
+}
 
 # ---------- C: the store ----------
 # The part an animator moves is the control: its offset is stored, so the store was written

@@ -354,6 +354,10 @@ pub actor Sim {
   hashMismatched: u64;
   /// On a client, where each part is shown now, by part id. Its picks run against these.
   shown: List[Mat4];
+  /// On a client, by slot, whether a formula places or turns the part, its own or that of a part it is inside, until the
+  /// first whole shared snapshot is in. It is empty after that, and on a server and a whole run. Such a part has no body
+  /// and is not drawn (W649): the image holds only its written place.
+  awaitsPlace: List[bool];
   /// On a server, whether a glide was under way in the last step.
   wasGliding: bool;
   /// On a server, when its last glide ended, in nanoseconds on the steady clock.
@@ -497,7 +501,7 @@ pub actor Sim {
     let prep = start.prepared;
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
       Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), Walker.make(Vec3(0., 0., 0.), EYE_HEIGHT), String(), 0u64, false, 0u64, 0., 0u64, mutant, (libc.getenv("PEGASUS_TRACE_BODY") as usize) != 0usize, None[Published],
-      NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
+      NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), List[bool](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
       PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Physics.none(), List[SolidMesh](), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied](), List[u64](), 0u64, List[Applied](), 0u64, 1u32, List[HeldPress](), SocketAddr.localhost(0u16), 0u64, false, false, 0i64, 0i64, 0u64, false, 0i64, PieceEdit.none());
   }
 
@@ -647,6 +651,8 @@ pub actor Sim {
       avatarKey, avatarMaterial = avatarDesign(&behaviour, &img.parts);
       declaredAvatar = behaviour.avatar != NO_AVATAR && avatarKey != browserAvatarKey();
       rules = SimRules.makeFor(behaviour, false, false, true);   // a client of a shared world runs the rendering program only (D3)
+      // (PEGASUS_MUTANT=client-body-at-once leaves it empty, so bodies are made at the written place, which at-formula-test must catch)
+      if !mutantIs("client-body-at-once") { awaitsPlace = rules.placedByFormula(); }
       hasAvatar = true;
       // the browser's own figure is no part of the world, so nothing else asks the Loader for it
       if !declaredAvatar {
@@ -839,7 +845,7 @@ pub actor Sim {
     let id = parts[i].id;
     let key = parts[i].key;
     let spec = parts[i].solid;
-    if spec.kind == SOLID_NONE || key == NO_CONTENT || phys.hasPart(id) { return; }
+    if spec.kind == SOLID_NONE || key == NO_CONTENT || phys.hasPart(id) || self.placeUnknown(parts[i].slot) { return; }
     let at = self.placeOf(&parts[i]);
     // a part that can be moved (`SimRules.movable`) has a kinematic body, since a body's motion cannot change once made; `late` is a part that moved though no rule was known to move it
     let slot = usize.from(parts[i].slot);
@@ -2792,7 +2798,20 @@ pub actor Sim {
       }
       shown.push(at);
     }
+    // W649: the first shared snapshot that completed this client's picture (its pieces included, the only kind whose hash is
+    // compared) is in `shown` now, so the parts that waited for it are given their bodies where it puts them. One it does not
+    // name stands where it is written
+    // (PEGASUS_PLACE_WAIT=N, a test switch: they wait until step N at least, so that the wait can be seen; in a run on one machine
+    // the snapshot is often in before the client's first step)
+    if awaitsPlace.len() > 0usize && hashChecked > 0u64 && step >= nsEnv("PEGASUS_PLACE_WAIT") {
+      awaitsPlace = List[bool]();
+      var i = 0usize;
+      while i < parts.len() { self.makeBody(i, false); i = i + 1usize; }
+    }
   }
+
+  /// Is this client still waiting to be told where the part in `slot` stands (W649)?
+  fn placeUnknown(self: &, slot: u32) bool { usize.from(slot) < awaitsPlace.len() && *awaitsPlace[usize.from(slot)] }
 
   /// Keeps this step's places of the parts, at time `atNs`, so that a press can be picked against what the person saw.
   fn remember(self: &uni, atNs: u64) {
@@ -2806,7 +2825,15 @@ pub actor Sim {
     if role == SIM_SERVER { return; }   // a server's zone is sent to its clients (sendSnapshots), not drawn
     rules.slots.refresh();
     var ps = PartStates();
-    each p in &parts { ps.push(PartState(p.id, p.key, p.material, p.look, NO_PART, self.placeOf(p), p.levels.copy())); }
+    each p in &parts {
+      // W649: a shape whose place is not yet known has its entry, with no content, so it is not drawn
+      if p.key != NO_CONTENT && self.placeUnknown(p.slot) {
+        ps.push(PartState(p.id, NO_CONTENT, NO_CONTENT, noLook(), NO_PART, self.placeOf(p), noLevels()));
+        if traceBodies { print <- "sim: step "; print <- step; print <- ", not drawn: "; printStr(p.name.view()); print <- "\n"; }
+        continue;
+      }
+      ps.push(PartState(p.id, p.key, p.material, p.look, NO_PART, self.placeOf(p), p.levels.copy()));
+    }
     var others = OtherPersons();
     if role == SIM_CLIENT { others = self.mergeOthers(); }
     // Other people are parts of the avatar design, standing where the server's snapshots put them (the id: after the world's)
