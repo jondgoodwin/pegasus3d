@@ -234,7 +234,7 @@ try {
   $procs += $p
   Check 'menu reload: the run is up' ((Wait-Lines $log 'drive: shot 0' 1 120000) -ge 0)
   Put 'main\lamps.ddd' (Box 'lamp' 0.3 '0.1, 0.9, 0.9' 2.5)
-  Set-Content (Join-Path $tmp 'changed.drive') @('wait 1000', 'key esc', 'wait-log shell: menu open', 'wait 500', 'click 428 130', 'wait 500', 'click 576 222', 'wait 4000', 'shot m1.bmp', 'say shot 1')
+  Set-Content (Join-Path $tmp 'changed.drive') @('wait 1000', 'key esc', 'wait-log shell: menu open', 'wait 500', 'click 428 130', 'wait 500', 'click 536 222', 'wait 4000', 'shot m1.bmp', 'say shot 1')
   Check 'menu reload: the world was read again' ((Wait-Lines $log 'drive: shot 1' 1 60000) -ge 0)
   Start-Sleep -Milliseconds 300
   Check 'menu reload: the imported files were read again' ((Lines $log 'loader: imported ').Count -eq 6)

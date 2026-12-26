@@ -21,8 +21,13 @@ $windows = @(
   @{ Name = 'menu'; World = $first; Script = $menu; Person = @('bookmark worlds/filler1.ddd') }
   # W680: a world that keeps a time (its sky's clock stands at 12.0): the title bar's When, and the name's switch both ways
   @{ Name = 'menu-time'; World = 'worlds\island-sky.ddd'; Script = "$here\drive\menu-time.drive" }
+  # W680: Build this world and Done building, by the mouse: the mode goes to building and back
+  @{ Name = 'menu-build'; World = $first; Script = "$here\drive\menu-build.drive" }
 )
+# the modes the input map's lines named, in order, each once until it changes
+function Modes($log) { ((Lines $log '^input: (using|building):') | ForEach-Object { $_ -replace '^input: (\w+):.*', '$1' } | Get-Unique) -join ',' }
 if ($Mutants) {
+  $windows += @{ Name = 'menu-build-mutant'; World = $first; Script = "$here\drive\menu-build.drive"; Broken = $true; Env = @{ PEGASUS_MUTANT = 'menu-done-stays' } }
   $windows += @{ Name = 'menu-mutant'; World = $first; Script = $menu; Person = @('bookmark worlds/filler1.ddd'); Broken = $true; Env = @{ PEGASUS_MUTANT = 'menu-shortcut-dead' } }
   $windows += @{ Name = 'menu-time-mutant'; World = 'worlds\island-sky.ddd'; Script = "$here\drive\menu-time.drive"; Broken = $true; Env = @{ PEGASUS_MUTANT = 'menu-sky-unread' } }
 }
@@ -50,8 +55,13 @@ $l = $r['menu-time'].Log
 Check "menu-time: the menu had the world's own time from its sky (12:00)" ((Lines $l "menu: the world's time 12:00").Count -ge 1)
 Check 'menu-time: a click on When opened the When screen' ((Lines $l 'browser: menu When').Count -ge 1)
 Check 'menu-time: the name switched to the person''s screen and back' (((Lines $l 'browser: menu (You|Here)') -join ',') -match 'menu You.*menu Here')
-Check 'menu-time: Tab in the open menu switched to the person, and with it shut did nothing' (((Lines $l 'browser: menu (You|Here)') -join ',') -eq 'browser: menu You,browser: menu Here,browser: menu You' -and (Lines $l '^shell: menu open').Count -eq 1 -and (Lines $l 'mode Building').Count -eq 0)
+Check 'menu-time: Tab in the open menu switched to the person, and with it shut did nothing' (((Lines $l 'browser: menu (You|Here)') -join ',') -eq 'browser: menu You,browser: menu Here,browser: menu You' -and (Lines $l '^shell: menu open').Count -eq 1 -and (Lines $l '^input: building:').Count -eq 0)
+
+$m = Modes $r['menu-build'].Log
+Check "menu-build: Build this world turned building on and Done building turned it off ($m)" ($m -eq 'using,building,using')
 if ($Mutants) {
+  $m = Modes $r['menu-build-mutant'].Log
+  Check "menu-build: with menu-done-stays the person is left building ($m)" ($m -eq 'using,building')
   $m = $r['menu-mutant']
   Check 'menu: with menu-shortcut-dead the script FAILS (Ctrl+L opens nothing)' ($m.Proc.ExitCode -ne 0 -or -not (Select-String -Path $m.Log -Pattern 'drive: done' -Quiet))
   $m = $r['menu-time-mutant']
