@@ -31,7 +31,7 @@ foreach ($w in $worlds) {
   $world = $w.FullName.Substring($dir.Length + 1).Replace('\', '/') -replace '\.ddd$', ''
   if (-not $allowed.Contains($world)) { $allowed[$world] = [Collections.Generic.HashSet[string]]::new() }
   $file = $w.FullName
-  $out =@(& $exe --places $file)
+  $out = @(& $exe --places $file)
   if ($LASTEXITCODE -ne 0) { Write-Host "FAIL ${world}: samesurface exit $LASTEXITCODE"; $fail++; continue }
   $new = [Collections.Generic.SortedSet[string]]::new()
   foreach ($l in $out) {
