@@ -1,0 +1,357 @@
+// Walking and turning with the headset's sticks (W678). `WalkStick.step`, once a frame with the sticks, the head's yaw, the frame's time and
+// the person's choices, says where to walk (in the head's frame, which is Sim's) and how far to turn the headset's space. No device and
+// no log in it: XrHands.steer (the headset) and Player's simulated headset (PEGASUS_XR_SIM) both call it, and checkWalkStick drives it.
+//
+// THE HEADING. When either stick leaves rest the heading is the way the head faces; while a stick is held the head may turn freely, and
+// only the stick's own turning (and an arrival, or a 30 degree turn) moves the heading. With both sticks at rest it is forgotten. The
+// wish is turned from the heading into the head's frame, so that Sim, which walks relative to the head's yaw, walks along the heading.
+//
+// THE WAYS. 1: the left stick walks and turns, the right one strafes. With `a` its angle from straight ahead (or back) and `p` how far it
+// is pushed past the dead zone: forward speed p, whole to WALK_FULL_ANGLE and falling to 0 at 90; turning 0 to WALK_DEAD_ANGLE, then
+// rising to p * WALK_TURN_RATE at 90. 2: as 1, but a left stick that leaves rest more than WALK_STRAFE_ANGLE off straight strafes along
+// its own direction until it is back at rest, and the right stick turns by 30 degrees. 3: as it was before W678.
+
+pub const WALK_STRAFE_RIGHT: u32 = 1u32;      // the ways (browser.walk.way)
+pub const WALK_STRAFE_REST: u32 = 2u32;
+pub const WALK_AS_BEFORE: u32 = 3u32;
+pub const WALK_TURN_STEPS: u32 = 1u32;        // the kinds of turning (browser.walk.turning)
+pub const WALK_TURN_SMOOTH: u32 = 2u32;
+
+const WALK_FULL_ANGLE: f32 = 45.;             // degrees off straight up to which the forward speed is whole; larger: sharper curves stay fast
+const WALK_DEAD_ANGLE: f32 = 8.;              // degrees off straight under which nothing turns; larger: easier to go straight, less fine steering
+const WALK_TURN_RATE: f32 = 100.;             // degrees a second, stick fully pushed and fully sideways; larger: tighter curves, faster spinning
+const WALK_TURN_STEP: f32 = 10.;              // degrees the space turns at a time in steps; larger: fewer and bigger jumps
+const WALK_STRAFE_ANGLE: f32 = 65.;           // degrees: way 2 strafes when the stick leaves rest further off straight; larger: harder to strafe
+const WALK_DT_MOST: f32 = 0.1;                // seconds a frame counts at most; larger: a stall turns further at once
+const WALK_SNAP_PUSH: f32 = 0.7;              // the right stick's push that turns 30 degrees; larger: a firmer push is needed
+const WALK_SNAP_REARM: f32 = 0.3;             // it must come back under this before the next; larger: less far back is enough
+const WALK_SNAP_ANGLE: f32 = 0.5235988;       // radians (30 degrees); larger: a bigger jump
+const WALK_RADIANS: f32 = 0.017453293;        // radians in a degree
+
+// What the person chose, and whether the sticks may turn anybody now
+pub struct WalkChoice {
+  pub way: u32;                     // WALK_STRAFE_RIGHT, WALK_STRAFE_REST or WALK_AS_BEFORE
+  pub turning: u32;                 // WALK_TURN_STEPS or WALK_TURN_SMOOTH
+  pub held: bool;                   // the menu, a sheet or the ring is open: the sticks turn nobody (way 3 is as it was)
+}
+
+pub struct WalkWish {
+  pub forward: f32;                 // the walk in the head's frame: forward (+) and to the right (+), length at most 1 (way 3: each as before)
+  pub strafe: f32;
+  pub turn: f32;                    // how far to turn the headset's space this frame, radians, to the left positive
+  pub snap: bool;                   // ... and that turn is one of the right stick's 30 degree turns
+}
+
+pub struct WalkStick {
+  heading: f32;                     // the world yaw walked along, while 'latched'
+  latched: bool;                    // a stick is out of rest
+  leftOut: bool;                    // the left stick was out of rest last frame
+  strafing: bool;                   // way 2: it left rest far off straight, so it strafes until it is back
+  owed: f32;                        // turning in steps: what has added up and is not yet turned, radians
+  snapArmed: bool;                  // the right stick has come back under WALK_SNAP_REARM since its last turn
+  mutant: u32;                      // checkWalkStick's mutants, one bit each (WALK_MUTANTS)
+
+  pub fn make() WalkStick {
+    var bits = 0u32;
+    var i = 0usize;
+    while i < WALK_MUTANTS.len() { if mutantIs(WALK_MUTANTS[i]) { bits = bits | (1u32 << u32.from(i)); } i = i + 1usize; }
+    WalkStick(0., false, false, false, 0., true, bits)
+  }
+
+  // An arrival turned the headset's space by 'by' radians: the heading turns with it
+  pub fn moved(self: &uni, by: f32) { heading = heading + by; }
+
+  // One frame. 'lx', 'ly' are the left stick and 'rx' the right one's sideways push, -1 to 1 with right and up positive (0 for a
+  // controller that is not there); 'headYaw' is the way the head faces in the world before this frame's turn; 'dt' is in seconds
+  pub fn step(self: &uni, lx: f32, ly: f32, rx: f32, headYaw: f32, dt: f32, choice: WalkChoice) WalkWish {
+    let far = sqrt(lx * lx + ly * ly);
+    let p = walkPushed(far);
+    let leftNow = p > 0.;
+    if !leftNow && deadZoned(rx) == 0. { latched = false; }
+    else if !latched { latched = true; heading = headYaw; }
+
+    let asBefore = choice.way == WALK_AS_BEFORE;
+    let holding = choice.held && !asBefore && (mutant & (1u32 << 7u32)) == 0u32;
+    var turn: f32 = 0.;
+    var snap = false;
+    // the right stick's 30 degree turns: ways 2 and 3 (in way 1 it strafes, and must come back before it turns again)
+    if choice.way == WALK_STRAFE_RIGHT { snapArmed = rx.abs() < WALK_SNAP_REARM; }
+    else if snapArmed && rx.abs() > WALK_SNAP_PUSH {
+      snapArmed = false;
+      if !holding {
+        turn = if rx > 0. { 0. - WALK_SNAP_ANGLE } else { WALK_SNAP_ANGLE };   // (to the right is a negative turn)
+        snap = true;
+      }
+    } else if !snapArmed && rx.abs() < WALK_SNAP_REARM { snapArmed = true; }
+
+    let off = atan2(lx.abs(), ly.abs()) / WALK_RADIANS;    // degrees from straight ahead or straight back
+    let leftRest = leftNow && !leftOut;
+    leftOut = leftNow;
+    let slides = off > WALK_STRAFE_ANGLE && (mutant & (1u32 << 5u32)) == 0u32;
+    if !leftNow || choice.way != WALK_STRAFE_REST { strafing = false; }
+    else if (leftRest || (mutant & (1u32 << 4u32)) != 0u32) && slides { strafing = true; }
+
+    var f: f32 = 0.;
+    var s: f32 = 0.;
+    if asBefore {
+      f = deadZoned(ly);
+      s = deadZoned(lx);
+    } else if leftNow && strafing {
+      f = p * ly / far;
+      s = p * lx / far;
+    } else if leftNow {
+      let fullTo = if (mutant & (1u32 << 2u32)) != 0u32 { 0. } else { WALK_FULL_ANGLE };
+      f = p * (1. - walkEase((off - fullTo) / (90. - fullTo)));
+      if ly < 0. { f = 0. - f; }
+      if !holding {
+        let from = if (mutant & (1u32 << 1u32)) != 0u32 { 0. } else { WALK_DEAD_ANGLE };
+        var by = p * WALK_TURN_RATE * walkEase((off - from) / (90. - from)) * WALK_RADIANS * (if dt > WALK_DT_MOST { WALK_DT_MOST } else { dt });
+        if lx > 0. { by = 0. - by; }
+        if choice.turning == WALK_TURN_SMOOTH { turn = turn + by; }
+        else {
+          let size = WALK_TURN_STEP * WALK_RADIANS;
+          owed = owed + by;
+          let due = if owed >= size { size } else if owed <= 0. - size { 0. - size } else { 0. };
+          if due != 0. {
+            turn = turn + due;
+            owed = if (mutant & (1u32 << 3u32)) != 0u32 { 0. } else { owed - due };
+          }
+        }
+      }
+    }
+    if !leftNow || holding { owed = 0.; }
+    if choice.way == WALK_STRAFE_RIGHT { s = deadZoned(rx); }
+
+    if !asBefore || (mutant & (1u32 << 6u32)) != 0u32 {
+      let len = sqrt(f * f + s * s);
+      if len > 1. { f = f / len; s = s / len; }
+      // from the heading's frame into the head's. The turn of this frame moves the head and the heading alike, so it is not in it
+      var d = if latched { heading - headYaw } else { 0. };
+      if (mutant & 1u32) != 0u32 { d = 0.; }
+      let ahead = f * cos(d) + s * sin(d);
+      s = s * cos(d) - f * sin(d);
+      f = ahead;
+    }
+    heading = heading + turn;
+    WalkWish(f, s, turn, snap)
+  }
+}
+
+// How far a stick is pushed past its dead zone, 0 to 1, by its distance from the middle
+fn walkPushed(far: f32) f32 {
+  let p = (far - XR_DEAD_ZONE) / (1. - XR_DEAD_ZONE);
+  if p < 0. { 0. } else if p > 1. { 1. } else { p }
+}
+
+// 0 at 0 and below, 1 at 1 and above, and smooth between: no corner at either end
+fn walkEase(t: f32) f32 {
+  if t <= 0. { 0. } else if t >= 1. { 1. } else { t * t * (3. - 2. * t) }
+}
+
+// ---- The check (pegasus --checks) ----
+
+// PEGASUS_MUTANT, each breaking one part of the check below
+const WALK_MUTANTS: Array[&str, 8] = [
+  "walk-head-frame",          // the wish is left in the head's frame
+  "walk-no-dead-angle",       // turning starts at straight ahead
+  "walk-early-falloff",       // the forward speed falls from straight ahead
+  "walk-steps-lost",          // a step forgets what was left over
+  "walk-strafe-any-time",     // way 2 strafes whenever the stick is far off straight
+  "walk-never-strafes",       // way 2 never strafes
+  "walk-before-rotated",      // way 3's wish is turned from the heading too
+  "walk-held-turns"];         // an open menu does not stop the turning
+
+// A headset with no device: XrHands.steer as Render calls it, and the feet moved by the Sim's own walk (walkDelta, one step of 1/60 s).
+// The head faces 'raw' in the headset's own space; the sticks are set on the hands
+struct WalkDrive {
+  hands: XrHands;
+  feet: Vec3;
+  raw: f32;
+
+  fn make(way: u32, turning: u32) WalkDrive {
+    var x = XrHands.make();
+    x.choice = WalkChoice(way, turning, false);
+    x.hands[0usize].active = true;
+    x.hands[1usize].active = true;
+    WalkDrive(x, Vec3(0., 0., 0.), 0.)
+  }
+
+  fn sticks(self: &uni, lx: f32, ly: f32, rx: f32) {
+    hands.hands[0usize].stickX = lx;
+    hands.hands[0usize].stickY = ly;
+    hands.hands[1usize].stickX = rx;
+  }
+
+  // The head's yaw in the world
+  fn yaw(self: &) f32 { raw + hands.turn }
+
+  fn run(self: &uni, frames: u32, dt: f32) {
+    var i = 0u32;
+    while i < frames {
+      hands.steer(Vec3(0., 1.6, 0.), raw, dt);
+      feet = feet + walkDelta(self.yaw(), hands.walk, hands.strafe);
+      i = i + 1u32;
+    }
+  }
+}
+
+// How far 'at' is to the side of the line from the start along the yaw 'along', and how far along it
+fn walkAside(at: Vec3, along: f32) f32 { (at.x * cos(along) - at.z * sin(along)).abs() }
+fn walkAlong(at: Vec3, along: f32) f32 { 0. - at.x * sin(along) - at.z * cos(along) }
+
+// A stick held 'degrees' to the left of straight ahead, fully pushed
+fn walkAt(d: &uni WalkDrive, degrees: f32) { d.sticks(0. - sin(degrees * WALK_RADIANS), cos(degrees * WALK_RADIANS), 0.); }
+
+// The 45 degree circle: how far the radius of the path walked is from speed over turning, as a fraction. The speed is the Sim's full walk
+// (the stick fully pushed at 45 degrees), the turning is what the space turned by, and the radius is measured from the path
+fn walkCircleOff(turning: u32) f32 {
+  var d = WalkDrive.make(WALK_STRAFE_RIGHT, turning);
+  walkAt(&uni d, 45.);
+  d.run(600u32, 1. / 60.);                 // ten seconds: the turning settles to its mean
+  let turned = d.hands.turn;
+  if turned < 1. { return 1.; }
+  let want = WALK_SPEED / (turned / 10.);
+  // the path's span across is the circle's width: ten seconds is more than a whole turn
+  var least = d.feet;
+  var most = d.feet;
+  var i = 0u32;
+  while i < 600u32 {
+    d.run(1u32, 1. / 60.);
+    if d.feet.x < least.x { least.x = d.feet.x; }
+    if d.feet.x > most.x { most.x = d.feet.x; }
+    if d.feet.z < least.z { least.z = d.feet.z; }
+    if d.feet.z > most.z { most.z = d.feet.z; }
+    i = i + 1u32;
+  }
+  let got = (most.x - least.x + most.z - least.z) * 0.25;
+  (got - want).abs() / want
+}
+
+fn walkExpect(ok: &uni bool, held: bool, what: &str) {
+  if held { return; }
+  *ok = false;
+  print <- "check walk stick: FAILED: ";
+  printStr(what);
+  print <- "\n";
+}
+
+// W678: each way and each kind of turning, driven through XrHands.steer and walked by the Sim's walkDelta. Each PEGASUS_MUTANT of
+// WALK_MUTANTS must make it fail
+fn checkWalkStick() bool {
+  var ok = true;
+  let dt: f32 = 1. / 60.;
+
+  // the stick straight, the head turned 60 degrees aside: the path stays straight in the world
+  var d = WalkDrive.make(WALK_STRAFE_RIGHT, WALK_TURN_STEPS);
+  walkAt(&uni d, 0.);
+  d.run(60u32, dt);
+  d.raw = 60. * WALK_RADIANS;
+  d.run(120u32, dt);
+  walkExpect(&uni ok, walkAside(d.feet, 0.) < 0.01 && walkAlong(d.feet, 0.) > 4., "a glance aside bends the path");
+  d.sticks(0., 0., 0.);
+  d.run(1u32, dt);
+  walkAt(&uni d, 0.);
+  d.run(60u32, dt);
+  walkExpect(&uni ok, d.feet.x < 0. - 1., "a stick let go and pushed again does not walk the way the head faces");
+
+  // five degrees off straight is straight
+  d = WalkDrive.make(WALK_STRAFE_RIGHT, WALK_TURN_SMOOTH);
+  walkAt(&uni d, 5.);
+  d.run(180u32, dt);
+  walkExpect(&uni ok, d.hands.turn == 0. && walkAside(d.feet, 0.) < 0.01 && walkAlong(d.feet, 0.) > 4., "a stick 5 degrees off straight turns or drifts");
+
+  // 45 degrees held: a circle of radius speed over turning
+  walkExpect(&uni ok, walkCircleOff(WALK_TURN_SMOOTH) < 0.05, "at 45 degrees, turning smoothly, the circle's radius is not speed over turning");
+  walkExpect(&uni ok, walkCircleOff(WALK_TURN_STEPS) < 0.05, "at 45 degrees, turning in steps, the circle's radius is not speed over turning");
+
+  // fully sideways: turns where one stands, a stick to the left to the left (forward or back)
+  d = WalkDrive.make(WALK_STRAFE_RIGHT, WALK_TURN_SMOOTH);
+  d.sticks(-1., 0., 0.);
+  d.run(60u32, dt);
+  walkExpect(&uni ok, (d.hands.turn - 100. * WALK_RADIANS).abs() < 0.02 && d.feet.length() < 0.001, "fully sideways does not turn 100 degrees a second on the spot");
+  d = WalkDrive.make(WALK_STRAFE_RIGHT, WALK_TURN_SMOOTH);
+  d.sticks(-0.7, -0.7, 0.);
+  d.run(60u32, dt);
+  walkExpect(&uni ok, d.hands.turn > 0.3 && d.feet.z > 0.3, "back and to the left does not walk back and turn left");
+
+  // the right stick strafes in way 1 and turns nothing
+  d = WalkDrive.make(WALK_STRAFE_RIGHT, WALK_TURN_STEPS);
+  d.sticks(0., 0., 1.);
+  d.run(60u32, dt);
+  walkExpect(&uni ok, d.hands.turn == 0. && d.feet.x > 1.3 && d.feet.z.abs() < 0.01, "way 1's right stick does not strafe");
+
+  // steps and smooth end within 10 degrees of each other after 3 s (at the headset's 72 frames a second)
+  var smooth = WalkDrive.make(WALK_STRAFE_RIGHT, WALK_TURN_SMOOTH);
+  var steps = WalkDrive.make(WALK_STRAFE_RIGHT, WALK_TURN_STEPS);
+  smooth.sticks(-1., 0., 0.);
+  steps.sticks(-1., 0., 0.);
+  smooth.run(216u32, 1. / 72.);
+  steps.run(216u32, 1. / 72.);
+  walkExpect(&uni ok, (smooth.hands.turn - steps.hands.turn).abs() < 10. * WALK_RADIANS + 0.001, "steps and smooth end more than 10 degrees apart");
+  let tens = steps.hands.turn / (10. * WALK_RADIANS);
+  walkExpect(&uni ok, (tens - f32.from(i32.from(tens + 0.5))).abs() < 0.01 && tens > 20., "turning in steps does not turn by 10 degrees at a time");
+
+  // way 2: a stick that leaves rest far off straight strafes, and keeps strafing
+  d = WalkDrive.make(WALK_STRAFE_REST, WALK_TURN_SMOOTH);
+  d.sticks(1., 0., 0.);
+  d.run(60u32, dt);
+  walkAt(&uni d, 0. - 30.);
+  d.run(30u32, dt);
+  walkExpect(&uni ok, d.hands.turn == 0. && d.feet.x > 1.5 && d.feet.z < 0. - 0.4, "way 2 does not strafe from a standstill");
+  // ... and a sharp turn when already walking is a turn, not a slide
+  d = WalkDrive.make(WALK_STRAFE_REST, WALK_TURN_SMOOTH);
+  walkAt(&uni d, 0.);
+  d.run(30u32, dt);
+  let was = d.feet;
+  walkAt(&uni d, 90.);
+  d.run(30u32, dt);
+  walkExpect(&uni ok, d.hands.turn > 0.5 && (d.feet - was).length() < 0.001, "way 2's sharp turn while walking slides");
+  // ... its right stick turns by 30 degrees, and the walk after it goes the new way
+  d = WalkDrive.make(WALK_STRAFE_REST, WALK_TURN_STEPS);
+  walkAt(&uni d, 0.);
+  d.run(10u32, dt);
+  d.sticks(0., 1., -1.);
+  d.run(10u32, dt);
+  let started = d.feet;
+  d.run(60u32, dt);
+  let went = d.feet - started;
+  walkExpect(&uni ok, (d.hands.turn - 30. * WALK_RADIANS).abs() < 0.001 && walkAside(went, 30. * WALK_RADIANS) < 0.01 && walkAlong(went, 30. * WALK_RADIANS) > 1.3,
+    "way 2's 30 degree turn does not turn the walk");
+
+  // way 3's numbers are those of the steer before W678: each axis past the dead zone, in the head's frame, and 30 degrees once past 0.7,
+  // armed again under 0.3
+  let xs: Array[f32, 8] = [0., 0.5, -0.9, 0.15, 1., -0.3, 0.7, 0.];
+  let ys: Array[f32, 8] = [1., 0.5, -0.4, 0.1, 1., -1., 0., 0.];
+  let rs: Array[f32, 8] = [0., 0.8, 0.5, 0.25, -0.9, -0.71, 0., 0.75];
+  let turns: Array[f32, 8] = [0., -30., -30., -30., 0., 0., 0., -30.];
+  d = WalkDrive.make(WALK_AS_BEFORE, WALK_TURN_STEPS);
+  d.hands.choice.held = true;              // (as before: an open menu changes nothing)
+  var i = 0usize;
+  while i < 8usize {
+    d.sticks(xs[i], ys[i], rs[i]);
+    d.raw = f32.from(u32.from(i)) * 0.4;   // the head turns about, and the numbers do not
+    d.run(1u32, dt);
+    walkExpect(&uni ok, d.hands.walk == deadZoned(ys[i]) && d.hands.strafe == deadZoned(xs[i]) && (d.hands.turn - turns[i] * WALK_RADIANS).abs() < 0.001,
+      "as before is not as before");
+    i = i + 1usize;
+  }
+
+  // an open menu (or sheet, or ring): the sticks turn nobody, and the stick itself is still what the lists read
+  d = WalkDrive.make(WALK_STRAFE_REST, WALK_TURN_SMOOTH);
+  d.hands.choice.held = true;
+  d.sticks(-1., 0., 1.);
+  d.run(60u32, dt);
+  walkExpect(&uni ok, d.hands.turn == 0. && d.hands.stickStrafe == -1. && d.hands.stickWalk == 0., "with the menu open the sticks turn");
+
+  // an arrival turns the space: the heading held goes with it
+  d = WalkDrive.make(WALK_STRAFE_RIGHT, WALK_TURN_STEPS);
+  walkAt(&uni d, 0.);
+  d.run(10u32, dt);
+  d.hands.faceTo(1., 0., Vec3(0., 1.6, 0.));
+  let arrived = d.feet;
+  d.run(60u32, dt);
+  walkExpect(&uni ok, walkAside(d.feet - arrived, 1.) < 0.01 && walkAlong(d.feet - arrived, 1.) > 1.3, "after an arrival the walk does not go with the turned space");
+
+  if ok { print <- "check walk stick: the heading holds, the three ways and the two kinds of turning walk and turn as W678 says: ok\n"; }
+  ok
+}
