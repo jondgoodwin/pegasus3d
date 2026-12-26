@@ -37,6 +37,8 @@ Add-File 'mid/tests/t.cone'
 Add-File 'core/test.ps1'
 Add-File 'auth/tests/t.cone' 'import base;'
 Add-Package 'lone' ''
+# over uses deep through between; only over has tests
+Add-Package 'deep' ''; Add-Package 'between' 'import deep;'; Add-Package 'over' 'import between;'; Add-File 'over/test.ps1'
 Add-File 'tools/behaviour-baseline/g.log'
 Add-File 'tools/checkworlds-expected/nosuch.txt'
 
@@ -80,8 +82,9 @@ Check 'its fake relay' @('accountservice/tools/fake-smtp.py') 'Tests=door-mail-t
 Check 'guide browser source' @('guidebrowser/src/g.cone') 'Tests=checkhashes.py Build=guide'
 Check 'a guide shim' @('guidebrowser/shim/deskshim.c') 'Tests=checkhashes.py Build=guide'
 Check 'island browser source' @('browser/src/b.cone') 'Checks=browser Build=browser'
-Check 'a library: its tests, and every program that uses it, through another library too (never the island browser)' @('base/src/b.cone') 'Tests=checkhashes.py Libs=base Checks=pegasus,server Build=guide,pegasus,server'
+Check 'a library: its tests, and every program that uses it, through another library too (never the island browser)' @('base/src/b.cone') 'Tests=checkhashes.py Libs=base,core,mid Checks=pegasus,server Build=guide,pegasus,server'
 Check 'a library used by one program' @('auth/src/a.cone') "Tests=$acct Libs=auth Build=accountservice"
+Check 'a library used through a third: the tests of the one at the end' @('deep/src/d.cone') 'Libs=over'
 Check 'a library test or test.ps1: its tests only' @('base/tests/t.cone', 'core/test.ps1') 'Libs=base,core'
 Check 'a library nothing uses, with no tests' @('lone/congo.toml') ''
 Check 'leftovers pick nothing' @('mutant-w1.ps1', 'build-w2.ps1', 'src/x.cpp', 'pegasus3d.vcxproj', '.gitignore', 'tools/release/release.ps1', 'browser/shots/a.png', 'base/examples/e.cone', 'guidebrowser/tools/x.py') ''
