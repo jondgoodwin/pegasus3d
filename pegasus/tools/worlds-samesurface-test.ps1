@@ -2,7 +2,7 @@
 # W675: no visible pair of surfaces of our worlds lies in the same place. tools\samesurface reads each world named in
 # fixtures\samesurface\hidden.txt; every pair it lists (by the two parts and the way the face looks) must be in that file, which holds only
 # pairs a visitor cannot see. A new one is a patch that flickers: move or shorten one of the two by 5 mm to 2 cm (worlds-and-scenes.md,
-# "Two surfaces in one place flicker"). A listed pair that has gone is told, not failed.
+# "Two surfaces in one place flicker").
 # Run from the repository's root:  pwsh -NoProfile -File pegasus\tools\worlds-samesurface-test.ps1  [-Tree <a tree whose worlds to read>]
 param([string]$Tree = '')
 $here = Split-Path -Parent $PSCommandPath
