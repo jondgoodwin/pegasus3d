@@ -2358,6 +2358,8 @@ struct GivenAt {
   walls: List[bool];       // which file sees which ('Names.sees'): a walled line reads nothing its file cannot see
   files: usize;            // ... and the number of files it speaks of
   rule: u32 = 0u32;        // W661: 0 for a line; 1 a rule reading a name, 2 a rule writing to one ('ruleName')
+  sealed: bool = false;    // W670: a value in a copy's brackets, read to be followed: the design's names are not in reach
+  starting: bool = false;  // W670: a value handed on ('handOn') is read as the value it starts with
 }
 
 // May a line of file 'from' see what file 'to' declares (W636)?
@@ -2443,10 +2445,22 @@ fn writtenValue(e: &Expr, w: &GivenAt, table: &List[Entry], derived: &List[Deriv
     case let Below(r) { Expr.Below(r.at, writtenList(&r.ends, w, table, derived, whole, depth, changed)) }
     case let Items(l) { Expr.Items(l.at, writtenList(&l.items, w, table, derived, whole, depth, changed)) }
     case let Call(c) {
+      if isHandOn(&c.callee) {
+        if w.starting && c.args.len() > 1usize { return fold(&c.args[1usize].value, &none); }
+        match &c.args[0usize].value { case let Path(p) { *changed = *p.names[p.names.len() - 1usize]; } else {} }
+        return fold(&c.args[0usize].value, &none);
+      }
+      // W670: a zone the design declares too is the one round the copy, by its whole path
+      let watches = w.sealed && isWatch(&c.callee);
       var args = List[Arg].withCapacity(c.args.len());
       var i = 0usize;
       while i < c.args.len() {
-        args.push(Arg(c.args[i].label, writtenValue(&c.args[i].value, w, table, derived, whole, depth, changed)));
+        var zone: Option[Expr] = None;
+        if watches && i == 0usize { zone = outerZone(&c.args[0usize].value, w, table); }
+        match &zone {
+          case let Some(z) { args.push(Arg(c.args[i].label, fold(z, &none))); }
+          case is None { args.push(Arg(c.args[i].label, writtenValue(&c.args[i].value, w, table, derived, whole, depth, changed))); }
+        }
         i = i + 1usize;
       }
       Expr.Call(c.at, copyNames(&c.callee), args)
@@ -2750,7 +2764,17 @@ fn writtenField(at: Spot, p: &List[u32], h: usize, w: &GivenAt, table: &List[Ent
     if w.follow && (w.home > 0usize || has(&w.inside, first)) {
       // by its whole path, so no nearer field of the name is taken for it; one inside the design's text is found from the
       // part as made
-      if w.home > 0usize && startsWith(&table[h].path, &w.scope, w.home) { return asWritten; }
+      if w.home > 0usize && startsWith(&table[h].path, &w.scope, w.home) {
+        // W670: but from a copy's brackets the design's setting of the name is not in reach: the part as made, by its path
+        if !(w.sealed && has(&w.inside, first)) { return asWritten; }
+        var made = List[u32].withCapacity(w.depth + table[h].path.len() + 1usize);
+        var j = 0usize;
+        while j < w.depth && j < w.here.len() { made.push(*w.here[j]); j = j + 1usize; }
+        j = w.home;
+        while j < table[h].path.len() { made.push(*table[h].path[j]); j = j + 1usize; }
+        made.push(name);
+        return Expr.Path(at, made);
+      }
       var full = copyNames(&table[h].path);
       full.push(name);
       return Expr.Path(at, full);
@@ -2807,12 +2831,19 @@ fn givenAt(d: &PartDecl, design: &PartDecl, here: &List[u32], homes: &Homes, tab
 }
 
 // The values 'args' gives, read where the copy 'd' of 'design' is written. One given to a setting that cannot be used (a
-// name that is nowhere, or a field that changes) is taken out, so the design's default stands, and kept in 'wrong' to be told
-// (W651). Not where the copy gives values that no setting takes: it is left out, and the answer is the first field that
-// changes among its values, to be told instead of that, or N_NONE
+// name that is nowhere) is taken out, so the design's default stands, and kept in 'wrong' to be told (W651). One that
+// changes is taken out too, and kept in 'follows', for the copy to follow (W670: 'applyFollows'). Not where the copy gives
+// values that no setting takes: it is left out, and the answer is the first field that changes among its other values, to
+// be told instead of that, or N_NONE
 fn writtenArgs(args: &uni List[Arg], d: &PartDecl, design: &PartDecl, here: &List[u32], homes: &Homes, table: &List[Entry],
-    derived: &List[Derived], vocab: &Vocabulary, names: &uni Names, wrong: &uni List[Change]) u32 {
+    derived: &List[Derived], vocab: &Vocabulary, names: &uni Names, wrong: &uni List[Change], starts: &List[Bound],
+    follows: &uni List[Follow]) u32 {
   let w = givenAt(d, design, here, homes, table, names);
+  var ws = givenAt(d, design, here, homes, table, names);
+  ws.starting = true;
+  var wf = givenAt(d, design, here, homes, table, names);
+  wf.follow = true;
+  wf.sealed = true;
   let none = List[Bound]();
   // the setting each value goes to, as 'argFor' finds it
   var owner = List[u32].withCapacity(args.len());
@@ -2841,16 +2872,41 @@ fn writtenArgs(args: &uni List[Arg], d: &PartDecl, design: &PartDecl, here: &Lis
   while i < args.len() {
     var changed = N_NONE;
     let value = writtenValue(&args[i].value, &w, table, derived, false, 0u32, &uni changed);
-    out.push(Arg(args[i].label, fold(&value, &none)));
-    if first == N_NONE { first = changed; }
+    var put = fold(&value, &none);
+    let handed = isHandedOn(&args[i].value);
     var why: Option[String] = None;
+    var follow = false;
+    var start: Option[Expr] = None;
     if args[i].label == N_NONE && *owner[i] == N_NONE { spare = true; }
     if *owner[i] != N_NONE {
-      if changed != N_NONE { why = Some[String](givenChanging(d.name, changed, names)); }
-      else { why = nameless(&args[i].value, &w, table, vocab, names); }
+      if !handed { why = nameless(&args[i].value, &w, table, vocab, names); }
+      if why is None && (changed != N_NONE || changesCall(&args[i].value)) {
+        var ignored = N_NONE;
+        let begun = writtenValue(&args[i].value, &ws, table, derived, false, 0u32, &uni ignored);
+        let worked = fold(&begun, starts);
+        if wholeValue(&worked) { start = Some[Expr](worked); }
+        follow = true;
+        // one that starts as a value of the wrong kind is told as any wrong value is
+        match &start {
+          case let Some(s) {
+            if !fitsKind(fieldType(design, *owner[i]), s) { follow = false; put = fold(s, &none); }
+          }
+          case is None {}
+        }
+      }
       if why is None && defaulted(design, *owner[i]) { why = judged(names, d.at, *owner[i]); }
     }
-    bad.push(why is Some);
+    out.push(Arg(args[i].label, put));
+    // (told instead of a spare value only for a setting that could not follow it)
+    if first == N_NONE && !(follow && formulaType(fieldType(design, *owner[i]))) { first = changed; }
+    if follow && why is None {
+      var ignored = N_NONE;
+      let formula = writtenValue(&args[i].value, &wf, table, derived, false, 0u32, &uni ignored);
+      var field = N_NONE;
+      match &args[i].value { case let Path(p) { field = changed; } else { if handed { field = changed; } } }
+      follows.push(Follow(*owner[i], args[i].value.spot(), fold(&formula, &none), start, field));
+    }
+    bad.push(why is Some || follow);
     if why is Some {
       var path = List[u32]();
       path.push(*owner[i]);
@@ -2860,7 +2916,7 @@ fn writtenArgs(args: &uni List[Arg], d: &PartDecl, design: &PartDecl, here: &Lis
   }
   *args <-> out;
   if spare { return first; }
-  if said.len() == 0usize { return N_NONE; }
+  if said.len() == 0usize && follows.len() == 0usize { return N_NONE; }
   var kept = List[Arg].withCapacity(args.len());
   i = 0usize;
   while i < args.len() {
@@ -2884,6 +2940,434 @@ fn givenChanging(copy: u32, field: u32, names: &Names) String {
   m.append(names.text(field));
   m.append("', a field that changes: a copy's value is read once, when it is built; to follow a changing value, write a calc");
   m
+}
+
+// -------- a setting a copy follows (W670) --------
+
+// A setting of a design that a copy's brackets give a value that changes. The copy follows it as if its block said
+// 'calc NAME: TYPE = value;'
+struct Follow {
+  name: u32;               // the setting
+  at: Spot;                // where the value is written
+  value: Expr;             // the formula, read where it is written
+  start: Option[Expr];     // what it is when the world starts, written whole, for what the design builds from it
+  field: u32;              // the changing field the value names, to be told; N_NONE where it is a formula
+}
+
+// Does 'e' call something that changes whatever it is given: the clock, or a watched area?
+fn changesCall(e: &Expr) bool {
+  match e {
+    case let Call(c) {
+      if c.callee.len() == 1usize && changesByItself(*c.callee[0usize]) { return true; }
+      var i = 0usize;
+      while i < c.args.len() { if changesCall(&c.args[i].value) { return true; } i = i + 1usize; }
+      false
+    }
+    case let Tuple(t) { anyChanges(&t.items) }
+    case let Negative(g) { anyChanges(&g.operand) }
+    case let Not(g) { anyChanges(&g.operand) }
+    case let If(i) { anyChanges(&i.parts) }
+    case let Binary(b) { anyChanges(&b.operands) }
+    else { false }
+  }
+}
+
+fn anyChanges(l: &List[Expr]) bool {
+  var i = 0usize;
+  while i < l.len() { if changesCall(&l[i]) { return true; } i = i + 1usize; }
+  false
+}
+
+// Is it 'occupied(zone, by: who)', whose first value names a zone?
+fn isWatch(callee: &List[u32]) bool { callee.len() == 1usize && *callee[0usize] == N_OCCUPIED }
+
+// Where the design declares a zone of the name 'e' gives, the zone of the name round the copy, by its whole path
+fn outerZone(e: &Expr, w: &GivenAt, table: &List[Entry]) Option[Expr] {
+  var name = N_NONE;
+  match e { case let Path(p) { if p.names.len() == 1usize { name = *p.names[0usize]; } } else {} }
+  if name == N_NONE { return None; }
+  var declared = false;
+  match &w.design { case let Some(t) { declared = declaresZone(&table[*t].decl, name); } case is None {} }
+  if !declared { return None; }
+  var k = w.scope.len();
+  while k > 0usize {
+    match entryAt(table, &w.scope, k, N_NONE) {
+      case let Some(h) {
+        if declaresZone(&table[h].decl, name) {
+          var full = copyNames(&table[h].path);
+          full.push(name);
+          return Some[Expr](Expr.Path(e.spot(), full));
+        }
+      }
+      case is None {}
+    }
+    k = k - 1usize;
+  }
+  None
+}
+
+fn declaresZone(d: &PartDecl, name: u32) bool {
+  var zones = List[Ruled]();
+  zonesOf(&d.behaviors, &uni zones);
+  var i = 0usize;
+  while i < zones.len() { if zones[i].name == name { return true; } i = i + 1usize; }
+  false
+}
+
+// A value handed on by a copy to a copy inside it ('handOn') is a call no file can write: the field by its whole path,
+// then the value it starts with, where that is written whole
+fn isHandOn(callee: &List[u32]) bool { callee.len() == 2usize && *callee[0usize] == N_NONE && *callee[1usize] == N_NONE }
+
+fn isHandedOn(e: &Expr) bool {
+  match e { case let Call(c) { isHandOn(&c.callee) } else { false } }
+}
+
+fn fieldType(d: &PartDecl, name: u32) u32 {
+  var i = 0usize;
+  while i < d.fields.len() { if d.fields[i].name == name { return d.fields[i].ty; } i = i + 1usize; }
+  N_NONE
+}
+
+// Is the value written whole of the kind a formula of type 'ty' gives: a truth for a bool, a number for the others? A
+// type no formula gives is not judged here
+fn fitsKind(ty: u32, e: &Expr) bool {
+  if !formulaType(ty) { return true; }
+  match e {
+    case let Truth(t) { ty == N_BOOL }
+    case let Number(n) { ty != N_BOOL }
+    else { false }
+  }
+}
+
+// Does 'e' read one of 'names'?
+fn readsAny(e: &Expr, names: &List[u32]) bool {
+  var reads = List[u32]();
+  _ = readsOf(e, &uni reads);
+  var i = 0usize;
+  while i < reads.len() { if has(names, *reads[i]) { return true; } i = i + 1usize; }
+  false
+}
+
+// The parts of the design's part 'd', called 'name', that build from a name in 'read': their lines take 'env' for it, and
+// each is put in 'users' once. Where 'live', a place, a turn, a tint and a calc follow the name instead. The values a part
+// that is a copy is given are not its lines: they are handed on. 'root' is the design itself, whose fields are its settings
+fn builtFrom(d: &uni PartDecl, name: u32, root: bool, read: &List[u32], env: &List[Bound], live: bool, scope: &List[u32],
+    table: &List[Entry], libs: &List[u32], names: &uni Names, users: &uni List[u32]) {
+  var uses = false;
+  var skip = List[Arg]();
+  let callee = named(d, &uni skip);
+  if callee.len() == 0usize || findDesign(&callee, scope, table, d.at, libs, false, names) is None {
+    var kind: Option[Expr] = None;
+    match &d.kind { case let Some(e) { if readsAny(e, read) { kind = Some[Expr](fold(e, env)); } } case is None {} }
+    if kind is Some { d.kind <-> kind; uses = true; }
+  }
+  var i = 0usize;
+  while i < d.options.len() {
+    let label = d.options[i].label;
+    if !(live && (label == N_AT || label == N_ROTATION || label == N_TINT)) && readsAny(&d.options[i].value, read) {
+      let value = fold(&d.options[i].value, env);
+      d.options.set(i, Arg(label, value));
+      uses = true;
+    }
+    i = i + 1usize;
+  }
+  i = 0usize;
+  while !root && i < d.fields.len() {
+    let formula = isCalc(&d.fields[i]) || (fieldHasOption(&d.fields[i], N_LET) && formulaType(d.fields[i].ty));
+    var value: Option[Expr] = None;
+    if !(live && formula) {
+      match &d.fields[i].value { case let Some(v) { if readsAny(v, read) { value = Some[Expr](fold(v, env)); } } case is None {} }
+    }
+    if value is Some {
+      let f = &uni d.fields.viewUni()[i];
+      f.value <-> value;
+      uses = true;
+    }
+    i = i + 1usize;
+  }
+  match &uni d.changes {
+    case let Some(changes) {
+      i = 0usize;
+      while i < changes.len() {
+        if readsAny(&changes[i].value, read) {
+          let value = fold(&changes[i].value, env);
+          (&uni changes.viewUni()[i]).value = value;
+          uses = true;
+        }
+        i = i + 1usize;
+      }
+    }
+    case is None {}
+  }
+  if uses && !has(&*users, name) { users.push(name); }
+  i = 0usize;
+  while i < d.children.len() {
+    if !d.children[i].walled {
+      // a part's own field of a name hides the setting from what it holds
+      var hide = List[u32]();
+      var k = 0usize;
+      while k < d.children[i].fields.len() { hide.push(d.children[i].fields[k].name); k = k + 1usize; }
+      var under = List[u32]();
+      k = 0usize;
+      while k < read.len() { if !has(&hide, *read[k]) { under.push(*read[k]); } k = k + 1usize; }
+      let seen = without(env, &hide);
+      let child = d.children[i].name;
+      builtFrom(&uni d.children.viewUni()[i], child, false, &under, &seen, live, scope, table, libs, names, users);
+    }
+    i = i + 1usize;
+  }
+}
+
+fn fieldHasOption(f: &FieldDecl, label: u32) bool {
+  var k = 0usize;
+  while k < f.options.len() { if f.options[k].label == label { return true; } k = k + 1usize; }
+  false
+}
+
+// Each setting in 'follows' of the copy 'copy' of 'design': followed by a 'calc' of its name among 'fields', the copy's
+// own, so a copy follows a value in one way. What the design builds from it takes what it starts with, else its default,
+// and that is told in 'told', as is a setting that cannot follow
+fn applyFollows(follows: &List[Follow], design: &uni PartDecl, copy: u32, written: Spot, scope: &List[u32],
+    fields: &uni List[FieldDecl], table: &List[Entry], libs: &List[u32], names: &uni Names, told: &uni List[Change]) {
+  var i = 0usize;
+  while i < follows.len() {
+    followOne(&follows[i], design, copy, written, scope, fields, table, libs, names, told);
+    i = i + 1usize;
+  }
+}
+
+fn followOne(f: &Follow, design: &uni PartDecl, copy: u32, written: Spot, scope: &List[u32], fields: &uni List[FieldDecl],
+    table: &List[Entry], libs: &List[u32], names: &uni Names, told: &uni List[Change]) {
+  var at = 0usize;
+  while at < design.fields.len() && design.fields[at].name != f.name { at = at + 1usize; }
+  if at == design.fields.len() { return; }
+  let ty = design.fields[at].ty;
+  var changes = List[u32]();                          // what the design changes itself
+  changingFields(&design.fields, &design.behaviors, &design.children, &uni changes);
+  varNames(&design.fields, &uni changes);
+  var own = fieldHasOption(&design.fields[at], N_PLAYER);
+  var k = 0usize;
+  while k < fields.len() {
+    if fields[k].name == f.name && (fieldHasOption(&fields[k], N_VAR) || fieldHasOption(&fields[k], N_PLAYER)) { own = true; }
+    k = k + 1usize;
+  }
+
+  var why = String.from("'");
+  why.append(names.text(copy));
+  if f.field == N_NONE { why.append("' is given a value that changes: "); }
+  else {
+    why.append("' is given '");
+    why.append(names.text(f.field));
+    why.append("', a field that changes: ");
+  }
+  var wrong: Option[String] = None;
+  var other = false;                                  // is the default not what stands?
+  if own || has(&changes, f.name) {
+    why.append("the design changes '");
+    why.append(names.text(f.name));
+    why.append("' itself, so it can't follow too");
+    wrong = Some[String](why);
+  }
+  else {
+    let formula = formulaType(ty);
+    let defaults = design.fields[at].value is Some;
+    var read = List[u32]();
+    read.push(f.name);
+    var env = List[Bound]();
+    var starting = false;                             // is what the design builds built with the value at the start?
+    if formula && defaults {
+      match &f.start {
+        case let Some(s) { env.push(Bound(f.name, fold(s, &List[Bound]()))); starting = true; }
+        case is None {
+          match &design.fields[at].value { case let Some(v) { env.push(Bound(f.name, fold(v, &List[Bound]()))); } case is None {} }
+        }
+      }
+    }
+    taint(design, f.name, &uni read, &uni env);
+    var users = List[u32]();
+    builtFrom(design, copy, true, &read, &env, formula, scope, table, libs, names, &uni users);
+    if formula && (users.len() == 0usize || defaults) {
+      var options = List[Arg]();
+      options.push(Arg(N_CALC, Expr.Truth(f.at, true)));
+      // where the copy's line starts, so the design's lines read it and no name of it further out
+      var calc = FieldDecl(written, f.name, ty, Some[Expr](fold(&f.value, &List[Bound]())), options);
+      k = 0usize;
+      while k < fields.len() && fields[k].name != f.name { k = k + 1usize; }
+      if k < fields.len() { _ = fields.remove(k); }
+      fields.push(calc);
+    }
+    if users.len() > 0usize || !formula {
+      var u = 0usize;
+      while u < users.len() {
+        if u > 0usize { why.append(if u + 1usize == users.len() {" and "} else {", "}); }
+        why.append("'");
+        why.append(names.text(*users[u]));
+        why.append("'");
+        u = u + 1usize;
+      }
+      if users.len() > 0usize { why.append(if users.len() == 1usize {" is built from '"} else {" are built from '"}); }
+      else { why.append("'"); }
+      why.append(names.text(f.name));
+      why.append(if users.len() > 0usize {"', which can't follow it"} else {"' can't follow it"});
+      if starting && users.len() > 0usize {
+        why.append(if users.len() == 1usize {"; it is built with the value it starts with"}
+          else {"; they are built with the value it starts with"});
+        other = true;
+      }
+      wrong = Some[String](why);
+    }
+  }
+  if wrong is Some {
+    var path = List[u32]();
+    path.push(f.name);
+    told.push(Change(f.at, List[u32](), path, Expr.Truth(f.at, false), true, wrong, other));
+  }
+}
+
+// The design's fields worked from 'name' go with it: put in 'read', and in 'env' with what they are worth, where 'env'
+// gives it a value. One that is no calc or let takes that value, as the parts' lines do
+fn taint(design: &uni PartDecl, name: u32, read: &uni List[u32], env: &uni List[Bound]) {
+  var more = true;
+  while more {
+    more = false;
+    var i = 0usize;
+    while i < design.fields.len() {
+      let field = design.fields[i].name;
+      var value: Option[Expr] = None;
+      match &design.fields[i].value {
+        case let Some(v) {
+          if field != name && !has(&*read, field) && readsAny(v, &*read) { value = Some[Expr](fold(v, &*env)); }
+        }
+        case is None {}
+      }
+      match &value {
+        case let Some(v) {
+          read.push(field);
+          env.push(Bound(field, fold(v, &List[Bound]())));
+          more = true;
+          if !isCalc(&design.fields[i]) && !(fieldHasOption(&design.fields[i], N_LET) && formulaType(design.fields[i].ty)) {
+            let f = &uni design.fields.viewUni()[i];
+            f.value = Some[Expr](fold(v, &List[Bound]()));
+          }
+        }
+        case is None {}
+      }
+      i = i + 1usize;
+    }
+  }
+}
+
+// The fields of the copy 'd', among 'all', whose value changes as the world runs: what its parts that are copies are handed.
+// 'w' is where the copy is written; 'changing' what the rules change
+fn movingFields(all: &List[FieldDecl], changing: &List[u32], w: &GivenAt, table: &List[Entry], derived: &List[Derived],
+    out: &uni List[u32]) {
+  var theirs = List[u32]();
+  var i = 0usize;
+  while i < all.len() {
+    theirs.push(all[i].name);
+    if has(changing, all[i].name) || fieldHasOption(&all[i], N_VAR) || fieldHasOption(&all[i], N_PLAYER) { out.push(all[i].name); }
+    i = i + 1usize;
+  }
+  var more = true;
+  while more {
+    more = false;
+    i = 0usize;
+    while i < all.len() {
+      let f = &all[i];
+      if !has(&*out, f.name) && (fieldHasOption(f, N_CALC) || (fieldHasOption(f, N_LET) && formulaType(f.ty))) {
+        match &f.value {
+          case let Some(v) {
+            var moves = changesCall(v) || readsAny(v, &*out);
+            if !moves && !readsAny(v, &theirs) {
+              var changed = N_NONE;
+              _ = writtenValue(v, w, table, derived, false, 0u32, &uni changed);
+              moves = changed != N_NONE;
+            }
+            if moves { out.push(f.name); more = true; }
+          }
+          case is None {}
+        }
+      }
+      i = i + 1usize;
+    }
+  }
+}
+
+// In the values the parts under 'd' that are copies are given, each name in 'moving' becomes the field of the copy made at
+// 'here', by its whole path, so those copies follow it too. 'starts' gives what each starts with
+fn handOn(d: &uni PartDecl, moving: &List[u32], here: &List[u32], starts: &List[Bound], scope: &List[u32], table: &List[Entry],
+    libs: &List[u32], names: &uni Names) {
+  var hide = List[u32]();                             // a part's own field of a name is the nearer one
+  var i = 0usize;
+  while i < d.fields.len() { hide.push(d.fields[i].name); i = i + 1usize; }
+  var left = List[u32]();
+  i = 0usize;
+  while i < moving.len() { if !has(&hide, *moving[i]) { left.push(*moving[i]); } i = i + 1usize; }
+  var skip = List[Arg]();
+  let callee = named(d, &uni skip);
+  if callee.len() > 0usize && findDesign(&callee, scope, table, d.at, libs, false, names) is Some {
+    var kind: Option[Expr] = None;
+    match &d.kind { case let Some(e) { kind = Some[Expr](handedOn(e, &left, here, starts)); } case is None {} }
+    d.kind <-> kind;
+    // and in the formulas its block writes
+    i = 0usize;
+    while i < d.fields.len() {
+      var value: Option[Expr] = None;
+      match &d.fields[i].value {
+        case let Some(v) { if isCalc(&d.fields[i]) { value = Some[Expr](handedOn(v, &left, here, starts)); } }
+        case is None {}
+      }
+      if value is Some { let f = &uni d.fields.viewUni()[i]; f.value <-> value; }
+      i = i + 1usize;
+    }
+  }
+  i = 0usize;
+  while i < d.children.len() {
+    if !d.children[i].walled { handOn(&uni d.children.viewUni()[i], &left, here, starts, scope, table, libs, names); }
+    i = i + 1usize;
+  }
+}
+
+// 'e' with each name in 'moving' handed on
+fn handedOn(e: &Expr, moving: &List[u32], here: &List[u32], starts: &List[Bound]) Expr {
+  match e {
+    case let Path(p) {
+      let first = *p.names[0usize];
+      if p.names.len() != 1usize || !has(moving, first) { return fold(e, &List[Bound]()); }
+      var full = copyNames(here);
+      full.push(first);
+      var args = List[Arg]();
+      args.push(Arg(N_NONE, Expr.Path(p.at, full)));
+      let begun = fold(e, starts);
+      if wholeValue(&begun) { args.push(Arg(N_NONE, begun)); }
+      var callee = List[u32]();
+      callee.push(N_NONE);
+      callee.push(N_NONE);
+      Expr.Call(p.at, callee, args)
+    }
+    case let Tuple(t) { Expr.Tuple(t.at, handedList(&t.items, moving, here, starts)) }
+    case let Negative(g) { Expr.Negative(g.at, handedList(&g.operand, moving, here, starts)) }
+    case let Not(g) { Expr.Not(g.at, handedList(&g.operand, moving, here, starts)) }
+    case let If(i) { Expr.If(i.at, handedList(&i.parts, moving, here, starts)) }
+    case let Binary(b) { Expr.Binary(b.at, b.op, handedList(&b.operands, moving, here, starts)) }
+    case let Call(c) {
+      var args = List[Arg].withCapacity(c.args.len());
+      var i = 0usize;
+      while i < c.args.len() {
+        args.push(Arg(c.args[i].label, handedOn(&c.args[i].value, moving, here, starts)));
+        i = i + 1usize;
+      }
+      Expr.Call(c.at, copyNames(&c.callee), args)
+    }
+    else { fold(e, &List[Bound]()) }
+  }
+}
+
+fn handedList(l: &List[Expr], moving: &List[u32], here: &List[u32], starts: &List[Bound]) List[Expr] {
+  var out = List[Expr].withCapacity(l.len());
+  var i = 0usize;
+  while i < l.len() { out.push(handedOn(&l[i], moving, here, starts)); i = i + 1usize; }
+  out
 }
 
 // -------- a value that names nothing (W651) --------
@@ -2933,7 +3417,7 @@ fn namelessCall(callee: &List[u32], args: &List[Arg], w: &GivenAt, table: &List[
     names: &Names) Option[String] {
   var i = 0usize;
   while i < args.len() {
-    var judged = true;
+    var judged = i > 0usize || !isWatch(callee);    // a zone is no name a holder keeps: 'understand' tells a wrong one
     match &args[i].value {
       case let Path(p) {
         if p.names.len() == 1usize {
@@ -4233,7 +4717,8 @@ fn copyOptions(theirs: &List[Arg], env: &List[Bound], own: &List[Arg], mark: u32
 // copy that cannot be made: its design is written below it, or the copies run more than 16 deep ('deep'). 'given' takes the
 // names of the fields whose value is a copy's argument along the way (givenBy)
 fn designWhole(t: usize, table: &List[Entry], libs: &List[u32], mark: u32, names: &uni Names, deep: &uni bool, depth: u32,
-    given: &uni List[u32], chain: &uni List[usize], derived: &List[Derived], changed: &uni u32, vocab: &Vocabulary) Option[PartDecl] {
+    given: &uni List[u32], chain: &uni List[usize], derived: &List[Derived], changed: &uni u32, vocab: &Vocabulary,
+    starts: &List[Bound]) Option[PartDecl] {
   if depth > 16u32 { *deep = true; return None; }
   let d = &table[t].decl;
   var here = copyNames(&table[t].path);
@@ -4248,12 +4733,14 @@ fn designWhole(t: usize, table: &List[Entry], libs: &List[u32], mark: u32, names
     case let Some(u) {
       if holdsIt(&table[u].path, &here, d.name) { return Some[PartDecl](copyPart(d)); }
       chain.push(u);
-      match designWhole(u, table, libs, mark, names, deep, depth + 1u32, given, chain, derived, changed, vocab) {
-        case let Some(base) {
+      match designWhole(u, table, libs, mark, names, deep, depth + 1u32, given, chain, derived, changed, vocab, starts) {
+        case let Some(found) {
+          var base = found;
           // what this design gives the one it copies is read where it is written (W639)
           let noHomes = Homes();
           var wrong = List[Change].withCapacity(args.len());
-          _ = writtenArgs(&uni args, d, &base, &here, &noHomes, table, derived, vocab, names, &uni wrong);
+          var follows = List[Follow]();
+          _ = writtenArgs(&uni args, d, &base, &here, &noHomes, table, derived, vocab, names, &uni wrong, starts, &uni follows);
           if spareValues(d.name, &callee, &base.fields, &args, names) is Some { return None; }
           givenBy(&base.fields, &d.fields, &args, given);
           var own = copyPart(d);
@@ -4262,6 +4749,7 @@ fn designWhole(t: usize, table: &List[Entry], libs: &List[u32], mark: u32, names
           let o = writtenOwn(&uni options, &uni fields, d, &base, &here, &noHomes, table, derived, names);
           if o != N_NONE { *changed = o; return None; }
           own.options <-> options;
+          applyFollows(&follows, &uni base, d.name, d.at, &table[u].path, &uni fields, table, libs, names, &uni wrong);
           own.fields <-> fields;
           // its changes are read where it writes them (W638)
           var mine = List[Change].withCapacity(changeCount(d));
@@ -4522,6 +5010,14 @@ fn madeCopy(d: &PartDecl, here: &uni List[u32], table: &List[Entry], libs: &List
       }
       q2 = q2 + 1usize;
     }
+    // W670: the fields that change, which the parts under this copy that are copies are handed ('handOn')
+    var goes = List[u32]();
+    {
+      var holder = copyNames(&*here);
+      _ = holder.pop();
+      let at = givenAt(d, &dd, &holder, homes, table, names);
+      movingFields(&all, &changing, &at, table, derived, &uni goes);
+    }
     // W661: the design's fields, as the rules of the copy read them; their values are put in below
     var designed = List[Ruled].withCapacity(all.len());
     q2 = 0usize;
@@ -4622,7 +5118,9 @@ fn madeCopy(d: &PartDecl, here: &uni List[u32], table: &List[Entry], libs: &List
     let own = designText(design, table);
     homes.push(Home(DesignText(copyNames(&own.design), own.from, own.to), here.len()));
     while i < dd.children.len() {
-      var c = withFields(&dd.children[i], &lined, &List[Bound](), false, &marked, 1u32, &moving, &designed);
+      var kid = copyPart(&dd.children[i]);
+      if goes.len() > 0usize && !kid.walled { handOn(&uni kid, &goes, here, &inner, &table[design].path, table, libs, names); }
+      var c = withFields(&kid, &lined, &List[Bound](), false, &marked, 1u32, &moving, &designed);
       passDown(&uni c, &uni rest, mark);
       match copied(&c, here, table, libs, used, names, problems, depth + 1u32, Some[Spot](read), late, reach, homes, derived, vocab, &inner) {
         case let Some(x) {
@@ -4644,7 +5142,9 @@ fn madeCopy(d: &PartDecl, here: &uni List[u32], table: &List[Entry], libs: &List
     while n2 < lined.len() { underCopy.push(Bound(lined[n2].name, fold(&lined[n2].value, &List[Bound]()))); n2 = n2 + 1usize; }
     while ownValues.len() > 0usize { underCopy.push(ownValues.remove(0usize)); }
     while i < d.children.len() {
-      var c = withFields(&d.children[i], &underCopy, &List[Bound](), true, &marked, 1u32, &moving, &designed);
+      var kid = copyPart(&d.children[i]);
+      if goes.len() > 0usize && !kid.walled { handOn(&uni kid, &goes, here, &inner, here, table, libs, names); }
+      var c = withFields(&kid, &underCopy, &List[Bound](), true, &marked, 1u32, &moving, &designed);
       passDown(&uni c, &uni rest, mark);
       match copied(&c, here, table, libs, used, names, problems, depth, from, late, reach, homes, derived, vocab, &inner) {
         case let Some(x) { children.push(x); }
@@ -4769,6 +5269,8 @@ fn copied(d: &PartDecl, here: &uni List[u32], table: &List[Entry], libs: &List[u
   var ownOptions = foldArgs(&d.options, &List[Bound]());   // the copy's own, with its place and field values read (W646)
   var ownFields = foldFields(&d.fields, &List[Bound]());
   var chain = List[usize]();            // the designs its design copies in turn, whose lines it holds too (W292)
+  var follows = List[Follow]();         // the settings its brackets give a value that changes, to follow (W670)
+  var unfollowed = List[Change]();      // ... and what is told of them
   // W292: a design's line looks round its design's text, for a function of the name as for a design; the copy site is not asked
   let scope = lineScope(here, homes, d.at);
   if callee.len() > 0usize && !callsFn(&callee, d.name, &scope, table, read, d.at, libs, late, here, ownFloor(homes), names) {
@@ -4780,15 +5282,21 @@ fn copied(d: &PartDecl, here: &uni List[u32], table: &List[Entry], libs: &List[u
           design = t;
           var deep = false;
           var changed = N_NONE;
-          whole = designWhole(t, table, libs, mark, names, &uni deep, 0u32, &uni given, &uni chain, derived, &uni changed, vocab);
+          whole = designWhole(t, table, libs, mark, names, &uni deep, 0u32, &uni given, &uni chain, derived, &uni changed, vocab, starts);
           match &whole {
             case let Some(w) {
-              let c = writtenArgs(&uni args, d, w, here, homes, table, derived, vocab, names, &uni wrong);
+              let c = writtenArgs(&uni args, d, w, here, homes, table, derived, vocab, names, &uni wrong, starts, &uni follows);
               if c != N_NONE { changed = c; }
               let o = writtenOwn(&uni ownOptions, &uni ownFields, d, w, here, homes, table, derived, names);
               if o != N_NONE { changed = o; }
             }
             case is None {}
+          }
+          if changed == N_NONE && follows.len() > 0usize {
+            match &uni whole {
+              case let Some(w) { applyFollows(&follows, w, d.name, d.at, &table[design].path, &uni ownFields, table, libs, names, &uni unfollowed); }
+              case is None {}
+            }
           }
           if changed != N_NONE {
             let m = givenChanging(d.name, changed, names);
@@ -4844,6 +5352,16 @@ fn copied(d: &PartDecl, here: &uni List[u32], table: &List[Entry], libs: &List[u
   var above = List[Change].withCapacity(changeCount(d));
   var unset = N_NONE;
   var lost = List[Change]();          // the other values that cannot be used of a copy left out (W655)
+  // the copy as written, with the calcs it follows by among its fields (W670)
+  var followed: Option[PartDecl] = None;
+  if follows.len() > 0usize {
+    var x = copyPart(d);
+    var f = foldFields(&ownFields, &List[Bound]());
+    x.fields <-> f;
+    followed = Some[PartDecl](x);
+  }
+  var written: &PartDecl = d;
+  match &followed { case let Some(x) { written = x; } case is None {} }
   match &whole {
     case let Some(w) {
       takeRead(w, &uni changes);
@@ -4855,7 +5373,9 @@ fn copied(d: &PartDecl, here: &uni List[u32], table: &List[Entry], libs: &List[u
       givenByCopy(d, w, &args, &uni givenToo);
       markOther(&uni above, &givenToo);
       markOther(&uni changes, &givenToo);
-      match unsetValue(d, &w.fields, &args, &above) { case let Some(f) { unset = f; } case is None {} }
+      // told after that: a setting the copy follows is not one something else gives (W670)
+      while unfollowed.len() > 0usize { above.push(unfollowed.remove(0usize)); }
+      match unsetValue(written, &w.fields, &args, &above) { case let Some(f) { unset = f; } case is None {} }
     }
     case is None {}
   }
@@ -4881,7 +5401,7 @@ fn copied(d: &PartDecl, here: &uni List[u32], table: &List[Entry], libs: &List[u
   var settings = List[u32]();         // the settings of the copy, or of a part with fields of its own, that a change may name
   var made: PartDecl;
   if whole is Some {
-    made = madeCopy(d, here, table, libs, used, names, problems, depth, from, late, reach, homes, derived, vocab, starts, read, mark,
+    made = madeCopy(written, here, table, libs, used, names, problems, depth, from, late, reach, homes, derived, vocab, starts, read, mark,
       &uni whole, design, &ownFields, &ownOptions, &args, &uni given, &uni changes, &uni above, &chain, &uni settings);
   }
   else if unmade is Some {
