@@ -4,8 +4,11 @@
 //
 // Render turns its own sky pass off (render's `Sky` still lights and reflects) and draws one full-screen plane at the far plane
 // through the draw list, as the guide browser's skyrig does. A world's parts are drawn with its sky; the hook draws the sky ALONE
-// (no part of the world: the hook's pictures are of the sky) unless PEGASUS_SKY_WORLD is set. The exposure is scripted from the sun's
-// height (skylight.cone).
+// (no part of the world: the hook's pictures are of the sky) unless PEGASUS_SKY_WORLD is set. The exposure follows the light that
+// arrives (skylight.cone).
+//
+// W669: the sky is Cone's physical atmosphere (skyair.cone). Its tables are made again only when the air or the sun changes enough to
+// see (`prepare`), or the viewer's height does (`draw`), never every frame in a still world.
 
 // The hour from the hook's text, "17.175" (digits, then optionally a point and digits); -1 if it is not that
 fn parseSkyHour(text: &str) f32 {
@@ -34,6 +37,12 @@ fn parseSkyHour(text: &str) f32 {
   whole + frac
 }
 
+// The shader's parameters: the package's 32 floats, then the 32 of the atmosphere's `AtmosphereParams`
+const SKY_PARAM_BYTES: u64 = 256u64;
+
+// How far the viewer's height must differ from the tables', metres, before they are seen again from it: a fifth of it, at least this
+const SKY_HEIGHT_STEP: f32 = 50.;
+
 // (W570: the exposure and light are skylight.cone's `lightForSun`, the same as `applyLights` sets from the record: `lit`)
 pub struct SkyDraw {
   pub set: bool;              // a sky is drawn: the hook's or a world's
@@ -42,14 +51,20 @@ pub struct SkyDraw {
   toSun: Vec3;                // the sun the light and exposure are made from, and its lux above the air
   lux: f32;
   stars: bool;                // the stars show (a world's needs a `starfield`)
-  made: bool;                 // the GPU side is made
-  fresh: bool;                // the record is newer than the packed numbers
+  made: bool;                 // the GPU side of the drawing is made
+  fresh: bool;                // the record or the tables are newer than the packed numbers
   mesh: MeshHandle;
   material: MaterialHandle;
-  packed: List[f32];          // the 32 numbers of the sky
+  packed: List[f32];          // the 64 numbers of the sky (SKY_PARAM_BYTES)
   light: Light;               // the hour's own light (the sun's or the moon's, and the sky's ambient), which the sea below the horizon takes
   exposure: f32;              // render's exposure for the hour (skylight.cone)
   world: bool;                // the world's parts are drawn with the sky: a world's sky, or PEGASUS_SKY_WORLD with the hook (W570: the pictures need the ground and the cottage)
+  air: Option[SkyTables];     // Cone's tables and the light's sample pass, made at the first sky
+  samples: SkySamples;        // the light's directions of the sky the tables hold, per lux of the sun (zeros before the first tables)
+  madeFor: SkyRec;            // the record, the sun and the height the tables were last made for, if `ready`
+  madeSun: Vec3;
+  height: f32;                // metres above the ground the tables are seen from
+  ready: bool;
 
   pub fn make() SkyDraw {
     var set = false;
@@ -62,11 +77,15 @@ pub struct SkyDraw {
     let w = libc.getenv("PEGASUS_SKY_WORLD");
     let rec = islandSkyRec(hour);
     SkyDraw(set, set, rec, rec.sunDir, SKY_SUN_LUX, true, false, true, MeshHandle.none(), MaterialHandle.none(), List[f32](),
-      Light.directional(Vec3(0., 0. - 1., 0.), Color(0., 0., 0., 1.), Color(0., 0., 0., 1.)), 1., (w as usize) != 0usize)
+      Light.directional(Vec3(0., 0. - 1., 0.), Color(0., 0., 0., 1.), Color(0., 0., 0., 1.)), 1., (w as usize) != 0usize,
+      None[SkyTables], noSkySamples(), rec, rec.sunDir, SKY_GROUND_HEIGHT, false)
   }
 
   // The sky's light and exposure for its sun (or its moon)
-  pub fn lit(self: &) SkyLight { lightForSun(&rec, toSun, lux) }
+  pub fn lit(self: &) SkyLight { lightForSun(&rec, toSun, lux, samples.mean) }
+
+  // The light of that sun (and moon) on a cloud layer `height` metres up (skylight.cone)
+  pub fn cloudIrradiance(self: &, height: f32) Vec3 { cloudIrradianceAt(&rec, toSun, lux, height) }
 
   // A world's sky, drawn with the world's parts from now (not under the hook)
   pub fn fromWorld(self: &uni, rec: SkyRec, toSun: Vec3, lux: f32, stars: bool) {
@@ -87,28 +106,71 @@ pub struct SkyDraw {
     g.renderer.drawSky = true;
   }
 
-  // The frame's sky: the GPU side made at the first call; render's own sky pass off; the exposure set (and the image passes' own
-  // exposure off, so the picture reads at the sky's exposure); the plane added to the draw list
-  pub fn draw(self: &uni, g: &uni Gfx, relit: bool) {
+  // The tables and the light's samples for the sky as it stands: made at the first call, and again only when the air or the sun
+  // changed enough to see (`skyStale`). Call it before the light is taken from the sky (`lit`)
+  pub fn prepare(self: &uni, g: &uni Gfx) {
     if !set { return; }
+    if ready && !skyStale(&madeFor, madeSun, &rec, toSun) { return; }
+    if air is None[SkyTables] {
+      let tables = SkyTables.create(&uni g.device);
+      if !tables.isValid() { print <- "sky: the atmosphere's tables were not made: the written sky is not drawn\n"; }
+      air = Some[SkyTables](tables);
+    }
+    match &uni air {
+      case let &uni Some(tables) {
+        if !tables.isValid() { return; }
+        samples = tables.remake(g, &rec, toSun);
+        madeFor = rec;
+        madeSun = toSun;
+        height = SKY_GROUND_HEIGHT;
+        ready = true;
+        fresh = true;
+      }
+      case is None[SkyTables] {}
+    }
+  }
+
+  // The frame's sky: the GPU side made at the first call; render's own sky pass off; the exposure set (and the image passes' own
+  // exposure off, so the picture reads at the sky's exposure); the plane added to the draw list. `eyeHeight` is the viewer's, metres
+  pub fn draw(self: &uni, g: &uni Gfx, relit: bool, eyeHeight: f32) {
+    if !set { return; }
+    self.prepare(g);
+    if !ready { return; }
+    let seen = eyeHeight.max(SKY_GROUND_HEIGHT);
+    if (seen - height).abs() > (height * 0.2).max(SKY_HEIGHT_STEP) {
+      match &uni air {
+        case let &uni Some(tables) {
+          tables.view(g, toSun, seen);
+          height = seen;
+          fresh = true;
+        }
+        case is None[SkyTables] {}
+      }
+    }
     var reset = relit;
     let first = !made;
     if !made {
-      let desc = CustomPipeline(spirv: &SKYFX_SPIRV, textures: noTextures(), paramBytes: 128u64, streams: 1u32,
+      let sampled: Array[u32, 1] = [TEXTURE_SAMPLE_TYPE_FLOAT];
+      let desc = CustomPipeline(spirv: &SKYFX_SPIRV, textures: &sampled, paramBytes: SKY_PARAM_BYTES, streams: 1u32,
         cullMode: CULL_MODE_NONE, depthWrite: false);
       let pipe = g.renderer.addPipeline(&uni g.device, &desc);
       if !g.renderer.hasPipeline(pipe) { return; }
       let plane = Mesh.plane(1, 1.);
       mesh = g.renderer.addMesh(&uni g.device, &plane);
       let none = List[f32]();
-      let noMaps = List[TextureHandle]();
-      material = g.renderer.addCustomMaterial(&uni g.device, pipe, none.view(), noMaps.view());
+      var maps = List[TextureHandle]();
+      match &air {
+        case let &Some(tables) { maps.push(g.renderer.addGpuTexture(&tables.tables.skyViewTable)); }
+        case is None[SkyTables] {}
+      }
+      material = g.renderer.addCustomMaterial(&uni g.device, pipe, none.view(), maps.view());
       made = true;
       reset = true;
     }
     if fresh {
       packed = packSky(&rec);
       if !stars { packed.set(23usize, 0.); }        // (the pack's `night`, which only the stars read)
+      pushAir(&uni packed, &rec, toSun, lux, height);
       let sunLit = self.lit();
       exposure = sunLit.exposure;
       light = Light.directional(Vec3(0., 0., 0.) - sunLit.toLight, Color(sunLit.color.x, sunLit.color.y, sunLit.color.z, 1.),
@@ -136,4 +198,21 @@ pub struct SkyDraw {
     params <-> packed;
     g.list.add(mesh, material, Mat4.identity());
   }
+}
+
+// The atmosphere's `AtmosphereParams` after the sky's numbers, for the shader (32 floats). `atmosphereSkyRadiance` reads of it only the
+// planet's radius and the night floor (0: the floor is the sky's own), the sun above the air and its direction, and the viewer's height
+// (the rest of the air is in the tables), so only those are written
+fn pushAir(out: &uni List[f32], rec: &SkyRec, toSun: Vec3, lux: f32, height: f32) {
+  let air = skyAir(rec, lux);
+  let s = toSun.normalize();
+  let base = out.len();
+  var i = 0usize;
+  while i < 32usize { out.push(0.); i = i + 1usize; }
+  out[base] = air.planetRadius;
+  out[base + 1usize] = air.planetRadius + air.atmosphereHeight;
+  out[base + 2usize] = air.sunRadius;
+  out[base + 20usize] = lux; out[base + 21usize] = lux; out[base + 22usize] = lux;
+  out[base + 24usize] = s.x; out[base + 25usize] = s.y; out[base + 26usize] = s.z;
+  out[base + 28usize] = height / 1000.;
 }

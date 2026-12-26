@@ -1,23 +1,27 @@
-// W565 (Sky 1): Pegasus's sky for a fixed hour: one full-screen draw at the far plane, its colour from the analyticdaylight package's sky
-// (Preetham, the twilight patch, the night's floor, the sun's disc, the moon's with its phase, and the stars) and nothing else: the old
-// browser's skyshader.slang without its clouds, wind, weather fields and horizon haze. A custom pipeline (render's custom.cone) made by
-// skyfx.cone and drawn through Pegasus's draw list; the mesh it is given is mesh's plane (-1 to 1 in x and z), whose x and z are the
-// screen's. Group 0 is render's frame; group 1 the material's: its parameters (the package's DaySkyParams, 128 bytes, from skyrec.cone's
-// `packSky`), and render's sampler (unused). Compiled by tools/shaders/shaders.py and embedded in skyfx.cone.
+// W565 (Sky 1): Pegasus's sky for a fixed hour: one full-screen draw at the far plane. The sky's colour is Cone's physical atmosphere
+// (W669, render's atmosphere.slang: its sky-view table, with the night's floor added) and over it the analyticdaylight package's stars,
+// the sun's disc and the moon's with its phase: no clouds, wind, weather fields or horizon haze. A custom pipeline (render's custom.cone)
+// made by skyfx.cone and drawn through Pegasus's draw list; the mesh it is given is mesh's plane (-1 to 1 in x and z), whose x and z are
+// the screen's. Group 0 is render's frame; group 1 the material's: its parameters (256 bytes: the package's DaySkyParams from skyrec.cone's
+// `packSky`, then the atmosphere's AtmosphereParams, skydraw.cone), the sky-view table and render's sampler. Compiled by
+// tools/shaders/shaders.py and embedded in skyfx.cone.
 //
 // Where no geometry is below the horizon (past the sea's end, 4 km: the far plane is a fraction of the way to the true horizon when the eye
-// is high) the analytic sky is a flat grey, so the colour the distant sea has there is carried on, as the old browser's does: its body and
+// is high) the sky there is a flat grey, so the colour the distant sea has there is carried on, as the old browser's does: its body and
 // the sky it mirrors at that glancing angle (water.slang's). It reads the frame's ambient and sun, which render's Sky sets.
 
 import renderframe;
 import analyticdaylight;
+import atmosphere;
 
 struct Params {
     DaySkyParams sky;
+    AtmosphereParams air;
 };
 
 [[vk::binding(0, 1)]] ConstantBuffer<Params> params;
-[[vk::binding(1, 1)]] SamplerState unused;
+[[vk::binding(1, 1)]] Texture2D<float4> skyView;
+[[vk::binding(2, 1)]] SamplerState skySampler;
 
 struct VertexInput {
     float3 position : POSITION;
@@ -48,7 +52,7 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
     float3 dir = normalize(farPoint.w > 0.0 ? farDir : nearDir);
     float pixel = length(fwidth(dir));
     DaySkyParams sky = params.sky;
-    float3 color = daySkyRadiance(dir, sky);
+    float3 color = atmosphereSkyRadiance(params.air, skyView, skySampler, dir) + sky.nightSky.rgb;
     // The stars and the moon are set to read the same however the exposure is: the brightest star at 0.9 of the display's white and the
     // moon's disc at 2.5 (so its seas show), unless the physical radiance is less (the moon at 2500 nits is far brighter than any night's
     // exposure shows detail in). The stars' time is fixed (0): a sky for one hour has no clock, so they do not twinkle
