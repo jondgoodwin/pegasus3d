@@ -17,9 +17,6 @@ const XR_LOG_FILE = "pegasus-xr.log";
 const XR_LOG_EVERY = 10u64;                   // the focused input's state is logged every this many frames (and on change)
 const XR_BEAM_MAX: f32 = 10.;                 // a beam that meets nothing is drawn this long, in metres
 const XR_DEAD_ZONE: f32 = 0.2;                // the island's stick conventions (browser\src\xrhands.cone)
-const XR_SNAP_PUSH: f32 = 0.7;
-const XR_SNAP_REARM: f32 = 0.3;
-const XR_SNAP_ANGLE: f32 = 0.5235988;         // 30 degrees
 const PINCH_NEAR: f32 = 0.015;                // with no pinch strength from the runtime: the thumb tip and index tip this near (metres) are a full pinch,
 const XR_PINCH_DOWN: f32 = 0.6;               // W199: a hand's pinch presses past this (a trigger's is XR_TRIGGER_DOWN, 0.75), and lets go under the next
 const XR_PINCH_UP: f32 = 0.4;
@@ -262,21 +259,25 @@ struct XrHands {
   selected: Array[bool, 2];        // this frame, a simple_controller's select was down on that hand (alongside a pinch: still one press)
   simpleMutant: bool;              // PEGASUS_MUTANT=simple-controller-held: a simple_controller counts as a held controller (checkPinch must catch it)
   pinchMutant: bool;               // PEGASUS_MUTANT=pinch-inverted: the pinch reads the other way round (checkPinch must catch it)
-  walk: f32;                      // the left stick, past the dead zone: forward (+) and to the right (+), -1 to 1
+  walk: f32;                      // the walk wished, in the head's frame: forward (+) and to the right (+), -1 to 1 (walkstick.cone)
   strafe: f32;
   rise: f32;                       // W200: the right stick's up (+) and down (-), past the dead zone: climb and descend in flight
-  snapArmed: bool;                // the right stick has come back under XR_SNAP_REARM since its last turn
-  turn: f32;                       // the snap turns so far: how far the headset's space is turned about up in the world (radians)
+  turn: f32;                       // the turns so far: how far the headset's space is turned about up in the world (radians)
   shift: Vec3;                     // and where its origin moved to, from the person's feet, so that each turn was about the head
   faceWanted: bool;                // W281: an arrival has asked for the head to face faceYaw; the next located frame turns the space to it
   faceYaw: f32;
   counts: HandCounts;              // W479: the pulls and summons so far and the pointing hand (handsRay)
   markerOn: bool;                  // W479: the marker is on (Player tells Render): the right hand is drawn in the stroke's colour
   buildingOn: bool;                // W479: Building is on: both hands are drawn in one colour
+  walker: WalkStick;               // W678: the sticks' state between frames
+  choice: WalkChoice;              // W678: the person's way of walking, and whether the sticks may turn them (Player tells Render)
+  stickWalk: f32;                  // W678: the left stick itself, past the dead zone, for the lists and the ring
+  stickStrafe: f32;
+  steeredNs: u64;                  // W678: when Render last steered (0: not yet)
 
   fn make() XrHands {
     XrHands([HeadsetHand.none(), HeadsetHand.none()], [XR_BEAM_MAX, XR_BEAM_MAX], [NO_PART, NO_PART], [false, false], [false, false],
-      0u32, 0u32, [false, false], XrArt.empty(), 0i32, String(), 0u64, [HandView.none(), HandView.none()], false, String(), String(), [false, false], [false, false], mutantIs("simple-controller-held"), mutantIs("pinch-inverted"), 0., 0., 0., true, 0., Vec3(0., 0., 0.), false, 0., HandCounts.make(), false, false)
+      0u32, 0u32, [false, false], XrArt.empty(), 0i32, String(), 0u64, [HandView.none(), HandView.none()], false, String(), String(), [false, false], [false, false], mutantIs("simple-controller-held"), mutantIs("pinch-inverted"), 0., 0., 0., 0., Vec3(0., 0., 0.), false, 0., HandCounts.make(), false, false, WalkStick.make(), WalkChoice(WALK_STRAFE_RIGHT, WALK_TURN_STEPS, false), 0., 0., 0u64)
   }
 
   // The headset's space turned into the world's directions
@@ -289,7 +290,9 @@ struct XrHands {
   fn faceTo(self: &uni, want: f32, rawYaw: f32, head: Vec3) {
     if mutantIs("arrival-yaw-ignored") { return; }
     let before = self.turned();
+    let turnWas = turn;
     turn = wrapYaw(want - rawYaw);
+    walker.moved(wrapYaw(turn - turnWas));
     let flat = Vec3(head.x, 0., head.z);
     shift = shift + before * flat - self.turned() * flat;
     var line = String();
@@ -297,29 +300,30 @@ struct XrHands {
     xrLog(line.view());
   }
 
-  // The sticks of this frame's hands: the left one's walk, and a snap turn of the right one about 'head' (the head in the
-  // headset's space), as the island browser turns: past XR_SNAP_PUSH to a side, once, armed again under XR_SNAP_REARM
-  fn steer(self: &uni, head: Vec3) {
-    walk = 0.; strafe = 0.;
+  // The sticks of this frame's hands, walked by `WalkStick.step` (walkstick.cone): the walk wish in the head's frame, and a turn of
+  // the headset's space about 'head' (the head in the headset's space), as the island browser turns. 'rawYaw' is the head's yaw in the
+  // headset's own space (turn 0), 'dt' the seconds since the last frame
+  fn steer(self: &uni, head: Vec3, rawYaw: f32, dt: f32) {
     let l = hands[0usize];
-    if l.active {
-      walk = deadZoned(l.stickY);
-      strafe = deadZoned(l.stickX);
-    }
+    let lx: f32 = if l.active { l.stickX } else { 0. };
+    let ly: f32 = if l.active { l.stickY } else { 0. };
+    stickWalk = deadZoned(ly);
+    stickStrafe = deadZoned(lx);
     let r = hands[1usize];
     rise = if r.active { deadZoned(r.stickY) } else { 0. };
-    let tx = if r.active { r.stickX } else { 0. };
-    if snapArmed && tx.abs() > XR_SNAP_PUSH {
-      snapArmed = false;
-      let before = self.turned();
-      turn = turn + (if tx > 0. { 0. - XR_SNAP_ANGLE } else { XR_SNAP_ANGLE });   // (to the right is a negative turn)
-      let flat = Vec3(head.x, 0., head.z);
-      shift = shift + before * flat - self.turned() * flat;
+    let rx: f32 = if r.active { r.stickX } else { 0. };
+    let wish = walker.step(lx, ly, rx, rawYaw + turn, dt, choice);
+    walk = wish.forward;
+    strafe = wish.strafe;
+    if wish.turn == 0. { return; }
+    let before = self.turned();
+    turn = turn + wish.turn;
+    let flat = Vec3(head.x, 0., head.z);
+    shift = shift + before * flat - self.turned() * flat;
+    if wish.snap {
       var line = String();
-      line <- "snap turn ", if tx > 0. { "right" } else { "left" }, ": the space is turned ", format.fixed(f64.from(turn * 57.29578), 0), " degrees";
+      line <- "snap turn ", if wish.turn < 0. { "right" } else { "left" }, ": the space is turned ", format.fixed(f64.from(turn * 57.29578), 0), " degrees";
       xrLog(line.view());
-    } else if !snapArmed && tx.abs() < XR_SNAP_REARM {
-      snapArmed = true;
     }
   }
 
