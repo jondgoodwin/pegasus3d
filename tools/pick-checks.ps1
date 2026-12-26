@@ -78,7 +78,7 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
     'tools/timedrun.py'
   # paths nothing builds or tests: the old C++ program and its files, lanes' own scripts, benches and tools run by hand
   $untested = '^(src/|(build-w\d+|mutant-(lib|w\d+))\.ps1$|pegasus3d\.(vcxproj|conf)$|resources\.rc$|pegicon2\.ico$|\.git(ignore|attributes)$)',
-    '^(guidebrowser/(tools|testdocs|webdocs)|browser/(server|shots|tools)|tools/(release|interpbench|meshhash|meshprobe|scryptbench|nativecheck))/',
+    '^(guidebrowser/(tools|testdocs|webdocs)|browser/(server|shots|tools)|tools/(release|interpbench|meshhash|meshprobe|samesurface|scryptbench|nativecheck))/',
     '^(browser/\.git|tools/behaviour-logs\.py$)' -join '|'
   foreach ($p in @($Changed | Where-Object { $_ } | ForEach-Object { $_.Replace('\', '/') } | Sort-Object -Unique)) {
     if ($p -match '\.md$|(^|/)doc/|^examples/|(^|/)(COPYRIGHT|LICENSE|ICONS-CREDIT\.txt)$') { $picks.Why.Add("${p}: a document: nothing to run"); continue }
