@@ -6,7 +6,7 @@
 # tools\pick-checks.ps1: nothing for documents, the changed worlds opened off screen, the test scripts that cover the change, a
 # changed program built and checked, a changed library's tests, the tests of the libraries that use it and the programs that
 # use it, and the default check above for anything else.
-# The changed libraries' own tests and the program builds run together, at most $env:PYTHON_CPU_COUNT / 2 at once (4 when it is
+# The picked libraries' tests and the program builds run together, at most $env:PYTHON_CPU_COUNT / 2 at once (4 when it is
 # not set; a share of 2 runs them in turn), and -Full's ten end-to-end scripts run all together. In both, the first to
 # fail stops the others. Everything else runs one step at a time.
 # Usage: pwsh -NoProfile -File tools\merge-checks.ps1 [-Compiler <cone tree>] [-LogDir <dir>] [-Full | -Since <git ref> [-List]]
@@ -182,7 +182,7 @@ $buildsAtOnce = if ($cores) { [Math]::Max(1, [int][Math]::Floor($cores / 2)) } e
 $scriptsAtOnce = 10
 # Steps 0 and 1 run together: none of them opens a window, uses a port or measures time, and congo writes each one's output
 # under its own package's build folder.
-# 0. the changed libraries' own tests (test.ps1 where one has it)
+# 0. the picked libraries' tests (test.ps1 where one has it)
 $group = @(foreach ($l in @(if ($picks) { $picks.Libs })) {
   $f = "$tree\$l\test.ps1"
   if (Test-Path -LiteralPath $f) { New-Step "test-$l" $f $pwsh @('-NoProfile', '-File', "`"$f`"") "$tree\$l" }
