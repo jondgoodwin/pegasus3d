@@ -127,19 +127,19 @@ try {
   Check '2c the marker is off on the far side' ((Has $l 'marker: off \(crossing\)') -and (Ran $l))
   Check '2d a pull on the bird there brings it down (the server logs the shot)' (Wait-Text $so 'shot is now' 10)
 
-  # --- 3: Building on, then a crossing
-  $l = Run-Case 'build' @('button x', 'wait 800', 'aim menu Build', 'pull', 'wait 800', 'button x', 'wait 800', 'aim at 28 112 -100', 'pull', 'wait 6000')
+  # --- 3: Building on, then a crossing (W680: Build is on the person's screen, and choosing it shuts the menu)
+  $l = Run-Case 'build' @('button x', 'wait 800', 'aim menu You', 'pull', 'wait 800', 'aim menu Build this world', 'pull', 'wait 800', 'expect closed', 'aim at 28 112 -100', 'pull', 'wait 6000')
   Check '3 Building on, then a crossing: the mode is Using' (Has $l 'browser: mode Using \(a crossing ends Building\)')
 
   # --- 4: the menu's Reload in a shared world (W635): the person crosses in, walks, pulls Reload, and is joined again
   # (the card's crossing is what joins the server: a world opened with --world runs by itself)
-  $l = Run-Case 'reload' @('aim at 28 112 -100', 'pull', 'wait 6000', 'stick up 700', 'wait 2500', 'button x', 'wait 800', 'expect menu', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500')
+  $l = Run-Case 'reload' @('aim at 28 112 -100', 'pull', 'wait 6000', 'stick up 700', 'wait 2500', 'button x', 'wait 800', 'expect menu', 'aim menu You', 'pull', 'wait 800', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500')
   # Where they stand is not asserted: the server places a joined person at the arrival, and a client cannot ask for another place
   Check '4 Reload in a shared world shuts the menu (expect closed) and joins the server again' ((Ran $l) -and ((Count $l 'sim: joined as person') -ge 2))
 
   # --- 5: the menu's Reload in a local world (W635) keeps where the person stands. (Not their facing: the sim cannot turn them)
   Copy-Item (Join-Path $dir 'pamela.ddd') (Join-Path $dir 'reload.ddd')
-  $l = Run-Case 'keep' @('stick up 1500', 'wait 2500', 'say before', 'button x', 'wait 800', 'expect menu', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500') 'reload.ddd'
+  $l = Run-Case 'keep' @('stick up 1500', 'wait 2500', 'say before', 'button x', 'wait 800', 'expect menu', 'aim menu You', 'pull', 'wait 800', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500') 'reload.ddd'
   $kept = $false
   $lines = @(Get-Content $l)
   $said = [Array]::IndexOf($lines, 'xrsim: before')

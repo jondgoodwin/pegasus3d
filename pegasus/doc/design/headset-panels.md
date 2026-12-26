@@ -75,24 +75,34 @@ after a second recording of the panel.
 The headset's menu and the desktop's (Esc) are one menu with one layout (`menuscreens.cone`: `menuSheet`, `paintMenuSheet`); the
 desktop places the same card in the window (`menuDeskSheet`).
 
-- **The header** stays on every screen, with three entries and no back button: the web3d mark (`web3dmark.png`) opens **Here** (the default, and what
-  a reopened menu shows); the world strip (the world's picture in a circle over its tile, its name and address) opens **Travel**;
-  the person's circle opens **You**. The circle shows their picture (`personPicturePath()`) when it can be read, else the first
-  letter of their name (`nameInitial`) on a colour the name chooses (`nameColour`).
+- **The title bar** (W680) stays on every screen, with no back button, and says who, where and when. **Who:** the circle and
+  the name; pressing it (`browser.who.toggle`) switches between the character in this world and the person, and shows that one's
+  screen. The menu opens as the character, and the choice isn't kept when it shuts. As the character the circle is a lettered
+  tile with the character's name, the `character = <name>` line of the person's file (with no such line, the profile's name; a
+  world can't name one yet). As the person it shows their picture (`personPicturePath()`) when it can be read, else the first
+  letter of their name (`nameInitial`) on a colour the name chooses (`nameColour`). **Where:** the world strip (the world's
+  picture in a circle over its tile, the compass sign, its name and address) opens **Travel**, for both. A long name takes two
+  lines and the address gives way. **When:** the time and under it the date; the world's own time where its sky keeps one (the
+  starfield's hour, which Render reads), else the clock on the wall. A world's time has no date, so "in this world" stands under
+  it. It opens the **When** screen, which names both ("In this world", "Your own clock"; "This world keeps no time"). Nothing
+  there changes the time. The small web3d mark (`web3dmark.png`) is at the right end and is not pressed.
 - **The beam** ends on whatever screen it meets (the menu, the portal list, a sheet, the keyboard), with a dot about 12 mm
   across at the menu's distance, drawn over the panel; a screen counts even when a part of the world is nearer. The point is
   the one a press uses (`panelHit`). Since the panels are painted over the world without depth, the beam is drawn a second
   time over them: a flat strip 8 mm wide from 10 cm ahead of the hand to the dot, turned to face the eye
   (`beamStripPlace`), in the colour the beam drawn with the world shows at the eye's exposure (`xrStripColour`: the headset
   eye's tone mapping worked on the CPU, plus a fitted share for daylight on the beam's surface).
-- **Here:** "While you're here": Reload (every world; the menu shuts, and the person stays where they stand, except in a shared world,
-  where the server places a person who joins at the arrival), Build (only for a world loaded from a local file) and Fly (only in
-  Build mode). The world's own choices have no row yet, because a world can't declare them.
+- **As the character:** "What you can do here" and the activities as tiles: today **Explore**, lit unless building. Choosing it
+  shuts the menu. The world's own choices have no row yet, because a world can't declare them.
+- **As the person:** **Build this world** (only where they may: a world loaded from a local file), lit while building; while
+  building, **Fly** and **Done building** (back to Explore); **Reload** (every world; the menu shuts, and the person stays where
+  they stand, except in a shared world, where the server places a person who joins at the arrival). Choosing Build or Done shuts
+  the menu. Under them, You's tabs.
 - **Travel:** the world strip carries a small compass, for "this takes you places". Back, forward, the address field and the Favorite star; tabs Favorites, History (newest first), Home and Showcase;
   cards in two rows of four that the stick or wheel scrolls. A card travels there. Its world's picture fills it inside its edge,
   with the name and one line at the bottom over a darkening; without a picture the tile shows.
 - **You:** tabs Me and Buttons and keys, plus Settings (Full view, Quit) on the desktop only.
-- **One spacing unit, 8 pixels:** every margin, gap and control edge is a multiple of it; the card is 656 wide and at most 488
+- **One spacing unit, 8 pixels:** every margin, gap and control edge is a multiple of it; the card is 656 wide and at most 592
   high. `checkMenuScreens` (`menucheck.cone`) holds it, with mutant `menu-gap-7`.
 - **Every choice is a named action** (actions-and-triggers.md).
 - **Radii:** the card 16 (`KitSurface.cardRadius`; `card` is still 14 for every other panel), buttons 10.
@@ -104,7 +114,7 @@ desktop places the same card in the window (`menuDeskSheet`).
 Checks (`checkMenuScreens`): every hit rectangle of every screen lies inside the card, none overlaps another, each is at least 4
 degrees across; margins and gaps are multiples of 8; what each screen offers; each choice raises its action; pictures change no hit
 rectangle; the cards carry the directory's pictures. `checkXrScreens` keeps
-the initial, colour and picture checks. Proof: `pegasus --panel-proof menu|menu-desk here|travel|you|building --shot FILE`.
+the initial, colour and picture checks. Proof: `pegasus --panel-proof menu|menu-desk here|travel|you|building|when --shot FILE`.
 
 ## A panel on a part's surface (W526)
 

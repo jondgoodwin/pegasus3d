@@ -116,8 +116,10 @@ The island is `C:\src\pegasus3d` master (`browser/src/`); the studio is the bran
 
 Every choice in Pegasus's menu is a named action raised into the input map's output list (`InputMap.raise`), as if a binding had
 produced it (phase press, overlay band), and carried out where the list is read (`PlayerActor.menuStep`, `Chrome.menuAction`), so
-a key and a click take one road. The names: `browser.menu`, `browser.menu.here`, `browser.menu.travel`, `browser.menu.you`,
-`browser.back`, `browser.forward`, `browser.reload`, `browser.address`, `browser.bookmark`, `browser.history`, `browser.build`, `browser.fly`
+a key and a click take one road. The names: `browser.menu`, `browser.who.toggle` (the name in the title bar: the character or the
+person; Tab raises it while the menu is open, and does nothing while it is shut), `browser.menu.travel`, `browser.when`,
+`browser.activity` (value: 1 Explore, 2 Build; choosing one shuts the menu; Build only where the person may build), `browser.back`,
+`browser.forward`, `browser.reload`, `browser.address`, `browser.bookmark`, `browser.history`, `browser.fly`
 (Build mode only), `browser.travel.tab` (value: 0 Favorites, 1 History, 2 Home, 3 Showcase), `browser.travel.pick` (value: card
 number), `browser.you.tab` (value: tab number), `browser.you.sign-in`, `browser.you.profiles`, `browser.you.profile` (value:
 profile number), `browser.settings.full-view`, `browser.settings.quit`. A world can bind only `world.*` names, so it cannot reach
