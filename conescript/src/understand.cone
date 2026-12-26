@@ -189,6 +189,10 @@ pub const P_AT_X = 1026u32;
 pub const P_AT_Y = 1027u32;
 /// The z of where `at:` puts a part, as `P_AT_X` is its x.
 pub const P_AT_Z = 1028u32;
+/// The strength of a lamp (`pointLight`, `spotLight`), in candela, when a formula gives it; a derive sets it.
+pub const P_CANDELA = 1029u32;
+/// The strength of a sun (`sunLight`), in lux, when a formula gives it; as `P_CANDELA`.
+pub const P_LUX = 1030u32;
 
 /// What kind of thing a part is, which depends on what makes it.
 pub enum Kind {
@@ -1071,6 +1075,9 @@ const SAYS_ARRIVAL_AT = "a formula on an arrival's 'at:' is not built: an arriva
 /// Is a derive's target property (`P_AT_X` and its neighbours) one of the three numbers of a part's place?
 pub fn isPlaceProp(prop: u32) bool inline { prop == P_AT_X || prop == P_AT_Y || prop == P_AT_Z }
 
+/// True for the properties that are a light's strength: `P_CANDELA` and `P_LUX`.
+pub fn isStrengthProp(prop: u32) bool inline { prop == P_CANDELA || prop == P_LUX }
+
 // What is wrong with a function a stepper starts
 const SAYS_SHAPE = "a function a stepper starts runs as the world runs, where nothing is made with the vocabulary: it cannot make a shape";
 const SAYS_LEVEL = "a function a stepper starts runs as the world runs, which has no detail level: it cannot read 'detailLevel'";
@@ -1423,7 +1430,7 @@ fn newGrowing(names: Names, vocab: Vocabulary) Growing {
     Untaken.none(), 0u32, List[Option[List[u32]]](), List[Option[List[DesignText]]](), List[Apart](),
     List[usize](), List[u32](), List[usize](), List[usize](), List[usize](), List[usize](), List[usize](), 0u32, List[u32](), List[Val](), 0u32, false, false,
     N_NONE, List[FieldUse](), List[ZoneRead](), 0u32, List[HandlerInfo](), List[SendSite](), List[PendingHandler](), List[WhenInfo](), List[usize](), List[PendingHandler](), List[HandlerParam](),
-    List[CurveInfo](), false, List[u32]());
+    List[CurveInfo](), false, List[u32](), false);
   Growing(c, newWorld(), 0u64)
 }
 
@@ -1627,6 +1634,7 @@ struct Checker {
   curves: List[CurveInfo];
   inHandler: bool;           // true while a value of a handler's or a `when`'s body is checked, which alone may call now()
   layerNames: List[u32];     // W572: the light layers the lamps have named beside `world`, in bit order from bit 1
+  skyDomed: bool;            // W671: a part of the world makes a skyDome, so a formula on a sun's lux is not built
 
   // The part a name is looked for in after the part at 's', for a line written at 'at': the part holding it, but where a copy
   // meets a line its design wrote, the part holding the design's text, not the part holding the copy (W257c; the manual's
@@ -2944,12 +2952,20 @@ struct Checker {
             if kind == Kind.Material { want = Ty.Material; }
             else if kind == Kind.Light { want = Ty.Light; }
             else if kind == Kind.Atmosphere { want = Ty.Atmosphere; }
+            match e { case let Call(c) { if c.callee.len() == 1usize && self.names.text(*c.callee[0]) == "skyDome" { self.skyDomed = true; } } else {} }
+            var written: Option[Expr] = None;
+            if kind == Kind.Light { written = self.strengthFormula(e, slot); }
             let from = self.problems.len();
-            match self.value(e, want, slot) {
-              case let Some(v) { make = v; }
-              case is None {}
+            match &written {
+              case let Some(w) {
+                match self.value(w, want, slot) { case let Some(v) { make = v; } case is None {} }
+                if self.problems.len() == from { self.knownKinds(w, self.kindScope(slot, w), slot); }
+              }
+              case is None {
+                match self.value(e, want, slot) { case let Some(v) { make = v; } case is None {} }
+                if self.problems.len() == from { self.knownKinds(e, self.kindScope(slot, e), slot); }
+              }
             }
-            if self.problems.len() == from { self.knownKinds(e, self.kindScope(slot, e), slot); }
           }
         }
         case is None {}
@@ -3032,7 +3048,7 @@ struct Checker {
         }
       }
       else if (label == N_ROTATION || label == N_AT || label == scaleName) && (self.readsChange(&d.options[i].value, oneAngle(&d.options[i].value))
-          || (label == N_ROTATION && oneAngle(&d.options[i].value) && self.placeChanges(&d.options[i].value, slot))) {       // W652: a path to a field
+          || (label == N_ROTATION && oneAngle(&d.options[i].value) && self.placeChanges(&d.options[i].value, slot, false))) {       // W652: a path to a field
         found = true;
         formula = true;
         var ok = false;
@@ -5288,6 +5304,7 @@ struct Checker {
     else if target.prop == P_TINT { owner = target.index; }
     else if target.prop == P_ROTATION { want = Ty.Angle; owner = target.index; }
     else if isPlaceProp(target.prop) { want = Ty.Length; owner = target.index; }
+    else if isStrengthProp(target.prop) { want = if target.prop == P_LUX { Ty.Illuminance } else { Ty.Intensity }; owner = target.index; }
     else {
       self.fail(formula.spot(), "a derive keeps a field, a tint or a rotation up to date, for now", "", "");
       return;
@@ -5329,44 +5346,72 @@ struct Checker {
     }
   }
 
+  // W671: a light whose strength changes: the strength becomes a derive, and the light's call is read with 0 in its place,
+  // which the derive writes over from the first step. None where nothing changes: the call is read as it stands
+  fn strengthFormula(self: &uni, e: &Expr, slot: usize) Option[Expr] {
+    match lightStrengthArg(e) {
+      case let Some(i) {
+        match e {
+          case let Call(c) {
+            if !self.placeChanges(&c.args[i].value, slot, true) { return None; }
+            let sun = *c.callee[0] == N_SUNLIGHT;
+            let at = c.args[i].value.spot();
+            self.addDerive(Target(if sun { P_LUX } else { P_CANDELA }, slot), &c.args[i].value, at, slot);
+            var args = List[Arg].withCapacity(c.args.len());
+            var k = 0usize;
+            while k < c.args.len() {
+              let value = if k == i { Expr.Number(at, 0., if sun { N_LUX } else { N_CANDELA }) } else { fold(&c.args[k].value, &List[Bound]()) };
+              args.push(Arg(c.args[k].label, value));
+              k = k + 1usize;
+            }
+            Some[Expr](Expr.Call(c.at, copyNames(&c.callee), args))
+          }
+          else { None }
+        }
+      }
+      case is None { None }
+    }
+  }
+
   // Is a part's `at:` a formula: one of its three numbers changes, or (not three in ( )) the whole place does, which is refused
   fn formulaInPlace(self: &uni, e: &Expr, scope: usize) bool {
     match e {
       case let Tuple(t) {
         var i = 0usize;
-        while t.items.len() == 3usize && i < t.items.len() { if self.placeChanges(&t.items[i], scope) { return true; } i = i + 1usize; }
+        while t.items.len() == 3usize && i < t.items.len() { if self.placeChanges(&t.items[i], scope, false) { return true; } i = i + 1usize; }
         false
       }
-      case let If(i) { self.readsChange(e, false) || self.placeChanges(e, scope) }
+      case let If(i) { self.readsChange(e, false) || self.placeChanges(e, scope, false) }
       else { self.readsChange(e, false) }
     }
   }
 
   // Does one number of a place change while the world runs: it reads the clock, a watched area, or a field written `var` or
-  // `calc`? (a `let` or an `each` value does not)
-  fn placeChanges(self: &uni, e: &Expr, scope: usize) bool {
+  // `calc`? (a `let` or an `each` value does not). With `anyField` every field counts, for a light's strength, which
+  // like a tint follows a field that a `derive` writes (W671)
+  fn placeChanges(self: &uni, e: &Expr, scope: usize, anyField: bool) bool {
     match e {
       case let Call(c) {
         if c.callee.len() == 1usize && changesByItself(*c.callee[0]) { return true; }
         var i = 0usize;
-        while i < c.args.len() { if self.placeChanges(&c.args[i].value, scope) { return true; } i = i + 1usize; }
+        while i < c.args.len() { if self.placeChanges(&c.args[i].value, scope, anyField) { return true; } i = i + 1usize; }
         false
       }
       case let If(i) {
         var k = 0usize;
-        while k < i.parts.len() { if self.placeChanges(&i.parts[k], scope) { return true; } k = k + 1usize; }
+        while k < i.parts.len() { if self.placeChanges(&i.parts[k], scope, anyField) { return true; } k = k + 1usize; }
         false
       }
-      case let Binary(b) { self.placeChanges(&b.operands[0], scope) || self.placeChanges(&b.operands[1], scope) }
-      case let Negative(g) { self.placeChanges(&g.operand[0], scope) }
-      case let Not(g) { self.placeChanges(&g.operand[0], scope) }
+      case let Binary(b) { self.placeChanges(&b.operands[0], scope, anyField) || self.placeChanges(&b.operands[1], scope, anyField) }
+      case let Negative(g) { self.placeChanges(&g.operand[0], scope, anyField) }
+      case let Not(g) { self.placeChanges(&g.operand[0], scope, anyField) }
       case let Tuple(t) {
         var i = 0usize;
-        while i < t.items.len() { if self.placeChanges(&t.items[i], scope) { return true; } i = i + 1usize; }
+        while i < t.items.len() { if self.placeChanges(&t.items[i], scope, anyField) { return true; } i = i + 1usize; }
         false
       }
       case let Path(p) {
-        match self.fieldAt(&p.names, p.at, scope) { case let Some(f) { containsIndex(&self.varying, f) } case is None { false } }
+        match self.fieldAt(&p.names, p.at, scope) { case let Some(f) { anyField || containsIndex(&self.varying, f) } case is None { false } }
       }
       else { false }
     }
@@ -5418,7 +5463,7 @@ struct Checker {
     var out = List[Val]();
     var i = 0usize;
     while i < items.len() {
-      if self.placeChanges(&items[i], slot) {
+      if self.placeChanges(&items[i], slot, false) {
         let prop = if i == 0usize { P_AT_X } else if i == 1usize { P_AT_Y } else { P_AT_Z };
         self.addDerive(Target(prop, slot), &items[i], items[i].spot(), slot);
         out.push(Val.Num(0.));
@@ -8463,6 +8508,17 @@ struct Checker {
       }
       z = z + 1usize;
     }
+    // W671: under a skyDome the sky decides the sun, so a sun whose lux is a formula is left out
+    var s = 0usize;
+    while self.skyDomed && s < self.derives.len() {
+      if self.derives[s].live && self.derives[s].target.prop == P_LUX {
+        let sun = self.derives[s].target.index;
+        self.failLater(self.derives[s].at, "a formula on 'lux:' is not built in a world with a skyDome, for now", "");
+        self.unbuilt.push(sun);
+        (&uni self.derives[s]).live = false;
+      }
+      s = s + 1usize;
+    }
     var d = since.derives;
     while d < self.derives.len() {
       // every part is read: the zones the formula watches can be found
@@ -8662,6 +8718,7 @@ struct Checker {
         if t.prop == P_FIELD { names.append(self.names.text(self.fields[t.index].name)); }
         else if t.prop == P_ROTATION { names.append("the rotation of part "); names.append(self.names.text(self.nodes[t.index].name)); }
         else if isPlaceProp(t.prop) { names.append("the place of part "); names.append(self.names.text(self.nodes[t.index].name)); }
+        else if isStrengthProp(t.prop) { names.append("the strength of light "); names.append(self.names.text(self.nodes[t.index].name)); }
         else { names.append("the tint of part "); names.append(self.names.text(self.nodes[t.index].name)); }
         (&uni self.derives[d]).live = false;
       }
@@ -9648,6 +9705,7 @@ fn showTarget(w: &Understood, t: Target) {
   if t.prop == P_ROTATION { print <- ".rotation"; }
   else if t.prop == P_OFFSET { print <- ".offset"; }
   else if t.prop == P_AT_X { print <- ".at.x"; }
+  else if isStrengthProp(t.prop) { print <- ".strength"; }
   else if t.prop == P_AT_Y { print <- ".at.y"; }
   else if t.prop == P_AT_Z { print <- ".at.z"; }
   else { print <- ".tint"; }
