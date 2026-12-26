@@ -51,7 +51,7 @@ try {
   Test-Lamp $run.out 'lamps.neg' @(3, 0, 3)        # -5 counts as 0
   Test-Lamp $run.out 'sun' @(5000, 20000, 5000)    # lux with no skyDome
   $dim = Get-Lamp $run.out 'lamps.dim'
-  Check "dim glides: it starts at 20, passes through values between, reaches 100 and ends at 20" ($dim[0] -eq 20 -and $dim[-1] -eq 20 -and
+  Check "dim glides: it starts at 20, passes through values between, reaches 100 and ends at 20" ($dim.Count -gt 1 -and $dim[0] -eq 20 -and $dim[-1] -eq 20 -and
     ($dim | Measure-Object -Maximum).Maximum -eq 100 -and @($dim | Where-Object { $_ -gt 30 -and $_ -lt 90 }).Count -gt 6)
   Check 'Render leaves a lamp at 0 out' ([bool](Select-String -Path $run.out -Pattern 'render: light: .* 2 lamps \(first 20\.000 cd\)' -Quiet))
 
