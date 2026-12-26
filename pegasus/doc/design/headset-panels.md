@@ -101,7 +101,7 @@ desktop places the same card in the window (`menuDeskSheet`).
 - **Travel:** the world strip carries a small compass, for "this takes you places". Back, forward, the address field and the Favorite star; tabs Favorites, History (newest first), Home and Showcase;
   cards in two rows of four that the stick or wheel scrolls. A card travels there. Its world's picture fills it inside its edge,
   with the name and one line at the bottom over a darkening; without a picture the tile shows.
-- **You:** tabs Me and Buttons and keys, plus Settings (Full view, Quit) on the desktop only.
+- **You:** tabs Me, Buttons and keys, and Walking (W678: how the headset's sticks walk and turn), plus Settings (Full view, Quit) on the desktop only.
 - **One spacing unit, 8 pixels:** every margin, gap and control edge is a multiple of it; the card is 656 wide and at most 592
   high. `checkMenuScreens` (`menucheck.cone`) holds it, with mutant `menu-gap-7`.
 - **Every choice is a named action** (actions-and-triggers.md).
