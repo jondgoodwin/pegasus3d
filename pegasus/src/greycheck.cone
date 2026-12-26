@@ -1,0 +1,189 @@
+// The driven check of a picture's brightness (`pegasus --checks`, W664). One flat matte grey card (albedo 0.18, linear), filling the
+// picture and facing the camera, is drawn with the exposure fixed, and the byte it is saved as is compared with the value worked out
+// by hand. The card is Lambert's, so its radiance is albedo * (ambient + E * cos / pi): E is the sun's lux, cos the card's angle to it.
+// The frame holds that times the exposure; the image passes tone map it (AgX, render's post.slang) and the target encodes sRGB, as a
+// window and a headset do. The three ways the card is drawn:
+//   - the sun alone, and the ambient light alone, through the image passes into the picture `--shot` saves (`g.color`);
+//   - the headset's eye: the renderer and the post pass alone, into an sRGB target, as `drawEyes` draws;
+//   - a metered world: the exposure follows the picture, so whatever the light the card is middle grey (the exposure's key, 0.18):
+//     a constant added to the exposure's compensation shows here.
+// PEGASUS_MUTANT=shot-linear (`makeGfx` saves `--shot`'s picture without the sRGB encoding) is caught by it.
+
+const GREY_ALBEDO: f32 = 0.18;
+const GREY_LUX: f32 = 120000.;          // the sun's, at 36.87 degrees from the card's normal: cos 0.8
+const GREY_AMBIENT: f32 = 30000.;       // nits, the ambient light alone
+const GREY_EV: f32 = 14.5;              // the fixed exposure's EV100: the noon sky's (15 less half a stop)
+const GREY_CLOSE: i32 = 3;              // of 255
+
+// The mean of the three colour channels of a 9 x 9 block of texels at the centre of a `w` x `h` picture of 4 bytes a texel
+fn greyByte(bytes: &Array[u8], w: i32, h: i32) i32 {
+  var sum = 0;
+  var y = h / 2 - 4;
+  while y <= h / 2 + 4 {
+    var x = w / 2 - 4;
+    while x <= w / 2 + 4 {
+      let at = usize.from((y * w + x) * 4);
+      sum = sum + i32.from(bytes[at]) + i32.from(bytes[at + 1usize]) + i32.from(bytes[at + 2usize]);
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  (sum + 121) / 243
+}
+
+// A positive half float as f32 (the card's frame values are positive and finite)
+fn halfValue(bits: u32) f32 {
+  let e = (bits >> 10u32) & 31u32;
+  let m = f32.from(bits & 1023u32) / 1024.;
+  if e == 0u32 { m * (2.0f32).pow(-14.) } else { (1. + m) * (2.0f32).pow(f32.from(i32.from(e) - 15)) }
+}
+
+// The red of the centre texel of an RGBA16 float picture
+fn greyFrame(bytes: &Array[u8], w: i32, h: i32) f32 {
+  let at = usize.from((h / 2 * w + w / 2) * 8);
+  halfValue(u32.from(bytes[at]) + u32.from(bytes[at + 1usize]) * 256u32)
+}
+
+// The byte a grey of `x` in the frame is saved as: AgX, then sRGB (`xrAgx`, the headset's replica of render's post.slang)
+fn greyWorked(x: f32) i32 { i32.from(xrAgx(x, x, x) & 255u32) }
+
+fn greyCamera() Camera {
+  var camera = Camera.make();
+  camera.fov = radians(40.);
+  camera.near = 0.1;
+  setSceneRange(&uni camera);
+  camera.background = Color(0., 0., 0., 1.);
+  camera.lookAt(Vec3(0., 0., 4.), Vec3(0., 0., 0.), Vec3(0., 1., 0.));
+  camera
+}
+
+// The card alone in the draw list: a box whose front face is at z = 0 and reaches past the picture's edges
+fn greyScene(g: &uni Gfx) {
+  let look = MaterialRec(Color(GREY_ALBEDO, GREY_ALBEDO, GREY_ALBEDO, 1.), false, 1., 0., 1., 0., 0.05, 0., Color(0., 0., 0., 1.), noWater(), noSurface(), noTexture(), LIGHT_LAYER_DEFAULT);
+  let material = uploadLook(g, &look);
+  var box = Mesh.cube(1.6);
+  let mesh = g.renderer.addMesh(&uni g.device, &box);
+  g.list.clear();
+  g.list.add(mesh, material, Mat4.fromTranslation(Vec3(0., 0., -1.6)));
+  g.renderer.setShadows(&uni g.device, &ShadowSettings(enabled: false));
+}
+
+// The card through the image passes into `g.color`, as `--shot` draws (the settling frames, then its own); the centre's byte
+fn greyShot(g: &uni Gfx) i32 {
+  let camera = greyCamera();
+  var byte = -1;
+  var offscreen: Option[Texture] = None;
+  offscreen <-> g.color;
+  match &offscreen {
+    case let Some(color) {
+      var settle = 0u32;
+      while settle < SHOT_SETTLE_FRAMES {
+        var warm = g.device.createCommandEncoder();
+        g.fx.render(&uni g.device, &uni warm, &uni g.renderer, &uni g.post, &camera, &g.light, &g.list, color);
+        _ = g.device.queue.submit(warm.finish());
+        g.device.endFrame();
+        settle = settle + 1u32;
+      }
+      var encoder = g.device.createCommandEncoder();
+      g.fx.render(&uni g.device, &uni encoder, &uni g.renderer, &uni g.post, &camera, &g.light, &g.list, color);
+      var readback = g.device.createBuffer(u64.from(g.width) * u64.from(g.height) * 4u64, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
+      encoder.copyTextureToBuffer(color, &readback);
+      _ = g.device.queue.submit(encoder.finish());
+      g.device.waitIdle();
+      byte = greyByte(readback.mappedBytes(), i32.from(g.width), i32.from(g.height));
+    }
+    case is None[Texture] {}
+  }
+  offscreen <-> g.color;
+  byte
+}
+
+// The card's value in the frame before the image passes: the renderer alone into a half float picture of its own
+fn greyFrameValue(g: &uni Gfx) f32 {
+  let camera = greyCamera();
+  var target = standInTarget(&uni g.device, g.width, g.height, TEXTURE_FORMAT_RGBA16_FLOAT);
+  var encoder = g.device.createCommandEncoder();
+  g.renderer.render(&uni g.device, &uni encoder, &target.texture, &target.depth, &camera, &g.light, &g.list);
+  var readback = g.device.createBuffer(u64.from(g.width) * u64.from(g.height) * 8u64, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
+  encoder.copyTextureToBuffer(&target.texture, &readback);
+  _ = g.device.queue.submit(encoder.finish());
+  g.device.waitIdle();
+  greyFrame(readback.mappedBytes(), i32.from(g.width), i32.from(g.height))
+}
+
+// The card as the headset's eye draws it: the renderer and a post pass for the eye's own sRGB target, no image passes
+fn greyEye(g: &uni Gfx) i32 {
+  let camera = greyCamera();
+  var post = Post.create(&uni g.device, TEXTURE_FORMAT_BGRA8_UNORM_SRGB, g.width, g.height);
+  var target = standInTarget(&uni g.device, g.width, g.height, TEXTURE_FORMAT_BGRA8_UNORM_SRGB);
+  var encoder = g.device.createCommandEncoder();
+  g.renderer.render(&uni g.device, &uni encoder, &post.hdr, &target.depth, &camera, &g.light, &g.list);
+  post.apply(&uni encoder, &target.texture);
+  var readback = g.device.createBuffer(u64.from(g.width) * u64.from(g.height) * 4u64, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
+  encoder.copyTextureToBuffer(&target.texture, &readback);
+  _ = g.device.queue.submit(encoder.finish());
+  g.device.waitIdle();
+  greyByte(readback.mappedBytes(), i32.from(g.width), i32.from(g.height))
+}
+
+fn greySay(label: &str, read: i32, worked: i32) bool {
+  let ok = read - worked <= GREY_CLOSE && worked - read <= GREY_CLOSE;
+  print <- "; "; print <- label; print <- " "; print <- read; print <- " (worked out "; print <- worked; print <- ")";
+  ok
+}
+
+// The card under a fixed exposure, lit by `light` alone: the frame's value and the saved byte against the light's own numbers
+fn greyFixed(g: &uni Gfx, label: &str, light: Light, radiance: f32) bool {
+  g.light = light;
+  g.renderer.exposure = exposureFromEv100(GREY_EV);
+  var settings = fxSettings(g);
+  settings.exposure.enabled = false;
+  g.fx.configure(&settings);
+  let want = radiance * g.renderer.exposure;
+  let got = greyFrameValue(g);
+  print <- "; "; print <- label; print <- ": light "; printF(radiance); print <- " nits at exposure "; printF(g.renderer.exposure);
+  print <- ", frame "; printF(got); print <- " (worked out "; printF(want); print <- ")";
+  let frameOk = got - want < 0.002 && want - got < 0.002;
+  let shotOk = greySay("saved picture", greyShot(g), greyWorked(want));
+  let eyeOk = greySay("headset's eye", greyEye(g), greyWorked(want));
+  frameOk && shotOk && eyeOk
+}
+
+// A metered world's card: its exposure settings are set as a day world's are (applyLights, and applyCamera of a camera that opens
+// no stops), and the picture's average is what the meter brings to its key
+fn greyMetered(g: &uni Gfx) bool {
+  var logged = List[f32]();
+  var noSky = SkyDraw.make();
+  noSky.set = false;
+  var day = WorldLook(true, false, Vec3(0., 0.6, 0.8), Color(1., 1., 1., 1.), 100000., false, List[WorldLamp](), false, 0., 0., 0., 0., WorldSky.none());
+  applyLights(g, &day, &uni logged, &noSky);
+  g.renderer.setShadows(&uni g.device, &ShadowSettings(enabled: false));
+  g.light = Light.directional(Vec3(0., -0.6, -0.8), Color(100000., 100000., 100000., 1.), Color(0., 0., 0., 1.));
+  let dayOk = greySay("a metered day", greyShot(g), greyWorked(0.18));
+  day.hasCamera = true;
+  applyCamera(g, &day, false);
+  let cameraOk = greySay("with a camera part", greyShot(g), greyWorked(0.18));
+  dayOk && cameraOk
+}
+
+fn checkGreyShots(g: &uni Gfx) bool {
+  greyScene(g);
+  // the card as the window starts it, before any world's light: makeFx's own settings
+  let startOk = greySay("metered, before any world", greyShot(g), greyWorked(0.18));
+  let sunLit = GREY_ALBEDO * GREY_LUX * 0.8 / 3.14159265;
+  let sunOk = greyFixed(g, "sun alone", Light.directional(Vec3(0., -0.6, -0.8), Color(GREY_LUX, GREY_LUX, GREY_LUX, 1.), Color(0., 0., 0., 1.)), sunLit);
+  let ambientOk = greyFixed(g, "ambient alone", Light.directional(Vec3(0., -0.6, -0.8), Color(0., 0., 0., 1.), Color(GREY_AMBIENT, GREY_AMBIENT, GREY_AMBIENT, 1.)), GREY_ALBEDO * GREY_AMBIENT);
+  let meteredOk = greyMetered(g);
+  startOk && sunOk && ambientOk && meteredOk
+}
+
+fn checkGreyCard() bool {
+  var ok = true;
+  print <- "check grey card: a matte card of albedo 0.18 is saved as bright as its light and exposure make it";
+  match makeGfx(0usize, 256u32, 256u32) {
+    case var Some(g) { ok = checkGreyShots(&uni g); }
+    case is None[Gfx] { print <- "; no GPU: the card was not checked"; }
+  }
+  if ok { print <- ": ok\n"; } else { print <- ": FAILED (the picture is not as bright as the light and exposure make it)\n"; }
+  ok
+}
