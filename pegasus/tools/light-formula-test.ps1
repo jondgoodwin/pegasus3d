@@ -81,24 +81,42 @@ world lightFormula {
     light shared: pointLight(intensity: approach(if occupied(porch, by: visitors) { 40 candela } else { 0 candela }), reach: 8 m), at: (0, 1.8, 0);
     light back: pointLight(intensity: approach($target), reach: 8 m), at: (0, 2, 0);
   }
-  calc sunLevel: number = approach(if occupied(porch, by: visitors) { 1 } else { 0.2 });
-  light sunLong: sunLight(direction: (-0.4, 0.8, 0.45), lux: sunLevel * 20000 lux);
-  light sun: sunLight(direction: (-0.4, 0.8, 0.45), lux: approach(if occupied(porch, by: visitors) { 20000 lux } else { 4000 lux }));
   folder arrivals { arrival start, at: (0, 0, 5), facing: (0, 0, -1); }
 }
 "@
   $r = Invoke-World 'fade' $fade
   Check 'the fading world has no problems' ([bool](Select-String -Path $r.out -Pattern ', 0 problems, 0 parts dropped' -Quiet))
-  foreach ($pair in @('lamps.short', 'lamps.long'), @('sun', 'sunLong')) {
-    $a = Get-LampSteps $r.out $pair[0]; $b = Get-LampSteps $r.out $pair[1]
-    $va = 0.0; $vb = 0.0; $off = 0; $moving = 0
-    foreach ($step in 0..300) {
-      if ($a.ContainsKey($step)) { $va = $a[$step]; $moving++ }
-      if ($b.ContainsKey($step)) { $vb = $b[$step] }
-      if ([Math]::Abs($va - $vb) -gt 0.001 * [Math]::Max(100, $vb)) { $off++ }
-    }
-    Check "$($pair[0]) is $($pair[1]) step by step ($moving steps set, $off differ)" ($moving -gt 20 -and $off -eq 0)
+  # with no skyDome only one sunLight lights a world, so the short way and the long way each have a world
+  $suns = @{
+    short = @('', 'approach(if occupied(porch, by: visitors) { 20000 lux } else { 4000 lux })')
+    long = @('calc level: number = approach(if occupied(porch, by: visitors) { 1 } else { 0.2 });', 'level * 20000 lux')
   }
+  $sunRuns = @{}
+  foreach ($way in 'short', 'long') {
+    $sunFile = Join-Path $tmp "sun-$way.ddd"
+    Set-Content -LiteralPath $sunFile -Value @"
+world lightFormula {
+  zone porch: sphere(radius: 1.6 m), at: (-1.2, 1, 3.6);
+  $($suns[$way][0])
+  light sun: sunLight(direction: (-0.4, 0.8, 0.45), lux: $($suns[$way][1]));
+  folder arrivals { arrival start, at: (0, 0, 5), facing: (0, 0, -1); }
+}
+"@
+    $sunRuns[$way] = (Invoke-World "sun-$way" $sunFile).out
+  }
+  $a = Get-LampSteps $r.out 'lamps.short'; $b = Get-LampSteps $r.out 'lamps.long'
+  $va = 0.0; $vb = 0.0; $off = 0
+  foreach ($step in 0..300) {
+    if ($a.ContainsKey($step)) { $va = $a[$step] }
+    if ($b.ContainsKey($step)) { $vb = $b[$step] }
+    if ([Math]::Abs($va - $vb) -gt 0.01) { $off++ }
+  }
+  Check "the lamp in intensity: is the long way step by step ($($a.Count) steps set, $off differ)" ($a.Count -gt 20 -and $off -eq 0)
+  # two runs: the walk may reach the porch a step apart, so what is compared is each value set, in order
+  $a = @(Get-Lamp $sunRuns.short 'sun'); $b = @(Get-Lamp $sunRuns.long 'sun')
+  $off = [Math]::Abs($a.Count - $b.Count)
+  for ($i = 0; $i -lt [Math]::Min($a.Count, $b.Count); $i++) { if ([Math]::Abs($a[$i] - $b[$i]) -gt 0.01) { $off++ } }
+  Check "the sun in lux: is the long way value by value ($($a.Count) and $($b.Count) values, $off differ)" ($a.Count -gt 20 -and $off -eq 0)
   $back = @(Get-Lamp $r.out 'lamps.back')
   $jump = 0.0; $turned = 0; $was = 0
   for ($i = 1; $i -lt $back.Count; $i++) {
