@@ -16,8 +16,8 @@ import renderframe;
 struct Params {
     float4 layers;       // x low layer's height (m), y its plane unit (m), z high layer's height, w its unit
     float4 covers;       // x low layer's cover 0..1, y high layer's, z density, w light scale
-    float4 sun;          // xyz towards the sun, unit length
-    float4 cloudLight;   // rgb: a white cloud's radiance from the sun and the moon, nits
+    float4 sun;          // xyz towards the sun, unit length; w the low layer's opacity
+    float4 cloudLight;   // rgb: a white cloud's radiance from the sun and the moon, nits; w the higher layer's opacity
     float4 ambient;      // rgb: the sky's ambient radiance, nits
 };
 
@@ -112,13 +112,13 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
     float3 lit = light * 0.95 + ambientC;
     float3 dark = ambientC * 0.5;
     float3 lowColor = lerp(lit, dark, shadow) + light * (pow(1.0 - dens, 4.0) * pow(cosSun, 8.0) * 0.8);
-    float lowAlpha = saturate(dens * 0.96 * density) * smoothstep(0.0, 0.14, dir.y);
+    float lowAlpha = saturate(dens * params.sun.w * density) * smoothstep(0.0, 0.14, dir.y);
 
     // The high layer
     float2 hp = (frame.cameraPosition.xz + dir.xz * (params.layers.z / dir.y)) / params.layers.w;
     float hd = highDensity(hp, params.covers.y);
     float3 highColor = light + ambientC * 0.6;
-    float highAlpha = saturate(hd * 0.38 * density) * smoothstep(0.0, 0.18, dir.y);
+    float highAlpha = saturate(hd * params.cloudLight.w * density) * smoothstep(0.0, 0.18, dir.y);
 
     float3 color = lowColor * lowAlpha + highColor * (highAlpha * (1.0 - lowAlpha));
     float alpha = 1.0 - (1.0 - lowAlpha) * (1.0 - highAlpha);
