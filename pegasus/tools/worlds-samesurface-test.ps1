@@ -1,7 +1,7 @@
-# Covers: tools/samesurface/*, pegasus/worlds/chess.ddd, pegasus/worlds/island*.ddd, pegasus/worlds/island/island.ddd, pegasus/worlds/lighthouse*.ddd, pegasus/worlds/lodge*.ddd, pegasus/worlds/pamela*.ddd, pegasus/worlds/shide-pillars.ddd, pegasus/marketplace/lighthouses/*, pegasus/marketplace/outdoors/*
-# W675: no visible pair of surfaces of our worlds lies in the same place. tools\samesurface reads each world named in
-# fixtures\samesurface\hidden.txt; every pair it lists (by the two parts and the way the face looks) must be in that file, which holds only
-# pairs a visitor cannot see. A new one is a patch that flickers: move or shorten one of the two by 5 mm to 2 cm (worlds-and-scenes.md,
+# Covers: tools/samesurface/*, pegasus/worlds/*, pegasus/marketplace/lighthouses/*, pegasus/marketplace/outdoors/*
+# W675: no visible pair of surfaces of our worlds lies in the same place. tools\samesurface reads each world under pegasus\worlds;
+# every pair it lists (by the two parts and the way the face looks) must be in fixtures\samesurface\hidden.txt, which holds only
+# pairs a visitor cannot see (a world not named there must list nothing). A new one is a patch that flickers: move or shorten one of the two by 5 mm to 2 cm (worlds-and-scenes.md,
 # "Two surfaces in one place flicker").
 # Run from the repository's root:  pwsh -NoProfile -File pegasus\tools\worlds-samesurface-test.ps1  [-Tree <a tree whose worlds to read>]
 param([string]$Tree = '')
@@ -25,9 +25,13 @@ foreach ($line in Get-Content (Join-Path $here 'fixtures\samesurface\hidden.txt'
 }
 
 $fail = 0
-foreach ($world in $allowed.Keys) {
-  $file = Join-Path $Tree "pegasus\worlds\$world.ddd"
-  $out = @(& $exe --places $file)
+$dir = (Resolve-Path (Join-Path $Tree 'pegasus\worlds')).Path
+$worlds = @(Get-ChildItem $dir -Recurse -Filter *.ddd | Where-Object { $_.Name -notlike '*.state.ddd' } | Sort-Object FullName)
+foreach ($w in $worlds) {
+  $world = $w.FullName.Substring($dir.Length + 1).Replace('\', '/') -replace '\.ddd$', ''
+  if (-not $allowed.Contains($world)) { $allowed[$world] = [Collections.Generic.HashSet[string]]::new() }
+  $file = $w.FullName
+  $out =@(& $exe --places $file)
   if ($LASTEXITCODE -ne 0) { Write-Host "FAIL ${world}: samesurface exit $LASTEXITCODE"; $fail++; continue }
   $new = [Collections.Generic.SortedSet[string]]::new()
   foreach ($l in $out) {
