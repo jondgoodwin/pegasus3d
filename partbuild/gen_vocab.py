@@ -22,7 +22,9 @@ OUT = HERE / "src" / "gen" / "vocabgen.cone"
 
 FIRST_EIGHT = ["box", "plain", "srgb", "color", "rotation", "sunLight", "physical", "sphere"]
 
-NUMBERS = {"Pure", "Length", "Angle", "Illuminance", "Duration", "Intensity", "Luminance", "Temperature", "PerLength", "Text", "TexelRate"}
+NUMBERS = {"Pure", "Length", "Angle", "Illuminance", "Duration", "Intensity", "Luminance", "Temperature", "PerLength", "Text", "TexelRate",
+           # a list of light layer names, which the checker turns into a mask of bits
+           "LightLayers"}
 # Ty -> slots
 SLOTS = {"Truth": 1, "SimTime": 1, "Point": 3, "Direction": 3, "Point2": 2, "LengthRange": 2, "Color": 4, "Rotation": 4, "TexelGrid": 2}
 # list and handle types: one slot, read through the handles
@@ -34,9 +36,11 @@ HANDLES = {
     "FaceSets": "readFaceSets",
     "HeightPatch": "readHeightPatch", "Pattern": "readPattern",
     "Height": "readHeight",
+    "Light": "readLightRef", "CloudLayer": "readCloudLayer", "CloudLayers": "readCloudLayers", "Volume": "readRegion",
 }
 RESULTS = {"Shape", "Material", "Color", "Rotation", "Light", "Volume", "SimTime", "Outline", "Spine", "Modifier",
-           "Camera", "Stroke", "SweepTrack", "FaceSet", "HeightPatch", "Height", "Pure", "Pattern"}
+           "Camera", "Stroke", "SweepTrack", "FaceSet", "HeightPatch", "Height", "Pure", "Pattern",
+           "Atmosphere", "CloudLayer", "Direction"}
 
 
 def slots_of(ty):
@@ -185,6 +189,9 @@ def result_code(makes):
                 "slots[2usize] = f64.from(result.z).bits();", "slots[3usize] = f64.from(result.w).bits();"]
     if makes in ("SimTime", "Pure"):
         return ["slots[0usize] = result.bits();"]
+    if makes == "Direction":
+        return ["slots[0usize] = f64.from(result.x).bits();", "slots[1usize] = f64.from(result.y).bits();",
+                "slots[2usize] = f64.from(result.z).bits();"]
     return ["slots[0usize] = handles.allocValue(result);"]
 
 
