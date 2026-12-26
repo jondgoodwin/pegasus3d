@@ -115,7 +115,7 @@ A world may give a part a mesh made elsewhere, beside the shapes it describes as
 
 ### A thing written only to be copied: `template` (W637)
 
-- **`template NAME` is `part NAME, inWorld: false`** (agreed with Jon, 24 Dec): a thing that is never in the world and can be copied, `part one: sofa(width: 2.4 m), at: (3, 0, 1);`. It is allowed wherever a `part` is, inside a template too, and may be a shape, `template leg: box(...)`. The parser marks the part so, and everything after sees what it sees for `inWorld: false`, which is still read. `at:`, `rotation:` and `inWorld:` are refused on a template (where it goes is for the copy to say), and so is a template as the world's own part (told, and the world runs). Messages say "template" where the author wrote one.
+- **`template NAME` is `part NAME, inWorld: false`** (agreed with Jon, 24 Dec): a thing that is never in the world and can be copied, `part one: sofa(width: 2.4 m), at: (3, 0, 1);`. It is allowed wherever a `part` is, inside a template too, and may be a shape, `template leg: box(...)`. The parser marks the part so, and everything after sees what it sees for `inWorld: false`, which is still read. `at:`, `rotation:` and `inWorld:` are refused on a template (where it goes is for the copy to say), and so is a template as the world's own part (told, and the world runs). Messages say "template" where the author wrote one. A setting in a copy's brackets may be given a value or condition that changes, and the copy follows it (W670, under W638 below).
 
 ### A placed copy may change anything inside: `seat.material: brass;` (W638)
 
