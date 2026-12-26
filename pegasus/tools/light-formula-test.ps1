@@ -47,6 +47,7 @@ try {
   Test-Lamp $run.out 'lamps.shared' @(40, 0)       # occupied(..., by: visitors) on a spot light
   Test-Lamp $run.out 'lamps.mine' @(50, 0)         # by: me
   Test-Lamp $run.out 'shade.tinted' @(40, 0)       # inside a tint of 0.5: the two multiply
+  Test-Lamp $run.out 'shade.mineTinted' @(30, 0)   # by: me inside the tint
   Test-Lamp $run.out 'held.bulb' @(70, 0)          # a template's lantern given a condition
   Test-Lamp $run.out 'lamps.neg' @(3, 0, 3)        # -5 counts as 0
   Test-Lamp $run.out 'sun' @(5000, 20000, 5000)    # lux with no skyDome
@@ -54,6 +55,21 @@ try {
   Check "dim glides: it starts at 20, passes through values between, reaches 100 and ends at 20" ($dim.Count -gt 1 -and $dim[0] -eq 20 -and $dim[-1] -eq 20 -and
     ($dim | Measure-Object -Maximum).Maximum -eq 100 -and @($dim | Where-Object { $_ -gt 30 -and $_ -lt 90 }).Count -gt 6)
   Check 'Render leaves a lamp at 0 out' ([bool](Select-String -Path $run.out -Pattern 'render: light: .* 2 lamps \(first 20\.000 cd\)' -Quiet))
+
+  # a sun that asks for shadows casts them while it shines, and none at 0
+  foreach ($lux in 100, 0) {
+    $sunFile = Join-Path $tmp "sun$lux.ddd"
+    Set-Content -LiteralPath $sunFile -Value @"
+world s {
+  zone porch: sphere(radius: 1.6 m), at: (50, 1, 1);
+  light sun: sunLight(direction: (-0.4, 0.8, 0.45), lux: if occupied(porch, by: visitors) { 20000 lux } else { $lux lux }, castsShadow: true);
+  folder arrivals { arrival start, at: (0, 0, 5), facing: (0, 0, -1); }
+}
+"@
+    $r = Invoke-World "sun$lux" $sunFile
+    $want = if ($lux) { 'true' } else { 'false' }
+    Check "a sun at $lux lux: shadows $want" ([bool](Select-String -Path $r.out -Pattern "render: light: sun true lux $lux\.000 shadows $want" -Quiet))
+  }
 
   # what is still refused
   $reach = Join-Path $tmp 'reach.ddd'
@@ -98,8 +114,10 @@ world d {
     $w = Get-Lamp $walk.out $name; $s = Get-Lamp $stand.out $name
     Check "by: visitors, $name is the same on both (walker $($w -join ', '); stander $($s -join ', '))" ($w.Count -ge 2 -and ($w -join ',') -eq ($s -join ','))
   }
+  # the tint is the server's own and the strength this visitor's: they still multiply
+  Test-Lamp $walk.out 'shade.mineTinted' @(30, 0)
   $w = Get-Lamp $walk.out 'lamps.mine'; $s = Get-Lamp $stand.out 'lamps.mine'
-  Check "by: me, mine differs: the walker's comes on ($($w -join ', ')), the stander's never does ($($s -join ', '))" (($w -contains 50) -and -not ($s -contains 50))
+  Check "by: me, mine differs: the walker's comes on ($($w -join ', ')), the stander's never does ($($s -join ', '))" (($w -contains 50) -and -not @($s | Where-Object { $_ -gt 0 }).Count)
 }
 finally {
   foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
