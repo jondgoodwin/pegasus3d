@@ -175,37 +175,110 @@ fn toolTextured(handles: &mut ToolHandles, source: TextureReq, size: f32, resolu
   ModifierRec(MOD_TEXTURED, size, resolution, 0., t)
 }
 
+fn emptySet() TextureSet {
+  TextureSet(0, TexelMap.withCapacity(0, 0, 0), TexelMap.withCapacity(0, 0, 0), TexelMap.withCapacity(0, 0, 0),
+    TexelMap.withCapacity(0, 0, 0), TexelMap.withCapacity(0, 0, 0), TexelMap.withCapacity(0, 0, 0), ScalarMap.zeros(0))
+}
+
+// Whether the pattern cache in `folder` ("" for none) has a file for `key`
+fn isCached(folder: &str, key: u64) bool {
+  if folder.len() == 0usize { return false; }
+  let name = cacheFileName(key);
+  match fs.stat(&Path.from(folder).join(name.view())) {
+    case is Ok { true }
+    else { false }
+  }
+}
+
+fn removeCached(folder: &str, key: u64) {
+  let name = cacheFileName(key);
+  match fs.removeFile(&Path.from(folder).join(name.view())) { else {} }
+}
+
 // The bake of a world function, kept by key in the pattern cache: read back if it is there, else baked, and kept only if the bake
-// was good. The set is left in `handles.baked` (empty maps when it refused).
-fn bakeInTool(handles: &mut ToolHandles, f: &ClosureArg, key: u64, width: u32, height: u32, size: f32, folder: String) {
+// was good. A bake too slow for its limit makes a smaller map (bakeWorld), which is kept under the key of its own size (`fnKey`
+// is the function's `unitKey`), never under `key`, the asked size's. The set is left in `handles.baked` (empty maps when it refused).
+fn bakeInTool(handles: &mut ToolHandles, f: &ClosureArg, fnKey: u64, key: u64, width: u32, height: u32, size: f32, folder: String) {
   var log = PatternCacheLog.make();
   var good = true;
   var calls = 0u64;
   let t0 = Instant.now().nanos();
   let spanU = if size > 0. { f64.from(size) } else { 1.0 };
   let tile = if size > 0. { size } else { 1.0f32 };
-  var make = fn() TextureSet {
-    var b = bakeWorld(handles, f, width, height, spanU, spanU, tile, BAKE_LIMIT_MS);
-    good = b.made;
-    calls = b.stats.calls;
-    var colour = TexelMap.withCapacity(0, 0, 0);
-    var orm = TexelMap.withCapacity(0, 0, 0);
-    var normal = TexelMap.withCapacity(0, 0, 0);
-    colour <-> b.colour;
-    orm <-> b.orm;
-    normal <-> b.normal;
-    TextureSet(i32.from(width), colour, orm, normal, TexelMap.withCapacity(0, 0, 0), TexelMap.withCapacity(0, 0, 0),
-      TexelMap.withCapacity(0, 0, 0), ScalarMap.zeros(0))
-  };
-  let set = loadOrMake(key, folder.view(), &uni log, &uni make);
-  if !good && folder.len() > 0usize {
-    // a refused bake is not kept
-    let dir = Path.from(folder.view());
-    let name = cacheFileName(key);
-    match fs.removeFile(&dir.join(name.view())) { else {} }
+  var askWidth = width;          // the size wanted now: halved when the cache already holds what the bake came down to
+  var askHeight = height;
+  var madeWidth = width;
+  var madeHeight = height;
+  var held = false;              // the bake came down to a size the cache holds
+  var ran = false;
+  var set = emptySet();
+  var more = true;
+  while more {
+    more = false;
+    let wide = askWidth;
+    let high = askHeight;
+    let askKey = worldBakeKey(fnKey, wide, high, size);
+    let cached = isCached(folder.view(), askKey);
+    ran = false;
+    var make = fn() TextureSet {
+      // bit k: the cache holds the map halved k times (MAX_BAKE_SIDE halves four times to the least side)
+      var halvingsHeld = 0u32;
+      var k = 1u32;
+      while k <= 4u32 {
+        if isCached(folder.view(), worldBakeKey(fnKey, wide >> k, high >> k, size)) { halvingsHeld = halvingsHeld | (1u32 << k); }
+        k = k + 1u32;
+      }
+      var b = bakeWorld(handles, f, wide, high, spanU, spanU, tile, bakeContext(handles).limitMs, halvingsHeld);
+      ran = true;
+      held = b.kept;
+      good = b.made;
+      madeWidth = b.width;
+      madeHeight = b.height;
+      calls = calls + b.stats.calls;
+      var colour = TexelMap.withCapacity(0, 0, 0);
+      var orm = TexelMap.withCapacity(0, 0, 0);
+      var normal = TexelMap.withCapacity(0, 0, 0);
+      colour <-> b.colour;
+      orm <-> b.orm;
+      normal <-> b.normal;
+      TextureSet(i32.from(b.width), colour, orm, normal, TexelMap.withCapacity(0, 0, 0), TexelMap.withCapacity(0, 0, 0),
+        TexelMap.withCapacity(0, 0, 0), ScalarMap.zeros(0))
+    };
+    var got = if cached { loadOrMake(askKey, folder.view(), &uni log, &uni make) } else { make() };
+    set <-> got;
+    let whole = madeWidth == wide && madeHeight == high;
+    // a damaged file made `loadOrMake` bake and keep what it got: nothing but the whole map stays under that key
+    if ran && cached && (!good || !whole) { removeCached(folder.view(), askKey); }
+    if !ran {                    // read back
+      good = true;
+      madeWidth = askWidth;
+      madeHeight = askHeight;
+    } else if held {
+      askWidth = madeWidth;
+      askHeight = madeHeight;
+      more = true;
+    } else {
+      if !cached { log.baked = log.baked + 1u32; }
+      if good && folder.len() > 0usize && !(cached && whole) {
+        // (a log of its own: `loadOrMake` counts a store as a bake)
+        var stored = PatternCacheLog.make();
+        var give = fn() TextureSet {
+          var out = emptySet();
+          out <-> set;
+          out
+        };
+        var back = loadOrMake(worldBakeKey(fnKey, madeWidth, madeHeight, size), folder.view(), &uni stored, &uni give);
+        set <-> back;
+        if stored.note.len() > 0usize { log.note = stored.note.clone(); }
+      }
+    }
   }
   var line = String();
-  line <- "pattern set ", key, ": ", u64.from(log.loaded), " read from the cache, ", u64.from(log.baked), " baked (", u64.from(width), " x ", u64.from(height), ", ", calls, " calls) in ", u64.from(Instant.now().nanos() - t0) / 1000000u64, " ms";
+  line <- "pattern set ", key, ": ", u64.from(log.loaded), " read from the cache, ", u64.from(log.baked), " baked (";
+  if madeWidth == width && madeHeight == height { line <- u64.from(width), " x ", u64.from(height); }
+  else if good { line <- u64.from(width), " x ", u64.from(height), " asked, ", u64.from(madeWidth), " x ", u64.from(madeHeight), " made"; }
+  else { line <- u64.from(width), " x ", u64.from(height), " asked, refused at ", u64.from(madeWidth), " x ", u64.from(madeHeight); }
+  line <- ", ", calls, " calls) in ", u64.from(Instant.now().nanos() - t0) / 1000000u64, " ms";
   if log.note.len() > 0usize { line <- ": ", log.note.view(); }
   var got = bakeContext(handles);
   got.wanted = 0u64;
@@ -216,12 +289,12 @@ fn bakeInTool(handles: &mut ToolHandles, f: &ClosureArg, key: u64, width: u32, h
 
 /// A copy of the bake context the builder keeps at BAKE_HANDLE (without its set).
 pub fn bakeContext(hs: &ToolHandles) BakeContext {
-  var got = BakeContext(0u64, 0u64, String(), None[TextureSet], String());
+  var got = BakeContext(0u64, 0u64, String(), None[TextureSet], String(), 0u64);
   if hs.values.len() > BAKE_HANDLE {
     match &hs.values[BAKE_HANDLE] {
       case let Some(v) {
         match v {
-          case let Bake(c) { got.worldKey = c.worldKey; got.wanted = c.wanted; got.folder = c.folder.clone(); got.line = c.line.clone(); }
+          case let Bake(c) { got.worldKey = c.worldKey; got.wanted = c.wanted; got.folder = c.folder.clone(); got.line = c.line.clone(); got.limitMs = c.limitMs; }
           else {}
         }
       }
@@ -265,8 +338,9 @@ fn toolTexturedFn(handles: &mut ToolHandles, source: &ClosureArg, size: f32, res
   }
   if refused(handles) { return ModifierRec(MOD_TEXTURED, size, 0., 0., t); }
   var ctx = bakeContext(handles);
-  t.fnKey = worldBakeKey(unitKeyOf(ctx.worldKey, source.unit, &source.env), width, height, size);
-  if ctx.wanted == t.fnKey { bakeInTool(handles, source, t.fnKey, width, height, size, ctx.folder.clone()); }
+  let fnKey = unitKeyOf(ctx.worldKey, source.unit, &source.env);
+  t.fnKey = worldBakeKey(fnKey, width, height, size);
+  if ctx.wanted == t.fnKey { bakeInTool(handles, source, fnKey, t.fnKey, width, height, size, ctx.folder.clone()); }
   ModifierRec(MOD_TEXTURED, size, 0., 0., t)
 }
 
