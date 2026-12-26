@@ -119,4 +119,4 @@ Player is one actor: its work is a sequence of handoffs down one stack (who they
   - Turning is in steps of 10 degrees (the default) or smooth. The menu, a sheet or the ring open turns nobody.
   - The choice is on the You screen's **Walking** tab (actions `browser.walk.way` 1-3 and `browser.walk.turning` 1-2), kept in the person's file (`walk N`, `turning N`).
   - `HandRay.walk`/`strafe` carry that walk; `stickWalk`/`stickStrafe` carry the left stick itself, for the lists and the ring. The simulator's `sticks LX LY RX RY MS` and `where` drive it; `--checks` has `check walk stick`, with its mutants.
-  - Climbing the stone lighthouse's stair: a constant left stick 46 to 58 degrees left of straight climbs it (driven run, W678).
+  - Climbing the stone lighthouse's stair (driven run, W678): a constant left stick 46 to 54 degrees left of straight climbs it steadily; at 58 the person catches for a few seconds, and at 64 they hardly gain.
