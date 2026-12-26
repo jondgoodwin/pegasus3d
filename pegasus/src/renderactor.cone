@@ -252,12 +252,13 @@ struct MaterialResident {
   key: ContentKey;
   material: MaterialHandle;
   look: MaterialRec;                // the description it was uploaded from, to upload it again when its texture set lands
+  shader: u32;                      // which shader draws it (a SHADER_ value): the island's land and sea are not SHADER_PLAIN
   withSet: bool;                    // drawn with its texture set's maps (false: plain, or it names no set)
 }
 
 /// A resident material made from `c`, with its handle and whether the handle was made with its set's maps.
 fn residentFor(c: &MaterialContent, handle: MaterialHandle, withSet: bool) MaterialResident {
-  MaterialResident(c.key, handle, c.look, withSet)
+  MaterialResident(c.key, handle, c.look, c.shader, withSet)
 }
 alias MaterialResidents = List[MaterialResident];
 
@@ -418,6 +419,9 @@ pub struct RenderCore {
   air: AirRec;                      // W568: the air a world is given (a check's hook, PEGASUS_AIR; airrec.cone); off: the island's land has the island's own air, any other world none
   fogs: WorldFogs;                  // W572: the world's `heightFog` parts, as last set (worldsky.cone); none: the air above stands
   fogsSet: bool;                    // W572: a world's fogs are on the image passes, to be taken off by a world with no air
+  shadowBox: ShadowBox;             // W666: round the parts `chooseDrawnAt` chose last that take or cast a shadow (shadowreach.cone)
+  shadowReach: f32;                 // W666: how far the sun's shadows reach now (0: not yet followed)
+  shadowTune: String;               // W666: PEGASUS_SHADOW_TUNE, a measuring hook for the shadows' settings ("": none)
   shotUnwritten: bool = false;      // a shot's picture could not be written: the run fails
 
   pub fn make(looks: StateReader[LookIntent], drawnOut: StateWriter[DrawnFrame], stalePose: bool) RenderCore {
@@ -435,7 +439,7 @@ pub struct RenderCore {
       ReferenceSpec.none(), MeshHandle.none(), MaterialHandle.none(), false, 0u64, PartPicks(), LevelWants(), ZoneLoaders(), 0.,
       ChromeArt.empty(), StripArt.empty(), 0u64, KitProof.make(false, 1.), String(), OverlayArt.make(1.), XrPanels.make(0u32), false, Marker.none(), false, Inspector.none(), PanelProof.make(false),
       ViewSurfaces.make(1u32), ViewProof.make(0u32), 0u32, CapProof.make(false), SkyDraw.make(), FogTimer.make(), airFromEnv(),
-      WorldFogs(), false)
+      WorldFogs(), false, ShadowBox.none(), 0., envText("PEGASUS_SHADOW_TUNE"))
   }
 
   // A snapshot from zone 'z': drawn if the person is in that zone; else the newest of them waits for the person to cross into it
@@ -1480,7 +1484,10 @@ pub struct RenderCore {
   // and so the snapshot and every message, never carries it.)
   pub fn chooseDrawnAt(self: &uni, eye: Vec3) List[Chosen] {
     var out = List[Chosen]();
+    var box = ShadowBox.none();
     let stayed = mutantIs("around-stays");      // the around check's mutant: a part placed around the camera is drawn where the world has it
+    shadowBox = ShadowBox.none();
+    let landIgnored = mutantIs("reach-land-ignored");      // shadowcheck.cone's mutant: the land does not keep the full reach
     if space { return out; }       // the crossing space holds no part of any world
     let snap = newer;
     match &snap {
@@ -1494,7 +1501,13 @@ pub struct RenderCore {
             case let Some(mat) {
               let drawKey = self.drawKeyOf(p);      // (p.key for a part with no levels)
               each r in &residents {
-                if r.key == drawKey { out.push(Chosen(p.id, drawKey, mat.key, r.mesh, mat.material, place)); }
+                if r.key == drawKey {
+                  out.push(Chosen(p.id, drawKey, mat.key, r.mesh, mat.material, place));
+                  if !placedAtCamera(&p.look) {      // W666: the sky's own parts, the land and the sea are no measure of the reach
+                    if mat.shader == SHADER_TERRAIN { box.land = !landIgnored; }      // (land keeps the full reach)
+                    else if mat.shader != SHADER_WATER { box.add(&r.bounds, &place); }
+                  }
+                }
               }
             }
             case is None[MaterialResident] {}
@@ -1504,8 +1517,30 @@ pub struct RenderCore {
       }
       case is None[Published] {}
     }
+    shadowBox = box;
     self.dropDeferred();
     out
+  }
+
+  // W666: the reach of the sun's shadows for a view from `eye` of the parts `chooseDrawnAt` chose last, remembered for the steps back
+  // (shadowreach.cone). PEGASUS_MUTANT=reach-fixed, a mutant of shadowcheck.cone: the reach is the maps' own 120 m always
+  pub fn followShadowReach(self: &uni, eye: Vec3) f32 {
+    if !shadowBox.any && !shadowBox.land {     // nothing to measure yet (or between worlds): no reach to step back from
+      shadowReach = 0.;
+      return SHADOW_REACH_MAX;
+    }
+    let was = shadowReach;
+    shadowReach = if mutantIs("reach-fixed") { SHADOW_REACH_MAX } else { shadowReachFor(&shadowBox, eye, was) };
+    if shadowReach != was { print <- "render: shadows reach "; printF(shadowReach); print <- " m\n"; }
+    shadowReach
+  }
+
+  // W666: the sun's shadows made to reach as far as this view needs. Only the distance changes, so no shadow map is made again
+  fn applyShadowReach(self: &uni, g: &uni Gfx, eye: Vec3) {
+    var s = g.renderer.shadow.settings;
+    s.distance = self.followShadowReach(eye);
+    if shadowTune.len() > 0usize { tuneShadows(&uni s, shadowTune.view()); }
+    g.renderer.setShadows(&uni g.device, &s);
   }
 
   // Arrival's marks: the first frame that drew a part, ten parts, and every part of the snapshot, each printed once as
@@ -1806,7 +1841,9 @@ pub struct RenderCore {
       camera.lookAt(eye, eye + ahead, Vec3(0., 1., 0.));
     }
     g.list.clear();
-    let chosen = self.chooseDrawnAt(if shot.len() > 0usize && self.view.set { self.view.eye } else { eye });
+    let drawnFrom = if shot.len() > 0usize && self.view.set { self.view.eye } else { eye };
+    let chosen = self.chooseDrawnAt(drawnFrom);
+    self.applyShadowReach(g, drawnFrom);
     if sky.set {
       sky.draw(g, relit);     // W565's hook: the sky alone, no part of the world (W570: with PEGASUS_SKY_WORLD, the world's parts too)
     }
