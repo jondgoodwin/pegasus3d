@@ -1,7 +1,8 @@
 # Covers: pegasus/src/chrome.cone, pegasus/src/menuscreens.cone, pegasus/src/menuicons.cone, pegasus/src/overlay.cone, pegasus/src/surface.cone, pegasus/src/theme.cone, pegasus/src/drive.cone
 # W427, W584: the menu and the portal by the mouse and the keys, in real windows (pegasus.exe): Back, the portal page, the menu's shortcuts.
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\drive-menu-test.ps1 [-Mutants]
-# -Mutants adds the run broken on purpose (menu-shortcut-dead: Ctrl+L ignored), which the script must fail. A merge does not run it:
+# -Mutants adds the runs broken on purpose (menu-shortcut-dead: Ctrl+L ignored; menu-sky-unread: the menu is told no time;
+# menu-done-stays: Done building leaves the person building), each of which must fail its check. A merge does not run them:
 # whoever changes this test runs it once with -Mutants and puts the log in their report.
 param([switch]$Mutants)
 $out = Join-Path (Split-Path -Parent $PSScriptRoot) 'build\drive-menu'
