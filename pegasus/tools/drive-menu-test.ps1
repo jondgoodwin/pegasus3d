@@ -50,6 +50,7 @@ $l = $r['menu-time'].Log
 Check "menu-time: the menu had the world's own time from its sky (12:00)" ((Lines $l "menu: the world's time 12:00").Count -ge 1)
 Check 'menu-time: a click on When opened the When screen' ((Lines $l 'browser: menu When').Count -ge 1)
 Check 'menu-time: the name switched to the person''s screen and back' (((Lines $l 'browser: menu (You|Here)') -join ',') -match 'menu You.*menu Here')
+Check 'menu-time: Tab in the open menu switched to the person, and with it shut did nothing' (((Lines $l 'browser: menu (You|Here)') -join ',') -eq 'browser: menu You,browser: menu Here,browser: menu You' -and (Lines $l '^shell: menu open').Count -eq 1 -and (Lines $l 'mode Building').Count -eq 0)
 if ($Mutants) {
   $m = $r['menu-mutant']
   Check 'menu: with menu-shortcut-dead the script FAILS (Ctrl+L opens nothing)' ($m.Proc.ExitCode -ne 0 -or -not (Select-String -Path $m.Log -Pattern 'drive: done' -Quiet))
