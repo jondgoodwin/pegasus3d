@@ -1,7 +1,8 @@
 # Covers: pegasuscore/src/simactor.cone
 # W671: a lamp's strength written as a formula (fixtures\light-formula.ddd). One run of the scripted walk, two refusals,
 # then a server with a walking visitor and one that stands still: a lamp following `by: visitors` shows the same on both,
-# one following `by: me` differs. Headless. Build first (pegasus\build.ps1 and pegasusserver\build.ps1).
+# one following `by: me` differs. Then `approach` of a strength (W676), in worlds the script writes: the same values as the
+# long way, a target turned back never below 0, and `by: me` and `by: visitors` with a second server. Headless. Build first (pegasus\build.ps1 and pegasusserver\build.ps1).
 #   pwsh tools\light-formula-test.ps1
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path $here 'testenv.ps1')   # W408: the test window stays off the screen
