@@ -151,6 +151,7 @@ struct Gfx {
   list: DrawList;
   renderer: Renderer;
   post: Post;
+  eyeFxaa: Option[FxaaPass];        // W672: the headset eyes' edge smoothing (eyesmooth.cone); none: not smoothed (and no other picture is)
   fx: ImageFx;                      // the image-quality passes the guide browser draws through: anti-aliasing, ambient occlusion, auto-exposure
   swapchain: Option[SwapChain];     // a window's; none off screen
   color: Option[Texture];           // off screen (--shot): the picture and its depth
@@ -1996,19 +1997,32 @@ pub struct RenderCore {
   }
 
   // W595, measurement only (no headset): PEGASUS_EYE_BENCH="EXCM,EYCM,EZCM,LXCM,LYCM,LZCM;..." with --shot times each view as the
-  // headset draws it: the renderer and the post pass alone (as `drawEyes`), once for each of two eyes 6.4 cm apart, at one eye's size
-  // (PEGASUS_EYE_SIZE=W,H; default 2064,2272, the size Link recommends), 96 degrees vertical. A frame's GPU time is the two eyes'
-  // timestamps; 10 frames to settle, then 40 timed; prints "bench: view K gpu_us ..." (median, min, max) and the draw calls and triangles
+  // headset draws it (`drawEyePicture`, as `drawEyes`), once for each of two eyes 6.4 cm apart, at one eye's size
+  // (PEGASUS_EYE_SIZE=W,H; default 2064,2272, the size Link recommends), 96 degrees vertical, with the eyes' edge smoothing unless
+  // PEGASUS_XR_AA=none. A frame's GPU time is the two eyes' timestamps; 10 frames to settle, then 40 timed; prints
+  // "bench: view K gpu_us ..." (median, min, max) and the draw calls and triangles. W672: PEGASUS_EYE_SHOT=PREFIX also writes each
+  // view's left eye, as drawn, to PREFIX-K.bmp
   fn eyeBench(self: &uni, g: &uni Gfx, spec: &String) {
     let w = benchWidth();
     let h = benchHeight();
+    // the headset's own post pass, which no image passes have touched (the window's has its metered exposure on), at the eye's size
+    var post = Post.create(&uni g.device, g.post.outputFormat, w, h);
+    g.post <-> post;
     var tgt = standInTarget(&uni g.device, w, h, g.post.outputFormat);      // the post pass's own target format
-    g.post.resize(&uni g.device, w, h);
+    g.target <-> tgt;
+    g.eyeFxaa = makeEyeFxaa(&uni g.device, g.post.outputFormat, envText("PEGASUS_XR_AA").view());
+    var panels = XrPanels.make(0u32);          // none are drawn
+    let shotPrefix = envText("PEGASUS_EYE_SHOT");
     _ = g.renderer.setRayTracing(&uni g.device, false);      // the headset's renderer is not ray traced (makeGfxXr); the window's is (makeFx)
     let queries = g.device.createQuerySet(QUERY_TYPE_TIMESTAMP, 4u32);
     var resolved = g.device.createBuffer(256u64, BUFFER_USAGE_QUERY_RESOLVE | BUFFER_USAGE_COPY_SRC);
     var readback = g.device.createBuffer(32u64, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
-    print <- "bench: eye size "; print <- u64.from(w); print <- " x "; print <- u64.from(h); print <- "\n";
+    var pictured = g.device.createBuffer(u64.from(w) * u64.from(h) * 4u64, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
+    print <- "bench: eye size "; print <- u64.from(w); print <- " x "; print <- u64.from(h);
+    match &g.eyeFxaa {
+      case let Some(p) { print <- ", smoothed (FXAA)\n"; }
+      else { print <- ", not smoothed\n"; }
+    }
     print <- "bench: mirrors' and screens' pictures and panels are not drawn; for a view that has them the time is a floor\n";
     var views = List[ShotView]();
     var seg = String();
@@ -2054,11 +2068,11 @@ pub struct RenderCore {
           camera.lookAt(v.eye + shift, v.look + shift, Vec3(0., 1., 0.));
           var encoder = g.device.createCommandEncoder();
           encoder.writeTimestamp(&queries, u32.from(eye) * 2u32);
-          g.renderer.render(&uni g.device, &uni encoder, &g.post.hdr, &tgt.depth, &camera, &g.light, &g.list);
-          g.post.apply(&uni encoder, &tgt.texture);
+          drawEyePicture(g, &uni panels, &uni encoder, &camera, false, Vec3(0., 0., 0.), Quat.identity());
           encoder.writeTimestamp(&queries, u32.from(eye) * 2u32 + 1u32);
           encoder.resolveQuerySet(&queries, u32.from(eye) * 2u32, 2u32, &resolved, 0u64);
           encoder.copyBufferToBuffer(&resolved, 0u64, &readback, u64.from(eye) * 16u64, 16u64);
+          if eye == 0usize && frame == 49u32 && shotPrefix.len() > 0usize { encoder.copyTextureToBuffer(&g.target.texture, &pictured); }
           _ = g.device.queue.submit(encoder.finish());
           if eye == 0usize { calls = u64.from(g.renderer.drawCalls); tris = u64.from(g.renderer.triangles); }
           eye = eye + 1usize;
@@ -2094,9 +2108,18 @@ pub struct RenderCore {
       print <- " min "; print <- u64.from(lowest); print <- " max "; print <- u64.from(highest);
       print <- " left "; print <- u64.from(sumL / cnt); print <- " right "; print <- u64.from(sumR / cnt);
       print <- " calls "; print <- calls; print <- " triangles "; print <- tris; print <- "\n";
+      if shotPrefix.len() > 0usize {
+        var file = String.from(shotPrefix.view());
+        file <- "-", u64.from(k), ".bmp";
+        let picture = Image.fromTexels(pictured.mappedBytes(), i32.from(w), i32.from(h), false);
+        if !savePicture(&picture, file.view()) { print <- "bench: picture NOT written: "; printStr(file.view()); print <- "\n"; }
+      }
       k = k + 1usize;
     }
     _ = g.renderer.setRayTracing(&uni g.device, true);
+    g.eyeFxaa = None[FxaaPass];
+    g.target <-> tgt;
+    g.post <-> post;
     printFlush();
   }
 
@@ -2127,8 +2150,6 @@ pub struct RenderCore {
                 views.selectEye(&uni g.list, u32.from(eye));
                 _ = views.draw(&uni g.renderer, &uni g.device, &camera, u32.from(eye), &g.light, &uni g.list, g.headset.eyeWidth, g.headset.eyeHeight);
               }
-              g.renderer.render(&uni g.device, &uni encoder, &g.post.hdr, &g.target.depth, &camera, &g.light, &g.list);
-              g.post.apply(&uni encoder, &g.target.texture);
               // W428: the panels, after the world, onto the eye's picture with no depth; the left grip in the world as the hands are drawn
               let lh = self.xrHands.hands[0usize];
               let gripOn = lh.grip.valid && lh.active;
@@ -2139,9 +2160,8 @@ pub struct RenderCore {
                   print <- "xr: display "; print <- ppd; print <- " px/deg, panel scale "; print <- self.xrPanels.density(); print <- "\n";
                 }
               }
-              self.xrPanels.setExposure(g.renderer.exposure);
-              self.xrPanels.drawEye(&uni g.device, &uni encoder, &g.target.texture, &g.target.depth, &camera, gripOn,
-                self.xrBase + q * lh.grip.position, q * lh.grip.orientation);
+              // W672: the world, the post pass, the edge smoothing and the panels (eyesmooth.cone)
+              drawEyePicture(g, &uni self.xrPanels, &uni encoder, &camera, gripOn, self.xrBase + q * lh.grip.position, q * lh.grip.orientation);
               g.headset.eyeEnd(&uni encoder, eye, &g.target.texture);
               _ = g.device.queue.submit(encoder.finish());
               g.headset.swapEye(eye, &uni g.target);
@@ -2653,7 +2673,7 @@ fn makeGfx(window: usize, w: u32, h: u32) Option[Gfx] {
   let fx = makeFx(&uni renderer, &uni post, &uni device);
   let light = worldLook(&uni renderer, &uni device);
   let target = standInTarget(&uni device, 2u32, 2u32, TEXTURE_FORMAT_RGBA8_UNORM);
-  Some[Gfx](Gfx(DrawList(), renderer, post, fx, swapchain, color, depth, w, h, false, target, Headset.none(), light, None[groundcover.CoverRenderer], false, device, adapter,
+  Some[Gfx](Gfx(DrawList(), renderer, post, None[FxaaPass], fx, swapchain, color, depth, w, h, false, target, Headset.none(), light, None[groundcover.CoverRenderer], false, device, adapter,
     surface, instance, PipelineHandle.none(), false, cloudHook(), 0u64, 0u64, 0u64))
 }
 
@@ -2702,11 +2722,18 @@ fn makeGfxXr(window: usize, w: u32, h: u32) Option[Gfx] {
   var renderer = Renderer.create(&uni gpu.device, TEXTURE_FORMAT_RGBA16_FLOAT, TEXTURE_FORMAT_DEPTH32_FLOAT);
   var post = Post.create(&uni gpu.device, headset.colorFormat, headset.eyeWidth, headset.eyeHeight);
   if !renderer.isValid() || !post.isValid() { print <- "render: the renderer could not be made\n"; return None[Gfx]; }
-  // The eyes are drawn by the renderer alone (no image passes), under the same sun, sky and exposure as a window's
+  // The eyes are drawn by the renderer and the post pass, with no image passes (their edges are smoothed by FXAA alone, below), under
+  // the same sun, sky and exposure as a window's
   let fx = ImageFx.create(&uni gpu.device, &renderer, &uni post);
   let light = worldLook(&uni renderer, &uni gpu.device);
   let target = standInTarget(&uni gpu.device, 16u32, 16u32, headset.colorFormat);
-  var made = Gfx(DrawList(), renderer, post, fx, None[SwapChain], None[Texture], None[Texture], w, h, true, target, Headset.none(), light, None[groundcover.CoverRenderer], false,
+  // W672: each eye's edges are smoothed (eyesmooth.cone), unless PEGASUS_XR_AA=none
+  let eyeFxaa = makeEyeFxaa(&uni gpu.device, headset.colorFormat, envText("PEGASUS_XR_AA").view());
+  match &eyeFxaa {
+    case let Some(p) { print <- "pegasus: the eyes' edges are smoothed (FXAA; PEGASUS_XR_AA=none turns it off)\n"; }
+    else { print <- "pegasus: the eyes' edges are not smoothed\n"; }
+  }
+  var made = Gfx(DrawList(), renderer, post, eyeFxaa, fx, None[SwapChain], None[Texture], None[Texture], w, h, true, target, Headset.none(), light, None[groundcover.CoverRenderer], false,
     Device.none(), Adapter.none(), Surface.none(), Instance.none(), PipelineHandle.none(), false, cloudHook(), 0u64, 0u64, 0u64);
   made.headset <-> headset;
   made.device <-> gpu.device;
