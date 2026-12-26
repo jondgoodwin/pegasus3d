@@ -5,16 +5,21 @@
 //  - pure: the function is one the verifier admitted; nothing wider;
 //  - bounded: the map is at most MAX_TEXELS texels and MAX_BAKE_SIDE along a side; the whole bake takes at most BAKE_LIMIT_MS (read
 //    every 4096 texels) and the unit's fuel (the builder's OPEN_FUEL, shared by all its calls); a bake that runs out of either
-//    gives no map, and says why: a map is never silently wrong;
+//    gives no map, and says why: a map is never silently wrong. A map that would not be done within the time limit is made at
+//    half the side, and half again, no side below 256 texels, all the tries within the one limit;
 //  - deterministic: texels are visited row by row, the bottom row first, on one thread, so the same function gives the same bytes.
 // Every texel is four samples, at the four spots of a 2 x 2 grid inside it, averaged (colour in linear light), so a slanted edge comes
 // out smooth. Only the maps the world gave are made.
 
 const BAKE_CHECK_EVERY = 4096u64;
+// A try's pace is judged once it has run this long, or a tenth of the limit when that is shorter
+const BAKE_JUDGE_AFTER_NANOS = 250000000i64;
+// No side of a map is halved below this
+const MIN_HALVED_SIDE = 256u32;
 
 /// The most texels one bake may make: 2048 x 2048, the island's amphora. A bake calls the function four times a texel, so a map this
-/// size is 16777216 calls: of an amphora's weight, about 1.6 s native, and interpreted about 5.7 s, which `BAKE_LIMIT_MS` refuses
-/// (measured 25 Dec, quiet machine).
+/// size is 16777216 calls: of an amphora's weight, about 1.6 s native, and interpreted about 5.7 s, over `BAKE_LIMIT_MS`, so the
+/// map is made at half the side there (measured 25 Dec, quiet machine).
 pub const MAX_TEXELS = 4194304u64;
 /// The most texels along one side of a baked map.
 pub const MAX_BAKE_SIDE = 4096u32;
@@ -61,6 +66,11 @@ pub struct WorldBake {
   pub orm: TexelMap;
   /// The normals the height gives; empty (flat) when the function gave no height.
   pub normal: TexelMap;
+  /// The size of these maps: what was asked, or that halved (a refused bake: of its last try).
+  pub width: u32;
+  pub height: u32;
+  /// True when nothing was made because the caller already holds the map of `width` by `height` (`keptHalvings`).
+  pub kept: bool;
   /// What the bake did.
   pub stats: BakeStats;
 }
@@ -69,7 +79,9 @@ fn noStats() BakeStats { BakeStats(0u64, 0u64, 0u64, 0u64, 0u64) }
 
 fn noMap() TexelMap { TexelMap.withCapacity(0, 0, 0) }
 
-fn noBake(stats: BakeStats) WorldBake { WorldBake(false, noMap(), noMap(), noMap(), stats) }
+fn noBake(width: u32, height: u32, stats: BakeStats) WorldBake {
+  WorldBake(false, noMap(), noMap(), noMap(), width, height, false, stats)
+}
 
 /// Why a bake over these bounds is refused ("" when it is not): the texel budget and the side.
 pub fn bakeSizeProblem(width: u32, height: u32) &str {
@@ -120,69 +132,97 @@ fn statsSince(handles: &ToolHandles, t0: i64, nativeBefore: u64, fellBefore: u64
 /// Bakes a world's texel function into maps of `width` by `height` texels. The function is called four times a texel, at the four
 /// spots of a 2 x 2 grid in it, with u running 0 to `spanU` and v 0 to `spanV` over the map (metres when the material has a size, else
 /// 1 and 1). A height gives a normal map and occlusion (so the map must be square); only what the function gave is made. `tileMetres`
-/// is what one tile covers, for the slopes of the normals. Refuses (made is false, the reason told through `refuse`) a map over
-/// `MAX_TEXELS` or `MAX_BAKE_SIDE`, a value out of range or not a number, a unit that runs out of fuel, and a bake over `limitMs`.
+/// is what one tile covers, for the slopes of the normals. A map that the pace so far says would not be done within `limitMs` is
+/// started again at half the side (it covers the same ground), no side below 256 texels; bit k of `keptHalvings` says the caller
+/// holds the map halved k times, and the bake then stops there (`kept`). Refuses (made is false, the reason told through `refuse`)
+/// a map over `MAX_TEXELS` or `MAX_BAKE_SIDE`, a value out of range or not a number, a unit that runs out of fuel, and a bake still
+/// not done at `limitMs`.
 pub fn bakeWorld(handles: &mut ToolHandles, f: &ClosureArg, width: u32, height: u32, spanU: f64, spanV: f64, tileMetres: f32,
-                 limitMs: u64) WorldBake {
+                 limitMs: u64, keptHalvings: u32) WorldBake {
   let t0 = Instant.now().nanos();
   let nativeBefore = handles.open.nativeCalls;
   let fellBefore = handles.open.fallbacks();
   let problem = bakeSizeProblem(width, height);
-  if problem.len() > 0usize { refuse(handles, problem); return noBake(noStats()); }
+  if problem.len() > 0usize { refuse(handles, problem); return noBake(width, height, noStats()); }
   let limitNanos = i64.from(limitMs) * 1000000i64;
-  let texels = usize.from(u64.from(width) * u64.from(height));
+  let judgeAfter = if limitNanos / 10i64 < BAKE_JUDGE_AFTER_NANOS { limitNanos / 10i64 } else { BAKE_JUDGE_AFTER_NANOS };
+  var wide = width;          // the size of this try
+  var high = height;
+  var halvings = 0u32;
+  var texels = usize.from(u64.from(wide) * u64.from(high));
   var sums = List[TexelSum].withCapacity(texels);
   var got = List[f64].withCapacity(TEXEL_NUMBERS);
   var mask = 0u32;
   var done = 0u64;
   var calls = 0u64;
-  var y = 0u32;
-  while y < height {
-    var x = 0u32;
-    while x < width {
-      if done % BAKE_CHECK_EVERY == 0u64 && Instant.now().nanos() - t0 > limitNanos {
+  var tryStart = t0;
+  var paceStart = t0;        // when this try's first BAKE_CHECK_EVERY texels were done: what it cost to begin is no part of the pace
+  while done < u64.from(texels) {
+    if done % BAKE_CHECK_EVERY == 0u64 {
+      let now = Instant.now().nanos();
+      if now - t0 > limitNanos {
         refuse(handles, "bake: the function took too long (over the time limit)");
-        return noBake(statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
+        return noBake(wide, high, statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
       }
-      var sum = zeroSum();
-      var sy = 0u32;
-      while sy < SAMPLES_SIDE {
-        var sx = 0u32;
-        while sx < SAMPLES_SIDE {
-          let u = (f64.from(x) + (f64.from(sx) + 0.5) / f64.from(SAMPLES_SIDE)) / f64.from(width) * spanU;
-          let v = (f64.from(y) + (f64.from(sy) + 0.5) / f64.from(SAMPLES_SIDE)) / f64.from(height) * spanV;
-          calls = calls + 1u64;
-          if !handles.open.callMany(f.unit, &f.env, &[u, v], &uni got) {
-            // the interpreter says what the function's trap was (out of fuel, too deep ...); this is for a call that could not be made
-            refuse(handles, "bake: the function stopped");
-            return noBake(statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
+      if done == BAKE_CHECK_EVERY { paceStart = now; }
+      else if done > BAKE_CHECK_EVERY && now - tryStart >= judgeAfter && wide / 2u32 >= MIN_HALVED_SIDE && high / 2u32 >= MIN_HALVED_SIDE {
+        let left = f64.from(now - paceStart) / f64.from(done - BAKE_CHECK_EVERY) * f64.from(u64.from(texels) - done);
+        if f64.from(now - t0) + left > f64.from(limitNanos) {
+          wide = wide / 2u32;
+          high = high / 2u32;
+          halvings = halvings + 1u32;
+          if (keptHalvings & (1u32 << halvings)) != 0u32 {
+            var found = noBake(wide, high, statsSince(handles, t0, nativeBefore, fellBefore, 0u64, calls));
+            found.kept = true;
+            return found;
           }
-          let why = sampleProblem(&got);
-          if why.len() > 0usize {
-            refuse(handles, why);
-            return noBake(statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
-          }
-          sum.r = sum.r + *got[0usize]; sum.g = sum.g + *got[1usize]; sum.b = sum.b + *got[2usize]; sum.a = sum.a + *got[3usize];
-          sum.height = sum.height + *got[4usize]; sum.rough = sum.rough + *got[5usize]; sum.metal = sum.metal + *got[6usize];
-          sum.occlusion = sum.occlusion + *got[7usize]; sum.alpha = sum.alpha + *got[8usize];
-          mask = mask | u32.from(i64.from(*got[9usize]));
-          sx = sx + 1u32;
+          texels = usize.from(u64.from(wide) * u64.from(high));
+          sums = List[TexelSum].withCapacity(texels);
+          mask = 0u32;
+          done = 0u64;
+          tryStart = now;
+          continue;
         }
-        sy = sy + 1u32;
       }
-      sums.push(sum);
-      done = done + 1u64;
-      x = x + 1u32;
     }
-    y = y + 1u32;
+    let x = u32.from(done % u64.from(wide));
+    let y = u32.from(done / u64.from(wide));
+    var sum = zeroSum();
+    var sy = 0u32;
+    while sy < SAMPLES_SIDE {
+      var sx = 0u32;
+      while sx < SAMPLES_SIDE {
+        let u = (f64.from(x) + (f64.from(sx) + 0.5) / f64.from(SAMPLES_SIDE)) / f64.from(wide) * spanU;
+        let v = (f64.from(y) + (f64.from(sy) + 0.5) / f64.from(SAMPLES_SIDE)) / f64.from(high) * spanV;
+        calls = calls + 1u64;
+        if !handles.open.callMany(f.unit, &f.env, &[u, v], &uni got) {
+          // the interpreter says what the function's trap was (out of fuel, too deep ...); this is for a call that could not be made
+          refuse(handles, "bake: the function stopped");
+          return noBake(wide, high, statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
+        }
+        let why = sampleProblem(&got);
+        if why.len() > 0usize {
+          refuse(handles, why);
+          return noBake(wide, high, statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
+        }
+        sum.r = sum.r + *got[0usize]; sum.g = sum.g + *got[1usize]; sum.b = sum.b + *got[2usize]; sum.a = sum.a + *got[3usize];
+        sum.height = sum.height + *got[4usize]; sum.rough = sum.rough + *got[5usize]; sum.metal = sum.metal + *got[6usize];
+        sum.occlusion = sum.occlusion + *got[7usize]; sum.alpha = sum.alpha + *got[8usize];
+        mask = mask | u32.from(i64.from(*got[9usize]));
+        sx = sx + 1u32;
+      }
+      sy = sy + 1u32;
+    }
+    sums.push(sum);
+    done = done + 1u64;
   }
-  let w = i32.from(width);
-  let h = i32.from(height);
+  let w = i32.from(wide);
+  let h = i32.from(high);
   let k = 1.0 / f64.from(SAMPLES_SIDE * SAMPLES_SIDE);
   if (mask & GAVE_HEIGHT) != 0u32 {
-    if width != height {
+    if wide != high {
       refuse(handles, "bake: a height needs a square map (the same number of texels each way)");
-      return noBake(statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
+      return noBake(wide, high, statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
     }
     var field = surfacepatterns.PatternField.empty(w, tileMetres, WORLD_RELIEF);
     var i = 0usize;
@@ -205,7 +245,7 @@ pub fn bakeWorld(handles: &mut ToolHandles, f: &ClosureArg, width: u32, height: 
     colour <-> set.baseColor;
     orm <-> set.orm;
     normal <-> set.normal;
-    return WorldBake(true, colour, orm, normal, statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
+    return WorldBake(true, colour, orm, normal, wide, high, false, statsSince(handles, t0, nativeBefore, fellBefore, done, calls));
   }
   var colour = TexelMap.withCapacity(w, h, 4);
   let givesOrm = (mask & (GAVE_ROUGH | GAVE_METAL | GAVE_OCCLUSION)) != 0u32;
@@ -224,7 +264,7 @@ pub fn bakeWorld(handles: &mut ToolHandles, f: &ClosureArg, width: u32, height: 
     }
     i = i + 1usize;
   }
-  WorldBake(true, colour, orm, noMap(), statsSince(handles, t0, nativeBefore, fellBefore, done, calls))
+  WorldBake(true, colour, orm, noMap(), wide, high, false, statsSince(handles, t0, nativeBefore, fellBefore, done, calls))
 }
 
 // -------- a content key --------
