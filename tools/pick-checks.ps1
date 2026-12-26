@@ -139,14 +139,14 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
         if ($rest -notmatch '^(tests/|test\.ps1$)') {
           $users = @(Get-Users $top)
           $unknown = @($users | Where-Object { $_ -eq '?' -or (-not $library[$_] -and -not $programs.ContainsKey($_)) })
-          # a library that uses this one can break with it, and building the programs does not run its tests
-          $tested = @($users | Where-Object { $library[$_] -and (Test-HasTests $_) })
-          if ($tested) { foreach ($u in $tested) { [void]$picks.Libs.Add($u) }; $what += "tests of the libraries that use it: $($tested -join ', ')" }
           if ($unknown) { $picks.Whole = $true; $what += "who uses $top cannot be told (imports, or a program with no checks): the whole default check" }
           else {
             $used = @($users | Where-Object { $programs.ContainsKey($_) })
             foreach ($u in $used) { Add-Program $programs[$u] }
             $what += if ($used) { "used by $($used -join ', '): build and check" } else { 'no program uses it' }
+            # a library that uses this one can break with it, and building the programs does not run its tests
+            $tested = @($users | Where-Object { $library[$_] -and (Test-HasTests $_) })
+            if ($tested) { foreach ($u in $tested) { [void]$picks.Libs.Add($u) }; $what += "tests of the libraries that use it: $($tested -join ', ')" }
           }
         }
       }

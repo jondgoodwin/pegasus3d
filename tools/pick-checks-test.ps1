@@ -95,7 +95,7 @@ Add-File 'odd/congo.toml' 'output = "library"'; Add-File 'odd/src/o.cone' 'impor
 Check 'an import that cannot be read' @('base/src/b.cone') "whole Libs=base $all"
 Add-File 'odd/src/o.cone' 'import libc;'
 Add-Package 'newprogram' 'import base;' 'executable'
-Check 'used by a program with no checks' @('base/src/b.cone') "whole Libs=base,core,mid $all"
+Check 'used by a program with no checks' @('base/src/b.cone') "whole Libs=base $all"
 Check 'the picker itself' @('tools/pick-checks.ps1') "whole Tests=pick-checks-test.ps1 $all"
 Check 'testenv is machinery' @('pegasus/tools/testenv.ps1') "whole Tests=window-away-check.ps1 $all"
 Check 'a mixed change: nothing lowers the whole check' @('README.md', 'conescript/src/x.cone', 'pegasus/worlds/a.ddd', 'guidebrowser/worlds/g.ddd') "whole Worlds=a Conformance=g Tests=a-test.ps1 Checks=pegasus,server Build=accountservice,guide,pegasus,server"
