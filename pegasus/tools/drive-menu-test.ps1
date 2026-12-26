@@ -1,7 +1,8 @@
 # Covers: pegasus/src/chrome.cone, pegasus/src/menuscreens.cone, pegasus/src/menuicons.cone, pegasus/src/overlay.cone, pegasus/src/surface.cone, pegasus/src/theme.cone, pegasus/src/drive.cone
 # W427, W584: the menu and the portal by the mouse and the keys, in real windows (pegasus.exe): Back, the portal page, the menu's shortcuts.
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\drive-menu-test.ps1 [-Mutants]
-# -Mutants adds the run broken on purpose (menu-shortcut-dead: Ctrl+L ignored), which the script must fail. A merge does not run it:
+# -Mutants adds the runs broken on purpose (menu-shortcut-dead: Ctrl+L ignored; menu-sky-unread: the menu is told no time;
+# menu-done-stays: Done building leaves the person building), each of which must fail its check. A merge does not run them:
 # whoever changes this test runs it once with -Mutants and puts the log in their report.
 param([switch]$Mutants)
 $out = Join-Path (Split-Path -Parent $PSScriptRoot) 'build\drive-menu'
@@ -19,9 +20,17 @@ $windows = @(
   @{ Name = 'back'; World = $portala; Script = $back }
   @{ Name = 'portal'; World = $portala; Script = $portal; Person = $portalPerson }
   @{ Name = 'menu'; World = $first; Script = $menu; Person = @('bookmark worlds/filler1.ddd') }
+  # W680: a world that keeps a time (its sky's clock stands at 12.0): the title bar's When, and the name's switch both ways
+  @{ Name = 'menu-time'; World = 'worlds\island-sky.ddd'; Script = "$here\drive\menu-time.drive" }
+  # W680: Build this world and Done building, by the mouse: the mode goes to building and back
+  @{ Name = 'menu-build'; World = $first; Script = "$here\drive\menu-build.drive" }
 )
+# the modes the input map's lines named, in order, each once until it changes
+function Modes($log) { ((Lines $log '^input: (using|building):') | ForEach-Object { $_ -replace '^input: (\w+):.*', '$1' } | Get-Unique) -join ',' }
 if ($Mutants) {
+  $windows += @{ Name = 'menu-build-mutant'; World = $first; Script = "$here\drive\menu-build.drive"; Broken = $true; Env = @{ PEGASUS_MUTANT = 'menu-done-stays' } }
   $windows += @{ Name = 'menu-mutant'; World = $first; Script = $menu; Person = @('bookmark worlds/filler1.ddd'); Broken = $true; Env = @{ PEGASUS_MUTANT = 'menu-shortcut-dead' } }
+  $windows += @{ Name = 'menu-time-mutant'; World = 'worlds\island-sky.ddd'; Script = "$here\drive\menu-time.drive"; Broken = $true; Env = @{ PEGASUS_MUTANT = 'menu-sky-unread' } }
 }
 $r = Run-Script $windows
 
@@ -42,8 +51,21 @@ Check 'menu: Esc opened the menu, and the click on the world strip and Ctrl+H ea
 Check 'menu: Ctrl+L opened the portal' ((Lines $l 'browser: portal opened').Count -ge 1)
 Check 'menu: Ctrl+D bookmarked the world' ((Lines $l 'browser: bookmarked').Count -eq 1)
 Check 'menu: a click off the card shut the menu' ((Lines $l 'shell: menu shut').Count -ge 4)
+
+$l = $r['menu-time'].Log
+Check "menu-time: the menu had the world's own time from its sky (12:00)" ((Lines $l "menu: the world's time 12:00").Count -ge 1)
+Check 'menu-time: a click on When opened the When screen' ((Lines $l 'browser: menu When').Count -ge 1)
+Check 'menu-time: the name switched to the person''s screen and back' (((Lines $l 'browser: menu (You|Here)') -join ',') -match 'menu You.*menu Here')
+Check 'menu-time: Tab in the open menu switched to the person, and with it shut did nothing' (((Lines $l 'browser: menu (You|Here)') -join ',') -eq 'browser: menu You,browser: menu Here,browser: menu You' -and (Lines $l '^shell: menu open').Count -eq 1 -and (Lines $l '^input: building:').Count -eq 0)
+
+$m = Modes $r['menu-build'].Log
+Check "menu-build: Build this world turned building on and Done building turned it off ($m)" ($m -eq 'using,building,using')
 if ($Mutants) {
+  $m = Modes $r['menu-build-mutant'].Log
+  Check "menu-build: with menu-done-stays the person is left building ($m)" ($m -eq 'using,building')
   $m = $r['menu-mutant']
   Check 'menu: with menu-shortcut-dead the script FAILS (Ctrl+L opens nothing)' ($m.Proc.ExitCode -ne 0 -or -not (Select-String -Path $m.Log -Pattern 'drive: done' -Quiet))
+  $m = $r['menu-time-mutant']
+  Check 'menu-time: with menu-sky-unread the script FAILS (the menu is told no time)' ($m.Proc.ExitCode -ne 0 -or -not (Select-String -Path $m.Log -Pattern 'drive: done' -Quiet))
 }
 Finish-Test
