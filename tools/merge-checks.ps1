@@ -4,8 +4,8 @@
 # conformance run and the island browser's build and checks, for a run of everything.
 # -Since runs only what covers the change since a git ref (the ref to the working tree, and the untracked files), as picked by
 # tools\pick-checks.ps1: nothing for documents, the changed worlds opened off screen, the test scripts that cover the change, a
-# changed program built and checked, a changed library's tests and the programs that use it, and the default check above for
-# anything else.
+# changed program built and checked, a changed library's tests, the tests of the libraries that use it and the programs that
+# use it, and the default check above for anything else.
 # The changed libraries' own tests and the program builds run together, at most $env:PYTHON_CPU_COUNT / 2 at once (4 when it is
 # not set; a share of 2 runs them in turn), and -Full's ten end-to-end scripts run all together. In both, the first to
 # fail stops the others. Everything else runs one step at a time.

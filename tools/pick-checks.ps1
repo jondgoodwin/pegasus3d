@@ -44,6 +44,7 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
     } while ($more)
     $reach | Where-Object { $_ -ne $name } | Sort-Object
   }
+  function Test-HasTests([string]$lib) { (Test-Path -LiteralPath "$Root/$lib/test.ps1") -or (Test-Path -LiteralPath "$Root/$lib/tests") }
   # (door-mail-test.ps1 takes over a minute: it runs only when it or its fake relay changes)
   $accountTests = 'approved', 'device', 'register' | ForEach-Object { "accountservice/$_-live-test.ps1" }
   function Add-Program([string]$key) {
@@ -132,12 +133,15 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
       if ($rest -eq '.gitignore' -or $rest -like 'examples/*') { $what += 'nothing builds or tests this' }
       elseif ($rest -eq 'killtest.ps1') { [void]$picks.ByHand.Add($p); $what += 'a test run by hand' }
       else {
-        if ((Test-Path -LiteralPath "$Root/$top/test.ps1") -or (Test-Path -LiteralPath "$Root/$top/tests")) {
+        if (Test-HasTests $top) {
           [void]$picks.Libs.Add($top); $what += "$top's tests"
         } else { $what += "$top has no tests of its own" }
         if ($rest -notmatch '^(tests/|test\.ps1$)') {
           $users = @(Get-Users $top)
           $unknown = @($users | Where-Object { $_ -eq '?' -or (-not $library[$_] -and -not $programs.ContainsKey($_)) })
+          # a library that uses this one can break with it, and building the programs does not run its tests
+          $tested = @($users | Where-Object { $library[$_] -and (Test-HasTests $_) })
+          if ($tested) { foreach ($u in $tested) { [void]$picks.Libs.Add($u) }; $what += "tests of the libraries that use it: $($tested -join ', ')" }
           if ($unknown) { $picks.Whole = $true; $what += "who uses $top cannot be told (imports, or a program with no checks): the whole default check" }
           else {
             $used = @($users | Where-Object { $programs.ContainsKey($_) })
