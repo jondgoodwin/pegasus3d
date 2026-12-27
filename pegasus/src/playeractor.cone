@@ -27,6 +27,7 @@ pub fn aimedAlong(yaw: f32, pitch: f32, on: bool, ax: f32, ay: f32) Vec3 {
   let u = Vec3(sin(yaw) * f.y, 0. - sin(yaw) * f.x - cos(yaw) * f.z, cos(yaw) * f.y);
   (f + r * ax + u * ay).normalize()
 }
+const JUMP_HELD_NS: u64 = 400000000u64;  // W683: how long the jump button counts at most; larger: a longer hold shapes the jump
 const LOOK_PER_PIXEL: f32 = 0.0025; // radians of look per pixel of mouse movement
 const MOST_PITCH: f32 = 1.4;
 const MOST_PREPARED = 3usize;       // zones held prepared and not entered, at most (W206): the oldest gives way to a new one
@@ -332,7 +333,9 @@ actor Player {
   watchLast: u64;                   // when they were last looked at (ns)
   watchPending: bool;               // a difference is being waited on until every file holds still
   watchSince: u64;                  // ... and since when they have all been the same (ns)
-  runAt: u64 = 0u64;                // PEGASUS_RUN_AT=STEP (W635), a headless run: the person walks and runs from this step; 0: no
+  paceTold: u32 = 0u32;             // W683: what Render was last told of the speed button (1) and the keep-moving button (2)
+  jumpNs: u64 = 0u64;               // W683: when the jump button went down (0: it is up; 1: it went down where it does nothing)
+  runAt: u64 = 0u64;               // PEGASUS_RUN_AT=STEP (W635), a headless run: the person walks and runs from this step; 0: no
 
   fn init(self: &new, render: Render, loader: Loader, audio: Audio, moves: StateWriter[MoveIntent],
       looks: StateWriter[LookIntent], drawn: StateReader[DrawnFrame], rays: StateReader[HandRay], finished: Sender[i32], mutant: bool, xr: bool,
@@ -1594,6 +1597,8 @@ actor Player {
         watchPending = false;
         // arriving in another world closes the menu, however the person came; a reload of the same world leaves it open
         if chrome.open { chrome.open = false; chrome.fromPad = false; chrome.bump(); }
+        xsim.walker.stop();           // W683: nobody keeps walking into another world
+        render.walkStop();
       }
       current = crossTo;
       self.takeReads(to, zones[to].readsClean);
@@ -1963,6 +1968,13 @@ actor Player {
     }
     else if c == "grip" { xsim.grip = simWord(rest.view()).view() == "down"; xsim.due = now + 400u64 * ms; }
     else if c == "stickpress" { xsim.pressed = simWord(rest.view()).view() == "on"; xsim.due = now + 100u64 * ms; }
+    else if c == "left" {              // W683: a left button held or let go; it takes no time, so it can fall between two `sticks` steps
+      let which = simWord(rest.view());
+      let bit = if which.view() == "grip" { 4u32 } else if which.view() == "click" { 8u32 } else if which.view() == "x" { 1u32 } else { 0u32 };
+      if bit == 0u32 { self.simFail(line.view()); }
+      xsim.leftBtns = if simRest(rest.view()).view() == "down" { xsim.leftBtns | bit } else { xsim.leftBtns & (0xFFFFFFFFu32 ^ bit) };
+      xsim.due = now;
+    }
     else if c == "button" {
       let which = simWord(rest.view());
       if which.view() == "x" { xsim.btn = 1u32; xsim.btnEnd = now + 150u64 * ms; }
@@ -2178,6 +2190,7 @@ actor Player {
     if xsim.leftHeld { buttons = buttons | (1u32 << 5u32); }
     if now < xsim.yEnd { buttons = buttons | 2u32; }       // W443: the left Y
     if xsim.grip { buttons = buttons | 256u32; }           // W443: the right grip
+    buttons = buttons | xsim.leftBtns;
     if xsim.pressed { buttons = buttons | 8u32; }          // W635: the left stick pressed in
     // W479: two hands go through the function Render's headset uses, so the pulls, the summons and the pointing hand are counted as there
     // (both controllers aim along the beam; the left grip is behind the head, or on the beam when the script says so)
@@ -2209,6 +2222,7 @@ actor Player {
     yaw = yaw + wish.turn;
     ray.walk = wish.forward;
     ray.strafe = wish.strafe;
+    ray.speed = wish.speed;
     ray.stickWalk = deadZoned(xsim.stick);
     ray.stickStrafe = deadZoned(xsim.stickX);
     ray.rise = deadZoned(xsim.stickRY);
@@ -2411,8 +2425,8 @@ actor Player {
       else { doorHit = t.usePress && door.pressedBy(d.eye, aimedAlong(d.yaw, d.pitch, g.aimOn, g.aimX, g.aimY)); }
     }
     let atDoor = self.doorStep(doorHit, nowNs);
-    let f = if atDoor { 0. } else { t.forward };
-    let r = if atDoor { 0. } else { t.strafe };
+    var f = if atDoor { 0. } else { t.forward };
+    var r = if atDoor { 0. } else { t.strafe };
     // flight (W200): F, the pad's west button or (headset) the left X flips the choice; Space and C, the pad's shoulders or (headset) the
     // right stick's up and down climb and descend. Sim eases these into the samples (Flier); with flight off they change nothing
     if t.flight { flying = !flying; self.sayFlight(); }
@@ -2421,7 +2435,25 @@ actor Player {
       seenFlyToggles = ray.flyToggles;
     }
     let up = t.rise;
-    moves.put(&MoveIntent(f, r, flying, up, t.run && !atDoor));
+    // W683: the grip and the stick's click go to whoever steps the sticks; neither does anything with the menu, a sheet or the ring up
+    let held = self.sticksHeld();
+    let grip = t.speedUp && !held;
+    let keep = t.keep && !held;
+    xsim.walker.buttons(grip, keep);
+    let paceBits = (if grip { 1u32 } else { 0u32 }) | (if keep { 2u32 } else { 0u32 });
+    if paceBits != paceTold { paceTold = paceBits; render.pace(grip, keep); }
+    // a speed over the walk's is sent as a run with the wish scaled down to it (in flight a run does nothing, so nothing is scaled)
+    var run = t.run;
+    if ray.speed > WALK_SPEED && !flying {
+      f = f * (ray.speed / RUN_SPEED);
+      r = r * (ray.speed / RUN_SPEED);
+      run = true;
+    }
+    // one press of the jump button is one jump, sent while it is down and for at most JUMP_HELD_NS
+    if !t.jump { jumpNs = 0u64; }
+    else if jumpNs == 0u64 { jumpNs = if held { 1u64 } else { nowNs }; }
+    let jump = t.jump && nowNs - jumpNs < JUMP_HELD_NS && !held && !flying && !atDoor;
+    moves.put(&MoveIntent(f, r, flying, up, run && !atDoor, jump));
     // A person's press acts on what they see (W218): a frame, or a headset ray, drawn from another zone than the one they are in (about a
     // frame after a crossing) points at nothing, for the world and for a card (Click.offFrame)
     let anyFrame = mutantIs("card-aim-any-frame");
