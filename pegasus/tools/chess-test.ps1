@@ -177,7 +177,7 @@ try {
   $b5 = Read-Board (Finish $c5 60)
   Say-Board 'someone coming to an empty world' $b5 $want
   Check 'with everyone gone and then someone back, the board is as it was left' (Same $b5 $want)
-  Check 'no client fetched the state file' (-not (Select-String -Path (Join-Path $tmp 'f.err') -Pattern 'chessg.state' -Quiet))
+  Check 'a client fetched the state file, to know what can be used' ([bool](Select-String -Path (Join-Path $tmp 'f.err') -Pattern 'chessg.state' -Quiet))
   Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue
   $null = $s.proc.WaitForExit(5000)
 

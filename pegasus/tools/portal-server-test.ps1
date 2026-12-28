@@ -5,7 +5,7 @@
 # on loopback (a self-signed certificate) while pegasus-server runs portalsb from that folder (--world-dir, --world-url).
 # 1. a second client already in portalsb; the person crosses from portalsa: the crossing completes, the person is admitted by the
 #    server, the second client sees them arrive, and `check part hashes` reports 0 differences;
-# 2. the server's state file is read by the server and not fetched by the client (no request for it in the file server's log);
+# 2. the server's state file is read by the server and fetched by the client too (a request for it in the file server's log);
 # 3. a refused join (the server's definition differs from the rendering the client fetched) cancels the crossing back into A, with the
 #    reason said once;
 # 4. a server that is not there cancels the crossing the same way;
@@ -106,7 +106,7 @@ try {
   $c2 = Get-Content (Join-Path $tmp 'c2.out') -Raw
   Check 'the second client saw the person arrive' ($c2 -match 'saw up to [1-9]\d* others')
   Check 'the server admitted two people (the second client and the crossing person)' ((@(Select-String -Path $s.out -Pattern 'sim: person \d+ admitted|sim: person \d+ joined').Count -ge 2))
-  Check 'the client never fetched the state file' (-not (Select-String -Path $err -Pattern 'portalsb.state' -Quiet))
+  Check 'the client fetched the state file, to know what can be used' ([bool](Select-String -Path $err -Pattern 'portalsb.state' -Quiet))
   Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue
 
   # --- 3: a refused join: the server runs a folder whose portalsb has one more part than the rendering the client fetched

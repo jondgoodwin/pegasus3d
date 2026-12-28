@@ -174,7 +174,7 @@ try {
   $wt = Get-Content $watch.out -Raw
   Check 'the second client''s part states hash as the server''s (0 differed)' (($wt -match 'check part hashes[^\r\n]*') -and ($wt -notmatch 'part states hash differently|check part hashes[^\r\n]*FAIL'))
   ($wt -split "`n") | Where-Object { $_ -match 'check part hashes' } | Select-Object -First 1 | ForEach-Object { Write-Output "   $_" }
-  Check 'no client fetched the state file' (-not (Select-String -Path (Join-Path $tmp 'f.err') -Pattern 'galleryg.state' -Quiet))
+  Check 'a client fetched the state file, to know what can be used' ([bool](Select-String -Path (Join-Path $tmp 'f.err') -Pattern 'galleryg.state' -Quiet))
   Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue
 
   }
