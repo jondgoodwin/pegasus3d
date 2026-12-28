@@ -1,5 +1,5 @@
 # Refresh C:\src\pegasus-hub\ (W233), the fixed place of pegasus.exe that Quest Link's "Pegasus" entry starts: Link keeps one
-# manifest per executable path, with the first command line it saw. Called by pegasus\build.ps1 after a build that succeeded.
+# manifest per executable path, with the first command line it saw. Called by tools\update.ps1, which installs the servers with it.
 # Only the main checkout's build goes there: -Root must be a repository's own checkout (its .git is a folder; a worktree's is a
 # file), and the real hub folder is written only from C:\src\pegasus3d. -Hub and -OpenXR are for testing it elsewhere.
 param([Parameter(Mandatory = $true)][string]$Root, [string]$Hub = 'C:\src\pegasus-hub', [string]$OpenXR = 'C:\src\openxr\openxr_loader_windows-1.1.65\x64\bin\openxr_loader.dll')
@@ -12,8 +12,19 @@ $release = Join-Path $Root 'pegasus\build\release'
 $files = @(Join-Path $release 'pegasus.exe') + @(Get-ChildItem $release -Filter *.dll | ForEach-Object FullName)
 if (Test-Path $OpenXR) { $files += $OpenXR } else { Write-Output "hub: no $OpenXR (a launch file's path line must then find it)" }
 New-Item -ItemType Directory -Force $Hub | Out-Null
-try { Copy-Item $files $Hub -Force }
-catch { Write-Output "hub: NOT refreshed, is pegasus running from $Hub ? $($_.Exception.Message)"; exit 1 }
+# A running program can't be overwritten but can be moved: the open Pegasus carries on from old-in-use, and the next start is the new one
+$aside = (New-Item -ItemType Directory -Force (Join-Path $Hub 'old-in-use')).FullName
+Get-ChildItem $aside -File | Remove-Item -Force -ErrorAction SilentlyContinue      # one still running stays
+try {
+  foreach ($f in $files) {
+    $to = Join-Path $Hub (Split-Path $f -Leaf)
+    if (Test-Path $to) {
+      if ((Get-FileHash $to).Hash -eq (Get-FileHash $f).Hash) { continue }
+      Move-Item $to (Join-Path $aside "$(Get-Date -Format yyyyMMdd-HHmmss)-$(Split-Path $f -Leaf)")
+    }
+    Copy-Item $f $to
+  }
+} catch { Write-Output "hub: NOT refreshed: $($_.Exception.Message)"; exit 1 }
 # W465: the executable finds its input table at <its folder>\data (inputTablePath), so the hub carries a copy
 $table = Join-Path $Root 'pegasus\data\input-bindings.map'
 if (Test-Path $table) {
@@ -34,10 +45,24 @@ try { Copy-Item (Join-Path $fonts '*') (Join-Path $Hub 'fonts') -Force } catch {
 Write-Output "hub: $Hub refreshed ($($files.Count) files)"
 # W468: Find a world's list (worlds\directory.txt) and the worlds it names are found beside the executable, so the hub carries them too.
 # W653: and the marketplace beside them, which worlds import as ../../marketplace/... Added and overwritten, never deleted: the hub holds
-# worlds that master hasn't.
+# worlds that master hasn't. A world changed in Pegasus is saved only in the hub, so a file whose content was never in the repository
+# is left as it is, and named.
+$kept = @()
 foreach ($name in 'worlds', 'marketplace') {
   $from = Join-Path $Root "pegasus\$name"
   if (-not (Test-Path $from)) { continue }
-  New-Item -ItemType Directory -Force (Join-Path $Hub $name) | Out-Null
-  try { Copy-Item (Join-Path $from '*') (Join-Path $Hub $name) -Recurse -Force } catch { Write-Output "hub: $name NOT copied: $($_.Exception.Message)"; exit 1 }
+  foreach ($f in Get-ChildItem $from -Recurse -File) {
+    $rel = "$name$($f.FullName.Substring($from.Length))"
+    $to = Join-Path $Hub $rel
+    if (Test-Path $to) {
+      if ((Get-FileHash $to).Hash -eq (Get-FileHash $f.FullName).Hash) { continue }
+      $blob = git -C $Root hash-object "--path=pegasus/$($rel -replace '\\', '/')" $to
+      git -C $Root cat-file -e "$blob" 2>$null
+      if ($LASTEXITCODE -ne 0) { $kept += $rel; continue }
+    }
+    New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+    try { Copy-Item $f.FullName $to -Force } catch { Write-Output "hub: $rel NOT copied: $($_.Exception.Message)"; exit 1 }
+  }
 }
+if ($kept) { Write-Output "hub: kept, because they were changed in $Hub and that change isn't in the repository:"; $kept | ForEach-Object { Write-Output "  $_" } }
+exit 0

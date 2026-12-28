@@ -13,6 +13,5 @@ if ($built) {
   if (Test-Path $xrLoader) { Copy-Item $xrLoader "$PSScriptRoot\build\release\" -Force; Write-Output "openxr_loader.dll copied beside pegasus.exe" }
   else { Write-Output "WARNING: no $xrLoader : --xr will not find the OpenXR loader (get openxr_loader_windows-1.1.65 from Khronos)" }
 }
-# after a main checkout's build, the copy Quest Link starts is refreshed (tools\hub-refresh.ps1; a worktree's build changes nothing)
-if ($built) { & "$PSScriptRoot\tools\hub-refresh.ps1" -Root "$PSScriptRoot\.." }
+# A build installs nothing. tools\update.ps1 (from C:\src\pegasus3d) builds and installs Pegasus and its servers together.
 if (-not $built) { Write-Output "BUILD FAILED (congo exit $code)"; exit 1 }
