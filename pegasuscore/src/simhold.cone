@@ -1,0 +1,256 @@
+// Holding and moving a thing: the person's hand in a whole run. A part that answers `grabbed` can be taken hold of; while
+// it is held, each step works out the place the hand wants, asks the part's `moveTo` for the place it may go, and eases
+// the part there. Nothing is written to the world's file, so a moved place is not kept when the world is opened again.
+
+/// How far along the line a thing may be grabbed when it writes no `usableWithin:`, the pointing line's length, in metres.
+pub const GRAB_REACH: f32 = 10.;
+/// The nearest to the hand that a held thing is asked to be, in metres.
+const HOLD_NEAR: f32 = 0.3;
+/// How far along the line the search looks, in metres (farther if the thing was grabbed farther).
+const HOLD_SEARCH: f32 = 10.;
+/// The farthest from the hand that the stick can push what is held, in metres.
+const HOLD_FAR: f32 = 30.;
+/// How many places along the line the search tries before it narrows down.
+const HOLD_SAMPLES = 24usize;
+/// What each metre away from the distance at the grab costs the search, in metres of mismatch.
+const HOLD_PREFER: f32 = 0.01;
+/// The share of what is left that an eased part covers in one step: about 0.1 s to arrive.
+const HOLD_EASE: f32 = 0.4;
+
+/// A part easing to the place its `moveTo` gave.
+struct Easing {
+  slot: u32;
+  goal: Vec3;    // the offset it is going to, in its holder's frame
+}
+
+/// The thing in the person's hand, and the parts still easing to where they were last asked to go. One holder at a time:
+/// the first keeps the thing until letting go.
+pub struct Holding {
+  /// Whether a thing is held.
+  pub held: bool;
+  /// Whether the trigger is down on the held thing.
+  pulled: bool;
+  /// The slot of the held part, the one that answers `grabbed`.
+  pub slot: u32;
+  unit: u32;          // its moveTo, or NO_UNIT: then it is held but stays where it is
+  grabbedAt: f32;     // the distance along the line at the grab, in metres
+  gap: Vec3;          // from the part's own place to the point hit, in the world
+  push: f32;          // what the stick has added to the distance
+  more: f32;          // what the stick has asked to add since the last step
+  from: Vec3;         // where the hand's line starts, and which way it goes
+  along: Vec3;
+  easing: List[Easing];
+  told: List[u32];    // the parts whose moveTo has failed and been told
+
+  /// Returns an empty hand.
+  pub fn none() Holding {
+    Holding(false, false, 0u32, NO_UNIT, 0., Vec3(0., 0., 0.), 0., 0., Vec3(0., 0., 0.), Vec3(0., 0., -1.), List[Easing](), List[u32]())
+  }
+
+  /// Takes hold of the part that answers `grabbed` for the slot `hit`, which the line from `from` along `along` meets at
+  /// distance `t`. A glide the part is in ends. Nothing happens with a thing already held, a part that can't be grabbed,
+  /// or one farther than its `usableWithin:`.
+  pub fn take(self: &uni, rules: &uni SimRules, hit: u32, t: f32, from: Vec3, along: Vec3) {
+    if self.held { return; }
+    var slot = 0u32;
+    match rules.grabSlot(hit) {
+      case let Some(s) { slot = s; }
+      case is None { return; }
+    }
+    let within = rules.usableWithinOf(hit);
+    if within > 0. && t > within { return; }
+    rules.slots.stopGlide(slot);
+    rules.slots.refresh();
+    self.held = true;
+    self.pulled = false;
+    self.slot = slot;
+    self.unit = rules.moveToUnit(slot);
+    self.grabbedAt = t;
+    self.gap = from + along * t - rules.slots.worldPoint(slot, Vec3(0., 0., 0.));
+    self.push = 0.;
+    self.more = 0.;
+    self.from = from;
+    self.along = along;
+    rules.postHand(HAND_GRABBED, slot);
+  }
+
+  /// Follows the hand: its line now starts at `from` and goes along `along`, and the stick adds `push` metres.
+  pub fn carry(self: &uni, from: Vec3, along: Vec3, push: f32) {
+    if !self.held { return; }
+    self.from = from;
+    self.along = along;
+    self.more = self.more + push;
+  }
+
+  /// Tells the held part that the trigger was pulled (`down`) or let go.
+  pub fn useHeld(self: &uni, rules: &uni SimRules, down: bool) {
+    if !self.held || down == self.pulled { return; }
+    self.pulled = down;
+    rules.postHand(if down { HAND_USE_BEGAN } else { HAND_USE_ENDED }, self.slot);
+  }
+
+  /// Lets go of what is held, ending a use first. The part finishes its easing and stays.
+  pub fn letGo(self: &uni, rules: &uni SimRules) {
+    if !self.held { return; }
+    self.useHeld(rules, false);
+    self.held = false;
+    rules.postHand(HAND_PUT_DOWN, self.slot);
+    var offset = rules.slots.offsetOf(self.slot);
+    each e in &self.easing { if e.slot == self.slot { offset = e.goal; } }
+    let at = rules.slots.atOf(self.slot) + offset;
+    print <- "sim: let go of "; printStr(rules.slots.nameOf(self.slot)); print <- " at (";
+    print <- at.x; print <- ", "; print <- at.y; print <- ", "; print <- at.z; print <- ")\n";
+  }
+
+  /// One step: asks where the held part may go, and moves every easing part toward its goal.
+  pub fn step(self: &uni, rules: &uni SimRules, step: u64) {
+    if self.held {
+      rules.slots.stopGlide(self.slot);     // the hand wins over a rule's glide
+      if self.unit != NO_UNIT { self.follow(rules, step); }
+    }
+    self.ease(rules);
+  }
+
+  // Works out where the hand wants the part, and what its moveTo makes of that
+  fn follow(self: &uni, rules: &uni SimRules, step: u64) {
+    rules.slots.refresh();
+    rules.readyMoveTo(self.slot);
+
+    // Look along the line for the distance whose asked place and answer are closest, preferring the grab's
+    var far = HOLD_SEARCH;
+    if self.grabbedAt > far { far = self.grabbedAt; }
+    var best = self.grabbedAt;
+    var bestCost = 0.f;
+    match self.cost(rules, best) {
+      case let Ok(c) { bestCost = c; }
+      case let Err(why) { self.tell(rules, step, why.view()); return; }
+    }
+    if bestCost > 0.001 {       // a thing that may go anywhere needs no search
+      let spacing = (far - HOLD_NEAR) / f32.from(HOLD_SAMPLES - 1usize);
+      var i = 0usize;
+      while i < HOLD_SAMPLES {
+        let d = HOLD_NEAR + spacing * f32.from(i);
+        match self.cost(rules, d) {
+          case let Ok(c) { if c < bestCost { bestCost = c; best = d; } }
+          case let Err(why) { self.tell(rules, step, why.view()); return; }
+        }
+        i = i + 1usize;
+      }
+      var part = spacing;
+      var round = 0usize;
+      while round < 8usize {
+        part = part * 0.5;
+        let at = best;
+        var side = 0usize;
+        while side < 2usize {
+          let d = keptIn(if side == 0usize { at - part } else { at + part }, HOLD_NEAR, far);
+          match self.cost(rules, d) {
+            case let Ok(c) { if c < bestCost { bestCost = c; best = d; } }
+            case let Err(why) { self.tell(rules, step, why.view()); return; }
+          }
+          side = side + 1usize;
+        }
+        round = round + 1usize;
+      }
+    }
+
+    // The stick's push, which is not kept while it changes nothing
+    var dist = keptIn(best + self.push, HOLD_NEAR, HOLD_FAR);
+    if self.more != 0. {
+      let wanted = keptIn(best + self.push + self.more, HOLD_NEAR, HOLD_FAR);
+      let beyond = keptIn(wanted +(if self.more > 0. { 2.f } else { -2.f }), HOLD_NEAR, HOLD_FAR);
+      match self.answerAt(rules, dist) {
+        case let Ok(here) {
+          match self.answerAt(rules, beyond) {
+            case let Ok(there) {
+              if (there - here).length() > 0.001 { self.push = wanted - best; dist = wanted; }
+            }
+            case let Err(why) { self.tell(rules, step, why.view()); return; }
+          }
+        }
+        case let Err(why) { self.tell(rules, step, why.view()); return; }
+      }
+      self.more = 0.;
+    }
+
+    match self.answerAt(rules, dist) {
+      case let Ok(place) { self.aim(self.slot, place - rules.slots.atOf(self.slot)); }
+      case let Err(why) { self.tell(rules, step, why.view()); }
+    }
+  }
+
+  // The place, in the holder's frame, that the hand wants at distance `d` along its line
+  fn askedAt(self: &, rules: &uni SimRules, d: f32) Vec3 {
+    let world = self.from + self.along * d - self.gap;
+    let p = rules.slots.parentOf(self.slot);
+    if p == self.slot { world } else { rules.slots.localPoint(p, world) }
+  }
+
+  // What moveTo answers for that place
+  fn answerAt(self: &, rules: &uni SimRules, d: f32) Result[Vec3, String] {
+    let p = self.askedAt(rules, d);
+    rules.askMoveTo(self.unit, p)
+  }
+
+  // How far the answer at `d` is from what was asked, in metres, and a little for leaving the grab's distance
+  fn cost(self: &, rules: &uni SimRules, d: f32) Result[f32, String] {
+    let asked = self.askedAt(rules, d);
+    match rules.askMoveTo(self.unit, asked) {
+      case let Err(why) { Err[f32, String](why) }
+      case let Ok(got) {
+        let p = rules.slots.parentOf(self.slot);
+        var off = got - asked;
+        if p != self.slot { off = rules.slots.worldPoint(p, got) - rules.slots.worldPoint(p, asked); }
+        var away = d - self.grabbedAt;
+        if away < 0. { away = 0. - away; }
+        Ok[f32, String](off.length() + away * HOLD_PREFER)
+      }
+    }
+  }
+
+  // One line in the log for each part whose moveTo fails; the part stays where it is
+  fn tell(self: &uni, rules: &uni SimRules, step: u64, why: &str) {
+    var i = 0usize;
+    while i < self.told.len() {
+      if *self.told[i] == self.slot { return; }
+      i = i + 1usize;
+    }
+    self.told.push(self.slot);
+    print <- "sim: step "; print <- step; print <- ": moveTo of "; printStr(rules.slots.nameOf(self.slot));
+    print <- " failed, so it stays where it is: "; printStr(why); print <- "\n";
+  }
+
+  // Gives the part a goal to ease to
+  fn aim(self: &uni, slot: u32, goal: Vec3) {
+    var i = 0usize;
+    while i < self.easing.len() {
+      if self.easing[i].slot == slot { (&uni self.easing[i]).goal = goal; return; }
+      i = i + 1usize;
+    }
+    self.easing.push(Easing(slot, goal));
+  }
+
+  // Moves each easing part toward its goal, snapping within a millimetre. A part let go drops out once it has arrived,
+  // or when a rule starts it gliding
+  fn ease(self: &uni, rules: &uni SimRules) {
+    var kept = List[Easing]();
+    var i = 0usize;
+    while i < self.easing.len() {
+      let slot = self.easing[i].slot;
+      let goal = self.easing[i].goal;
+      i = i + 1usize;
+      let inHand = self.held && slot == self.slot;
+      if !inHand && rules.slots.glidingSlot(slot) { continue; }
+      let now = rules.slots.offsetOf(slot);
+      var next = now + (goal - now) * HOLD_EASE;
+      var arrived = false;
+      if (goal - next).length() < 0.001 { next = goal; arrived = true; }
+      rules.slots.setOffset(slot, next);
+      if inHand || !arrived { kept.push(Easing(slot, goal)); }
+    }
+    self.easing = kept;
+  }
+}
+
+// `x`, kept between `low` and `high`
+fn keptIn(x: f32, low: f32, high: f32) f32 { if x < low { low } else if x > high { high } else { x } }
