@@ -92,6 +92,12 @@ desktop places the same card in the window (`menuDeskSheet`).
   time over them: a flat strip 8 mm wide from 10 cm ahead of the hand to the dot, turned to face the eye
   (`beamStripPlace`), in the colour the beam drawn with the world shows at the eye's exposure (`xrStripColour`: the headset
   eye's tone mapping worked on the CPU, plus a fitted share for daylight on the beam's surface).
+- **The line in the world** (27 Dec) is 10 m at most and ends at the first part or portal card it meets; a part whose box
+  holds the hand (a room's shell, the land) is passed over. It has a dot only where a pull would do something: a part that
+  answers a click, itself or through a holder (`SimRules.clickable`, the rule `clickBy` runs), or a card within 1.5 m. A
+  headset's press goes no farther than the line. There is no dot on the world while a menu, portal or sheet is up, nor on
+  parts for the right hand with the marker on. A joined world's rules are the server's, so every part has the dot there
+  until build 3.
 - **As the character:** "What you can do here" and the activities as tiles: today **Explore**, lit unless building. Choosing it
   shuts the menu. The world's own choices have no row yet, because a world can't declare them.
 - **As the person:** **Build this world** (only where they may: a world loaded from a local file), lit while building; while
@@ -99,7 +105,7 @@ desktop places the same card in the window (`menuDeskSheet`).
   they stand, except in a shared world, where the server places a person who joins at the arrival). Choosing Build or Done shuts
   the menu. Under them, You's tabs.
 - **Travel:** the world strip carries a small compass, for "this takes you places". Back, forward, the address field and the Favorite star; tabs Favorites, History (newest first), Home and Showcase;
-  cards in two rows of four that the stick or wheel scrolls. A card travels there. Its world's picture fills it inside its edge,
+  cards in two rows of four that the right stick (the right hand's line on the screen) or the wheel scrolls. A card travels there. Its world's picture fills it inside its edge,
   with the name and one line at the bottom over a darkening; without a picture the tile shows.
 - **You:** tabs Me, Buttons and keys, and Walking (W678: how the headset's sticks walk and turn), plus Settings (Full view, Quit) on the desktop only.
 - **One spacing unit, 8 pixels:** every margin, gap and control edge is a multiple of it; the card is 656 wide and at most 592
