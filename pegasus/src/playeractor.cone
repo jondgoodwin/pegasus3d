@@ -138,6 +138,9 @@ struct HandHold {
   downNs: u64;
   grabbed: bool;
   zWas: bool;
+  carryNs: u64 = 0u64;          // the headset's hand: when it last carried, for the stick's push
+  triggerWas: bool = false;     // ... whether the right trigger was down at the last look
+  inUse: bool = false;          // ... and whether the held part was told it is in use
 }
 
 // A zone Player runs (W151): the first Sim's, or one it prepared for a portal's far world
@@ -336,6 +339,7 @@ actor Player {
   paceTold: u32 = 0u32;             // W683: what Render was last told of the speed button (1) and the keep-moving button (2)
   jumpNs: u64 = 0u64;               // W683: when the jump button went down (0: it is up; 1: it went down where it does nothing)
   runAt: u64 = 0u64;               // PEGASUS_RUN_AT=STEP (W635), a headless run: the person walks and runs from this step; 0: no
+  heldIn: u32 = 4294967295u32;     // the zone whose Sim says the person's hand holds a part; all ones: none does
 
   fn init(self: &new, render: Render, loader: Loader, audio: Audio, moves: StateWriter[MoveIntent],
       looks: StateWriter[LookIntent], drawn: StateReader[DrawnFrame], rays: StateReader[HandRay], finished: Sender[i32], mutant: bool, xr: bool,
@@ -1637,6 +1641,12 @@ actor Player {
     looks.put(&LookIntent(yaw, pitch, eyeHeight));
   }
 
+  // Sim -> Player: a zone's Sim took hold of a part for the person's hand, or holds nothing any more
+  pub async fn holds(self, zone: u32, held: bool) {
+    if held { heldIn = zone; }
+    else if heldIn == zone { heldIn = 4294967295u32; }
+  }
+
   // Sim -> Player: the arrival the person is placed at puts the eye this high above the feet (W174), as `faces` does for the look
   pub async fn stands(self, zone: u32, eye: f32) {
     if zone != current && !(cross.live && zone == crossTo) { return; }
@@ -2406,6 +2416,7 @@ actor Player {
     self.drainNews();
     // W320: while the sheet is up the world is told nothing. PEGASUS_MUTANT=sheet-lets-world-in
     if sheet.up && !mutantIs("sheet-lets-world-in") {
+      if heldIn == current && hand.grabbed { match &sim { case let Some(s) { s.letGo(); } case is None[Sim] {} } }
       let hover = self.sheetStep(&i, &ray);
       self.penStep(&i, &ray, true);
       seenPulls = ray.pulls;
@@ -2419,9 +2430,14 @@ actor Player {
       return;
     }
     let panel = self.chromeStep(&i, &ray);
-    let penHas = self.penStep(&i, &ray, chrome.open);
+    // While the headset's hand holds a part, the right trigger and the right stick are that part's: nothing is clicked,
+    // drawn, scrolled or climbed
+    let inHand = xr && hand.grabbed && heldIn == current;
+    let penHas = self.penStep(&i, &ray, chrome.open || inHand);
     self.penTell();
-    if self.rightOnList(&ray) { ray.rise = 0.; }   // the right stick is the list's then, and does not climb
+    let push = if inHand { ray.rise } else { 0.f };
+    if inHand || self.rightOnList(&ray) { ray.rise = 0.; }   // the right stick is the list's then, and does not climb
+    self.useStep(&ray, inHand);
     // the radial (W277) takes the look and the left stick while it is open: it reads them, then the map and the legacy sums see none
     let spun = self.radialStep(&i, &ray);
     if spun { ray.walk = 0.; ray.strafe = 0.; }
@@ -2497,7 +2513,7 @@ actor Player {
     // A person's press acts on what they see (W218): a frame, or a headset ray, drawn from another zone than the one they are in (about a
     // frame after a crossing) points at nothing, for the world and for a card (Click.offFrame)
     let anyFrame = mutantIs("card-aim-any-frame");
-    if t.usePress && !doorHit {
+    if t.usePress && !doorHit && !inHand {
       let d = drawn.newest();
       let along = aimedAlong(d.yaw, d.pitch, g.aimOn, g.aimX, g.aimY);
       if anyFrame || d.zone == current { self.press(d.eye, along, d.displayNs); }
@@ -2517,7 +2533,10 @@ actor Player {
       // W443: the right grip (bit 8) takes the part under the beam and carries it at that distance; letting go writes it; the left Y (bit 1) undoes
       // (the right B, A and stick click are the marker's, the trigger the press's)
       let grip = ray.valid && (ray.buttons & 256u32) != 0u32;
-      self.handStep(ray.from, ray.along, ray.atNs, nowNs, grip, (ray.buttons & 2u32) != 0u32, ray.zone == current, 0u64);
+      // what is held follows the right hand's line, even while the left one points
+      let right = inHand && ray.rightValid;
+      self.handStep(if right { ray.rightFrom } else { ray.from }, if right { ray.rightAlong } else { ray.along }, ray.atNs, nowNs, grip,
+        (ray.buttons & 2u32) != 0u32, ray.zone == current, 0u64, push);
       if click.offFrame(ray.zone, current, down, nowNs, anyFrame) {}
       else if cards.len() > 0usize {
         if ray.valid { self.cardLook(ray.from, ray.along, down, nowNs, ray.line); }
@@ -3230,11 +3249,38 @@ actor Player {
     render.chrome(v);
   }
 
+  // The right trigger on a held part: pulled and let go, it tells the part (`useBegan`, `useEnded`) and clicks nothing. A
+  // trigger already down when the part was taken says nothing until it is pulled again; a pull that came and went between
+  // two looks still counts
+  fn useStep(self: &uni, ray: &HandRay, inHand: bool) {
+    var down = (ray.buttons & (1u32 << 11u32)) != 0u32;
+    if !inHand {
+      hand.triggerWas = down;
+      hand.inUse = false;
+      return;
+    }
+    if ray.pulls != seenPulls && (ray.buttons & (1u32 << 5u32)) == 0u32 { down = true; }
+    if down && !hand.triggerWas {
+      hand.inUse = true;
+      match &sim { case let Some(s) { s.useHeld(true); } case is None[Sim] {} }
+    } else if !down && hand.inUse {
+      hand.inUse = false;
+      match &sim { case let Some(s) { s.useHeld(false); } case is None[Sim] {} }
+    }
+    hand.triggerWas = down;
+    seenPulls = ray.pulls;
+    if ray.held { spentHold = true; }     // held on after letting go, it presses no card
+  }
+
   // W443, the desktop's hand: the button held for HOLD_TAKE_NS takes the part under the pointer (a click is still a press), the
   // pointer carries it, the button's release puts it down (the world's file is written); Ctrl+Z undoes the last put-down
   // The headset's hand (grip on the right controller: no wait; the left Y undoes) comes here too, with holdNs 0. Outside
   // Build the headset's grip drags nothing: it takes hold, in the simulation, of a part that can be grabbed, and writes nothing
-  fn handStep(self: &uni, eye: Vec3, along: Vec3, atNs: u64, nowNs: u64, down: bool, undo: bool, here: bool, holdNs: u64) {
+  // `push` is the right stick while a part is held, -1 to 1: away from the hand (up) or toward it, 1 m a second
+  fn handStep(self: &uni, eye: Vec3, along: Vec3, atNs: u64, nowNs: u64, down: bool, undo: bool, here: bool, holdNs: u64, push: f32 = 0.) {
+    var dt: f32 = if hand.carryNs == 0u64 { 0. } else { f32.from(f64.from(nowNs - hand.carryNs) * 1.0e-9) };
+    if dt > 0.1 { dt = 0.1; }
+    hand.carryNs = nowNs;
     if sheet.up || chrome.open {
       // a menu opening lets go of a held part
       if hand.grabbed { match &sim { case let Some(s) { s.letGo(); } case is None[Sim] {} } }
@@ -3253,7 +3299,7 @@ actor Player {
     if hand.downNs == 0u64 { hand.downNs = nowNs; }
     if !here { return; }
     if hand.grabbed {
-      match &sim { case let Some(s) { s.carryPart(eye, along, 0.); } case is None[Sim] {} }
+      match &sim { case let Some(s) { s.carryPart(eye, along, push * dt); } case is None[Sim] {} }
     } else if nowNs - hand.downNs >= holdNs {
       hand.grabbed = true;
       let drag = holdNs != 0u64 || inputMap.currentMode() == MODE_BUILDING;
