@@ -45,7 +45,8 @@ answers() {   # every service answers within 30 s of $1
     code=$(curl -s -o /dev/null -w '%{http_code}' https://web3d.jondgoodwin.com/accounts/ || true)
     [ "$code" = 200 ] || [ "$code" = 404 ] || continue
     for u in pegasus-world-hubserver pegasus-world-chess; do
-      journalctl -u $u --since "$1" --no-pager -o cat | grep -q Serving || continue 2
+      # (not grep -q: it stops at the match, and pipefail then counts journalctl's broken pipe as a failure)
+      journalctl -u $u --since "$1" --no-pager -o cat | grep Serving > /dev/null || continue 2
     done
     return 0
   done
