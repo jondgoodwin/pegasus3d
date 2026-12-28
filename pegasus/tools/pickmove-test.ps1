@@ -24,7 +24,9 @@ try {
   Copy-Item (Join-Path $worlds 'room.ddd') $copy
   $before = [IO.File]::ReadAllBytes($copy)
   $sc = Join-Path $tmp 'grip.txt'
-  Set-Content $sc @('wait 3000', 'aim at -240 50 -160', 'grip down', 'aim at -190 50 -150', 'wait 500', 'aim at -170 50 -140', 'wait 500', 'grip up', 'wait 800', 'say moved', 'button y', 'wait 800', 'say undone')
+  # (the headset's grip drags only in Build, so the script turns building on first)
+  $build = @('wait 3000', 'menu', 'wait 800', 'aim menu You', 'pull', 'wait 800', 'aim menu Build this world', 'pull', 'wait 800', 'expect closed')
+  Set-Content $sc ($build + @('aim at -240 50 -160', 'grip down', 'aim at -190 50 -150', 'wait 500', 'aim at -170 50 -140', 'wait 500', 'grip up', 'wait 800', 'say moved', 'button y', 'wait 800', 'say undone'))
   $env:PEGASUS_XR_SIM = $sc
   $log = (& $exe --no-audio --world $copy 2>&1 | Out-String)
   Remove-Item Env:PEGASUS_XR_SIM
@@ -34,7 +36,7 @@ try {
   Check 'headset: the script ran to its end' ((Count $log 'xrsim: done') -ge 1 -and (Count $log 'xrsim: FAIL') -eq 0)
   if (-not ((Count $log 'xrsim: done') -ge 1)) { $log -split "`n" | Select-String 'xrsim|sim: edit' | Select-Object -Last 12 | ForEach-Object { Write-Host "     $_" } }
   # the same run again, stopped before the undo: the file differs from the original in exactly one line
-  Set-Content $sc @('wait 3000', 'aim at -240 50 -160', 'grip down', 'aim at -190 50 -150', 'wait 500', 'aim at -170 50 -140', 'wait 500', 'grip up', 'wait 800')
+  Set-Content $sc ($build + @('aim at -240 50 -160', 'grip down', 'aim at -190 50 -150', 'wait 500', 'aim at -170 50 -140', 'wait 500', 'grip up', 'wait 800'))
   $env:PEGASUS_XR_SIM = $sc
   $null = (& $exe --no-audio --world $copy 2>&1 | Out-String)
   Remove-Item Env:PEGASUS_XR_SIM
