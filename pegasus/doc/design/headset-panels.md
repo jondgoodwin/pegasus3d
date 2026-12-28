@@ -96,8 +96,8 @@ desktop places the same card in the window (`menuDeskSheet`).
   holds the hand (a room's shell, the land) is passed over. It has a dot only where a pull would do something: a part that
   answers a click, itself or through a holder (`SimRules.clickable`, the rule `clickBy` runs), or a card within 1.5 m. A
   headset's press goes no farther than the line. There is no dot on the world while a menu, portal or sheet is up, nor on
-  parts for the right hand with the marker on. A joined world's rules are the server's, so every part has the dot there
-  until build 3. A part farther than its `usableWithin:` has no dot. **While a part is held** (`grabbed`) the right line runs
+  parts for the right hand with the marker on. A joined computer fetches the world's state file
+  too and asks it the same question; if it cannot, or its copy differs from the server's, every part has the dot there. A part farther than its `usableWithin:` has no dot. **While a part is held** (`grabbed`) the right line runs
   to the point it was gripped by, with the dot, wherever the hand points; the right trigger tells the part (`useBegan`,
   `useEnded`) and neither trigger clicks or draws; the right stick's up and down pushes the part away or pulls it in (1 m a
   second within 2 m, faster in proportion beyond) and neither scrolls nor climbs. `pegasus/worlds/grab.ddd` is a world to try
