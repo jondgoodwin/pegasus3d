@@ -1,6 +1,11 @@
 // Holding and moving a thing: the person's hand in a whole run. A part that answers `grabbed` can be taken hold of; while
 // it is held, each step works out the place the hand wants, asks the part's `moveTo` for the place it may go, and eases
 // the part there. Nothing is written to the world's file, so a moved place is not kept when the world is opened again.
+//
+// IN A SHARED WORLD the server decides (simactor.cone). The client runs the same hand on `asked`, its copy of the
+// server's rules, so that the person's own computer doesn't wait, and sends the place its hand asks for, not the hand, so
+// that both ends give `moveTo` the same question. The server has a `Holding` for each person who holds, which asks
+// `moveTo` once and searches along no line. Its store keeps a moved part's offset as it keeps any other.
 
 /// How far along the line a thing may be grabbed when it writes no `usableWithin:`, the pointing line's length, in metres.
 pub const GRAB_REACH: f32 = 10.;
@@ -42,10 +47,62 @@ pub struct Holding {
   along: Vec3;
   easing: List[Easing];
   told: List[u32];    // the parts whose moveTo has failed and been told
+  /// Whether the hand has asked for a place since the grab (`lastAsked`).
+  pub hasAsked: bool;
+  /// The last place the hand asked `moveTo` about, in the frame of the part's holder: what a client sends its server.
+  pub lastAsked: Vec3;
 
   /// Returns an empty hand.
   pub fn none() Holding {
-    Holding(false, false, 0u32, NO_UNIT, 0., Vec3(0., 0., 0.), 0., 0., 0., Vec3(0., 0., 0.), Vec3(0., 0., -1.), List[Easing](), List[u32]())
+    Holding(false, false, 0u32, NO_UNIT, 0., Vec3(0., 0., 0.), 0., 0., 0., Vec3(0., 0., 0.), Vec3(0., 0., -1.), List[Easing](), List[u32](), false, Vec3(0., 0., 0.))
+  }
+
+  /// A server's take, for a person whose hand it does not have: holds the slot `slot`, which answers `grabbed`.
+  pub fn hold(self: &uni, rules: &uni SimRules, slot: u32) {
+    rules.slots.stopGlide(slot);
+    rules.slots.refresh();
+    self.held = true;
+    self.pulled = false;
+    self.slot = slot;
+    self.unit = rules.moveToUnit(slot);
+    rules.postHand(HAND_GRABBED, slot);
+  }
+
+  /// A server's move: asks the held part's `moveTo` for the place `place`, in the frame of its holder, and eases the
+  /// part to the answer.
+  pub fn moveAsked(self: &uni, rules: &uni SimRules, step: u64, place: Vec3) {
+    if !self.held || self.unit == NO_UNIT { return; }
+    rules.slots.stopGlide(self.slot);
+    rules.slots.refresh();
+    rules.readyMoveTo(self.slot);
+    match rules.askMoveTo(self.unit, place) {
+      case let Ok(got) { self.aim(self.slot, got - rules.slots.atOf(self.slot)); }
+      case let Err(why) { self.tell(rules, step, why.view()); }
+    }
+  }
+
+  /// A server's step while a part is held: the hand wins over a rule's glide, and the part eases.
+  pub fn settle(self: &uni, rules: &uni SimRules) {
+    if self.held { rules.slots.stopGlide(self.slot); }
+    self.ease(rules);
+  }
+
+  /// Puts the held part where it is easing to, at once, before it is let go.
+  pub fn finish(self: &uni, rules: &uni SimRules) {
+    var kept = List[Easing]();
+    each e in &self.easing {
+      if self.held && e.slot == self.slot { rules.slots.setOffset(e.slot, e.goal); }
+      else { kept.push(Easing(e.slot, e.goal)); }
+    }
+    self.easing = kept;
+  }
+
+  /// Forgets what is held, sending the part no message: the server refused the hold, or the connection is gone.
+  pub fn drop(self: &uni) {
+    self.held = false;
+    self.pulled = false;
+    self.hasAsked = false;
+    self.easing = List[Easing]();
   }
 
   /// Takes hold of the part that answers `grabbed` for the slot `hit`, which the line from `from` along `along` meets at
@@ -73,6 +130,7 @@ pub struct Holding {
     self.dist = t;
     self.from = from;
     self.along = along;
+    self.hasAsked = false;
     rules.postHand(HAND_GRABBED, slot);
   }
 
@@ -182,6 +240,8 @@ pub struct Holding {
     }
 
     self.dist = dist;
+    self.lastAsked = self.askedAt(rules, dist);
+    self.hasAsked = true;
     match self.answerAt(rules, dist) {
       case let Ok(place) { self.aim(self.slot, place - rules.slots.atOf(self.slot)); }
       case let Err(why) { self.tell(rules, step, why.view()); }
@@ -259,6 +319,49 @@ pub struct Holding {
     }
     self.easing = kept;
   }
+}
+
+// ---- holding in a shared world ----
+
+/// A server's record of one person's hold.
+pub struct ServerHold {
+  /// The person's connection id.
+  pub who: u32;
+  /// The client's number for this hold.
+  pub number: u32;
+  pub holding: Holding;
+  /// The place last asked for, in the frame of the part's holder, not yet put to `moveTo` (`fresh`).
+  pub wanted: Vec3;
+  pub fresh: bool;
+}
+
+/// A part a client has let go of and still shows in its own place, until the server's copy has caught up.
+pub struct Trail {
+  /// The slot that was held.
+  pub slot: u32;
+  /// The hold's number.
+  pub number: u32;
+  /// The step at which the server says it let go, or 0 until it has said.
+  pub doneStep: u64;
+  /// When the server's place is shown whatever it has said, in nanoseconds on the steady clock.
+  pub untilNs: i64;
+}
+
+/// What a Sim keeps of holds in a shared world: a server's, one for each person who holds; a client's own.
+pub struct SharedHolds {
+  /// On a server, the holds.
+  pub server: List[ServerHold];
+  /// On a client, the number of its newest hold: they count from 1.
+  pub number: u32;
+  /// On a client, the place last sent, and the step it was sent at (0: none since the take).
+  pub sent: Vec3;
+  pub sentStep: u64;
+  /// On a client, what it let go of and still shows.
+  pub trails: List[Trail];
+  /// On a client, how many steps (zero or less) from the newest snapshot the parts are shown this step.
+  pub shownX: f32;
+
+  pub fn none() SharedHolds { SharedHolds(List[ServerHold](), 0u32, Vec3(0., 0., 0.), 0u64, List[Trail](), 0.) }
 }
 
 // `x`, kept between `low` and `high`

@@ -161,6 +161,14 @@ struct HeldPress {
 /// How old a held press may be, in nanoseconds, and still be sent again after a rejoin: 5 seconds. Older presses are not
 /// sent and the person is told.
 const PRESS_TOO_LATE_NS = 5000000000i64;
+/// The longest a client goes on showing its own place for a thing it let go of, waiting for the server's copy.
+const TRAIL_NS = 1000000000i64;
+/// How many steps a client goes without sending the place its hand asks for, when it has not changed.
+const MOVE_AGAIN_STEPS = 6u64;
+/// The room, in metres, a server allows beyond `usableWithin:` or the grab's reach: the hand is ahead of the eye.
+const REACH_SLACK: f32 = 1.;
+/// The farthest from its holder's origin, in metres, that a client may ask a held part to be.
+const FAR_PLACE: f32 = 100000.;
 /// How many steps a client waits after its connection ended before it dials the server again, when it is set to
 /// reconnect: 60 steps, one second.
 const REJOIN_WAIT = 60u64;
@@ -502,6 +510,8 @@ pub actor Sim {
   asked: SimRules;
   /// The sum of the texts this Sim's rules were read from (`rulesSumOf`), or 0 if this computer does not have them.
   rulesSum: u64;
+  /// Holds in a shared world: a server's one for each person, a client's own (simhold.cone).
+  shared: SharedHolds;
 
   /// Makes a simulation of the given `role`, with the sinks for drawing and sound, the loader, what Player gave at the
   /// start, and whether a test mutant is on for the snapshot check.
@@ -510,7 +520,7 @@ pub actor Sim {
     *self = Self(role, render, audio, loader, start, SimParts(), ShapeTable(),
       Actions(), AimedPresses(), Actions(), Actions(), SimRules.none(), Landings(), PersonState(Vec3(0., 0., 0.), 0.), Walker.make(Vec3(0., 0., 0.), EYE_HEIGHT), String(), 0u64, false, 0u64, 0., 0u64, mutant, (libc.getenv("PEGASUS_TRACE_BODY") as usize) != 0usize, None[Published],
       NetState.make(mutantIs("no-replay"), mutantIs("stale-personal"), mutantIs("stale-shared")), false, false, false, 0u64, 0i64, 0usize, false, 0u64, false, false, false, 0u64, 0u64, List[Mat4](), List[bool](), false, 0i64, 0i64, 0i64, 0u64, 0u64, 0u64, PoseHistory.make(), 0u64, false, false, PartDecls(),
-      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Physics.none(), List[SolidMesh](), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied](), List[u64](), 0u64, List[Applied](), 0u64, 1u32, List[HeldPress](), SocketAddr.localhost(0u16), 0u64, false, false, 0i64, 0i64, 0u64, false, 0i64, PieceEdit.none(), Holding.none(), false, SimRules.none(), 0u64);
+      PortalDecls(), List[bool](), false, true, prep, false, false, 0u64, 0usize, false, false, false, false, false, false, 0i64, Physics.none(), List[SolidMesh](), 0u64, false, Vec3(0., 0., 0.), 0., false, false, Vec3(0., 0., 0.), 0., Flier.make(), FlyStats.make(), None[NamedStore], List[LaterPress](), List[Applied](), List[Applied](), List[Applied](), List[u64](), 0u64, List[Applied](), 0u64, 1u32, List[HeldPress](), SocketAddr.localhost(0u16), 0u64, false, false, 0i64, 0i64, 0u64, false, 0i64, PieceEdit.none(), Holding.none(), false, SimRules.none(), 0u64, SharedHolds.none());
   }
 
   /// Told by the loader that the world has the island's land. A client then waits for its own bake before it compares
@@ -676,6 +686,7 @@ pub actor Sim {
       if role == SIM_SERVER && io.net.store.len() > 0usize { shape = storeShapeOf(&behaviour); }   // (before the rules take it)
       rules = SimRules.makeFor(behaviour, false, true, role != SIM_SERVER);   // a server never runs the rendering's client units (D3)
       holding = Holding.none();     // the slots it named are gone
+      shared = SharedHolds.none();
       if role == SIM_SERVER && io.net.store.len() > 0usize {
         // W311: the world comes back where the store says, before anyone is admitted; a server asked to keep a store that
         // cannot must not serve without one
@@ -1002,8 +1013,9 @@ pub actor Sim {
 
   // Takes hold, in the simulation, of what the line meets first, if it can be grabbed (simhold.cone): no file is touched
   fn holdAt(self: &uni, from: Vec3, along: Vec3, atNs: u64) {
-    if role != SIM_WHOLE || editing.held || !rules.live() { return; }
     let toward = along * (1. / along.length());
+    if role == SIM_CLIENT { self.takeShared(from, toward, atNs); return; }
+    if role != SIM_WHOLE || editing.held || !rules.live() { return; }
     rules.slots.refresh();
     var t = 0.f;
     let id = self.pickHit(from, toward, atNs, GRAB_REACH, &uni t);
@@ -1027,13 +1039,286 @@ pub actor Sim {
   }
   /// Told by Player to put down the part being dragged, or let go of the part held.
   pub async fn putPart(self) {
-    if editing.held { self.putDown(); } else { holding.letGo(&uni rules); }
+    if editing.held { self.putDown(); } else { self.letGoHeld(); }
   }
   /// Told by Player to let go of the part held in the simulation, if any: a menu opened or the person is leaving. A part
   /// being dragged is left as it is.
-  pub async fn letGo(self) { holding.letGo(&uni rules); }
+  pub async fn letGo(self) { self.letGoHeld(); }
   /// Told by Player that the trigger was pulled (`down`) or let go while a part is held.
-  pub async fn useHeld(self, down: bool) { holding.useHeld(&uni rules, down); }
+  pub async fn useHeld(self, down: bool) {
+    if role != SIM_CLIENT { holding.useHeld(&uni rules, down); return; }
+    if !holding.held { return; }
+    holding.useHeld(&uni asked, down);
+    asked.dropPosts();
+    match &uni net.link {
+      case var &uni Some(c) { sendReliable(c, &encodeUse(shared.number, down)); }
+      else {}
+    }
+  }
+
+  // ---- holding in a shared world (simhold.cone) ----
+
+  // A client's take: shown at once, and asked of the server
+  fn takeShared(self: &uni, from: Vec3, toward: Vec3, atNs: u64) {
+    if holding.held || editing.held || !self.rulesMatch() || !asked.live() || net.phase == PHASE_GONE { return; }
+    self.syncAsked();
+    var t = 0.f;
+    let id = self.pickHit(from, toward, atNs, GRAB_REACH, &uni t);
+    if id == NO_PART { return; }
+    holding.take(&uni asked, parts[usize.from(id)].slot, t, from, toward);
+    asked.dropPosts();
+    if !holding.held { return; }
+    shared.number = shared.number + 1u32;
+    shared.sentStep = 0u64;
+    var trails = List[Trail]();
+    each tr in &shared.trails { if tr.slot != holding.slot { trails.push(Trail(tr.slot, tr.number, tr.doneStep, tr.untilNs)); } }
+    shared.trails = trails;
+    match &uni net.link {
+      case var &uni Some(c) { sendReliable(c, &encodeTake(shared.number, id)); }
+      else {}
+    }
+  }
+
+  // Lets go of what is held. A client says so to the server, with the last place it asked for, and goes on showing its
+  // own place until the server's copy has caught up
+  fn letGoHeld(self: &uni) {
+    if !holding.held { return; }
+    if role != SIM_CLIENT { holding.letGo(&uni rules); return; }
+    holding.finish(&uni asked);
+    let asks = holding.hasAsked;
+    let place = holding.lastAsked;
+    holding.letGo(&uni asked);
+    asked.dropPosts();
+    match &uni net.link {
+      case var &uni Some(c) { sendReliable(c, &encodeLetGo(shared.number, asks, place)); }
+      else {}
+    }
+    shared.trails.push(Trail(holding.slot, shared.number, 0u64, Instant.now().nanos() + TRAIL_NS));
+  }
+
+  // Tells whether this client shows the slot in its own place: what it holds, or has let go of and not yet seen caught up
+  fn ownPlace(self: &, slot: u32) bool {
+    if holding.held && asked.slots.within(slot, holding.slot) { return true; }
+    each tr in &shared.trails { if asked.slots.within(slot, tr.slot) { return true; } }
+    false
+  }
+
+  // Puts the server's newest places into `asked`, so that its `moveTo` answers as the server's would, for all but what
+  // this client shows in its own place
+  fn syncAsked(self: &uni) {
+    let newest = net.interp.newestStep();
+    var pass = 0u32;
+    while pass < 2u32 {       // a part's place within its holder needs the holder's first
+      asked.slots.refresh();
+      each p in &parts {
+        if usize.from(p.slot) < asked.slots.count() && !self.ownPlace(p.slot) {
+          let at = net.view.placeAt(usize.from(p.id), 0., newest, &p.placement).translation();
+          if (at - asked.slots.worldPoint(p.slot, Vec3(0., 0., 0.))).length() > 0.001 {
+            let holder = asked.slots.parentOf(p.slot);
+            let local = if holder == p.slot { at } else { asked.slots.localPoint(holder, at) };
+            asked.slots.setOffset(p.slot, local - asked.slots.atOf(p.slot));
+          }
+        }
+      }
+      pass = pass + 1u32;
+    }
+    asked.slots.refresh();
+  }
+
+  // A client's step, after the server's places are merged: asks where the held part may go and sends the place asked
+  // for, then shows what is its own in its own place. `net.view` is never written, so the states' hash still agrees
+  fn stepShared(self: &uni) {
+    if holding.held {
+      self.syncAsked();
+      holding.step(&uni asked, step);
+      asked.dropPosts();
+      let place = holding.lastAsked;
+      if holding.hasAsked && (shared.sentStep == 0u64 || (place - shared.sent).length() > 0.001 || step >= shared.sentStep + MOVE_AGAIN_STEPS) {
+        match &uni net.link {
+          case var &uni Some(c) { sendLatest(c, STREAM_HOLD, bytesOfList(&encodeMove(shared.number, place))); }
+          else {}
+        }
+        shared.sent = place;
+        shared.sentStep = step;
+      }
+    }
+    if shared.trails.len() > 0usize {
+      let now = Instant.now().nanos();
+      let newest = net.interp.newestStep();
+      var trails = List[Trail]();
+      each tr in &shared.trails {
+        let caught = tr.doneStep != 0u64 && f32.from(i64.from(newest) - i64.from(tr.doneStep)) + shared.shownX >= f32.from(2u64 * SNAPSHOT_EVERY);
+        if !caught && now < tr.untilNs { trails.push(Trail(tr.slot, tr.number, tr.doneStep, tr.untilNs)); }
+      }
+      shared.trails = trails;
+    }
+    if !holding.held && shared.trails.len() == 0usize { return; }
+    asked.slots.refresh();
+    each p in &parts {
+      let id = usize.from(p.id);
+      if id < shown.len() && usize.from(p.slot) < asked.slots.count() && self.ownPlace(p.slot) {
+        var place = *shown[id];
+        let at = asked.slots.worldPoint(p.slot, Vec3(0., 0., 0.));
+        place.m[12] = at.x; place.m[13] = at.y; place.m[14] = at.z;
+        shown.set(id, place);
+      }
+    }
+  }
+
+  // The server's word on a hold of this client's: let go at `atStep`, or refused, so that the part goes back to where
+  // the server has it
+  fn holdSaid(self: &uni, number: u32, done: bool, atStep: u64) {
+    var trails = List[Trail]();
+    each tr in &shared.trails {
+      if tr.number != number { trails.push(Trail(tr.slot, tr.number, tr.doneStep, tr.untilNs)); }
+      else if done { trails.push(Trail(tr.slot, tr.number, atStep, tr.untilNs)); }
+    }
+    shared.trails = trails;
+    if !done && holding.held && shared.number == number {
+      holding.drop();
+      print <- "sim: the server refused the hold "; print <- number; print <- "\n";
+    }
+  }
+
+  // How far `eye` is from part `id`: to the box a pointer picks it by, as far as a line to its middle goes
+  fn distanceTo(self: &, eye: Vec3, id: u32) f32 {
+    let p = &parts[usize.from(id)];
+    let place = self.placeOf(p);
+    var far = (place.translation() - eye).length();
+    let sk = simKeyOf(p.key, &p.levels);
+    each s in &heldShapes {
+      if s.key == sk {
+        let toMiddle = place.transformPoint(s.pick.centre) - eye;
+        let length = toMiddle.length();
+        if length < 0.001 { return 0.; }
+        far = length;
+        let t = rayPlaced(eye, toMiddle * (1. / length), &place, &s.pick, false);
+        if t >= 0. { far = t; }
+      }
+    }
+    far
+  }
+
+  // Is the person in row `k` within `within` metres of part `id`, with room for how far the hand reaches and for a
+  // body that the client shows a little ahead?
+  fn nearEnough(self: &, k: usize, id: u32, within: f32) bool {
+    let eye = net.clients[k].person.feet + Vec3(0., EYE_HEIGHT, 0.);
+    self.distanceTo(eye, id) <= within + REACH_SLACK
+  }
+
+  // A server's answer to a take: held, or refused. One hold a person, and a part has one holder: the first keeps it
+  // until letting go
+  fn takeFor(self: &uni, k: usize, number: u32, id: u32) {
+    let who = net.clients[k].id;
+    self.releaseHold(who);
+    var slot = 0u32;
+    var why = "it cannot be grabbed";
+    var ok = false;
+    if usize.from(id) < parts.len() && rules.live() {
+      rules.slots.refresh();
+      let hit = parts[usize.from(id)].slot;
+      match rules.grabSlot(hit) {
+        case let Some(s) {
+          slot = s;
+          var within = rules.usableWithinOf(hit);
+          if within <= 0. { within = GRAB_REACH; }
+          var taken = false;
+          each h in &shared.server { if h.holding.slot == s { taken = true; } }
+          if taken { why = "someone else has it"; }
+          else if !self.nearEnough(k, id, within) { why = "it is too far off"; }
+          else { ok = true; }
+        }
+        case is None {}
+      }
+    }
+    if !ok {
+      print <- "sim: step "; print <- step; print <- ": person "; print <- who; print <- "'s hold "; print <- number; print <- " is refused: "; print <- why; print <- "\n";
+      sendReliable(&uni net.clients.viewUni()[k].conn, &encodeHold(number, false, step));
+      return;
+    }
+    var holding = Holding.none();
+    holding.hold(&uni rules, slot);
+    print <- "sim: step "; print <- step; print <- ": person "; print <- who; print <- " holds "; printStr(rules.slots.nameOf(slot)); print <- "\n";
+    shared.server.push(ServerHold(who, number, holding, Vec3(0., 0., 0.), false));
+  }
+
+  // Which of the server's holds is person `who`'s
+  fn holdOf(self: &, who: u32) Option[usize] {
+    var i = 0usize;
+    while i < shared.server.len() {
+      if shared.server[i].who == who { return Some[usize](i); }
+      i = i + 1usize;
+    }
+    None
+  }
+
+  // Ends person `who`'s hold, if they have one: a use ends first, then the part is put down where it was last asked to be
+  fn releaseHold(self: &uni, who: u32) {
+    var at = 0usize;
+    match self.holdOf(who) {
+      case let Some(i) { at = i; }
+      case is None { return; }
+    }
+    let h = &uni shared.server.viewUni()[at];
+    h.holding.finish(&uni rules);
+    h.holding.letGo(&uni rules);
+    shared.server.remove(at);
+  }
+
+  // A server's answer to a letting go: the last place asked for is taken first, so that the part ends where the person
+  // left it
+  fn letGoFor(self: &uni, k: usize, number: u32, asks: bool, place: Vec3) {
+    let who = net.clients[k].id;
+    match self.holdOf(who) {
+      case let Some(i) {
+        let h = &uni shared.server.viewUni()[i];
+        if h.number != number { return; }
+        if asks {
+          if saneplace(place) { h.holding.moveAsked(&uni rules, step, place); }
+          else { net.malformed = net.malformed + 1u64; }
+        }
+      }
+      case is None { return; }
+    }
+    self.releaseHold(who);
+    sendReliable(&uni net.clients.viewUni()[k].conn, &encodeHold(number, true, step));
+  }
+
+  // A server's answer to a use: only from the one who holds
+  fn useFor(self: &uni, who: u32, number: u32, down: bool) {
+    match self.holdOf(who) {
+      case let Some(i) {
+        let h = &uni shared.server.viewUni()[i];
+        if h.number == number { h.holding.useHeld(&uni rules, down); }
+      }
+      case is None {}
+    }
+  }
+
+  // The newest place a client asks for: kept for the step, and ignored if its hold has ended
+  fn moveFor(self: &uni, who: u32, data: Bytes) {
+    var number = 0u32;
+    var place = Vec3(0., 0., 0.);
+    if !decodeMove(data, &uni number, &uni place) || !saneplace(place) { net.malformed = net.malformed + 1u64; return; }
+    match self.holdOf(who) {
+      case let Some(i) {
+        let h = &uni shared.server[i];
+        if h.number == number { h.wanted = place; h.fresh = true; }
+      }
+      case is None {}
+    }
+  }
+
+  // A server's step for the held parts: `moveTo` answers the newest place, and each part eases there
+  fn stepHolds(self: &uni) {
+    var i = 0usize;
+    while i < shared.server.len() {
+      let h = &uni shared.server.viewUni()[i];
+      if h.fresh { h.holding.moveAsked(&uni rules, step, h.wanted); h.fresh = false; }
+      h.holding.settle(&uni rules);
+      i = i + 1usize;
+    }
+  }
   /// Told by Player to undo the last move of a part.
   pub async fn undoPart(self) { self.undoLast(); }
 
@@ -1380,7 +1665,7 @@ pub actor Sim {
     step = step + 1u64;
     if leaving {
       leaving = false;
-      holding.letGo(&uni rules);
+      self.letGoHeld();
       print <- "sim: step "; print <- step; print <- ": Left: the person left this zone\n";
       match &io.browser {
         case let Some(b) { b.left(io.zone); }
@@ -1403,7 +1688,10 @@ pub actor Sim {
     if role != SIM_CLIENT {
       rules.stepAll(step, STEP_NS);   // move: the step functions (W148, for review)
     }
-    if role == SIM_WHOLE && rules.live() { holding.step(&uni rules, step); }   // move: the thing in the hand
+    // move: the thing in the hand
+    if role == SIM_SERVER { self.stepHolds(); }
+    else if role == SIM_CLIENT { self.stepShared(); }
+    else if rules.live() { holding.step(&uni rules, step); }
     if holding.held != toldHeld {
       toldHeld = holding.held;
       match &io.browser {
@@ -1640,7 +1928,7 @@ pub actor Sim {
         if b.receiver == NO_PART { line <- "nothing"; } else { line <- "part ", b.receiver, " (", parts[usize.from(b.receiver)].name.view(), ")"; }
         xrLog(line.view());
       }
-      queue.push(b);
+      if b.verb != VERB_NONE { queue.push(b); }
     }
     got.clear();
     got <-> arrived;                // the list's block is kept for the next step
@@ -1751,6 +2039,7 @@ pub actor Sim {
         let k = net.row(l.id);
         if k != NO_ROW {
           self.printRow(k, "left");
+          self.releaseHold(l.id);            // leaving, or a lost connection, is letting go
           if net.clients[k].declared { self.playerOut(l.id, net.clients[k].who.clone()); }
           net.clients.remove(k);
           net.leaves = net.leaves + 1u64;
@@ -1810,6 +2099,15 @@ pub actor Sim {
       var a = says.action;
       if a.receiver != NO_PART && usize.from(a.receiver) >= parts.len() { a.receiver = NO_PART; }
       a.presser = net.clients[k].id;            // W313: the player's own fields are the pressing connection's
+      // `usableWithin:` holds for a click too: a press from farther off does nothing, and is acknowledged all the same
+      if a.verb == VERB_PRESS && a.receiver != NO_PART && rules.live() {
+        rules.slots.refresh();
+        let within = rules.usableWithinOf(parts[usize.from(a.receiver)].slot);
+        if within > 0. && !self.nearEnough(k, a.receiver, within) {
+          print <- "sim: step "; print <- step; print <- ": person "; print <- a.presser; print <- "'s press is too far off part "; print <- a.receiver; print <- "\n";
+          a.verb = VERB_NONE;
+        }
+      }
       // W318: a stall can bring a person's pick-up and put-down together, and the handlers of one step read the world as it
       // began (W192), so a person's presses are admitted one a step, in the order they came
       // W321: a numbered press at or below the newest taken from this sender and epoch is a resend of one already taken: dropped
@@ -1839,6 +2137,15 @@ pub actor Sim {
       }
       if pressDiag() { self.pressLine("received", a.receiver); }
       net.clients[k].presses = net.clients[k].presses + 1u64;
+    } else if says.tag == C_TAKE {
+      if !net.clients[k].declared { net.malformed = net.malformed + 1u64; return; }
+      self.takeFor(k, says.hold, says.part);
+    } else if says.tag == C_LET_GO {
+      if !net.clients[k].declared { net.malformed = net.malformed + 1u64; return; }
+      self.letGoFor(k, says.hold, says.flag, says.place);
+    } else if says.tag == C_USE {
+      if !net.clients[k].declared { net.malformed = net.malformed + 1u64; return; }
+      self.useFor(net.clients[k].id, says.hold, says.flag);
     } else if says.tag == C_RESYNC {
       if !net.clients[k].declared { net.malformed = net.malformed + 1u64; return; }
       // its part states hashed differently from the server's: forget what it acknowledged, send everything changed
@@ -1853,7 +2160,9 @@ pub actor Sim {
   /// admitted client counts: its body samples and its acknowledgement.
   fn serverUpdate(self: &uni, id: u32, stream: u16, data: Bytes) {
     let k = net.row(id);
-    if k == NO_ROW || u32.from(stream) != STREAM_INPUT || !net.clients[k].declared { return; }
+    if k == NO_ROW || !net.clients[k].declared { return; }
+    if u32.from(stream) == STREAM_HOLD { self.moveFor(id, data); return; }
+    if u32.from(stream) != STREAM_INPUT { return; }
     var got = BodySamples();
     var ack = 0u64;
     if !decodeInput(data, &uni got, &uni ack) { net.malformed = net.malformed + 1u64; return; }
@@ -2225,6 +2534,8 @@ pub actor Sim {
       case let Left(l) {
         if net.phase != PHASE_REFUSED { net.phase = PHASE_GONE; }
         print <- "sim: the connection ended\n";
+        holding.drop();                  // the server lets go for us
+        shared.trails = List[Trail]();
         if io.net.reconnect && !io.prepared && net.phase == PHASE_GONE {
           // W321: dial again after a while; the presses held meanwhile are sent again once it is in
           net.link = None[Connection];
@@ -2265,7 +2576,9 @@ pub actor Sim {
   fn clientMessage(self: &uni, data: Bytes) {
     let says = decodeServerSays(data);
     if says.tag == 0u32 { net.malformed = net.malformed + 1u64; return; }
-    if says.tag == S_REFUSED {
+    if says.tag == S_HOLD {
+      self.holdSaid(says.hold, says.holdDone, says.holdStep);
+    } else if says.tag == S_REFUSED {
       net.refusedWhy = says.why.clone();
       net.phase = PHASE_REFUSED;
       print <- "REFUSED by the server: "; printStr(says.why.view()); print <- "\n";
@@ -2902,6 +3215,7 @@ pub actor Sim {
   fn mergeParts(self: &uni) {
     let nowNs = Instant.now().nanos();
     let x = net.interp.shownAt(nowNs);
+    shared.shownX = x;
     let newest = net.interp.newestStep();
     var before = List[Mat4]();
     before <-> shown;
@@ -2972,7 +3286,7 @@ pub actor Sim {
     s.wholeWorldRead = haveImage;
     if holding.held {
       s.held = true;
-      s.heldAt = holding.gripPoint(&uni rules);
+      s.heldAt = if role == SIM_CLIENT { holding.gripPoint(&uni asked) } else { holding.gripPoint(&uni rules) };
     }
     s.sum = snapshotSum(&s);
     let out = Published(s);
@@ -3253,6 +3567,11 @@ pub fn clampUnit(x: f32) f32 {
 
 /// Gives the absolute value of `x`.
 fn absf(x: f32) f32 { if x < 0. { 0. - x } else { x } }
+
+/// Tells whether `v`, a place a client asks for, is finite and not absurdly far (a comparison with a NaN is false).
+fn saneplace(v: Vec3) bool {
+  v.x > 0. - FAR_PLACE && v.x < FAR_PLACE && v.y > 0. - FAR_PLACE && v.y < FAR_PLACE && v.z > 0. - FAR_PLACE && v.z < FAR_PLACE
+}
 
 /// Waits busily for `ms` milliseconds, standing in for a slow step in the stall check.
 fn busyFor(ms: u64) {
