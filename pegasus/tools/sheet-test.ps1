@@ -1,3 +1,4 @@
+# Covers: pegasus/src/sheet.cone, pegasus/src/signin.cone, pegasus/src/strip.cone, pegasus/src/playeractor.cone, accountservice/src/accountservice.cone, accounts/src/*.cone, pegasus/tools/fixtures/first.ddd
 # Sign-in sheet test (W320): headless browsers sign in by the sheet's own buttons against a local account service and server.
 # S: joins as a guest, signs in by the sheet (the code read from the service's log, typed on the keypad), names the new account;
 #    the badge then reads private with the alias and the server logs the rejoin as signed in.

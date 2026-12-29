@@ -1,3 +1,4 @@
+# Covers: pegasus/src/signin.cone, pegasuscore/src/netplay.cone, pegasuscore/src/simactor.cone, pegasusserver/src/pegasusserver.cone, accountservice/src/accountservice.cone, accounts/src/*.cone, pegasus/tools/fixtures/first.ddd
 # Sign-in test (W274): the account service, a server that trusts its keys, and headless browsers on loopback.
 # Cases: A signed in (admitted, named), B guest (refused, W324), C a statement for another world (refused), D no statement (refused after
 # its wait), E the holder's child profile (W305: admitted under the child's alias, young).

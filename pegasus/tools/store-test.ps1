@@ -1,3 +1,5 @@
+# Covers: pegasuscore/src/namedstore.cone, pegasuscore/src/journalmigrate.cone, pegasuscore/src/simactor.cone, worldstore/src/*.cone, pegasus/worlds/chess.ddd, pegasus/worlds/chess.state.ddd
+# Covers: pegasus/tools/fixtures/chess-journal*/*, pegasus/tools/fixtures/portala.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # The chess world's server comes back where it was, from its SQLite store (W311): journal-test.ps1 ported to pegasus-server --store.
 #   pwsh tools\store-test.ps1 [-Mutant NAME]
 # A. moves played, the server killed by its id, started again on the same store: the board equals the board before, move for move;

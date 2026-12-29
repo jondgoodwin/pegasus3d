@@ -1,3 +1,4 @@
+# Covers: pegasuscore/src/loaderactor.cone, partbuild/src/builder.cone, conescript/src/expand.cone
 # W240, driven: a part with a material field of no value is left out on its own, its copies are built, the count is 1 and the
 # run ends FAILED; so does a copy written above its design (W244). Headless: no window.   pwsh tools\unbuilt-test.ps1
 $here = Split-Path -Parent $PSCommandPath

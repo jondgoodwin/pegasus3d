@@ -1,3 +1,5 @@
+# Covers: pegasus/src/crossing.cone, pegasus/src/playeractor.cone, pegasuscore/src/netplay.cone, pegasuscore/src/simactor.cone, pegasusserver/src/pegasusserver.cone
+# Covers: pegasus/tools/fixtures/portal*.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # A portal from a local world into a world run by pegasus-server (W161), end to end on loopback. Run from anywhere:
 #   pwsh tools\portal-server-test.ps1 [-Runs 3] [-Latency]
 # The worlds are made in a temp folder from portala.ddd and portalb.ddd: portalsa (local, a door to portalsb) and portalsb (whose

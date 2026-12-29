@@ -1,4 +1,4 @@
-# Covers: pegasus/src/strip.cone, pegasus/src/desksheet.cone, pegasus/src/sheet.cone, pegasus/src/signin.cone, pegasus/src/playeractor.cone, accountservice/src/accountservice.cone, pegasus/tools/fixtures/first.ddd
+# Covers: pegasus/src/strip.cone, pegasus/src/desksheet.cone, pegasus/src/sheet.cone, pegasus/src/signin.cone, pegasus/src/playeractor.cone, accountservice/src/accountservice.cone, accounts/src/*.cone, pegasus/tools/fixtures/first.ddd
 # W436: the account circle and its card, driven on the real input path in an away window (testenv.ps1), against a local account service and a server.
 # Cases: sign in (the strip says who: log "browser: who: Ada signed in"), a restart with the kept token is signed in before any statement, the card
 # opens from the circle, "Sign out my other devices", "Sign out" (token files gone, the service logs it, the strip says Sign in), "Switch account"

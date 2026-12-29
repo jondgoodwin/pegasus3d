@@ -1,4 +1,4 @@
-# Covers: pegasuscore/src/namedstore.cone
+# Covers: pegasuscore/src/namedstore.cone, worldstore/src/*.cone
 # A moment saved and read back by the server's SQLite store (W592). Headless. Build first (pegasus\build.ps1 and
 # pegasusserver\build.ps1).
 #   pwsh tools\since-store-test.ps1

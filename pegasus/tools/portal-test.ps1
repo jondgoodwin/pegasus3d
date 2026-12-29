@@ -1,3 +1,4 @@
+# By hand: it measures how long a crossing takes, and passes or fails nothing
 # Crossing a portal: how long it takes (W151). Serves portala.ddd and portalb.ddd over https (loopback with a self-signed certificate,
 # or -Url BASE for a server on the internet), walks the headless person into portala's door, and reads from Render's lines the time from
 # the step that sensed the mouth to the first frame that is not portala (the crossing space or portalb), and to the first frame drawn

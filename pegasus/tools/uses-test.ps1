@@ -1,3 +1,4 @@
+# Covers: pegasuscore/src/loaderactor.cone, pegasuscore/src/worldfetch.cone, conescript/src/worldfiles.cone, conescript/src/understand.cone, pegasus/tools/splitworld.py, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # W243 and W247, driven: a split (manifest) world that uses a file (`worldUses`) gives what its one-file form gives. The world is
 # written here in both forms, served on loopback https (tools\worldserve.py) and run headless: the one-file form, then the
 # manifest form with the used file listed as a held line (PATH "-"), cold and warm (the same file and mesh cache), as written here

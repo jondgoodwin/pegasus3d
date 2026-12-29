@@ -1,3 +1,4 @@
+# Covers: pegasuscore/src/loaderactor.cone
 # The Loader's bound on a build, end to end (W186): the mock world plus a part whose build never answers (--stall-build), headless, with a
 # short bound (PEGASUS_BUILD_BOUND_MS). It must say the build was dropped, say all 9 keys landed, count 1 part left out, and end
 # "pegasus: FAILED" (a part left out fails a run, W236b).
