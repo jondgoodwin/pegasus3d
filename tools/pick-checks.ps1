@@ -121,7 +121,7 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
     'tools/timedrun.py'
   # paths nothing builds or tests: the old C++ program and its files, lanes' own scripts, benches and tools run by hand
   $untested = '^(src/|(build-w\d+|mutant-(lib|w\d+))\.ps1$|pegasus3d\.(vcxproj|conf)$|resources\.rc$|pegicon2\.ico$|\.git(ignore|attributes)$)',
-    '^(guidebrowser/(tools|testdocs|webdocs)|browser/(server|shots|tools)|tools/(release|interpbench|meshhash|meshprobe|samesurface|scryptbench|nativecheck))/',
+    '^(guidebrowser/(tools|testdocs|webdocs)|browser/(server|shots|tools)|tools/(release|interpbench|meshhash|meshprobe|scryptbench|nativecheck))/',
     '^(browser/\.git|tools/behaviour-logs\.py$)' -join '|'
   foreach ($p in $paths) {
     if ($p -match '\.md$|(^|/)doc/|^examples/|(^|/)(COPYRIGHT|LICENSE|ICONS-CREDIT\.txt)$') { $picks.Why.Add("${p}: a document: nothing to run"); continue }
@@ -170,6 +170,8 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
       $plain = $true; $t = if ($p -like '*.py') { 'accountservice/door-mail-test.ps1' } else { $p }
       if (Test-Path -LiteralPath "$Root/$t") { [void]$picks.Build.Add('accountservice'); [void]$picks.Tests.Add($t); $what += "tests: $t" }
       else { Add-Program 'accountservice'; $what += "no such test: the account service's checks" }
+    } elseif ($top -eq 'worldlint') {
+      $plain = $true; [void]$picks.Tests.Add('worldlint/test.ps1'); $what += 'tests: worldlint/test.ps1'
     } elseif ($library["$top"] -and $rest) {
       $plain = $true
       if ($rest -eq '.gitignore' -or $rest -like 'examples/*') { $what += 'nothing builds or tests this' }
@@ -180,12 +182,14 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
         } else { $what += "$top has no tests of its own" }
         if ($rest -notmatch '^(tests/|test\.ps1$)') {
           $users = @(Get-Users $top)
-          $unknown = @($users | Where-Object { $_ -eq '?' -or (-not $library[$_] -and -not $programs.ContainsKey($_)) })
+          $unknown = @($users | Where-Object { $_ -eq '?' -or (-not $library[$_] -and -not $programs.ContainsKey($_) -and $_ -ne 'worldlint') })
           if ($unknown) { $picks.Whole = $true; $what += "who uses $top cannot be told (imports, or a program with no checks): the whole default check" }
           else {
             $used = @($users | Where-Object { $programs.ContainsKey($_) })
             foreach ($u in $used) { Add-Program $programs[$u] }
             $what += if ($used) { "used by $($used -join ', '): build and check" } else { 'no program uses it' }
+            # the linter has no --checks: its own tests build it
+            if ($users -contains 'worldlint') { [void]$picks.Tests.Add('worldlint/test.ps1'); $what += 'used by worldlint: worldlint/test.ps1' }
             # a library that uses this one can break with it, and building the programs does not run its tests
             $tested = @($users | Where-Object { $library[$_] -and (Test-HasTests $_) })
             if ($tested) { foreach ($u in $tested) { [void]$picks.Libs.Add($u) }; $what += "tests of the libraries that use it: $($tested -join ', ')" }

@@ -64,7 +64,7 @@ Check 'a texture opens the worlds that name it' @('pegasus/worlds/textures/t.png
 Check 'a deleted picture nothing names' @('pegasus/worlds/textures/gone.png', 'pegasus/worlds/textures/t.png') 'installed Worlds=a Tests=a-test.ps1'
 Check 'directory.txt: its lines only' @('pegasus/worlds/directory.txt') 'installed directory'
 Check 'a preview picture: the same' @('pegasus/worlds/a.preview.png') 'installed directory'
-Add-File 'pegasus/tools/w-test.ps1' "# Covers: pegasus/worlds/*`n& samesurface.exe"
+Add-File 'pegasus/tools/w-test.ps1' "# Covers: pegasus/worlds/*`n& worldlint.exe"
 Check 'a file nothing uses runs nothing, though a test covers every world file' @('pegasus/worlds/textures/gone.png', 'pegasus/worlds/directory.txt') 'installed directory'
 Remove-Item -LiteralPath "$tree/pegasus/tools/w-test.ps1"
 Check 'a change beyond world files builds Pegasus as ever' @('pegasus/worlds/a.ddd', 'pegasus/src/pegasus.cone') 'Worlds=a Tests=a-test.ps1 Checks=pegasus Build=pegasus'

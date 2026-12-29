@@ -1,5 +1,5 @@
 # Tests of tools\world.ps1: a scratch repository holding these scripts and one small world, a scratch bare repository as its origin,
-# and a scratch hub with the installed Pegasus and samesurface.exe copied into it. C:\src\pegasus-hub is read, never written.
+# and a scratch hub with the installed Pegasus and worldlint.exe copied into it. C:\src\pegasus-hub is read, never written.
 #   pwsh -NoProfile -File tools\world-test.ps1      (needs an installed Pegasus; exit 0 = every case does as it says)
 $ErrorActionPreference = 'Stop'
 $here = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -45,11 +45,11 @@ try {
   Copy-Item "$installed\data", "$installed\fonts" $hub -Recurse
   # the flicker finder, in the scratch hub and in the scratch tree; and the scratch tree's merge-checks takes the scratch hub for the
   # installed one, so that a case can do without the finder whatever this laptop has installed
-  $finder = "$here\tools\samesurface\build\release\samesurface.exe", "$installed\samesurface.exe" | Where-Object { Test-Path $_ } | Select-Object -First 1
-  if (-not $finder) { 'FAIL no samesurface.exe (congo.py build --release in tools\samesurface)'; exit 1 }
+  $finder = "$here\worldlint\build\release\worldlint.exe", "$installed\worldlint.exe" | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if (-not $finder) { 'FAIL no worldlint.exe (congo.py build --release in worldlint)'; exit 1 }
   Copy-Item $finder $hub
-  New-Item -ItemType Directory -Force "$tree\tools\samesurface\build\release" | Out-Null
-  Copy-Item $finder "$tree\tools\samesurface\build\release"
+  New-Item -ItemType Directory -Force "$tree\worldlint\build\release" | Out-Null
+  Copy-Item $finder "$tree\worldlint\build\release"
   $checks = Get-Content -Raw "$tree\tools\merge-checks.ps1"
   Set-Content "$tree\tools\merge-checks.ps1" -NoNewline $checks.Replace("'C:\src\pegasus-hub'", "'$hub'")
   git -C $tree commit -q -a --amend --no-edit; git -C $tree push -q -f origin HEAD:master
@@ -155,11 +155,11 @@ try {
   Check 'a Hidden line lets the pair through' ($code -eq 0 -and (Test-Silent) -and (Get-Master) -ne $before)
 
   Set-Master (New-World 'srgb(150, 146, 136)')
-  Remove-Item "$hub\samesurface.exe", "$tree\tools\samesurface\build\release\samesurface.exe"
+  Remove-Item "$hub\worldlint.exe", "$tree\worldlint\build\release\worldlint.exe"
   Write-File "$tree\$one" (New-Patched '-0.1')
   $before = Get-Master
   Invoke-World '-Keep', 'unchecked'
-  Check 'with no samesurface.exe it says so and keeps' ($code -eq 0 -and ($said -match 'flicker: not checked, no samesurface\.exe') -and (Get-Master) -ne $before)
+  Check 'with no worldlint.exe it says so and keeps' ($code -eq 0 -and ($said -match 'flicker: not checked, no worldlint\.exe') -and (Get-Master) -ne $before)
 } finally { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
 if ($script:bad) { "world-test: $($script:bad) FAILED"; exit 1 }
 'world-test: PASS'

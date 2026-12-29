@@ -1,5 +1,5 @@
 # What is wrong with a world's opening, and with the list of worlds; and the surfaces a change has laid in the same place.
-# Dot-sourced by merge-checks.ps1 and world.ps1 (and, for Read-Place, by pegasus\tools\worlds-samesurface-test.ps1).
+# Dot-sourced by merge-checks.ps1 and world.ps1.
 # A world that is broken on purpose says in its first 10 lines what opening it gives, anything it does not name being 0:
 #   Opens with: <n> problems, <n> parts dropped, <n> parts left out, <n> refusals, <n> unread pictures
 
@@ -40,20 +40,13 @@ function Test-Directory([string]$Pegasus) {
   }
 }
 
-# A line of `tools\samesurface --places`: the two parts and the way their faces look (an axis, or `sloped`). Any other line: nothing.
-function Read-Place([string]$Line) {
-  if ($Line -notmatch '^\s+([\d.]+) cm2\s+gap ([\d.]+) mm\s+at \(([^)]*)\)\s+facing (.*?)  (\S+) / (\S+)$') { return }
-  $m = $Matches
-  [pscustomobject]@{ Area = [double]$m[1]; Gap = [double]$m[2]; At = [double[]]($m[3] -split ','); A = $m[5]; B = $m[6]
-    Way = if ($m[4] -match '^[+-][xyz]$') { $m[4] } else { 'sloped' } }
-}
-
-# A line for each pair of parts, and way they face, that lies in the same place in a world of $Tree and did not in $Ref's version of
-# it (worlds-and-scenes.md, "Nothing lies in the same place"). $Worlds are paths from pegasus\. A line in the world's own file,
-# `// Hidden: partA / partB, why`, lets a pair through. What keeps the check from being made is said here, and is not a failure.
+# worldlint's flicker lines for each world of $Tree: the pairs of parts that lie in the same place and did not in $Ref's version of
+# it (worlds-and-scenes.md, "Nothing lies in the same place"). $Worlds are paths from pegasus\. The linter does the comparing and
+# reads the `// Hidden:` lines; the old worlds are taken out of git here, since it knows nothing of git. What keeps the check from
+# being made is said here, and is not a failure.
 function Find-Flicker([string[]]$Worlds, [string]$Tree, [string]$Ref, [string]$Hub) {
-  $exe = "$Hub\samesurface.exe", "$Tree\tools\samesurface\build\release\samesurface.exe" | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-  if (-not $exe) { Write-Host 'flicker: not checked, no samesurface.exe (tools\update.ps1 installs it)'; return }
+  $exe = "$Hub\worldlint.exe", "$Tree\worldlint\build\release\worldlint.exe" | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+  if (-not $exe) { Write-Host 'flicker: not checked, no worldlint.exe (tools\update.ps1 installs it)'; return }
   $old = Join-Path $env:TEMP "flicker-$PID"
   try {
     New-Item -ItemType Directory -Force $old | Out-Null
@@ -64,28 +57,19 @@ function Find-Flicker([string[]]$Worlds, [string]$Tree, [string]$Ref, [string]$H
       if ($LASTEXITCODE) { throw "git could not read $Ref" }
       [IO.Compression.ZipFile]::ExtractToDirectory("$old\ref.zip", $old)
     }
-    $runs = @(foreach ($w in $Worlds) {
-        [pscustomobject]@{ World = $w; Old = $false; File = "$Tree\pegasus\$w" }
-        if (Test-Path -LiteralPath "$old\pegasus\$w") { [pscustomobject]@{ World = $w; Old = $true; File = "$old\pegasus\$w" } }
-      })
-    $done = @($runs | ForEach-Object -ThrottleLimit 4 -Parallel {
-        $out = @(& $using:exe --gap 1 --places $_.File 2>$null)
-        [pscustomobject]@{ World = $_.World; Old = $_.Old; Code = $LASTEXITCODE; Out = $out }
+    $done = @($Worlds | ForEach-Object -ThrottleLimit 4 -Parallel {
+        Set-Location -LiteralPath "$using:Tree\pegasus"   # so the linter names the world's files from pegasus\
+        $since = @(if (Test-Path -LiteralPath "$using:old\pegasus\$_") { '--since'; "$using:old\pegasus\$_" })
+        $out = @(& $using:exe @since $_ 2>$null)
+        [pscustomobject]@{ World = $_; Code = $LASTEXITCODE; Out = $out }
       })
     foreach ($w in $Worlds) {
-      $mine = @($done | Where-Object World -eq $w | Sort-Object Old -Descending)   # the ref's first
-      if ($mine | Where-Object Code -ne 0) { Write-Host "flicker: $w not checked, samesurface could not read it"; continue }
-      $hidden = @([regex]::Matches((Get-Content -Raw -LiteralPath "$Tree\pegasus\$w"), '//\s*Hidden:\s*([^\s,]+)\s*/\s*([^\s,]+)') |
-          ForEach-Object { ($_.Groups[1].Value, $_.Groups[2].Value | Sort-Object) -join ' / ' })
-      $seen = [Collections.Generic.HashSet[string]]::new()
-      foreach ($run in $mine) {
-        foreach ($p in $run.Out | ForEach-Object { Read-Place $_ }) {
-          $pair = ($p.A, $p.B | Sort-Object) -join ' / '
-          if (-not $seen.Add("$pair | $($p.Way)") -or $run.Old -or $pair -in $hidden) { continue }
-          $way = if ($p.Way -eq 'sloped') { 'sloped' } else { "facing $($p.Way)" }
-          'flicker: {0} / {1}, both {2}, {3:0.0} mm apart, {4:0} cm2 at ({5:0.0}, {6:0.0}, {7:0.0}) in {8}: make one stand 5 mm to 2 cm proud of the other, or end it inside' -f `
-            $p.A, $p.B, $way, $p.Gap, $p.Area, $p.At[0], $p.At[1], $p.At[2], $w
-        }
+      $run = $done | Where-Object World -eq $w
+      # 0 clean, 1 mistakes (opening the world tells those), 3 flicker; else it could not read the world or the old one
+      if ($run.Code -notin 0, 1, 3) { Write-Host "flicker: $w not checked, worldlint could not read it"; continue }
+      foreach ($line in @($run.Out) -match ':\d+:\d+: flicker: ') {
+        # (the first part may be written in a file the world imports: then the world is named too)
+        if ($line.StartsWith("${w}:")) { $line } else { "$line (in $w)" }
       }
     }
   } catch { Write-Host "flicker: not checked: $($_.Exception.Message)" }
