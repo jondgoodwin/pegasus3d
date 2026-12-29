@@ -16,13 +16,25 @@
 // counted, and the world opens with the rest.
 //
 // THE FETCH. `Fetcher` is an actor of the Loader's own. A file on disk it reads itself; a URL it asks of a `WebFetch`, which the
-// program gives the Loader: the browser's is an HTTPS client of the Loader's own (`pegasus\src\webfetch.cone`; Sim's connections
-// are another's: asset traffic and state traffic never share one), a server's takes no address (W160: the server reads its world
-// from a folder, and its compile imports no http or tls). A fetch awaits, so the Loader's other messages run while the bytes
-// come; a fetch of a file that fails prints what went wrong and is empty. Several files are asked for at once.
+// program gives the Loader: the browser's is an HTTPS client of the Loader's own (`webfetch\src\webfetch.cone`; Sim's connections
+// are another's: asset traffic and state traffic never share one). A fetch awaits, so the Loader's other messages run while the
+// bytes come; a fetch of a file that fails prints what went wrong and is empty.
+//
+// WHERE A TEXT CAME FROM. Every text of a world is read with its place (`WorldSourceFile.place`, `WorldSource.statePlace`),
+// which is the address that finally answered. The reader refuses, at its line, what a text from the web may not name, and
+// what the Loader fetches for itself (a design, the state file, a picture) it asks of `placeFrom` with the writer's place.
 
 /// The longest time in seconds that a fetch or a request to a server may take before it gives up.
 pub const FETCH_LIMIT_SECONDS = 30i64;
+
+/// The most files a world is read from, the main one among them.
+pub const WORLD_FILES_MOST = 1000usize;
+/// The most bytes of text a world is read from, all files together.
+pub const WORLD_BYTES_MOST = 209715200usize;
+// How many files of one round are asked for at once, so that what is held is bounded
+const ASK_AT_ONCE = 32usize;
+// A place asked for and not yet read
+const NOT_READ = 0xFFFFFFFFusize;
 
 /// What `Fetcher.text` came back with.
 pub struct Fetched {
@@ -30,12 +42,61 @@ pub struct Fetched {
   pub text: String;
   /// Whether the text was fetched without error.
   pub ok: bool;
+  /// Where the text came from: the address that finally answered, after any redirect.
+  pub at: String;
 }
 
-/// What a Loader asks for a world's text at an address: the browser's HTTPS client, or a server's refusal.
+/// What a Loader asks for a world's text at an address: the browser's and the server's web client.
 pub actor trait WebFetch {
-  /// Fetches the text at the URL `loc`.
-  pub async fn get(self, loc: String) Fetched;
+  /// Fetches the text at the URL `loc`. With `quiet`, a file that cannot be had is not said: what needs it says so.
+  pub async fn get(self, loc: String, quiet: bool) Fetched;
+}
+
+/// What a person typed, or `--world` gives, as the loader takes it: a `file:` address is the disk path it means, and a web
+/// address has its scheme and host in lower case. Anything else stands.
+pub fn wholeAddress(typed: &str) String {
+  var start = String.from(&typed[0usize..<(if typed.len() < 8usize { typed.len() } else { 8usize })]);
+  start.lowerAscii();
+  if start.view().startsWith("file:") || start.view().startsWith("http://") || start.view().startsWith("https://") {
+    var p = placeFrom("", typed, "");
+    if p.why.len() == 0usize { var at = String(); at <-> p.at; return at; }
+  }
+  String.from(typed)
+}
+
+/// The place that a world's main file's paths start from: a URL as it is, a disk path whole.
+pub fn worldPlace(loc: &str) String {
+  if isUrl(loc) { return normalPlace(loc); }
+  var here = String.from(loc);
+  match fs.absolute(&Path.from(loc)) { case let Ok(p) { here = String.from(p.view()); } else {} }
+  normalPlace(here.view())
+}
+
+/// Where the path `written` in the file at `writer` leads, "" when a file there may not name it (the reader says why).
+pub fn placeNamed(writer: &str, written: &str) String {
+  var p = placeFrom(writer, written, "");
+  var at = String();
+  at <-> p.at;
+  at
+}
+
+// The scheme, host and port of a URL
+fn hostRoot(url: &str) &str {
+  var slashes = 0usize;
+  var i = 0usize;
+  while i < url.len() {
+    if url[i] == '/' { slashes = slashes + 1usize; if slashes == 3usize { break; } }
+    i = i + 1usize;
+  }
+  &url[0usize..<i]
+}
+
+// A design from another host than the world's main file that names files: its paths would be read as the main file's
+fn strangeDesign(main: &str, at: &str, text: &Array[u8]) bool {
+  if !isUrl(at) { return false; }
+  if isUrl(main) && hostRoot(main) == hostRoot(at) { return false; }
+  // (every file name is a text in quotes, or a portal's `to:`)
+  mentionsCall(text, "\"") || mentionsCall(text, "portal")
 }
 
 /// Joins `prefix`, the number `n` in decimal and `suffix` into one string, so that a line one actor prints is never
@@ -609,8 +670,10 @@ pub struct WorldSourceFile {
   pub name: String;
   /// The file's text.
   pub text: String;
-  /// For a world with imports, where the file was read from, as a whole path with '/' between the names; else empty.
+  /// Where the file was read from: a disk path with '/' between the names, or the URL that answered.
   pub place: String;
+  /// The other places it was asked for at, which answered with this one.
+  pub asked: List[String];
 }
 
 /// What a world was read from, kept so that it can be read again: one text, or a main file and the files it imports, each
@@ -623,23 +686,29 @@ pub struct WorldSource {
   /// Places of files the world needs that are not in `files`: an imported file that could not be read, and a design it uses.
   /// They are watched with the rest (W644).
   pub others: List[String];
+  /// Where the state file was read from; empty when none was, and its paths then start at the main file.
+  pub statePlace: String;
 
-  /// Makes the source of a world that is one text, named `name`.
+  /// Makes the source of a world that is one text, read from `name`.
   pub fn one(name: &str, text: &Array[u8]) WorldSource {
     var whole = String.withCapacity(text.len);
     whole.appendBytes(text);
     var files = List[WorldSourceFile].withCapacity(1usize);
-    files.push(WorldSourceFile(String.from(name), whole, String()));
-    WorldSource(files, false, List[String]())
+    files.push(WorldSourceFile(String.from(name), whole, String.from(name), List[String]()));
+    WorldSource(files, false, List[String](), String())
   }
 
   /// Makes another of the same.
   pub fn copy(self: &) WorldSource {
     var out = List[WorldSourceFile].withCapacity(self.files.len());
-    each f in &self.files { out.push(WorldSourceFile(f.name.clone(), f.text.clone(), f.place.clone())); }
+    each f in &self.files {
+      var asked = List[String]();
+      each a in &f.asked { asked.push(a.clone()); }
+      out.push(WorldSourceFile(f.name.clone(), f.text.clone(), f.place.clone(), asked));
+    }
     var others = List[String].withCapacity(self.others.len());
     each o in &self.others { others.push(o.clone()); }
-    WorldSource(out, self.imports, others)
+    WorldSource(out, self.imports, others, self.statePlace.clone())
   }
 
   /// Gives the files' names, in order.
@@ -658,15 +727,26 @@ pub struct WorldSource {
 
   /// Reads the world against `vocab`. `names` is the table to read with, as `read` takes it.
   pub fn reading(self: &, names: Names, vocab: Vocabulary) Reading {
-    if !self.imports { return read(self.files[0usize].text.view(), names, vocab); }
+    if !self.imports {
+      var table = names;
+      table.setPlace(self.files[0usize].place.view());
+      return read(self.files[0usize].text.view(), table, vocab);
+    }
+    var world = self.filesWith(names);
+    world.finish(vocab)
+  }
+
+  /// The files of a world with imports, each given with its place to a `WorldFiles` that reads with `names`.
+  pub fn filesWith(self: &, names: Names) WorldFiles {
     var world = WorldFiles.make(names);
     each f in &self.files {
       let name = f.name.clone();                  // (copied out: addAt may change what it is handed)
       let text = f.text.clone();
       let place = f.place.clone();
       world.addAt(name.view(), place.view(), text.view());
+      each a in &f.asked { world.alsoAt(a.view()); }
     }
-    world.finish(vocab)
+    world
   }
 }
 
@@ -682,49 +762,6 @@ pub fn isFolder(loc: &str) bool {
   fs.isDir(&Path.from(bare.view()))
 }
 
-/// Reads what the world at `loc`, whose main file's text is `text`, is read from: that text, and when it imports files, those
-/// and theirs, each read once, on the caller's own thread. A line is added to `said` for each file read. A file that cannot
-/// be read is left out, and the reader tells it at the import's line. A world at a web address, or a manifest, is its own text
-/// only: the reader tells what it imports.
-pub fn sourceOf(loc: &str, text: &Array[u8], said: &uni String) WorldSource {
-  var source = WorldSource.one(loc, text);
-  if isUrl(loc) || isManifest(loc) { return source; }
-  var wanted = importsIn(text);
-  if wanted.len() == 0usize { return source; }
-  var here = String.from(loc);
-  match fs.absolute(&Path.from(loc)) { case let Ok(p) { here = String.from(p.view()); } else {} }
-  let main = normalPlace(here.view());
-  source.imports = true;
-  (&uni source.files.viewUni()[0usize]).place = main.clone();
-  var seen = Dict[String, bool]();                                      // the places read, by 'importKey'
-  seen.insert(importKey(main.view()), true);
-  var next = 0usize;
-  while next < source.files.len() {
-    let from = source.files[next].place.clone();
-    if next > 0usize { wanted = importsIn(source.files[next].text.view()); }      // (the main file's are read above)
-    each path in &wanted {
-      if !isFullUrl(path.view()) {
-        let place = importPlace(from.view(), path.view());
-        let key = importKey(place.view());
-        if seen.get(key.view()) is None {
-          seen.insert(key, true);
-          match fs.readFile(&Path.from(place.view())) {
-            case let Ok(bytes) {
-              var name = relativeFolder(main.view(), place.view());
-              name.append(fileNameOf(place.view()));
-              said.append("loader: imported "); said.append(name.view()); said.append("\n");
-              source.files.push(WorldSourceFile(name, String.from(bytes.view()), place));
-            }
-            else { source.others.push(place); }
-          }
-        }
-      }
-    }
-    next = next + 1usize;
-  }
-  source
-}
-
 // The last name of a path, its ending with it
 fn fileNameOf(place: &str) &str {
   let b: &Array[u8] = place;
@@ -734,30 +771,8 @@ fn fileNameOf(place: &str) &str {
   &place[from..<b.len]
 }
 
-/// Whether `name`, a path a world writes, has a `..` in it. A world from a web address may not go up (W636).
-pub fn goesUp(name: &str) bool {
-  let b: &Array[u8] = name;
-  var i = 0usize;
-  while i + 1usize < b.len {
-    // (a '\' separates too: a preview's path may hold one, and a server may read it as '/')
-    if b[i] == '.' && b[i + 1usize] == '.' && (i == 0usize || b[i - 1usize] == '/' || b[i - 1usize] == '\\')
-        && (i + 2usize == b.len || b[i + 2usize] == '/' || b[i + 2usize] == '\\') { return true; }
-    i = i + 1usize;
-  }
-  false
-}
-
 /// Whether a world file whose text is `text` imports other files.
 pub fn hasImports(text: &Array[u8]) bool { importsIn(text).len() > 0usize }
-
-/// Gives why a world with imports cannot be opened yet, for what its files hold: a state file or 'worldState'. Empty if it can.
-pub fn importsRefusal(source: &WorldSource) String {
-  let pointer = statePointerOf(source.files[0usize].text.view());
-  var state = pointer.file.len() > 0usize || pointer.server.len() > 0usize;
-  each f in &source.files { if mentionsCall(f.text.view(), "worldState(") { state = true; } }
-  if state { return String.from("a world with imports cannot use worldState or a state file yet"); }
-  String()
-}
 
 /// Gives "\n" if `text` does not end in one, else nothing, so that files join without running two lines together.
 pub fn joinAfter(text: &Array[u8]) String {
@@ -868,7 +883,7 @@ pub struct FileArrival {
 
 /// The Loader's actor that fetches the text of a world's files. A file on disk it reads itself, and a URL it asks of its
 /// `WebFetch`. A fetch awaits, so the Loader's other messages run while the bytes come.
-actor Fetcher {
+pub actor Fetcher {
   /// What asks for a text at an address.
   web: WebFetch;
 
@@ -877,14 +892,14 @@ actor Fetcher {
   asked: u64;
 
   /// Makes a fetcher that asks `web` for texts at addresses.
-  fn init(self: &new, web: WebFetch) { *self = Self(web, 0u64); }
+  pub fn init(self: &new, web: WebFetch) { *self = Self(web, 0u64); }
 
   /// Looks in the cache folder `dir` for the file of content hash `hash` and size `size`, checking the hash again. `ok`
   /// is false in the result if the file is not kept.
   pub async fn kept(self, dir: String, size: u64, hash: String) Fetched {
     match loadKeptFile(&Path.from(dir.view()), size, hash.view()) {
-      case let Some(text) { return Fetched(text, true); }
-      case is None[String] { return Fetched(String(), false); }
+      case let Some(text) { return Fetched(text, true, String()); }
+      case is None[String] { return Fetched(String(), false, String()); }
     }
   }
 
@@ -896,15 +911,20 @@ actor Fetcher {
   /// Fetches the text at `loc`: a URL by the web client, else a path on disk read in chunks. A file that cannot be opened
   /// or read prints what went wrong and gives `ok` false.
   pub async fn text(self, loc: String) Fetched {
+    await selfactor.fetch(loc, false)
+  }
+
+  /// As `text`; with `quiet`, a file that cannot be had is not said.
+  pub async fn fetch(self, loc: String, quiet: bool) Fetched {
     var text = String();
     var ok = false;
-    if isUrl(loc.view()) { asked = asked + 1u64; return await web.get(loc.clone()); }
+    if isUrl(loc.view()) { asked = asked + 1u64; return await web.get(loc.clone(), quiet); }
     let path = Path.from(loc.view());
     var f = File.none();
     var opened = await aio.openFile(&path, Access.Read);
     match &uni opened {
       case var &uni Ok(good) { f <-> *good; }
-      case var &uni Err(e) { print <- "loader: "; printStr(loc.view()); print <- " cannot be opened: error "; print <- e.code; print <- "\n"; }
+      case var &uni Err(e) { if !quiet { print <- "loader: "; printStr(loc.view()); print <- " cannot be opened: error "; print <- e.code; print <- "\n"; } }
     }
     var offset = 0u64;
     var going = !f.isNone();
@@ -921,6 +941,155 @@ actor Fetcher {
         case var &uni Err(e) { print <- "loader: "; printStr(loc.view()); print <- " cannot be read: error "; print <- e.code; print <- "\n"; ok = false; }
       }
     }
-    Fetched(text, ok)
+    Fetched(text, ok, loc.clone())
   }
+
+  /// What the world at `world` (`worldPlace` of it is where its paths start), whose main file's text is `text`, is read from:
+  /// that text with the designs it uses added, and, when it imports files, those and theirs. The files of one round of reading
+  /// are asked for together and kept in the order they are named, breadth first; each place is read once. A file that cannot be
+  /// had is left out, and the reader tells it at the import's line. A manifest imports nothing. With `tell`, what was read and
+  /// left out is printed.
+  pub async fn sourceOf(self, world: String, text: String, tell: bool) WorldSource {
+    let main = worldPlace(world.view());
+    var whole = text;
+    var watched = List[String]();
+    var over = false;
+    // the designs the world uses (W165, FOR REVIEW): every role adds them, as a client builds the parts too
+    let designs = designFilesOf(whole.view());
+    if designs.len() > 0usize {
+      var asks = actors.FutureSet[Fetched].make();
+      var places = List[String]();
+      var i = 0usize;
+      while i < designs.len() {
+        // (one the main file may not name is told by the reader, at its line)
+        let at = placeNamed(main.view(), designs[i].view());
+        if at.len() > 0usize && i < WORLD_FILES_MOST { asks.add(selfactor.fetch(at.clone(), !tell)); places.push(at); }
+        else { places.push(String()); }
+        i = i + 1usize;
+      }
+      var got = await asks;
+      i = 0usize;
+      while i < designs.len() {
+        var design = String();
+        let at = places[i].clone();
+        if at.len() > 0usize {
+          watched.push(at.clone());
+          match got.remove(0usize) {
+            case let Ok(answer) {
+              var one = answer;
+              if !one.ok {
+                if tell { sayNoUsedFile(world.view(), at.view()); }
+              } else if strangeDesign(main.view(), one.at.view(), one.text.view()) {
+                if tell {
+                  var line = String();
+                  line <- "loader: the world '", world.view(), "' uses '", at.view(), "', a design from another host that names files: it is left out (use `import`)\n";
+                  printStr(line.view());
+                }
+              } else if whole.len() + one.text.len() > WORLD_BYTES_MOST { over = true; }
+              else { design <-> one.text; }
+            }
+            case is Err {}
+          }
+        }
+        // a file that cannot be had is added empty: the reader leaves out each copy from it, counted (W247)
+        let stem = stemOf(designs[i].view());
+        whole = withDesign(whole.view(), design.view(), stem.view());
+        i = i + 1usize;
+      }
+    }
+    var source = WorldSource.one(world.view(), whole.view());
+    (&uni source.files.viewUni()[0usize]).place = main.clone();
+    source.others <-> watched;
+    if !isManifest(world.view()) && hasImports(whole.view()) {
+      source.imports = true;
+      var seen = Dict[String, usize]();                  // by 'importKey' of a place: which file it gave, or NOT_READ
+      seen.insert(importKey(main.view()), 0usize);
+      var total = whole.len();
+      var next = 0usize;
+      while next < source.files.len() {
+        // one round: what the files of the last one name, in the order named
+        var places = List[String]();
+        let end = source.files.len();
+        while next < end {
+          let from = source.files[next].place.clone();
+          let wanted = importsIn(source.files[next].text.view());
+          each path in &wanted {
+            var p = placeFrom(from.view(), path.view(), ".ddd");
+            if p.why.len() == 0usize {
+              var at = String();
+              at <-> p.at;
+              let key = importKey(at.view());
+              if seen.get(key.view()) is None { seen.insert(key, NOT_READ); places.push(at); }
+            }
+          }
+          next = next + 1usize;
+        }
+        var i = 0usize;
+        while i < places.len() {
+          if source.files.len() >= WORLD_FILES_MOST || total >= WORLD_BYTES_MOST { over = true; break; }
+          var asks = actors.FutureSet[Fetched].make();
+          var n = 0usize;
+          while n < ASK_AT_ONCE && i + n < places.len() { asks.add(selfactor.fetch(places[i + n].clone(), true)); n = n + 1usize; }
+          var got = await asks;                           // (in the order asked, however they arrive)
+          var k = 0usize;
+          while k < n {
+            let place = places[i + k].clone();
+            match got.remove(0usize) {
+              case let Ok(answer) {
+                var one = answer;
+                if !one.ok { source.others.push(place.clone()); }
+                else {
+                  let finalKey = importKey(one.at.view());
+                  var had = NOT_READ;
+                  match seen.get(finalKey.view()) { case let Some(f) { had = *f; } case is None {} }
+                  if had != NOT_READ {                    // (redirected to a file already read)
+                    (&uni source.files.viewUni()[had]).asked.push(place.clone());
+                    seen.insert(importKey(place.view()), had);
+                  } else if source.files.len() >= WORLD_FILES_MOST || total + one.text.len() > WORLD_BYTES_MOST { over = true; }
+                  else {
+                    var asked = List[String]();
+                    if one.at.view() != place.view() { asked.push(place.clone()); }
+                    var name = relativeFolder(main.view(), one.at.view());
+                    name.append(fileNameOf(one.at.view()));
+                    if tell { var line = String(); line <- "loader: imported ", name.view(), "\n"; printStr(line.view()); }
+                    total = total + one.text.len();
+                    seen.insert(importKey(place.view()), source.files.len());
+                    seen.insert(importKey(one.at.view()), source.files.len());
+                    var taken = String();
+                    taken <-> one.text;
+                    source.files.push(WorldSourceFile(name, taken, one.at.clone(), asked));
+                  }
+                }
+              }
+              case is Err { source.others.push(place.clone()); }
+            }
+            k = k + 1usize;
+          }
+          i = i + n;
+        }
+      }
+    }
+    if over && tell {
+      var line = String();
+      line <- "loader: the world '", world.view(), "' is read from more than 1000 files or 200 MB: what is over is left out\n";
+      printStr(line.view());
+    }
+    source
+  }
+
+  /// As `sourceOf`, the answer sent to `to`: for a caller that is no actor.
+  pub async fn sourceTo(self, world: String, text: String, to: Sender[WorldSource]) {
+    let source = await selfactor.sourceOf(world, text, false);
+    _ = to.send(source);
+  }
+}
+
+/// Says that the world's used file at `loc` could not be had, so that the copies from it are left out.
+fn sayNoUsedFile(world: &str, loc: &str) {
+  var line = String.from("loader: the world '");
+  line.append(world);
+  line.append("' uses '");
+  line.append(loc);
+  line.append("', which could not be had: the copies from it are left out\n");
+  printStr(line.view());
 }
