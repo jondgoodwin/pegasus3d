@@ -54,7 +54,22 @@ try {
     }
     foreach ($f in 'planks.bmp', 'planks-island.bmp') { Remove-Item -LiteralPath (Join-Path $out $f) -ErrorAction SilentlyContinue }
     $env:PEGASUS_SURFACE_SHOTS = $out; $s = Run-Checks 'shots'; Remove-Item Env:PEGASUS_SURFACE_SHOTS
-    Check 'surface: the two pictures are drawn' ($s.rc -eq 0 -and (Test-Path (Join-Path $out 'planks.bmp')) -and (Test-Path (Join-Path $out 'planks-island.bmp')))
+    Check 'surface: the two pictures are written' ($s.rc -eq 0 -and (Test-Path (Join-Path $out 'planks.bmp')) -and (Test-Path (Join-Path $out 'planks-island.bmp')))
+    # the quad fills the middle of each picture: the siding's boards and grain make it uneven (measured 5.5), a picture of the sky alone
+    # or of an untextured quad is flat
+    $flat = Join-Path $out 'unevenness.py'
+    Set-Content $flat @'
+import sys
+from PIL import Image, ImageStat
+im = Image.open(sys.argv[1]).convert('L')
+w, h = im.size
+print(round(ImageStat.Stat(im.crop((w // 4, h // 4, w * 3 // 4, h * 3 // 4))).stddev[0], 3))
+'@
+    foreach ($f in 'planks.bmp', 'planks-island.bmp') {
+      $bmp = Join-Path $out $f
+      $u = if (Test-Path $bmp) { [double](& python $flat $bmp) } else { -1.0 }
+      Check "surface: $f shows the siding, not a flat colour (unevenness $u)" ($u -gt 2.5)
+    }
     # W554: pegasus.exe itself gives its Loader the chain builder, and a shot waits for a world function's set: a cold pattern cache and
     # no --shot-after, so the shot has only the Loader's picture count to wait by. surface-plate.ddd is a grey sheet with holes cut
     # out over an orange board; without its set the sheet is solid white.
