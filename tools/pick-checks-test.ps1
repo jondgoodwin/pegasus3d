@@ -80,6 +80,10 @@ Check 'a file used through others: every world at the end, folders included' @('
 Check 'a picture an item names' @('pegasus/marketplace/shop/chair/textures/wood.png') $chair
 Remove-Item -LiteralPath "$tree/pegasus/marketplace/shop/leg.ddd"
 Check 'a deleted file still used' @('pegasus/marketplace/shop/leg.ddd') $chair
+# (the library is read first, by the order of the paths: what uses it must not take the place of which world uses which file)
+Add-Package 'accounts' ''; Add-File 'accounts/src/x.cone'
+Add-File 'pegasus/marketplace/outdoors.ddd' 'template bench { }'; Add-File 'pegasus/worlds/park.ddd' 'world park { import "../marketplace/outdoors"; }'
+Check 'a library file with a world file picks the worlds the world file alone does' @('accounts/src/x.cone', 'pegasus/marketplace/outdoors.ddd') 'Worlds=park Build=pegasus'
 Add-File 'pegasus/marketplace/shop/leg.ddd' 'template leg { }'
 Check 'a guide world' @('guidebrowser/worlds/g.ddd') 'Conformance=g Build=guide,pegasus'
 Add-File 'pegasus/tools/conformance.py'

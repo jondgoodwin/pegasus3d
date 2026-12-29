@@ -181,17 +181,17 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
           [void]$picks.Libs.Add($top); $what += "$top's tests"
         } else { $what += "$top has no tests of its own" }
         if ($rest -notmatch '^(tests/|test\.ps1$)') {
-          $users = @(Get-Users $top)
-          $unknown = @($users | Where-Object { $_ -eq '?' -or (-not $library[$_] -and -not $programs.ContainsKey($_) -and $_ -ne 'worldlint') })
+          $packages = @(Get-Users $top)   # (not $users: that is which file uses which world)
+          $unknown = @($packages | Where-Object { $_ -eq '?' -or (-not $library[$_] -and -not $programs.ContainsKey($_) -and $_ -ne 'worldlint') })
           if ($unknown) { $picks.Whole = $true; $what += "who uses $top cannot be told (imports, or a program with no checks): the whole default check" }
           else {
-            $used = @($users | Where-Object { $programs.ContainsKey($_) })
+            $used = @($packages | Where-Object { $programs.ContainsKey($_) })
             foreach ($u in $used) { Add-Program $programs[$u] }
             $what += if ($used) { "used by $($used -join ', '): build and check" } else { 'no program uses it' }
             # the linter has no --checks: its own tests build it
-            if ($users -contains 'worldlint') { [void]$picks.Tests.Add('worldlint/test.ps1'); $what += 'used by worldlint: worldlint/test.ps1' }
+            if ($packages -contains 'worldlint') { [void]$picks.Tests.Add('worldlint/test.ps1'); $what += 'used by worldlint: worldlint/test.ps1' }
             # a library that uses this one can break with it, and building the programs does not run its tests
-            $tested = @($users | Where-Object { $library[$_] -and (Test-HasTests $_) })
+            $tested = @($packages | Where-Object { $library[$_] -and (Test-HasTests $_) })
             if ($tested) { foreach ($u in $tested) { [void]$picks.Libs.Add($u) }; $what += "tests of the libraries that use it: $($tested -join ', ')" }
           }
         }
