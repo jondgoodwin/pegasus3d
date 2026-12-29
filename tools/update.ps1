@@ -4,6 +4,7 @@
 # Builds master on this laptop and on the web server at the same time, each in its one standing folder, so only what changed
 # is compiled. Only when both have built does it put them in place: C:\src\pegasus-hub (what the desktop icons start) and
 # ~/pegasus/server on the web server, whose three services restart. If a build fails, nothing is installed.
+# With Pegasus it builds tools\samesurface, the world checks' flicker finder; if that fails, the rest is installed without it.
 # It runs no tests. If a service doesn't answer after the restart, the server goes back to its old programs by itself.
 # Pegasus may be running: the open one carries on, and the new one is there the next time it starts.
 param(
@@ -39,11 +40,17 @@ $server = Start-ThreadJob {
 }
 $env:CONE_ROOT = "C:\src\cone-official\$($Cone.Substring(0, 9))"
 . "$PSScriptRoot\coneenv.ps1"
+$finder = Start-ThreadJob {
+  Set-Location "$using:root\tools\samesurface"
+  python "$using:snap\tools\congo\congo.py" build --release *> "$using:logs\samesurface.log"
+  $LASTEXITCODE
+}
 Push-Location "$root\pegasus"
 python "$snap\tools\congo\congo.py" build --release *> "$logs\pegasus.log"
 $pegasusCode = $LASTEXITCODE
 Pop-Location
 Write-Output "Pegasus built: $($pegasusCode -eq 0) ($([int]((Get-Date) - $began).TotalSeconds) s)"
+if ((Receive-Job $finder -Wait -AutoRemoveJob) -ne 0) { Write-Output "samesurface did NOT build, so there is no new flicker check (log: $logs\samesurface.log)" }
 $serverCode = Receive-Job $server -Wait -AutoRemoveJob
 Write-Output "Servers built: $($serverCode -eq 0) ($([int]((Get-Date) - $began).TotalSeconds) s)"
 if ($pegasusCode -ne 0) { Get-Content "$logs\pegasus.log" -Tail 30 }

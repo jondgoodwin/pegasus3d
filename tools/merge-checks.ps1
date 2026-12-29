@@ -19,7 +19,8 @@
 #   -Full      also the end-to-end scripts, conformance and the island browser
 #   -Since     only what covers the change since this ref; not with -Full
 #   -List      with -Since: print the picks and stop
-# A world that is broken on purpose says so in its first 10 lines (tools\opened.ps1).
+# A world that is broken on purpose says so in its first 10 lines (tools\opened.ps1). With -Since, once the picked worlds have opened
+# cleanly they are read for surfaces the change laid in the same place (opened.ps1 Find-Flicker): a new pair is FAIL at flicker.
 # Exit 0 only if every step passed (2: the arguments, or git could not list the changes); stops at the first failure. Never refreshes
 # or writes the hub (C:\src\pegasus-hub), from any tree.
 # Never runs --xr or a window that needs a person; stops only the processes it started, by their ids (a step that outlives its
@@ -235,6 +236,8 @@ if ($picks) {
         Remove-Item -LiteralPath $shot -ErrorAction SilentlyContinue
       }
       $env:PEGASUS_BROWSER_FILE = $person   # (each test script makes its own)
+      $flicker = @(Find-Flicker @($picks.Worlds) $tree $Since $hub)
+      if ($flicker) { $flicker | ForEach-Object { "  $_" }; Write-Output 'merge-checks: FAIL at flicker'; exit 1 }
     }
     if ($borrow -and $picks.Uses.Count -and -not (Test-Path $pegExe)) {
       New-Item -ItemType Directory -Force (Split-Path $pegExe) | Out-Null
