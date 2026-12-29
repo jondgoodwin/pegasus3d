@@ -2,7 +2,8 @@
 # pegasus\worlds and pegasus\marketplace that differ from where this tree's branch left origin/master, uncommitted and new ones too.
 #   pwsh -NoProfile -File tools\world.ps1 -Show
 #       opens every world the change affects with the installed Pegasus, off screen; if all open cleanly, copies the changed files
-#       into the installed copy, so an open Pegasus reloads them. No test scripts.
+#       into the installed copy, so an open Pegasus reloads them. No test scripts. Then says where the change laid a surface in the
+#       same place as another (opened.ps1 Find-Flicker): it is shown all the same, but -Keep refuses it.
 #   pwsh -NoProfile -File tools\world.ps1 -PutBack
 #       puts origin/master's versions of the changed files back into the installed copy. This tree is left as it is.
 #   pwsh -NoProfile -File tools\world.ps1 -Keep "message"
@@ -134,5 +135,10 @@ foreach ($p in $changed) {
     Copy-Item -LiteralPath $from $to -Force
     "copied $p"
   } elseif (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Force; "removed $p" }
+}
+# after the copy, so that nobody waits for it to see the change
+if ($picks.Worlds.Count) {
+  $flicker = @(Find-Flicker @($picks.Worlds) $tree $base $Hub)
+  if ($flicker) { $flicker; 'world: shown, but -Keep will refuse these' }
 }
 exit 0

@@ -1,5 +1,5 @@
 # Tests of tools\world.ps1: a scratch repository holding these scripts and one small world, a scratch bare repository as its origin,
-# and a scratch hub with the installed Pegasus copied into it. C:\src\pegasus-hub is read and run (-Keep's checks), never written.
+# and a scratch hub with the installed Pegasus and samesurface.exe copied into it. C:\src\pegasus-hub is read, never written.
 #   pwsh -NoProfile -File tools\world-test.ps1      (needs an installed Pegasus; exit 0 = every case does as it says)
 $ErrorActionPreference = 'Stop'
 $here = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -43,6 +43,16 @@ try {
   New-Item -ItemType Directory -Force "$hub\worlds" | Out-Null
   Copy-Item "$installed\pegasus.exe", "$installed\*.dll" $hub
   Copy-Item "$installed\data", "$installed\fonts" $hub -Recurse
+  # the flicker finder, in the scratch hub and in the scratch tree; and the scratch tree's merge-checks takes the scratch hub for the
+  # installed one, so that a case can do without the finder whatever this laptop has installed
+  $finder = "$here\tools\samesurface\build\release\samesurface.exe", "$installed\samesurface.exe" | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if (-not $finder) { 'FAIL no samesurface.exe (congo.py build --release in tools\samesurface)'; exit 1 }
+  Copy-Item $finder $hub
+  New-Item -ItemType Directory -Force "$tree\tools\samesurface\build\release" | Out-Null
+  Copy-Item $finder "$tree\tools\samesurface\build\release"
+  $checks = Get-Content -Raw "$tree\tools\merge-checks.ps1"
+  Set-Content "$tree\tools\merge-checks.ps1" -NoNewline $checks.Replace("'C:\src\pegasus-hub'", "'$hub'")
+  git -C $tree commit -q -a --amend --no-edit; git -C $tree push -q -f origin HEAD:master
   Copy-Item "$tree\$one" $hubOne
   $master = Get-Text $hubOne
 
@@ -60,7 +70,7 @@ try {
   Invoke-World '-Show', '-Hub', $hub
   Check 'shows again over its own copy' ($code -eq 0 -and (Get-Text $hubOne) -eq (Get-Text "$tree\$one") -and (Test-Path "$hub\worlds\new.ddd"))
 
-  $shown = Get-Text $hubOne
+  Copy-Item $hubOne "$dir\shown.ddd"   # (to the byte: a rewrite would end its lines otherwise, and so be nobody's copy)
   Write-File $hubOne (New-World 'srgb(11, 22, 33)' '// changed in Pegasus')
   $theirs = Get-Text $hubOne
   Write-File "$tree\$one" (New-World 'srgb(60, 60, 200)')
@@ -69,7 +79,7 @@ try {
   Invoke-World '-PutBack', '-Hub', $hub
   Check 'nor does -PutBack' ($code -ne 0 -and (Get-Text $hubOne) -eq $theirs)
 
-  Write-File $hubOne $shown
+  Copy-Item "$dir\shown.ddd" $hubOne
   Invoke-World '-PutBack', '-Hub', $hub
   Check 'puts back' ($code -eq 0 -and (Get-Text $hubOne) -eq $master -and -not (Test-Path "$hub\worlds\new.ddd") -and (Test-Path "$tree\pegasus\worlds\new.ddd"))
   Remove-Item "$tree\pegasus\worlds\new.ddd"
@@ -100,6 +110,56 @@ try {
   Write-File "$tree\$one" (New-World 'srgb(2, 2, 2)')
   Invoke-World '-Keep', 'mine'
   Check 'a conflict names the file and pushes nothing' ($code -ne 0 -and ($said -match 'pegasus/worlds/one\.ddd') -and (git -C $origin log -1 --format=%s master) -eq 'theirs')
+
+  # ---- surfaces in one place (opened.ps1 Find-Flicker). A patch at the floor's height has its top and foot in the floor's two planes.
+  function New-Patched([string]$Height, [string]$More = '') {
+    New-World 'srgb(150, 146, 136)' "part patch: box(width: 1, height: 0.1, depth: 1), at: (0, $Height, 0), material: physical(color: srgb(200, 60, 60), roughness: 0.9);`n  $More"
+  }
+  # both trees' branch and master at one world, and the hub with it
+  function Set-Master([string]$Text) {
+    git -C $tree fetch -q origin; git -C $tree reset -q --hard origin/master
+    Write-File "$tree\$one" $Text
+    git -C $tree commit -q --allow-empty -am base; git -C $tree push -q origin HEAD:master
+    Copy-Item "$tree\$one" $hubOne
+  }
+  function Get-Master { git -C $origin rev-parse master }
+  function Test-Silent { -not ($script:said -match 'flicker') }
+
+  Set-Master (New-World 'srgb(150, 146, 136)')
+  Write-File "$tree\$one" (New-Patched '-0.1')
+  Invoke-World '-Show', '-Hub', $hub
+  Check '-Show copies a flickering patch and names the pair' ($code -eq 0 -and (Get-Text $hubOne) -eq (Get-Text "$tree\$one") -and
+    ($said -match 'flicker: (floor|patch) / (floor|patch), both facing \+y, .*cm2 at .*5 mm to 2 cm') -and ($said -match '-Keep will refuse'))
+  $before = Get-Master
+  Invoke-World '-Keep', 'a patch'
+  Check '-Keep refuses it and pushes nothing' ($code -ne 0 -and ($said -match 'merge-checks: FAIL at flicker') -and (Get-Master) -eq $before)
+
+  Set-Master (New-World 'srgb(150, 146, 136)')
+  Write-File "$tree\$one" (New-Patched '-0.095')
+  Invoke-World '-Show', '-Hub', $hub
+  $quiet = $code -eq 0 -and (Test-Silent)
+  Invoke-World '-Keep', 'raised'
+  Check 'a patch raised 5 mm: neither says anything' ($quiet -and $code -eq 0 -and (Test-Silent))
+
+  Set-Master (New-Patched '-0.1')
+  Write-File "$tree\$one" (New-Patched '-0.1' 'part post: box(width: 0.2, height: 1, depth: 0.2), at: (3, 0.5, 3), material: physical(color: srgb(9, 9, 9), roughness: 0.9);')
+  Invoke-World '-Show', '-Hub', $hub
+  $quiet = $code -eq 0 -and (Test-Silent)
+  Invoke-World '-Keep', 'a post'
+  Check 'a pair master already has: neither says anything' ($quiet -and $code -eq 0 -and (Test-Silent))
+
+  Set-Master (New-World 'srgb(150, 146, 136)')
+  Write-File "$tree\$one" (New-Patched '-0.1' '// Hidden: patch / floor, for the test')
+  $before = Get-Master
+  Invoke-World '-Keep', 'hidden'
+  Check 'a Hidden line lets the pair through' ($code -eq 0 -and (Test-Silent) -and (Get-Master) -ne $before)
+
+  Set-Master (New-World 'srgb(150, 146, 136)')
+  Remove-Item "$hub\samesurface.exe", "$tree\tools\samesurface\build\release\samesurface.exe"
+  Write-File "$tree\$one" (New-Patched '-0.1')
+  $before = Get-Master
+  Invoke-World '-Keep', 'unchecked'
+  Check 'with no samesurface.exe it says so and keeps' ($code -eq 0 -and ($said -match 'flicker: not checked, no samesurface\.exe') -and (Get-Master) -ne $before)
 } finally { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
 if ($script:bad) { "world-test: $($script:bad) FAILED"; exit 1 }
 'world-test: PASS'
