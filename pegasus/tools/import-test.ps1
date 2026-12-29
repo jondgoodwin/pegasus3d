@@ -3,9 +3,10 @@
 # subfolder) is the lodge: 0 left out, the same mesh hashes and picture, with both opening times printed. A marketplace beside two
 # worlds, one item placed three times; two items with the same names and their own wood.png keep their own; an item imported by two
 # files is read once; two main files in one folder open as two worlds; each mistake of an import is told once with its file and
-# line and the rest runs; a world with imports is refused, once, where it is not opened yet (served, visited, over https, with a
-# state file, edited, a folder). A step rule in one piece follows a var of its neighbour when it changes, and a world from the web
-# may not name a picture above its own folder. The names and walls are also in the reader's tests (conescript\tests\files.cone).
+# line and the rest runs; a world with imports is served, visited, read over https and read with a state file, and is refused,
+# once, where it is edited (a folder is refused too). A step rule in one piece follows a var of its neighbour when it changes, and a
+# world from the web may name a picture above its own folder. The names and walls are also in the reader's tests
+# (conescript\tests\files.cone); the loader's three ways are one-loader-test.ps1's.
 #   pwsh tools\import-test.ps1 [-Keep DIR]
 # Needs pegasus.exe and pegasusserver.exe built (release).
 param([string]$Keep = '')
@@ -214,7 +215,7 @@ $floor
   import "twin";
   import "box2";
   import box2: "box2";
-  import "https://example.com/x";
+  import "https://127.0.0.1:9/x";
   part good: box(width: 1, height: 1, depth: 1), at: (2, 0, 0), material: matte(color(0.7, 0.6, 0.5));
   part gone: box2.nosuch(), at: (4, 0, 0);
   import "../../market/walled";
@@ -232,7 +233,7 @@ foreach ($want in @(
     @('a ring, naming it', 'back\.ddd:1:\d+: these files import one another in a ring.*ring\.ddd.*back\.ddd'),
     @('an imported world', 'w\.ddd:6:\d+: a file that says ''world'' cannot be imported'),
     @('two imports under one name', 'w\.ddd:8:\d+: two imports here are named ''box2'''),
-    @('a full URL', 'w\.ddd:9:\d+: "https://example\.com/x" cannot be fetched yet'),
+    @('a web address that does not answer', 'w\.ddd:9:\d+: there is no file "https://127\.0\.0\.1:9/x" to import'),
     @('an unknown name in an import', 'w\.ddd:11:.*nosuch'),
     @('an outside file reading the world''s var, and why it is walled', 'walled\.ddd:1:.*''size''.*walled off'))) {
   Check "$($want[0]): told once" (@($bd.problems | Where-Object { $_ -match $want[1] }).Count -eq 1)
@@ -249,20 +250,22 @@ $w = Join-Path $dir 'refused\w.ddd'
 $f = Open-World (Join-Path $dir 'refused') 'folder' -steps 60
 Check 'a folder is not a world: said once' ((Count $f.out 'is a folder: open the main file in it') -eq 1)
 $j = Open-World $w 'joined' -more @('--join', '127.0.0.1:9') -steps 60
-Check 'a world with imports with --join: refused once' ((Count $j.out 'a world with imports is not served or visited yet') -eq 1)
+Check 'a world with imports with --join: not refused for its imports' ((Count $j.out 'a world with imports is not served or visited') -eq 0 -and (Count $j.out 'loader: imported ') -ge 1)
 $before = [IO.File]::ReadAllText($w)
 $e = Open-World $w 'edited' -more @('--drag-part', '100,floor,50,0') -steps 200
 Check 'a world with imports is not edited: said, and the file unchanged' ($e.out -match 'sim: edit: refused: a world with imports cannot be edited yet' -and [IO.File]::ReadAllText($w) -ceq $before)
 Save 'refused\stated.ddd' "world s {`n  worldState(file: `"s.state.ddd`");`n  import `"piece`";`n}"
+Save 'refused\s.state.ddd' "field held: part = None, mutable: true;`non(clicked(piece.lost), set(held, piece.lost));"
 $st = Open-World (Join-Path $dir 'refused\stated.ddd') 'stated' -steps 60
-Check 'a world with imports and a state file: refused once' ((Count $st.out 'a world with imports cannot use worldState or a state file yet') -eq 1)
+Check 'a world with imports and a state file: opens, its rule naming an imported part' ((Good $st) -and $st.out -match 'rules verified')
 if (Test-Path $serverExe) {
   $env:PEGASUS_MESH_HASHES = ''
   $out = & $serverExe --world $w --dev-names --steps 60 2>&1 | Out-String
   Set-Content -Path (Join-Path $dir 'served.txt') -Value $out
-  Check 'pegasus-server does not serve a world with imports: said once' ((Count $out 'pegasus-server: a world with imports is not served yet') -eq 1 -and $LASTEXITCODE -ne 0)
+  # (nobody joins it, so the server's own check of a run fails: what is read and served is looked at here)
+  Check 'pegasus-server serves a world with imports' ((Count $out 'a world with imports is not served') -eq 0 -and $out -match 'Serving on UDP port' -and $out -match ': 2 parts, .* 0 problems')
 } else { Check "pegasusserver.exe is built ($serverExe)" $false }
-# (a world from the web may not name a file above its own folder; read over https below)
+# (a world from the web may name a file above its own folder, on its own host; read over https below)
 Save 'refused\up.ddd' "world u {`n$floor`n  folder finishes { material up: [pbr(color: color(1, 1, 1), roughness: 1), textured(by: imageFile(`"../x.png`"), size: 1 m)]; }`n  part p: uvBox(box(width: 1, height: 1, depth: 1)), material: finishes.up;`n  part card: box(width: 0.42, height: 0.3, depth: 0.02), at: (0, 1.5, 0), material: matte(color(0.7, 0.6, 0.5)) {`n    portal(self, to: `"w.ddd`", as: card, title: `"Home`", preview: `"../y.png`");`n  }`n$arrive`n}"
 # (the mutant: the workers are given the main file alone, so their parts number otherwise than the Loader's)
 $env:PEGASUS_MUTANT = 'import-workers-main-only'
@@ -285,10 +288,11 @@ try {
   if ($port -eq 0) { Check 'https: the file server started' $false }
   else {
     $h = Open-World "https://127.0.0.1:$port/refused/w.ddd" 'https' -steps 120
-    Check 'imports in a world from the web: said once that they cannot be fetched, and the rest runs' ((Count $h.out 'imports cannot be fetched yet') -eq 1 -and $h.parts -ge 1)
+    Check 'imports in a world from the web are fetched' ((Count $h.out 'loader: imported piece.ddd') -eq 1 -and $h.problems.Count -eq 0 -and $h.parts -ge 2)
     $up = Open-World "https://127.0.0.1:$port/refused/up.ddd" 'https-up' -steps 120
-    Check 'a world from the web naming a picture above its own folder: said, and not fetched' ((Count $up.out '../x.png: a world from the web cannot name a file above its own folder') -ge 1)
-    Check "a world from the web naming a card's picture above its own folder: said, and not fetched" ((Count $up.out "preview picture ../y.png is above the world's folder") -eq 1)
+    Check 'a world from the web naming a picture above its own folder: not refused, and asked of its host' `
+      ((Count $up.out 'above its own folder') -eq 0 -and (Get-Content (Join-Path $dir 'server.err') -Raw) -match 'GET /x\.png')
+    Check "a world from the web naming a card's picture above its own folder: not refused" ((Count $up.out "above the world's folder") -eq 0 -and $up.problems.Count -eq 0)
   }
 } finally {
   if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
