@@ -1,4 +1,4 @@
-# Covers: pegasus/tools/hub-refresh.ps1
+# Covers: pegasus/tools/hub-refresh.ps1, pegasus/tools/hub-edited.ps1
 # W653: a scratch main checkout refreshes a scratch hub. The hub has marketplace beside worlds, keeps files of its own under each,
 # and opens its island (which imports ../../marketplace/outdoors) with 0 problems. C:\src\pegasus-hub is never touched.
 #   pwsh -NoProfile -File pegasus\tools\hub-refresh-test.ps1      (needs pegasus.exe built, release)

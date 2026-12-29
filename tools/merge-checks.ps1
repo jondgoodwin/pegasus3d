@@ -3,9 +3,13 @@
 # tests are the ones its builder hands in, which the merge runs beside this. -Full adds the end-to-end scripts, the
 # conformance run and the island browser's build and checks, for a run of everything.
 # -Since runs only what covers the change since a git ref (the ref to the working tree, and the untracked files), as picked by
-# tools\pick-checks.ps1: nothing for documents, the changed worlds opened off screen, the test scripts that cover the change, a
-# changed program built and checked, a changed library's tests, the tests of the libraries that use it and the programs that
-# use it, and the default check above for anything else.
+# tools\pick-checks.ps1: nothing for documents, the worlds that use a changed world file opened off screen, the test scripts that
+# cover the change, a changed program built and checked, a changed library's tests, the tests of the libraries that use it and the
+# programs that use it, and the default check above for anything else.
+# A change of world files only (pegasus\worlds, pegasus\marketplace) compiles no Pegasus: the installed one (C:\src\pegasus-hub)
+# opens the worlds, and stands in pegasus\build\release for the test scripts when the tree has no build. It may be older than the
+# tree: what fails with it is tried again with this tree's own build, and that result counts. With none installed, Pegasus is built
+# as for any change.
 # The picked libraries' tests and the program builds run together, at most $env:PYTHON_CPU_COUNT / 2 at once (4 when it is
 # not set; a share of 2 runs them in turn), and -Full's ten end-to-end scripts run all together. In both, the first to
 # fail stops the others. Everything else runs one step at a time.
@@ -15,8 +19,7 @@
 #   -Full      also the end-to-end scripts, conformance and the island browser
 #   -Since     only what covers the change since this ref; not with -Full
 #   -List      with -Since: print the picks and stop
-# A world that is broken on purpose says in its first 10 lines what opening it gives, anything it does not name being 0:
-#   Opens with: <n> problems, <n> parts dropped, <n> parts left out, <n> refusals, <n> unread pictures
+# A world that is broken on purpose says so in its first 10 lines (tools\opened.ps1).
 # Exit 0 only if every step passed (2: the arguments, or git could not list the changes); stops at the first failure. Never refreshes
 # or touches the hub (C:\src\pegasus-hub), from any tree.
 # Never runs --xr or a window that needs a person; stops only the processes it started, by their ids (a step that outlives its
@@ -38,6 +41,7 @@ if ($Since) {
   $picks.Why | ForEach-Object { "  $_" }
   foreach ($t in $picks.ByHand) { "  by hand, not run: $t" }
   "  library tests: $($picks.Libs -join ', '); to build: $($picks.Build -join ', ');--checks: $($picks.Checks -join ', '); scripts: $($picks.Tests -join ', ')"
+  if ($picks.Installed) { '  world files only: the installed Pegasus opens them' }
   if ($List) { exit 0 }
 }
 if ($Compiler) { $env:CONE_ROOT = [IO.Path]::GetFullPath($Compiler).TrimEnd('\') }
@@ -58,6 +62,9 @@ $pegExe = "$tree\pegasus\build\release\pegasus.exe"
 $srvExe = "$tree\pegasusserver\build\release\pegasusserver.exe"
 $guideExe = if ($env:GUIDE_EXE) { $env:GUIDE_EXE } else { "$tree\guidebrowser\build\release\guidebrowser.exe" }
 $xrLoader = 'C:\src\openxr\openxr_loader_windows-1.1.65\x64\bin\openxr_loader.dll'
+$hub = 'C:\src\pegasus-hub'   # the installed Pegasus: read and run, never written
+$borrow = $picks -and $picks.Installed -and (Test-Path "$hub\pegasus.exe")
+if ($picks -and $picks.Installed -and -not $borrow -and ($picks.Worlds.Count -or $picks.Uses.Count)) { [void]$picks.Build.Add('pegasus') }
 $limitMin = 40       # no test step runs longer than this; it is stopped by its id (and its children) and fails
 $buildMin = 120      # a build from nothing under load took over 40 min (9 Dec)
 $t0 = Get-Date
@@ -116,7 +123,9 @@ function Complete-Step($s) {
 }
 # Start the steps in the order given, at most $AtOnce running, and wait for them all. The first that fails ends the run: the
 # others still running are stopped, and said to be, so that nobody reads them as failures.
-function Wait-Steps([object[]]$Steps, [int]$AtOnce) {
+# -May: a failure doesn't end the run, it sets $script:missed (for one step at a time)
+function Wait-Steps([object[]]$Steps, [int]$AtOnce, [switch]$May) {
+  $script:missed = $false
   $waiting = [Collections.Generic.List[object]]::new($Steps); $running = [Collections.Generic.List[object]]::new()
   try {
     while ($waiting.Count -or $running.Count) {
@@ -128,6 +137,7 @@ function Wait-Steps([object[]]$Steps, [int]$AtOnce) {
         $wrong = @(if ($s.Judge) { & $s.Judge $s.Log $s.Rc } elseif ($s.Rc -ne 0) { "exit $($s.Rc)" })
         if (-not $wrong) { continue }
         if ($s.Judge) { $wrong | ForEach-Object { "  $_" } }
+        if ($May) { "$($s.Name) failed with the installed Pegasus or an earlier build: building this tree's to try again"; $script:missed = $true; continue }
         foreach ($o in @($running)) {
           if (Test-Ended $o) { Complete-Step $o }
           else {
@@ -174,6 +184,8 @@ function Test-Opened([string]$World, [string]$Log, [int]$Rc) {
   $wrong
 }
 
+. "$PSScriptRoot\opened.ps1"   # what is wrong with a world's opening, and with directory.txt
+
 # How many steps run at once: decided here only. Builds and library tests keep processors busy: half the cores the caller was
 # given (loaded-run sets PYTHON_CPU_COUNT), at least 1; 4 when it says nothing. The end-to-end scripts mostly wait, so their
 # number does not follow the cores.
@@ -191,7 +203,9 @@ $group = @(foreach ($l in @(if ($picks) { $picks.Libs })) {
 # 1. builds (the build scripts' own settings; congo's exit code is the step's; no hub refresh). An up-to-date program is only checked.
 $checks = if ($picks) { $picks.Checks } else { 'pegasus', 'server' }
 $build = if ($picks) { $picks.Build } else { 'pegasus', 'server', 'accountservice' }
-if ('pegasus' -in $build) { $group += New-Step 'build-pegasus' $congo $py @($congo, 'build', '--release') "$tree\pegasus" }
+function New-PegasusBuild { New-Step 'build-pegasus' $congo $py @($congo, 'build', '--release') "$tree\pegasus" }
+function Add-Loader { if (Test-Path $xrLoader) { Copy-Item $xrLoader "$tree\pegasus\build\release\" -Force } }   # beside the exe, as pegasus\build.ps1 does
+if ('pegasus' -in $build) { $group += New-PegasusBuild }
 if ('server' -in $build) { $group += New-Step 'build-server' $congo $py @($congo, 'build', '--release') "$tree\pegasusserver" }
 if ($Full -or 'browser' -in $build) { $group += New-Step 'build-browser' $congo $py @($congo, 'build', '--release') "$tree\browser" }
 # (checkhashes.py checks this tree's own guide browser, so it is built even when GUIDE_EXE names another for conformance)
@@ -206,7 +220,7 @@ if ('accountservice' -in $build) { $group += New-Step 'build-accountservice' $co
 # When more than one builds at once, Pegasus's build, the longest, starts first.
 if ($buildsAtOnce -gt 1) { $group = @($group | Where-Object Name -eq 'build-pegasus') + @($group | Where-Object Name -ne 'build-pegasus') }
 if ($group) { Wait-Steps $group $buildsAtOnce }
-if ('pegasus' -in $build -and (Test-Path $xrLoader)) { Copy-Item $xrLoader "$tree\pegasus\build\release\" -Force }   # beside the exe, as pegasus\build.ps1 does
+if ('pegasus' -in $build) { Add-Loader }
 if ('server' -in $build -and (Test-Path $srvExe)) { Copy-Item $srvExe "$tree\pegasusserver\build\release\pegasus-server.exe" -Force }
 # 2. the programs' own checks, by exit code. The island browser's: any NO line, a timeout or a missing exe fails (the W389
 # ragdoll-landing exception is gone: the line passes on master, W535).
@@ -216,21 +230,53 @@ if ('pegasus' -in $checks) { Step 'checks-pegasus' $pegExe $pegExe @('--checks',
 if ('server' -in $checks) { Step 'checks-server' $srvExe $srvExe @('--checks') "$tree\pegasusserver" }
 if ('browser' -in $checks) { & $browserChecks }
 if ($picks) {
-  if ($picks.Worlds.Count) {
-    $person = $env:PEGASUS_BROWSER_FILE
-    . "$tree\pegasus\tools\testenv.ps1"   # the window stays away, and the person file is a scratch one
-    foreach ($w in $picks.Worlds) {
-      $shot = Join-Path $LogDir "open-$w.bmp"
-      Step "open-$w" $pegExe $pegExe @('--world', "worlds/$w.ddd", '--shot', "`"$shot`"", '--no-audio') "$tree\pegasus" { param($log, $rc) Test-Opened $w $log $rc }
-      Remove-Item -LiteralPath $shot -ErrorAction SilentlyContinue
+  if ($picks.Directory) {
+    $wrong = @(Test-Directory "$tree\pegasus")
+    if ($wrong) { $wrong | ForEach-Object { "  $_" }; Write-Output 'merge-checks: FAIL at directory'; exit 1 }
+    'directory.txt          ok'
+  }
+  # World files only ($borrow): the program is the installed one until something fails with it, then this tree's own, built.
+  # Worlds are opened from the hub even when the tree has a build: that build may be from any old commit, and the installed program
+  # is the one the world will be seen in. The test scripts take pegasus\build\release\pegasus.exe: a build the tree has is left for
+  # them; without one the installed program stands there for this run (congo always links anew, so it never takes it for its own).
+  $placed = @()
+  function Build-Instead {
+    Wait-Steps @(New-PegasusBuild) 1
+    Add-Loader
+    $script:borrow = $false; $script:placed = @()
+  }
+  try {
+    if ($picks.Worlds.Count) {
+      $person = $env:PEGASUS_BROWSER_FILE
+      . "$tree\pegasus\tools\testenv.ps1"   # the window stays away, and the person file is a scratch one
+      foreach ($w in $picks.Worlds) {
+        $name = $w -replace '^worlds/|\.ddd$' -replace '[\\/]', '-'
+        $shot = Join-Path $LogDir "open-$name.bmp"
+        $open = { param($exe) New-Step "open-$name" $exe $exe @('--world', $w, '--shot', "`"$shot`"", '--no-audio') "$tree\pegasus" { param($log, $rc) Test-Opened "$tree\pegasus\$w" $log $rc } }
+        $may = [bool]$borrow
+        Wait-Steps @(& $open $(if ($may) { "$hub\pegasus.exe" } else { $pegExe })) 1 -May:$may
+        if ($missed) { Build-Instead; Wait-Steps @(& $open $pegExe) 1 }
+        Remove-Item -LiteralPath $shot -ErrorAction SilentlyContinue
+      }
+      $env:PEGASUS_BROWSER_FILE = $person   # (each test script makes its own)
     }
-    $env:PEGASUS_BROWSER_FILE = $person   # (each test script makes its own)
-  }
-  foreach ($t in $picks.Tests) {
-    $f = Join-Path $tree $t
-    $run = if ($t -like '*.py') { $py, @("`"$f`"") } else { $pwsh, @('-NoProfile', '-File', "`"$f`"") }
-    Step ([IO.Path]::GetFileNameWithoutExtension($t)) $f $run[0] $run[1] $tree
-  }
+    if ($borrow -and $picks.Uses.Count -and -not (Test-Path $pegExe)) {
+      New-Item -ItemType Directory -Force (Split-Path $pegExe) | Out-Null
+      # (only what is missing: a dll congo put there is a link into its store, never to be written over)
+      foreach ($f in Get-ChildItem "$hub\*" -Include pegasus.exe, *.dll -File) {
+        $to = Join-Path (Split-Path $pegExe) $f.Name
+        if (-not (Test-Path $to)) { Copy-Item $f.FullName $to; $placed += $to }
+      }
+    }
+    foreach ($t in $picks.Tests) {
+      $f = Join-Path $tree $t
+      $run = if ($t -like '*.py') { $py, @("`"$f`"") } else { $pwsh, @('-NoProfile', '-File', "`"$f`"") }
+      $name = [IO.Path]::GetFileNameWithoutExtension($t)
+      $may = $borrow -and $picks.Uses.Contains($t)
+      Wait-Steps @(New-Step $name $f $run[0] $run[1] $tree) 1 -May:$may
+      if ($missed) { Build-Instead; Step $name $f $run[0] $run[1] $tree }
+    }
+  } finally { foreach ($f in $placed) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }
   if ($picks.Conformance.Count) {
     Step 'conformance' $guideExe $py (@('-I', "$tree\pegasus\tools\conformance.py", '--pegasus', $pegExe, '--guide', $guideExe) + @($picks.Conformance)) $tree
   }

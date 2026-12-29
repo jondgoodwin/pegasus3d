@@ -45,9 +45,9 @@ try { Copy-Item (Join-Path $fonts '*') (Join-Path $Hub 'fonts') -Force } catch {
 Write-Output "hub: $Hub refreshed ($($files.Count) files)"
 # W468: Find a world's list (worlds\directory.txt) and the worlds it names are found beside the executable, so the hub carries them too.
 # W653: and the marketplace beside them, which worlds import as ../../marketplace/... Added and overwritten, never deleted: the hub holds
-# worlds that master hasn't. A world changed in Pegasus is saved only in the hub, so a file whose content was never in the repository
-# is left as it is, and named.
+# worlds that master hasn't. A file changed in Pegasus (hub-edited.ps1) is left as it is, and named.
 $kept = @()
+. (Join-Path $PSScriptRoot 'hub-edited.ps1')
 foreach ($name in 'worlds', 'marketplace') {
   $from = Join-Path $Root "pegasus\$name"
   if (-not (Test-Path $from)) { continue }
@@ -56,9 +56,7 @@ foreach ($name in 'worlds', 'marketplace') {
     $to = Join-Path $Hub $rel
     if (Test-Path $to) {
       if ((Get-FileHash $to).Hash -eq (Get-FileHash $f.FullName).Hash) { continue }
-      $blob = git -C $Root hash-object "--path=pegasus/$($rel -replace '\\', '/')" $to
-      git -C $Root cat-file -e "$blob" 2>$null
-      if ($LASTEXITCODE -ne 0) { $kept += $rel; continue }
+      if (Test-HubEdited $Root $rel $to) { $kept += $rel; continue }
     }
     New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
     try { Copy-Item $f.FullName $to -Force } catch { Write-Output "hub: $rel NOT copied: $($_.Exception.Message)"; exit 1 }
