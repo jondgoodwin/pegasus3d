@@ -1,0 +1,130 @@
+//! The web client a Loader is given for a world's text at an address, the browser's and the server's alike.
+// An HTTPS client that is the Loader's own (Sim's connections are another's: asset traffic and state traffic never share one).
+// It is the `WebFetch` of `pegasuscore` (worldfetch.cone), a package of its own so that `pegasuscore` imports no http or tls.
+//
+// HTTPS. A URL is fetched with Cone's own `actorhttp` client, which speaks TLS (`tls`, the operating system's certificate verifier
+// and its trusted roots, the name checked) and offers HTTP/2 by ALPN, so one connection carries every file of a world; no transport
+// is written here. A certificate that does not verify refuses the fetch, and the refusal is said once. The one exception is a
+// TEST switch, the environment variable PEGASUS_TEST_TRUST_CA: a PEM file whose certificates are then the only roots trusted (the
+// name is still checked), so a self-signed certificate on loopback can be tried; it is named so and never on by default.
+//
+// REDIRECTS. The client follows none itself: each hop is judged here by `placeFrom`, as a path written at the address that
+// answered it, so a world from the web is not sent to this computer's disk or home network.
+
+mod webfetch;
+
+import actors;
+import stdio use *;
+import libc;
+import collections use *;
+import path use Path;
+import fs;
+import aio use IoLimits;
+import actorhttp use HttpClient;
+import httpclient;
+import http use Version;
+import tls;
+import time use Instant, Duration;
+import conescript use placeFrom;
+import pegasuscore use Fetched, WebFetch, FETCH_LIMIT_SECONDS, isUrl;
+
+// The most redirects followed for one file
+const REDIRECTS_MOST = 5usize;
+
+// The client a Loader fetches with: the standard one's settings, following no redirect, and with only the roots of the test
+// switch's PEM file trusted when it is set
+fn makeClient() HttpClient {
+  var cfg = httpclient.Config.make();
+  cfg.maxRedirects = 0u32;
+  let own = libc.getenv("PEGASUS_TEST_TRUST_CA");
+  if (own as usize) != 0usize {
+    match fs.readFile(&Path.from(String.fromCStr(cstr.fromPtr(own)).view())) {
+      case let Ok(pem) {
+        cfg.tlsConfig.verify = tls.Verifier.roots(pem.view());
+        cfg.tlsConfig.offline = true;
+        print <- "fetch: TEST SWITCH: trusting only the certificates of PEGASUS_TEST_TRUST_CA\n";
+      }
+      case let Err(e) {
+        print <- "fetch: PEGASUS_TEST_TRUST_CA cannot be read; the usual roots are used\n";
+      }
+    }
+  }
+  HttpClient.make(cfg, actorhttp.defaultMaxBody)
+}
+
+// The protocol that carried a response, in words
+fn versionWord(v: Version) &str {
+  if v == Version.Http3 { "HTTP/3" } else if v == Version.Http2 { "HTTP/2" } else { "HTTP/1.1" }
+}
+
+// True for a status that sends the client elsewhere
+fn isRedirect(status: u16) bool {
+  status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+/// The web client of a Loader: give one to `Loader` or `Fetcher`.
+pub actor HttpFetch {
+  client: HttpClient;
+  said: bool;                       // the protocol of the first answer was printed (once, for a run)
+  refused: bool;                    // a refusal by TLS (a certificate) was printed (once, for a run)
+
+  /// Makes a client.
+  pub fn init(self: &new) { *self = Self(makeClient(), false, false); }
+
+  /// The text at the address `loc`, with the address that finally answered; `ok` false: it could not be had. What went wrong
+  /// is said, unless `quiet`: a redirect refused and a certificate refused are said either way.
+  pub async fn get(self, loc: String, quiet: bool) Fetched {
+    var text = String();
+    var ok = false;
+    var current = loc;
+    var hops = 0usize;
+    let deadline = Instant.now() + Duration.fromSeconds(FETCH_LIMIT_SECONDS);
+    var going = true;
+    while going {
+      going = false;
+      let r = await client.getIn(current.view(), IoLimits.until(deadline));
+      match r {
+        case let Ok(res) {
+          if res.status == 200u16 {
+            text.append(res.body.view()); ok = true;
+            if !said {
+              said = true;
+              print <- "fetch: "; printStr(current.view()); print <- " answered over "; printStr(versionWord(res.version));
+              print <- if current.startsWith("https://") { " with TLS (certificate verified)\n" } else { " with no encryption\n" };
+            }
+          } else if isRedirect(res.status) {
+            var location = String();
+            match res.headers.get("location") {
+              case let Some(l) { location.appendBytes(l); }
+              case is None {}
+            }
+            if location.len() == 0usize || hops >= REDIRECTS_MOST {
+              print <- "fetch: "; printStr(current.view()); print <- " REFUSED: a redirect with no address, or more than 5 of them\n";
+            } else {
+              var next = placeFrom(current.view(), location.view(), "");
+              if next.why.len() > 0usize || !isUrl(next.at.view()) {
+                print <- "fetch: "; printStr(current.view()); print <- " REFUSED redirect to "; printStr(location.view());
+                print <- ": "; printStr(next.why.view()); print <- "\n";
+              } else {
+                current = next.at.clone();
+                hops = hops + 1usize;
+                going = true;
+              }
+            }
+          }
+          else if !quiet { print <- "fetch: "; printStr(current.view()); print <- " answered status "; print <- u64.from(res.status); print <- "\n"; }
+        }
+        case let Err(e) {
+          if e.failure.stage == httpclient.Stage.Tls {
+            if !refused {
+              refused = true;
+              print <- "fetch: "; printStr(current.view()); print <- " REFUSED: the server's certificate was not accepted: "; print <- e;
+              print <- ". Nothing is read from it, and no kept copy of this world is opened in its place (browser-arch, 28 Nov)\n";
+            }
+          } else if !quiet { print <- "fetch: "; printStr(current.view()); print <- " cannot be fetched: "; print <- e; print <- "\n"; }
+        }
+      }
+    }
+    Fetched(text, ok, current)
+  }
+}
