@@ -221,8 +221,11 @@ try {
   $back = Board-Now $join 'back'
   Say-Board 'after the restart' $back (Expected @(, $game[0]))
   Check 'after the restart from the store the held piece rests on its square (the board is the one move)' (Same $back (Expected @(, $game[0])))
-  $y = [regex]::Match((Get-Content (Get-ChildItem $tmp -Filter 'c-back-*.out' | Select-Object -Last 1).FullName -Raw), "pieces\.$([regex]::Escape($piece))\.body at \([-\d.]+, ([-\d.]+),").Groups[1].Value
-  Write-Output "   the client shows the piece's body at y $y"
+  # and at the height a moved piece rests at (the same piece in A's board before the kill), not still lifted
+  function Height-Of($tag) { [regex]::Match((Get-Content (Get-ChildItem $tmp -Filter "c-$tag-*.out" | Select-Object -Last 1).FullName -Raw), "pieces\.$([regex]::Escape($piece))\.body at \([-\d.]+, ([-\d.]+),").Groups[1].Value }
+  $y = Height-Of 'back'; $rest = Height-Of 'before'
+  Write-Output "   the client shows the piece's body at y $y (a moved piece rests at y $rest)"
+  Check 'after the restart from the store the held piece is down, at the height a moved piece rests at' ($y -ne '' -and $rest -ne '' -and [math]::Abs([double]$y - [double]$rest) -lt 0.01)
   Kill-Server $s
   $s = Start-Server $dir $udp $j4
   $c = Start-Client 'empty' ($join + @('--steps', '300', '--press-part', "120,squares.sq[44]"))   # a square clicked with nothing held
