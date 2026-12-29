@@ -1,3 +1,5 @@
+# Covers: pegasuscore/src/cards.cone, pegasus/src/playeractor.cone, pegasus/src/crossing.cone
+# Covers: pegasus/tools/fixtures/cards*.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # Portal cards (W198): crossing with a card, both ways, prepared and cold; the click, the reach and what pointing may prepare; the bound on
 # prepared worlds (W206). Serves a copy of worlds\
 # (cardshub.ddd with @PORT@ made the server's port, so its "Desert elsewhere" card is another origin: localhost, not 127.0.0.1) over https on
