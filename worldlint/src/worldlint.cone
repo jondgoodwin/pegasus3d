@@ -1,0 +1,979 @@
+// worldlint: a linter for ConeScript worlds. "worldlint [--since OLD] [--gap MM] WORLD", where WORLD is a file or an address.
+// It reads the world as Pegasus does, through the one Loader's `Fetcher.sourceOf` and `readImageOf`, opens no window, and tells,
+// one finding a line as FILE:LINE:COL: what is wrong:
+//   mistakes in the ConeScript (the world, what it imports, its state file), in Pegasus's words
+//   parts that cannot be built, and pictures that are missing or cannot be read
+//   flicker: two surfaces in the same place that look different
+// The last line is a summary. Exit code: 0 clean; 1 mistakes or parts not built; 3 flicker only; 2 the world could not be read, or
+// it was started wrongly. It assumes nothing about where it runs.
+//
+// FLICKER. The world's parts are built as the Loader's workers build them, and each pair of parts with faces that face the same
+// way (within 1 degree), lie within the gap of each other (1 mm unless --gap says), overlap by more than 4 cm2 and look different
+// (another material, another color, or a texture placed otherwise) is told, once for each way the faces face. The depth test picks
+// either of two such faces pixel by pixel, so they flicker as the eye moves. Faces that look the same can't be seen to swap. Faces
+// of one part count too. A pair nobody can see is let through by a line in the world's own file (or one it imports):
+// `// Hidden: partA / partB, why`. With --since OLD, a pair that OLD, an earlier copy of the world, has (the same two part names
+// and the same way) is not told; the summary counts those left out.
+// The island's land and sea and a heightfield's land have no mesh here (the browser makes theirs), so they are not looked at.
+mod worldlint;
+
+import stdio use *;
+import libc;
+import collections use *;
+import geomath use *;
+import mesh use Mesh;
+import conescript use *;
+import partbuild use *;
+import actors;
+import sync use Channel, Sender, Receiver;
+import pegasuscore use Fetcher, Fetched, WorldSource, ImageWorld, readImageOf, statePointerOf, stateFileOf, placeNamed, worldPlace, wholeAddress, isUrl, isManifest;
+import webfetch use HttpFetch;
+
+const DEFAULT_GAP: f64 = 0.001;           // the default gap, in metres
+const MIN_AREA: f64 = 0.0004;             // a place smaller than this, in square metres (4 cm2), is not told
+const MIN_POLY: f64 = 0.0000001;          // an overlap of two triangles smaller than this is rounding, not a surface
+const COS_SAME: f64 = 0.9998476951563913; // cos 1 degree
+const TOUCH: f64 = 0.001;                 // overlaps this near each other are one place
+const NEAR_TIE: f64 = 0.04;               // a normal this near a tie between axes is filed under each (1 degree moves less)
+const UV_SAME: f64 = 0.002;               // texture coordinates this near (in tiles) are the same
+const COLOR_SAME: f64 = 0.004;            // vertex colors this near are the same (about 1 part in 255)
+
+// ---- points, in f64: a world's parts stand hundreds of metres from its origin, where f32 rounds to tens of micrometres
+
+struct D3 {
+  x: f64;
+  y: f64;
+  z: f64;
+}
+
+fn add(a: D3, b: D3) D3 { D3(a.x + b.x, a.y + b.y, a.z + b.z) }
+fn sub(a: D3, b: D3) D3 { D3(a.x - b.x, a.y - b.y, a.z - b.z) }
+fn mul(a: D3, s: f64) D3 { D3(a.x * s, a.y * s, a.z * s) }
+fn dot(a: D3, b: D3) f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn cross(a: D3, b: D3) D3 { D3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+fn lesser(a: f64, b: f64) f64 { if a < b { a } else { b } }
+fn greater(a: f64, b: f64) f64 { if a > b { a } else { b } }
+fn absd(a: f64) f64 { if a < 0. { 0. - a } else { a } }
+fn low(a: D3, b: D3) D3 { D3(lesser(a.x, b.x), lesser(a.y, b.y), lesser(a.z, b.z)) }
+fn high(a: D3, b: D3) D3 { D3(greater(a.x, b.x), greater(a.y, b.y), greater(a.z, b.z)) }
+fn along(a: D3, axis: u32) f64 { if axis == 0u32 { a.x } else if axis == 1u32 { a.y } else { a.z } }
+
+// Whether the boxes (lo, hi) and (olo, ohi) come within 'pad' of each other
+fn boxesMeet(lo: D3, hi: D3, olo: D3, ohi: D3, pad: f64) bool {
+  lo.x <= ohi.x + pad && olo.x <= hi.x + pad && lo.y <= ohi.y + pad && olo.y <= hi.y + pad
+    && lo.z <= ohi.z + pad && olo.z <= hi.z + pad
+}
+
+// ---- the faces of a world
+
+// A part that has a mesh: its path, where it is written, and what it looks like
+struct Surface {
+  path: String;
+  at: Spot;
+  material: MaterialRec;
+  texKey: u64;           // textureKey of the material's texture
+  textured: bool;        // true when the uvs show: the material has a texture or a texture set
+}
+
+struct UV {
+  u: f64;
+  v: f64;
+}
+
+// One triangle, in the world
+struct Face {
+  part: u32;             // its Surface
+  a: D3;
+  b: D3;
+  c: D3;
+  n: D3;                 // unit, from its winding
+  lo: D3;
+  hi: D3;
+  ua: UV;
+  ub: UV;
+  uc: UV;
+  ca: Color;
+  cb: Color;
+  cc: Color;
+  colored: bool;         // the mesh has vertex colors
+}
+
+struct World {
+  parts: List[Surface];
+  faces: List[Face];
+}
+
+fn point(m: &Mat4, p: Vec3) D3 {
+  let x = f64.from(p.x);
+  let y = f64.from(p.y);
+  let z = f64.from(p.z);
+  D3(f64.from(m.m[0]) * x + f64.from(m.m[4]) * y + f64.from(m.m[8]) * z + f64.from(m.m[12]),
+     f64.from(m.m[1]) * x + f64.from(m.m[5]) * y + f64.from(m.m[9]) * z + f64.from(m.m[13]),
+     f64.from(m.m[2]) * x + f64.from(m.m[6]) * y + f64.from(m.m[10]) * z + f64.from(m.m[14]))
+}
+
+fn uvAt(m: &Mesh, i: usize) UV {
+  if i < m.uvs.len() { let t = *m.uvs[i]; UV(f64.from(t.x), f64.from(t.y)) } else { UV(0., 0.) }
+}
+
+fn colorAt(m: &Mesh, i: usize) Color {
+  if i < m.colors.len() { *m.colors[i] } else { Color(1., 1., 1., 1.) }
+}
+
+fn addFaces(world: &uni World, part: u32, m: &Mesh, place: &Mat4) {
+  let colored = m.colors.len() == m.positions.len() && m.colors.len() > 0usize;
+  var i = 0usize;
+  while i + 2usize < m.indices.len() {
+    let ia = usize.from(*m.indices[i]);
+    let ib = usize.from(*m.indices[i + 1usize]);
+    let ic = usize.from(*m.indices[i + 2usize]);
+    i = i + 3usize;
+    let a = point(place, *m.positions[ia]);
+    let b = point(place, *m.positions[ib]);
+    let c = point(place, *m.positions[ic]);
+    let n = cross(sub(b, a), sub(c, a));
+    let twice = dot(n, n).sqrt();
+    if twice < 2. * MIN_POLY { continue; }
+    world.faces.push(Face(part, a, b, c, mul(n, 1. / twice), low(a, low(b, c)), high(a, high(b, c)),
+      uvAt(m, ia), uvAt(m, ib), uvAt(m, ic), colorAt(m, ia), colorAt(m, ib), colorAt(m, ic), colored));
+  }
+}
+
+// The part's path: the names from the world's part down, joined by '.'
+fn pathOf(w: &Understood, slot: usize) String {
+  var names = List[String]();
+  var at = slot;
+  while at != 0usize { names.push(String.from(w.names.text(w.nodes[at].name))); at = w.nodes[at].parent; }
+  var out = String();
+  var n = names.len();
+  while n > 0usize {
+    n = n - 1usize;
+    out.append(names[n].view());
+    if n > 0usize { out.append("."); }
+  }
+  out
+}
+
+
+// Something that keeps a part from being built, or a picture from being shown, told at the line the part is written on
+struct Unbuilt {
+  at: Spot;
+  slot: usize;
+  message: String;
+}
+
+// The picture files a material names (colour, normal, ORM; "" for one not named), and the first part that shows them
+struct Pictures {
+  at: Spot;
+  slot: usize;
+  names: List[String];
+}
+
+// Every shape part's mesh, placed in the world as the loader places it (pegasuscore\src\worldimage.cone, fillImage). Only the
+// parts 'kept' (by slot) are looked at and told of: the others were left out for a mistake, which is told already
+fn buildWorld(w: &Understood, kept: &List[bool], world: &uni World, unbuilt: &uni List[Unbuilt], pictures: &uni List[Pictures]) {
+  var places = List[Mat4].withCapacity(w.nodes.len());
+  var s = 0usize;
+  while s < w.nodes.len() { places.push(Mat4.identity()); s = s + 1usize; }
+  match PartBuilder.make(w, toolImports(&w.vocab, &w.names)) {
+    case let Ok(made) {
+      var bld = made;
+      var i = 0usize;
+      while i < w.order.len() {
+        let slot = *w.order[i];
+        let kind = w.nodes[slot].kind;
+        i = i + 1usize;
+        if kind == Kind.Arrival { continue; }
+        var p = bld.buildPart(slot, kind);
+        if kind == Kind.Group || kind == Kind.Shape {
+          places.set(slot, *places[w.nodes[slot].parent] * p.placement);
+        }
+        if kind != Kind.Shape || !*kept[slot] { continue; }
+        let at = w.nodes[slot].at;
+        let path = pathOf(w, slot);
+        each note in &p.notes {
+          if note.view().startsWith("imageFile:") { unbuilt.push(Unbuilt(at, slot, note.clone())); continue; }
+          var said = String();
+          said <- "part '", path.view(), (if p.made { "': " } else { "' left out: " }), note.view();
+          unbuilt.push(Unbuilt(at, slot, said));
+        }
+        if !p.made && p.notes.len() == 0usize {
+          var said = String();
+          said <- "part '", path.view(), "' left out: its code was refused, or it makes no shape";
+          unbuilt.push(Unbuilt(at, slot, said));
+        }
+        if p.imageNames.len() > 0usize {
+          var have = false;
+          var k = 0usize;
+          while k < pictures.len() {
+            if pictures[k].names[0usize].view() == p.imageNames[0usize].view() && pictures[k].names[1usize].view() == p.imageNames[1usize].view()
+                && pictures[k].names[2usize].view() == p.imageNames[2usize].view() { have = true; }
+            k = k + 1usize;
+          }
+          if !have {
+            var names = List[String]();
+            each n in &p.imageNames { names.push(n.clone()); }
+            pictures.push(Pictures(at, slot, names));
+          }
+        }
+        if !p.made { continue; }
+        if p.island != ISLAND_NONE || p.land.nx > 0u32 { continue; }
+        let material = p.material;
+        let key = textureKey(&material.texture);
+        let textured = material.texture.kind != TEX_NONE || material.surface.setKey != 0u64;
+        let index = u32.from(world.parts.len());
+        world.parts.push(Surface(path, at, material, key, textured));
+        addFaces(&uni *world, index, &p.mesh, places[slot]);
+      }
+      let refused = bld.refusals();
+      var r = 0usize;
+      while r < refused.len() {
+        var said = String();
+        said <- "a unit of the world's code was refused and the parts that use it are left out: ", refused[r].what.view();
+        unbuilt.push(Unbuilt(Spot(1u32, 1u32, 0u32), 0usize, said));
+        r = r + 1usize;
+      }
+    }
+    case let Err(problems) {
+      each p in &problems {
+        var said = String();
+        said <- "the world's code was refused: ", p.what.view();
+        unbuilt.push(Unbuilt(Spot(1u32, 1u32, 0u32), 0usize, said));
+      }
+    }
+  }
+}
+
+// ---- reading
+
+// What was read of a world: what it is read from, and its state file
+struct Loaded {
+  ok: bool;                // false: the main file could not be had, or is a manifest ('why' says)
+  why: String;
+  world: String;           // the address it is read at
+  source: WorldSource;
+  state: String;           // the state file's text, "" for none
+  stateName: String;       // what its problems are told under, "" for none
+  wrong: List[String];     // what is wrong with the world's pointer to its state
+  notes: List[String];     // said on the error output, not findings
+}
+
+// Reads worlds by the Loader's own Fetcher. It never contacts a world's server: a world that names one is read with the state file
+// beside it, as a visitor's browser reads it
+actor Reader {
+  fetcher: Fetcher;
+
+  fn init(self: &new) { *self = Self(Fetcher(HttpFetch(true))); }
+
+  pub async fn read(self, asked: String, to: Sender[Loaded]) {
+    var world = wholeAddress(asked.view());
+    var wrong = List[String]();
+    var notes = List[String]();
+    var why = String();
+    if isManifest(world.view()) { why <- "is a manifest (.world), which worldlint does not read"; }
+    var one = Fetched(String(), false, String());
+    if why.len() == 0usize {
+      one = await fetcher.fetch(world.clone(), true);
+      if !one.ok { why <- "cannot be read"; }
+    }
+    if why.len() > 0usize {
+      _ = to.send(Loaded(false, why, world, WorldSource.one("", ""), String(), String(), wrong, notes));
+      return;
+    }
+    if isUrl(world.view()) { world = one.at.clone(); }    // (a redirected world's paths start from where it answered)
+    var text = String();
+    text <-> one.text;
+    var source = await fetcher.sourceOf(world.clone(), text, false);
+    let pointer = statePointerOf(source.files[0usize].text.view());
+    var state = String();
+    var label = String();
+    if pointer.bad.len() > 0usize { wrong.push(pointer.bad.clone()); }
+    else {
+      var named = String();
+      if pointer.file.len() > 0usize { named = pointer.file.clone(); }
+      else if pointer.server.len() > 0usize { named = stateFileOf(world.view()); }
+      var loc = String();
+      if named.len() > 0usize { loc = placeNamed(source.files[0usize].place.view(), named.view()); }
+      if loc.len() > 0usize {
+        let st = await fetcher.fetch(loc.clone(), true);
+        if st.ok {
+          state = st.text.clone();
+          label = loc.clone();
+          source.statePlace = st.at.clone();
+        } else {
+          var said = String();
+          said <- "the world has its state in ", loc.view(), ", which could not be fetched";
+          if pointer.server.len() > 0usize { notes.push(said); } else { wrong.push(said); }
+        }
+      }
+    }
+    _ = to.send(Loaded(true, why, world, source, state, label, wrong, notes));
+  }
+
+  // Why the picture 'name' of the world at 'world' cannot be shown, "" when it can
+  pub async fn picture(self, world: String, name: String, to: Sender[String]) {
+    let got = await fetcher.picture(world.clone(), name.clone(), true);
+    _ = to.send(got.why.clone());
+  }
+}
+
+// Asks for each picture, as the Loader makes a texture set: a set's files in turn, and the first that cannot be had is told
+fn checkPictures(reader: &Reader, world: &str, pictures: &List[Pictures], unbuilt: &uni List[Unbuilt]) {
+  var told = Dict[String, bool]();
+  var i = 0usize;
+  while i < pictures.len() {
+    var k = 0usize;
+    while k < 3usize {
+      let name = pictures[i].names[k].clone();
+      k = k + 1usize;
+      if name.len() == 0usize { continue; }
+      var toS: Sender[String];
+      var toR: Receiver[String];
+      toS, toR = Channel[String].make();
+      reader.picture(String.from(world), name.clone(), toS);
+      match toR.recv() {
+        case let Some(why) {
+          if why.len() > 0usize {
+            var said = String();
+            said <- "imageFile: ", name.view(), ": ", why.view();
+            if told.get(said.view()) is None {
+              told.insert(said.clone(), true);
+              unbuilt.push(Unbuilt(pictures[i].at, pictures[i].slot, said));
+            }
+            break;
+          }
+        }
+        case is None[String] {}
+      }
+    }
+    i = i + 1usize;
+  }
+}
+
+// ---- the pair test
+
+struct P2 {
+  x: f64;
+  y: f64;
+}
+
+// Keeps the part of the convex polygon 'poly' where k + kx x + ky y >= 0
+fn clip(poly: &List[P2], k: f64, kx: f64, ky: f64, out: &uni List[P2]) {
+  out.truncate(0usize);
+  let n = poly.len();
+  var i = 0usize;
+  while i < n {
+    let p = *poly[i];
+    let q = *poly[if i + 1usize == n { 0usize } else { i + 1usize }];
+    let hp = k + kx * p.x + ky * p.y;
+    let hq = k + kx * q.x + ky * q.y;
+    if hp >= 0. { out.push(p); }
+    if (hp >= 0.) != (hq >= 0.) {
+      let t = hp / (hp - hq);
+      out.push(P2(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t));
+    }
+    i = i + 1usize;
+  }
+}
+
+// Keeps the part of 'poly' left of the edge from e to f (inside a counter-clockwise triangle)
+fn clipEdge(poly: &List[P2], e: P2, f: P2, out: &uni List[P2]) {
+  let dx = f.x - e.x;
+  let dy = f.y - e.y;
+  clip(poly, dy * e.x - dx * e.y, 0. - dy, dx, &uni *out);
+}
+
+fn areaOf(poly: &List[P2]) f64 {
+  var twice = 0.;
+  let n = poly.len();
+  var i = 0usize;
+  while i < n {
+    let p = *poly[i];
+    let q = *poly[if i + 1usize == n { 0usize } else { i + 1usize }];
+    twice = twice + p.x * q.y - q.x * p.y;
+    i = i + 1usize;
+  }
+  twice * 0.5
+}
+
+// The weights of q in the triangle a b c
+struct Weights {
+  a: f64;
+  b: f64;
+  c: f64;
+}
+
+fn weights(q: P2, a: P2, b: P2, c: P2) Weights {
+  let d = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+  let wb = ((q.x - a.x) * (c.y - a.y) - (c.x - a.x) * (q.y - a.y)) / d;
+  let wc = ((b.x - a.x) * (q.y - a.y) - (q.x - a.x) * (b.y - a.y)) / d;
+  Weights(1. - wb - wc, wb, wc)
+}
+
+fn mixUv(f: &Face, w: Weights) UV {
+  UV(f.ua.u * w.a + f.ub.u * w.b + f.uc.u * w.c, f.ua.v * w.a + f.ub.v * w.b + f.uc.v * w.c)
+}
+
+fn colorsDiffer(a: &Face, wa: Weights, b: &Face, wb: Weights) bool {
+  let ar = f64.from(a.ca.red) * wa.a + f64.from(a.cb.red) * wa.b + f64.from(a.cc.red) * wa.c;
+  let ag = f64.from(a.ca.green) * wa.a + f64.from(a.cb.green) * wa.b + f64.from(a.cc.green) * wa.c;
+  let ab = f64.from(a.ca.blue) * wa.a + f64.from(a.cb.blue) * wa.b + f64.from(a.cc.blue) * wa.c;
+  let br = f64.from(b.ca.red) * wb.a + f64.from(b.cb.red) * wb.b + f64.from(b.cc.red) * wb.c;
+  let bg = f64.from(b.ca.green) * wb.a + f64.from(b.cb.green) * wb.b + f64.from(b.cc.green) * wb.c;
+  let bb = f64.from(b.ca.blue) * wb.a + f64.from(b.cb.blue) * wb.b + f64.from(b.cc.blue) * wb.c;
+  absd(ar - br) > COLOR_SAME || absd(ag - bg) > COLOR_SAME || absd(ab - bb) > COLOR_SAME
+}
+
+fn sameColor(a: Color, b: Color) bool { a.red == b.red && a.green == b.green && a.blue == b.blue && a.alpha == b.alpha }
+
+// Whether two parts' materials are one look, the texture's placing aside
+fn sameMaterial(a: &Surface, b: &Surface) bool {
+  let x = &a.material;
+  let y = &b.material;
+  sameColor(x.color, y.color) && x.physical == y.physical && x.roughness == y.roughness && x.metal == y.metal
+    && x.covers == y.covers && x.coat == y.coat && x.coatRoughness == y.coatRoughness && x.reflects == y.reflects
+    && sameColor(x.glow, y.glow) && x.lightLayers == y.lightLayers
+    && x.water.kind == y.water.kind && x.water.width == y.water.width && x.water.height == y.water.height
+    && x.water.speed == y.water.speed
+    && x.surface.setKey == y.surface.setKey && x.surface.tileMetres == y.surface.tileMetres && x.surface.cutoff == y.surface.cutoff
+    && x.surface.backlit == y.surface.backlit && x.surface.twoSided == y.surface.twoSided && x.surface.specular == y.surface.specular
+    && x.texture.kind == y.texture.kind && a.texKey == b.texKey
+}
+
+// Where two faces lie in the same place
+struct Hit {
+  pa: u32;          // the two parts, the lower first
+  pb: u32;
+  same: bool;       // they look the same there
+  area: f64;
+  gap: f64;         // the largest separation in it
+  at: D3;           // its middle
+  lo: D3;
+  hi: D3;
+  n: D3;
+}
+
+// The working storage of the pair test, kept from pair to pair
+struct Scratch {
+  one: List[P2];
+  two: List[P2];
+}
+
+// The overlap of the two faces within 'gap', pushed to 'hits' when there is one
+fn testPair(world: &World, fa: &Face, fb: &Face, gap: f64, scratch: &uni Scratch, hits: &uni List[Hit]) {
+  if dot(fa.n, fb.n) < COS_SAME { return; }
+  if !boxesMeet(fa.lo, fa.hi, fb.lo, fb.hi, gap + 0.000001) { return; }
+  // the plane of fa: origin its first corner, u along its first edge, v = n x u, so that fa is counter-clockwise in (u, v)
+  let o = fa.a;
+  let e = sub(fa.b, o);
+  let u = mul(e, 1. / dot(e, e).sqrt());
+  let v = cross(fa.n, u);
+  let a1 = P2(0., 0.);
+  let a2 = P2(dot(sub(fa.b, o), u), dot(sub(fa.b, o), v));
+  let a3 = P2(dot(sub(fa.c, o), u), dot(sub(fa.c, o), v));
+  let b1 = P2(dot(sub(fb.a, o), u), dot(sub(fb.a, o), v));
+  let b2 = P2(dot(sub(fb.b, o), u), dot(sub(fb.b, o), v));
+  let b3 = P2(dot(sub(fb.c, o), u), dot(sub(fb.c, o), v));
+  scratch.one.truncate(0usize);
+  scratch.one.push(b1); scratch.one.push(b2); scratch.one.push(b3);
+  clipEdge(&scratch.one, a1, a2, &uni scratch.two);
+  clipEdge(&scratch.two, a2, a3, &uni scratch.one);
+  clipEdge(&scratch.one, a3, a1, &uni scratch.two);
+  if scratch.two.len() < 3usize { return; }
+  // the height of fb's plane above fa's over (x, y): h = h0 + hx x + hy y; keep where |h| <= gap
+  let d = dot(fb.n, fa.n);
+  let h0 = (0. - dot(fb.n, sub(o, fb.a))) / d;
+  let hx = (0. - dot(fb.n, u)) / d;
+  let hy = (0. - dot(fb.n, v)) / d;
+  let within = gap + 0.000001;       // (a micrometre for rounding)
+  clip(&scratch.two, within - h0, 0. - hx, 0. - hy, &uni scratch.one);
+  clip(&scratch.one, within + h0, hx, hy, &uni scratch.two);
+  if scratch.two.len() < 3usize { return; }
+  let area = areaOf(&scratch.two);
+  if area < MIN_POLY { return; }
+
+  var pa = fa.part;
+  var pb = fb.part;
+  if pb < pa { pa = fb.part; pb = fa.part; }
+  let sa = &world.parts[usize.from(fa.part)];
+  let sb = &world.parts[usize.from(fb.part)];
+  var same = sameMaterial(sa, sb) && fa.colored == fb.colored;
+  var cx = 0.;
+  var cy = 0.;
+  var apart = 0.;
+  var lo = D3(1.0e30, 1.0e30, 1.0e30);
+  var hi = D3(-1.0e30, -1.0e30, -1.0e30);
+  var shiftU = 0.;           // the whole tiles between the two placings, which every corner must share
+  var shiftV = 0.;
+  var i = 0usize;
+  while i < scratch.two.len() {
+    let q = *scratch.two[i];
+    cx = cx + q.x;
+    cy = cy + q.y;
+    apart = greater(apart, absd(h0 + hx * q.x + hy * q.y));
+    let p = add(o, add(mul(u, q.x), mul(v, q.y)));
+    lo = low(lo, p);
+    hi = high(hi, p);
+    if same && (sa.textured || fa.colored) {
+      let wa = weights(q, a1, a2, a3);
+      let wb = weights(q, b1, b2, b3);
+      if fa.colored && colorsDiffer(fa, wa, fb, wb) { same = false; }
+      if sa.textured {
+        let ta = mixUv(fa, wa);
+        let tb = mixUv(fb, wb);
+        if i == 0usize { shiftU = (ta.u - tb.u).round(); shiftV = (ta.v - tb.v).round(); }
+        if absd(ta.u - tb.u - shiftU) > UV_SAME || absd(ta.v - tb.v - shiftV) > UV_SAME { same = false; }
+      }
+    }
+    i = i + 1usize;
+  }
+  let count = f64.from(scratch.two.len());
+  let at = add(o, add(mul(u, cx / count), mul(v, cy / count)));
+  hits.push(Hit(pa, pb, same, area, apart, at, lo, hi, fa.n));
+}
+
+// ---- the search: faces sorted by the plane they are in
+
+struct Entry {
+  from: f64;       // the face's lowest along the bucket's axis
+  face: u32;
+  buckets: u32;    // the buckets it is in, as bits
+}
+
+// Every pair of faces that could overlap is tested once. A face is filed under the axis its normal is most along and the way
+// it faces (6 buckets; under more than one near a tie), and each bucket is swept in the order of its faces' places along that axis:
+// faces in one plane stand together.
+fn search(world: &World, gap: f64, hits: &uni List[Hit]) {
+  var buckets = List[List[Entry]].withCapacity(6usize);
+  var b = 0u32;
+  while b < 6u32 { buckets.push(List[Entry]()); b = b + 1u32; }
+  var f = 0usize;
+  while f < world.faces.len() {
+    let face = world.faces[f];
+    let ax = absd(face.n.x);
+    let ay = absd(face.n.y);
+    let az = absd(face.n.z);
+    let most = greater(ax, greater(ay, az)) - NEAR_TIE;
+    var mask = 0u32;
+    var k = 0u32;
+    while k < 3u32 {
+      if absd(along(face.n, k)) >= most { mask = mask | (1u32 << (2u32 * k + (if along(face.n, k) < 0. { 1u32 } else { 0u32 }))); }
+      k = k + 1u32;
+    }
+    k = 0u32;
+    while k < 6u32 {
+      if (mask & (1u32 << k)) != 0u32 {
+        (&uni buckets.viewUni()[usize.from(k)]).push(Entry(along(face.lo, k / 2u32), u32.from(f), mask));
+      }
+      k = k + 1u32;
+    }
+    f = f + 1usize;
+  }
+  var scratch = Scratch(List[P2](), List[P2]());
+  b = 0u32;
+  while b < 6u32 {
+    let list = &uni buckets.viewUni()[usize.from(b)];
+    list.sortBy(fn(x: &Entry, y: &Entry) i32 { if x.from < y.from { -1i32 } else if x.from > y.from { 1i32 } else { 0i32 } });
+    let bit = 1u32 << b;
+    var i = 0usize;
+    while i < list.len() {
+      let first = *list[i];
+      let fa = world.faces[usize.from(first.face)];
+      let reach = along(fa.hi, b / 2u32) + gap + 0.000001;
+      var j = i + 1usize;
+      while j < list.len() && list[j].from <= reach {
+        let second = *list[j];
+        j = j + 1usize;
+        // a pair filed together in an earlier bucket was tested there
+        if (first.buckets & second.buckets & (bit - 1u32)) != 0u32 { continue; }
+        testPair(world, fa, world.faces[usize.from(second.face)], gap, &uni scratch, &uni *hits);
+      }
+      i = i + 1usize;
+    }
+    b = b + 1u32;
+  }
+}
+
+// ---- places: overlaps of the same two parts that touch
+
+struct Place {
+  pa: u32;
+  pb: u32;
+  same: bool;
+  area: f64;       // summed over the pairs of faces (where three faces lie together, each two of them count)
+  gap: f64;
+  at: D3;          // the middle of its largest overlap, and the way that faces
+  n: D3;
+  largest: f64;
+}
+
+fn rootOf(up: &uni List[u32], i: usize) usize {
+  var at = i;
+  while usize.from(*up[at]) != at {
+    up.set(at, *up[usize.from(*up[at])]);
+    at = usize.from(*up[at]);
+  }
+  at
+}
+
+fn pairKey(h: &Hit) u64 { (u64.from(h.pa) << 33u64) | (u64.from(h.pb) << 1u64) | (if h.same { 1u64 } else { 0u64 }) }
+
+// 'hits' sorted by pair and look, then by x; those of one pair that face the same way and touch are joined, and each group
+// told as a place of at least MIN_AREA
+fn places(hits: &uni List[Hit], out: &uni List[Place]) {
+  hits.sortBy(fn(x: &Hit, y: &Hit) i32 {
+    let kx = pairKey(x);
+    let ky = pairKey(y);
+    if kx < ky { -1i32 } else if kx > ky { 1i32 } else if x.lo.x < y.lo.x { -1i32 } else if x.lo.x > y.lo.x { 1i32 } else { 0i32 }
+  });
+  var up = List[u32].withCapacity(hits.len());
+  var i = 0usize;
+  while i < hits.len() { up.push(u32.from(i)); i = i + 1usize; }
+  i = 0usize;
+  while i < hits.len() {
+    let h = hits[i];
+    let key = pairKey(h);
+    var j = i + 1usize;
+    while j < hits.len() && pairKey(hits[j]) == key && hits[j].lo.x <= h.hi.x + TOUCH {
+      if dot(h.n, hits[j].n) >= COS_SAME && boxesMeet(h.lo, h.hi, hits[j].lo, hits[j].hi, TOUCH) {
+        let a = rootOf(&uni up, i);
+        let b = rootOf(&uni up, j);
+        if a != b { up.set(b, u32.from(a)); }
+      }
+      j = j + 1usize;
+    }
+    i = i + 1usize;
+  }
+  var found = List[Place]();
+  var index = List[u32].withCapacity(hits.len());   // by root: its place + 1
+  i = 0usize;
+  while i < hits.len() { index.push(0u32); i = i + 1usize; }
+  i = 0usize;
+  while i < hits.len() {
+    let h = hits[i];
+    let r = rootOf(&uni up, i);
+    if *index[r] == 0u32 {
+      found.push(Place(h.pa, h.pb, h.same, 0., 0., h.at, h.n, 0.));
+      index.set(r, u32.from(found.len()));
+    }
+    let p = &uni found.viewUni()[usize.from(*index[r]) - 1usize];
+    p.area = p.area + h.area;
+    p.gap = greater(p.gap, h.gap);
+    if h.area > p.largest { p.largest = h.area; p.at = h.at; p.n = h.n; }
+    i = i + 1usize;
+  }
+  i = 0usize;
+  while i < found.len() {
+    if found[i].area >= MIN_AREA { out.push(*found[i]); }
+    i = i + 1usize;
+  }
+}
+
+
+// ---- telling
+
+// 'x' with 'places' decimals, added to 'out'
+fn putFixed(out: &uni String, x: f64, places: u32) {
+  var scale = 1.;
+  var k = 0u32;
+  while k < places { scale = scale * 10.; k = k + 1u32; }
+  let units = (absd(x) * scale).round();
+  if x < 0. && units > 0. { out.append("-"); }
+  let whole = (units / scale).floor();
+  *out <- u64.from(whole);
+  if places == 0u32 { return; }
+  out.append(".");
+  let rest = u64.from(units - whole * scale);
+  var step = u64.from(scale) / 10u64;
+  while step > 0u64 { *out <- (rest / step) % 10u64; step = step / 10u64; }
+}
+
+// The way a face looks: an axis, or "sloped"
+fn wayOf(n: D3) String {
+  let ax = absd(n.x);
+  let ay = absd(n.y);
+  let az = absd(n.z);
+  let axis = if ax >= ay && ax >= az { 0u32 } else if ay >= az { 1u32 } else { 2u32 };
+  var out = String();
+  if absd(along(n, axis)) >= COS_SAME {
+    out.append(if along(n, axis) < 0. { "-" } else { "+" });
+    out.append(if axis == 0u32 { "x" } else if axis == 1u32 { "y" } else { "z" });
+  } else { out.append("sloped"); }
+  out
+}
+
+// Two parts' names in one order, joined as a Hidden line writes them
+fn pairNames(a: &str, b: &str) String {
+  var out = String();
+  if byteOrder(a, b) <= 0i32 { out <- a, " / ", b; } else { out <- b, " / ", a; }
+  out
+}
+
+fn byteOrder(a: &str, b: &str) i32 {
+  var i = 0usize;
+  while i < a.len() && i < b.len() {
+    if a[i] != b[i] { return if a[i] < b[i] { -1i32 } else { 1i32 }; }
+    i = i + 1usize;
+  }
+  if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+fn isBlank(c: u8) bool { c == ' ' || c == '\t' }
+
+// The word at *at, after blanks: up to a blank, a ',' or the line's end
+fn wordAt(b: &Array[u8], at: &uni usize) String {
+  var i = *at;
+  while i < b.len && isBlank(b[i]) { i = i + 1usize; }
+  var word = String();
+  while i < b.len && !isBlank(b[i]) && b[i] != ',' && b[i] != '\r' && b[i] != '\n' { word.appendByte(b[i]); i = i + 1usize; }
+  *at = i;
+  word
+}
+
+// Adds the pairs that the lines `// Hidden: partA / partB, why` of 'text' let through
+fn hiddenIn(text: &Array[u8], hidden: &uni Dict[String, bool]) {
+  let key: &Array[u8] = "Hidden:";
+  var i = 0usize;
+  while i + 2usize <= text.len {
+    if text[i] != '/' || text[i + 1usize] != '/' { i = i + 1usize; continue; }
+    var j = i + 2usize;
+    i = j;
+    while j < text.len && isBlank(text[j]) { j = j + 1usize; }
+    var k = 0usize;
+    while k < key.len && j + k < text.len && text[j + k] == key[k] { k = k + 1usize; }
+    if k < key.len { continue; }
+    var at = j + k;
+    let a = wordAt(text, &uni at);
+    while at < text.len && isBlank(text[at]) { at = at + 1usize; }
+    if at >= text.len || text[at] != '/' { continue; }
+    at = at + 1usize;
+    let b = wordAt(text, &uni at);
+    if a.len() > 0usize && b.len() > 0usize { hidden.insert(pairNames(a.view(), b.view()), true); }
+  }
+}
+
+// One pair of parts that flickers, facing one way
+struct Flicker {
+  key: String;       // the pair's names and the way, as --since compares them
+  pair: String;      // the pair's names, as a Hidden line writes them
+  at: Spot;          // where the first part is written
+  message: String;
+}
+
+// The largest place of each two parts and way, of those that look different
+fn flickerOf(world: &World, gap: f64) List[Flicker] {
+  var hits = List[Hit]();
+  search(world, gap, &uni hits);
+  var found = List[Place]();
+  places(&uni hits, &uni found);
+  var told = List[Place]();
+  each p in &found { if !p.same { told.push(*p); } }
+  told.sortBy(fn(a: &Place, b: &Place) i32 { if a.area > b.area { -1i32 } else if a.area < b.area { 1i32 } else { 0i32 } });
+  var seen = Dict[String, bool]();
+  var out = List[Flicker]();
+  each p in &told {
+    let a = &world.parts[usize.from(p.pa)];
+    let b = &world.parts[usize.from(p.pb)];
+    let pair = pairNames(a.path.view(), b.path.view());
+    let way = wayOf(p.n);
+    var key = String();
+    key <- pair.view(), " | ", way.view();
+    if seen.get(key.view()) is Some { continue; }
+    seen.insert(key.clone(), true);
+    var said = String();
+    said <- "flicker: ", a.path.view(), " / ", b.path.view(), ", both ";
+    if way.view() != "sloped" { said.append("facing "); }
+    said <- way.view(), ", ";
+    putFixed(&uni said, p.gap * 1000., 1u32);
+    said.append(" mm apart, ");
+    putFixed(&uni said, p.area * 10000., 0u32);
+    said.append(" cm2 at (");
+    putFixed(&uni said, p.at.x, 1u32);
+    said.append(", ");
+    putFixed(&uni said, p.at.y, 1u32);
+    said.append(", ");
+    putFixed(&uni said, p.at.z, 1u32);
+    said.append("): make one stand 5 mm to 2 cm proud of the other, or end it inside");
+    out.push(Flicker(key, pair, a.at, said));
+  }
+  out
+}
+
+// ---- one world
+
+// What was found in one world
+struct Examined {
+  ok: bool;                     // false: it could not be read ('why' says)
+  why: String;
+  names: List[String];          // its files' names, in the order read
+  partNames: List[String];      // the same, with one more for each further set a file is imported into
+  stateName: String;
+  problems: List[Problem];      // the mistakes
+  unbuilt: List[Unbuilt];
+  flicker: List[Flicker];
+  hidden: Dict[String, bool];
+}
+
+// Reads the world 'asked' and looks at it; its pictures are asked for when 'pictures' says so
+fn examine(reader: &Reader, asked: &str, gap: f64, pictures: bool) Examined {
+  var out = Examined(false, String(), List[String](), List[String](), String(), List[Problem](), List[Unbuilt](), List[Flicker](),
+    Dict[String, bool]());
+  var toS: Sender[Loaded];
+  var toR: Receiver[Loaded];
+  toS, toR = Channel[Loaded].make();
+  reader.read(String.from(asked), toS);
+  match toR.recv() {
+    case var Some(loaded) {
+      if !loaded.ok { out.why = loaded.why.clone(); return out; }
+      each n in &loaded.notes { eprint <- "worldlint: "; eprintStr(n.view()); eprint <- "\n"; }
+      out.ok = true;
+      out.names = loaded.source.names();
+      out.stateName = if loaded.stateName.len() > 0usize { loaded.stateName.clone() } else { out.names[0usize].clone() };
+      var image = readImageOf(loaded.world.view(), &loaded.source, loaded.state.view());
+      out.problems <-> image.problems;
+      each w in &loaded.wrong { out.problems.push(Problem(Spot(1u32, 1u32, 0u32), w.clone(), false)); }
+      each d in &image.dropped { eprint <- "worldlint: left out for a mistake: "; eprintStr(d.view()); eprint <- "\n"; }
+      each f in &loaded.source.files { hiddenIn(f.text.view(), &uni out.hidden); }
+      // (W587: a dependency loop refuses the whole world: nothing of it is built)
+      each p in &out.problems { if refusesWorld(p) { out.partNames = loaded.source.names(); return out; } }
+      // the second reading: the part builder needs what the image does not keep
+      // (as WorldSource.reading reads it; with imports the WorldFiles is kept, to name a further set of a file, W648)
+      var table = Names.standard();
+      let vocab = vocabulary(&uni table);
+      var files = WorldFiles.make(Names.standard());
+      var reading = if loaded.source.imports {
+        files = loaded.source.filesWith(table);
+        files.finish(vocab)
+      } else { loaded.source.reading(table, vocab) };
+      let w = &reading.understood;
+      var kept = List[bool].withCapacity(w.nodes.len());
+      var s = 0usize;
+      while s < w.nodes.len() { kept.push(false); s = s + 1usize; }
+      each p in &image.parts { kept.set(usize.from(p.slot), true); }
+      var world = World(List[Surface](), List[Face]());
+      var wanted = List[Pictures]();
+      buildWorld(w, &kept, &uni world, &uni out.unbuilt, &uni wanted);
+      if pictures { checkPictures(reader, loaded.world.view(), &wanted, &uni out.unbuilt); }
+      out.flicker = flickerOf(&world, gap);
+      // the files' names, with one more for each further set a file is imported into, as far as a line names one
+      out.partNames = loaded.source.names();
+      var most = 0u32;
+      each u in &out.unbuilt { if u.at.file != FILE_STATE && u.at.file > most { most = u.at.file; } }
+      each f in &out.flicker { if f.at.file != FILE_STATE && f.at.file > most { most = f.at.file; } }
+      while loaded.source.imports && out.partNames.len() <= usize.from(most) {
+        out.partNames.push(String.from(files.fileName(u32.from(out.partNames.len()))));
+      }
+    }
+    case is None[Loaded] { out.why <- "cannot be read"; }
+  }
+  out
+}
+
+// ---- the program
+
+// A number written as digits with at most one '.', or None
+fn numberOf(s: &str) Option[f64] {
+  let b: &Array[u8] = s;
+  var whole = 0.;
+  var scale = 0.;
+  var i = 0usize;
+  if b.len == 0usize { return None[f64]; }
+  while i < b.len {
+    if b[i] == '.' && scale == 0. { scale = 1.; }
+    else if b[i] >= '0' && b[i] <= '9' {
+      whole = whole * 10. + f64.from(b[i] - '0');
+      scale = scale * 10.;
+    } else { return None[f64]; }
+    i = i + 1usize;
+  }
+  Some[f64](if scale > 0. { whole / scale } else { whole })
+}
+
+const USAGE: &str = "usage: worldlint [--since OLD] [--gap MM] WORLD\n  WORLD       a world's file or address\n  --since OLD  an earlier copy of the world: only flicker it does not have is told\n  --gap MM    how near counts as the same place (default 1 mm)\n  exit code: 0 clean, 1 mistakes or parts not built, 3 flicker only, 2 the world could not be read or a wrong start\n";
+
+fn wrongStart() i32 {
+  eprintStr(USAGE);
+  2i32
+}
+
+fn cannotRead(name: &str, why: &str) i32 {
+  eprint <- "worldlint: "; eprintStr(name); eprint <- ": "; eprintStr(why); eprint <- "\n";
+  2i32
+}
+
+// "N things", with the word for one
+fn counted(out: &uni String, n: usize, one: &str, many: &str) {
+  *out <- u64.from(n), " ", (if n == 1usize { one } else { many });
+}
+
+fn main(argc: i32, argv: **u8) i32 {
+  var gap = DEFAULT_GAP;
+  var file = String();
+  var since = String();
+  var i = 1i32;
+  while i < argc {
+    let arg = cstr.fromPtr(*(argv + usize.from(u32.from(i))));
+    i = i + 1i32;
+    if arg.view() == "--help" { printStr(USAGE); return 0i32; }
+    if arg.view() == "--gap" || arg.view() == "--since" {
+      if i >= argc { return wrongStart(); }
+      let value = cstr.fromPtr(*(argv + usize.from(u32.from(i))));
+      i = i + 1i32;
+      if arg.view() == "--since" { since = String.from(value.view()); }
+      else {
+        match numberOf(value.view()) {
+          case let Some(mm) { gap = mm / 1000.; }
+          case is None { return wrongStart(); }
+        }
+      }
+    }
+    else if arg.view().startsWith("--") { return wrongStart(); }
+    else if file.len() == 0usize { file.append(arg.view()); }
+    else { return wrongStart(); }
+  }
+  if file.len() == 0usize { return wrongStart(); }
+
+  let reader = Reader();
+  var now = examine(&reader, file.view(), gap, true);
+  if !now.ok { return cannotRead(file.view(), now.why.view()); }
+  var old = Dict[String, bool]();
+  if since.len() > 0usize {
+    let before = examine(&reader, since.view(), gap, false);
+    if !before.ok { return cannotRead(since.view(), before.why.view()); }
+    each f in &before.flicker { old.insert(f.key.clone(), true); }
+  }
+
+  showProblemsOf(&now.names, now.stateName.view(), &now.problems);
+  var said = List[Problem]();
+  var parts = List[bool]();                       // by slot: a part with a line, counted once
+  var unbuiltParts = 0usize;
+  each u in &now.unbuilt {
+    said.push(Problem(u.at, u.message.clone(), true));
+    while parts.len() <= u.slot { parts.push(false); }
+    if !*parts[u.slot] { parts.set(u.slot, true); unbuiltParts = unbuiltParts + 1usize; }
+  }
+  showProblemsOf(&now.partNames, now.stateName.view(), &said);
+  var flicker = List[Problem]();
+  var leftOut = 0usize;
+  each f in &now.flicker {
+    if now.hidden.get(f.pair.view()) is Some { continue; }
+    if old.get(f.key.view()) is Some { leftOut = leftOut + 1usize; continue; }
+    flicker.push(Problem(f.at, f.message.clone(), false));
+  }
+  showProblemsOf(&now.partNames, now.stateName.view(), &flicker);
+
+  var line = String();
+  line <- "worldlint: ", file.view(), ": ";
+  if now.problems.len() == 0usize && unbuiltParts == 0usize && flicker.len() == 0usize { line.append("clean"); }
+  else {
+    counted(&uni line, now.problems.len(), "mistake", "mistakes");
+    line.append(", ");
+    counted(&uni line, unbuiltParts, "part not built", "parts not built");
+    line <- ", ", u64.from(flicker.len()), " flicker";
+  }
+  if leftOut > 0usize { line <- " (", u64.from(leftOut), " old flicker left out)"; }
+  line.append("\n");
+  printStr(line.view());
+
+  if now.problems.len() > 0usize || unbuiltParts > 0usize { 1i32 } else if flicker.len() > 0usize { 3i32 } else { 0i32 }
+}
