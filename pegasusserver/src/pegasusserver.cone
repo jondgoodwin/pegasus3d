@@ -3,9 +3,10 @@
 // It has no Render, Player, Audio, window, XR or GPU of its own: the Sim and the Loader are `pegasuscore`'s, the same code
 // the browser runs, and they send to a stand-in that takes everything and does nothing.
 //
-// A server reads its world from a folder deployed beside it (W160, `server.md` "Design choices"): no http, no tls (its package
-// imports neither). Clients fetch the world from its origin at --world-url, over https, and the server tells them that address
-// at the join; a client whose definition sum differs from the server's is refused, with the reason said on both sides.
+// A server reads its world as the browser does, by the one Loader: from a folder deployed beside it (W160, `server.md` "Design
+// choices"), from a file, or from a web address (`webfetch`); imports, designs and the state file follow. Clients fetch the world
+// from its origin at --world-url (or the address given to --world), over https, and the server tells them that address at the
+// join; a client whose definition sum differs from the server's is refused, with the reason said on both sides.
 //
 //   pegasus-server --port PORT --world-dir FOLDER --world-url URL [--steps N] [--loopback] [--until-empty] [--impair LOSS LATENCY JITTER]
 //                              serves the world named by the last part of URL (a file, or a manifest ending ".world") from FOLDER on
@@ -20,6 +21,8 @@
 //                              nothing is kept. A folder `journal` (W278's save, retired in W387) beside a FILE that does not
 //                              yet exist is read into it once and renamed `journal.migrated-<time>`; `--journal` is refused
 //   pegasus-server --port PORT --world FILE [...]     a world's file on this machine only (a local test; no address for clients)
+//   pegasus-server --port PORT --world ADDRESS [...]  the world at a web address, which is also what clients are told. It is not
+//                              watched: a restart takes the new files
 //   --account-keys FILE | --dev-names   (W336) one of the two is needed: the account service's public keys (people join by a signed
 //                              statement), or, for tests and local work, --dev-names (people join by any name). Neither: the server
 //                              refuses to start (exit 2)
@@ -44,6 +47,7 @@ import fs;
 import path use Path;
 import posix;
 import conescript use interpretUnlessAsked;
+import webfetch use HttpFetch;
 
 // Takes what Sim and the Loader send to a display and a sound, and drops it: a server draws and plays nothing
 actor Mute {
@@ -65,17 +69,6 @@ actor Mute {
   pub async fn stop(self) {}
 }
 
-// What a server's Loader asks for a world at an address: it takes none, the world is in the folder
-actor NoWeb {
-  asked: u64;
-
-  fn init(self: &new) { *self = Self(0u64); }
-  pub async fn get(self, loc: String, quiet: bool) Fetched {
-    print <- "pegasus-server: will not fetch "; printStr(loc.view()); print <- ": a server reads its world from a folder (--world-dir)\n";
-    Fetched(String(), false, String())
-  }
-}
-
 // One running copy of the world: its Sim and Loader, and where each says it has finished
 struct Instance {
   sim: Sim;
@@ -88,12 +81,6 @@ struct Instance {
 }
 
 fn startInstance(world: &str, publishAs: &str, steps: u64, port: u32, base: &Network, store: &str) Instance {
-  var keys = 0usize;
-  let text = readWorldNow(world);
-  if text.len() > 0usize {
-    let img = readImage(world, text.view());
-    keys = distinctKeys(&img);
-  }
   var netStart = NetStart.whole();
   netStart.role = SIM_SERVER;
   netStart.port = port;
@@ -137,7 +124,8 @@ fn startInstance(world: &str, publishAs: &str, steps: u64, port: u32, base: &Net
 
   let mute = Mute();
   // a server given --steps is a driven run, where a left-out part fails; a live server only says the count
-  let loader = Loader(mute, loaderS, u64.from(keys), false, mutantIs("unused-off-by-one"), true, NoWeb(), steps != 0u64, false);
+  // (how many keys the world makes is not counted beforehand: only the Loader reads the world's files)
+  let loader = Loader(mute, loaderS, 0u64, false, mutantIs("unused-off-by-one"), true, HttpFetch(), steps != 0u64, false);
   let sim = Sim(SIM_SERVER, mute, mute, loader, SimStart(moveR, lookR, drawnR, steps, 0u64, 0u64, finishedS, netStart, None[BrowserSink], 0u32, false), mutantIs("mutate-snapshot"));
   sim.run();
   loader.openWorld(String.from(world), sim, SIM_SERVER);
@@ -244,7 +232,7 @@ fn main(argc: i32, argv: **u8) i32 {
       net.jitter = u32.from(argNumber(*(argv + usize.from(a + 3))));
       a = a + 3;
     } else {
-      print <- "pegasus-server: unknown argument; use --port PORT --world-dir FOLDER --world-url URL [--steps N] [--loopback] [--until-empty] [--impair LOSS LATENCY JITTER] [--account-keys JWKS-FILE] [--world-id ID] [--allow-guests] [--dev-names], or --world FILE, or --checks\n";
+      print <- "pegasus-server: unknown argument; use --port PORT --world-dir FOLDER --world-url URL [--steps N] [--loopback] [--until-empty] [--impair LOSS LATENCY JITTER] [--account-keys JWKS-FILE] [--world-id ID] [--allow-guests] [--dev-names], or --world FILE-OR-ADDRESS, or --checks\n";
       return 2;
     }
     a = a + 1;
@@ -264,7 +252,7 @@ fn main(argc: i32, argv: **u8) i32 {
   }
   if net.accountKeys.len() == 0usize { print <- "pegasus-server: no account keys: people join by any name (--dev-names)\n"; }
 
-  // The world's place on this machine, and the name clients are told (empty: none, a world of this machine only)
+  // The world's place (a file on this machine, or a web address), and the name clients are told (empty: none, a world of this machine only)
   var place = String();
   var publishAs = String();
   if worldDir.len() > 0usize {
@@ -274,10 +262,10 @@ fn main(argc: i32, argv: **u8) i32 {
     place = inFolder(worldDir.view(), name.view());
     publishAs = worldUrl.clone();
   } else if worldFile.len() > 0usize {
-    if isUrl(worldFile.view()) { print <- "pegasus-server: --world takes a file; a server reads its world from a folder (--world-dir FOLDER --world-url ADDRESS)\n"; return 2; }
-    place = worldFile.clone();
+    place = wholeAddress(worldFile.view());         // (`file:` is the disk path it means)
+    if isUrl(place.view()) { publishAs = place.clone(); }
   } else {
-    print <- "pegasus-server: --world-dir FOLDER and --world-url ADDRESS (or --world FILE) are needed\n";
+    print <- "pegasus-server: --world-dir FOLDER and --world-url ADDRESS (or --world FILE-OR-ADDRESS) are needed\n";
     return 2;
   }
   // The server's key (made on the first start), for the world's manifest. A server serving only a file of this machine has no
@@ -294,8 +282,22 @@ fn main(argc: i32, argv: **u8) i32 {
     }
   }
   if isFolder(place.view()) { print <- "pegasus-server: a folder is not a world: serve the main file in it\n"; return 1; }
-  var text = readWorldNow(place.view());
-  if hasImports(text.view()) { print <- "pegasus-server: a world with imports is not served yet\n"; return 1; }
+  // The world's main file must be had before an instance starts, so that one that cannot be had ends the server. A file on disk
+  // is kept, to see it change; an address is not watched
+  let onDisk = !isUrl(place.view());
+  var text = String();
+  if onDisk { text = readWorldNow(place.view()); }
+  else {
+    var gotS: Sender[Fetched];
+    var gotR: Receiver[Fetched];
+    gotS, gotR = Channel[Fetched].make();
+    let first = Fetcher(HttpFetch());
+    first.textTo(place.clone(), gotS);
+    match gotR.recv() {
+      case let Some(got) { var answer = got; if answer.ok { text <-> answer.text; } }
+      case is None[Fetched] {}
+    }
+  }
   if text.len() == 0usize { print <- "pegasus-server: "; printStr(place.view()); print <- " cannot be read\n"; return 1; }
 
   var verdict = 0;
@@ -311,7 +313,7 @@ fn main(argc: i32, argv: **u8) i32 {
       match instances.viewUni()[newest].done.recvTimeout(Duration.fromMillis(1000i64)) {
         case let Some(v) { verdict = v; running = false; }
         case is None[i32] {
-          let now = readWorldNow(place.view());
+          let now = if onDisk { readWorldNow(place.view()) } else { String() };
           if now.len() > 0usize && now.view() != text.view() {
             if now.view() == pending.view() {
               text = now.clone();
