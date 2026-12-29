@@ -30,7 +30,70 @@ function Check([string]$What, [string[]]$Arguments, [int]$Code, [string[]]$Want)
 $end = 'make one stand 5 mm to 2 cm proud of the other, or end it inside'
 Push-Location (Join-Path $here 'tests')
 try {
-#CASES
+  $full = (Join-Path $here 'tests').Replace('\', '/')
+  # one flicker line: where the first part is written, the pair and way, the gap, the area and the point
+  function Flick([string]$At, [string]$Pair, [string]$Area, [string]$Point, [string]$Gap = '0.0') {
+    "${At}: flicker: $Pair, $Gap mm apart, $Area cm2 at ($Point): $end"
+  }
+
+  Check 'clean, with a piece in a subfolder and an item with its picture' @('clean/clean.ddd') 0 @('worldlint: clean/clean.ddd: clean')
+  Check 'mistakes in the main file, an imported file and the state file' @('mistakes/main.ddd') 1 @(
+    "wing.ddd:2:91: expected ',' or ')' in the call, not 'roughness'",
+    "mistakes/main.ddd:5:62: nothing named 'noSuchMaterial' is in reach here",
+    "$full/mistakes/main.state.ddd:2:15: no field or property named 'nothingHeld' is in reach here",
+    'worldlint: mistakes/main.ddd: 3 mistakes, 0 parts not built, 0 flicker')
+  Check 'a part that cannot be built' @('unbuilt.ddd') 1 @(
+    "unbuilt.ddd:4:3: part 'flat' left out: bevel: the width must be above 0",
+    'worldlint: unbuilt.ddd: 0 mistakes, 1 part not built, 0 flicker')
+  Check 'a missing picture' @('nopicture.ddd') 1 @(
+    'nopicture.ddd:2:3: imageFile: nothing.png: the file could not be fetched',
+    'worldlint: nopicture.ddd: 0 mistakes, 1 part not built, 0 flicker')
+  Check 'a missing import' @('noimport.ddd') 1 @(
+    "noimport.ddd:2:3: there is no file `"nothere`" to import: it would be $full/nothere.ddd",
+    'worldlint: noimport.ddd: 1 mistake, 0 parts not built, 0 flicker')
+
+  # boxes.ddd says each case's size. Told: the pairs that differ, largest first. Not told: one look (oneLook, alike), 5 mm apart,
+  # back to back, touching at an edge, 2 cm2.
+  $slope = Flick 'boxes.ddd:37:3' 'slopeRed / slopeBlue, both sloped' 5000 '80.8, 0.8, 0.4'
+  $shared = Flick 'boxes.ddd:13:3' 'sharedRed / sharedBlue, both facing +y' 4800 '0.4, 1.0, 0.7'
+  $moved = Flick 'boxes.ddd:31:3' 'movedA / movedB, both facing +y' 4800 '60.7, 1.0, 0.3'
+  $joined = Flick 'boxes.ddd:44:3' 'joined / joined, both facing +y' 4800 '90.6, 1.0, 0.7'
+  $side = Flick 'boxes.ddd:31:3' 'movedA / movedB, both facing -z' 3000 '60.5, 0.8, 0.0'
+  $apart = Flick 'boxes.ddd:19:3' 'apartRed / apartBlue, both facing +y' 4800 '20.4, 1.0, 0.7' '5.0'
+  Check 'flicker: the cases of boxes.ddd' @('boxes.ddd') 3 @($slope, $shared, $moved, $joined, $side,
+    'worldlint: boxes.ddd: 0 mistakes, 0 parts not built, 5 flicker')
+  Check '--gap 6 takes in the faces 5 mm apart' @('--gap', '6', 'boxes.ddd') 3 @($slope, $shared, $apart, $moved, $joined, $side,
+    'worldlint: boxes.ddd: 0 mistakes, 0 parts not built, 6 flicker')
+
+  Check 'a hidden pair, said in an imported file' @('hidden.ddd') 0 @('worldlint: hidden.ddd: clean')
+  Check '--since leaves out an old pair and tells a new one' @('--since', 'since/old.ddd', 'since/new.ddd') 3 @(
+    (Flick 'since/new.ddd:6:3' 'newRed / newBlue, both facing +y' 2500 '4.9, 1.0, 0.1'),
+    'worldlint: since/new.ddd: 0 mistakes, 0 parts not built, 1 flicker (1 old flicker left out)')
+
+  # by address, from worldserve.py on this computer
+  $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+  $listener.Start(); $port = $listener.LocalEndpoint.Port; $listener.Stop()
+  $log = Join-Path ([IO.Path]::GetTempPath()) "worldlint-test-$PID"
+  $server = Start-Process python -PassThru -NoNewWindow -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err" `
+    -ArgumentList '-u', "`"$(Join-Path $root 'pegasus\tools\worldserve.py')`"", "`"$(Join-Path $here 'tests')`"", '--port', $port
+  try {
+    for ($i = 0; $i -lt 100 -and -not (Select-String -Path "$log.out" -Pattern 'serving' -Quiet -ErrorAction SilentlyContinue); $i++) {
+      Start-Sleep -Milliseconds 100
+    }
+    $web = "http://127.0.0.1:$port/web"
+    Check 'a world by address, with an import' @("$web/web.ddd") 0 @("worldlint: $web/web.ddd: clean")
+    Check 'a web world naming files on the disk is refused' @("$web/disk.ddd") 1 @(
+      "$web/disk.ddd:2:3: `"C:/Windows/win.ini`" is refused: a file from the web cannot name a file on this computer",
+      "$web/disk.ddd:4:28: `"C:/Windows/nothing.png`" is refused: a file from the web cannot name a file on this computer",
+      "worldlint: $web/disk.ddd: 2 mistakes, 0 parts not built, 0 flicker")
+  } finally {
+    Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+    $server.WaitForExit()
+    Remove-Item "$log.out", "$log.err" -ErrorAction SilentlyContinue
+  }
+
+  Check 'a file that is not there' @('nothere.ddd') 2 @()
+  Check 'no arguments, the usage on the error output' @() 2 @()
 } finally { Pop-Location }
 
 Write-Host ('{0:0.0} s after the build' -f $timer.Elapsed.TotalSeconds)
