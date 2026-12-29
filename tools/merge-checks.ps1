@@ -160,31 +160,7 @@ function Step([string]$Name, [string]$Needs, [string]$Prog, [string[]]$ArgList, 
   Wait-Steps @(New-Step $Name $Needs $Prog $ArgList $Cwd $Judge) 1
 }
 
-# What is wrong with a world's opening (nothing: it is clean, or as the world says it opens).
-function Test-Opened([string]$World, [string]$Log, [int]$Rc) {
-  $head = (Get-Content -LiteralPath "$tree\pegasus\worlds\$World.ddd" -TotalCount 10) -join "`n"
-  $said = if ($head -match 'Opens with:(.*)') { $Matches[1] } else { '' }
-  $text = @(Get-Content -LiteralPath $Log)
-  $all = $text -join "`n"
-  $got = @{ 'unread pictures' = @($text -match '^loader: imageFile: ').Count }
-  if ($all -match ' (\d+) problems, (\d+) parts dropped') { $got['problems'] = [int]$Matches[1]; $got['parts dropped'] = [int]$Matches[2] }
-  if ($all -match 'after the builds: (\d+) parts left out, (\d+) refusals') { $got['parts left out'] = [int]$Matches[1]; $got['refusals'] = [int]$Matches[2] }
-  $wrong = @()
-  foreach ($k in 'problems', 'parts dropped', 'parts left out', 'refusals', 'unread pictures') {
-    $want = if ($said -match "(\d+) $k") { [int]$Matches[1] } else { 0 }
-    if (-not $got.ContainsKey($k)) { $wrong += "the log has no count of $k" } elseif ($got[$k] -ne $want) { $wrong += "${k}: $($got[$k]), expected $want" }
-  }
-  # parts left out fail the program's own checks, so it then ends with 1
-  $wantRc = if ($said -match '[1-9]\d* parts left out') { 1 } else { 0 }
-  if ($Rc -ne $wantRc) { $wrong += "pegasus exited $Rc, expected $wantRc" }
-  # other files it could not read (a portal card's missing preview picture is only noted: the card still works)
-  if ($said -notmatch '[1-9]\d* unread pictures') { $wrong += @($text -match '^loader: .*( cannot be opened| is not a WAV file)' -notmatch '\.preview\.png cannot') }
-  if ($wrong) { $wrong += @($text -match '^[^\s:][^:]*\.ddd:\d+:\d+: |^loader: imageFile: ') }
-  $text -match '\.preview\.png cannot be opened' | ForEach-Object { "note: $_" } | Write-Host
-  $wrong
-}
-
-. "$PSScriptRoot\opened.ps1"   # what is wrong with a world's opening, and with directory.txt
+. "$PSScriptRoot\opened.ps1"  # what is wrong with a world's opening, and with directory.txt
 
 # How many steps run at once: decided here only. Builds and library tests keep processors busy: half the cores the caller was
 # given (loaded-run sets PYTHON_CPU_COUNT), at least 1; 4 when it says nothing. The end-to-end scripts mostly wait, so their

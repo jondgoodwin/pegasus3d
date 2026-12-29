@@ -1,4 +1,5 @@
 # Covers: tools/samesurface/*, pegasus/worlds/*, pegasus/marketplace/lighthouses/*, pegasus/marketplace/outdoors/*
+# By hand: it compiles tools\samesurface and reads every world, so one world's old patch would stop every other world's change
 # W675: no visible pair of surfaces of our worlds lies in the same place. tools\samesurface reads each world under pegasus\worlds;
 # every pair it lists (by the two parts and the way the face looks) must be in fixtures\samesurface\hidden.txt, which holds only
 # pairs a visitor cannot see (a world not named there must list nothing). A new one is a patch that flickers: move or shorten one of the two by 5 mm to 2 cm (worlds-and-scenes.md,
