@@ -1,3 +1,4 @@
+# Covers: pegasusserver/src/pegasusserver.cone, pegasuscore/src/simactor.cone, pegasuscore/src/netplay.cone, pegasus/tools/fixtures/first.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # A server that reads its world from a folder (W160), end to end on loopback. Run from anywhere:  pwsh tools\folder-test.ps1 [-Url ADDRESS]
 # The folder is pegasus\tools\fixtures; clients fetch the world from -Url (default: the folder itself, served on loopback), over https:
 # 1. the folder-served server: a client with no copy of the world (--world-from-server) is told the address, fetches from there,

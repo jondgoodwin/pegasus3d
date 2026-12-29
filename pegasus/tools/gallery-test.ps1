@@ -1,4 +1,5 @@
-# Covers: pegasus/worlds/gallery.ddd, pegasus/worlds/gallery.state.ddd
+# Covers: pegasus/worlds/gallery.ddd, pegasus/worlds/gallery.state.ddd, pegasuscore/src/simactor.cone, pegasuscore/src/netplay.cone
+# Covers: pegasus/tools/fixtures/portala.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # The boids shooting gallery (W228), a world run by pegasus-server that keeps what you did, end to end on loopback.
 #   pwsh tools\gallery-test.ps1 [-Mutant NAME]
 # The worlds are made in a temp folder: gallerya (portala.ddd, a local world with a door to galleryg) and galleryg (gallery.ddd,

@@ -1,4 +1,5 @@
-# Covers: pegasus/src/chrome.cone, pegasus/src/menuscreens.cone, pegasus/src/webfetch.cone, pegasuscore/src/worldfetch.cone, pegasus/src/theme.cone, pegasus/src/drive.cone
+# Covers: pegasus/src/chrome.cone, pegasus/src/menuscreens.cone, webfetch/src/webfetch.cone, pegasuscore/src/worldfetch.cone, pegasus/src/theme.cone, pegasus/src/drive.cone, pegasus/src/playeractor.cone
+# Covers: pegasus/tools/drive-lib.ps1, pegasus/tools/drive/showcase.drive, pegasus/tools/drive/home.drive, pegasus/tools/drive/typed-*.drive, pegasus/tools/drive/local-door*.drive, pegasus/tools/fixtures/first.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # W628: the menu's cards open their worlds wherever Pegasus was started (pegasus.exe), and a full path typed in the address field opens that world.
 # The start folder is empty (no worlds in it); the web world is served by worldserve.py over https with a throwaway certificate.
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\drive-address-test.ps1 [-Mutants]

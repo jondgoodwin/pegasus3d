@@ -1,4 +1,5 @@
-# Covers: pegasus/src/strip.cone, pegasus/src/inputmap.cone, pegasus/src/surface.cone, pegasus/src/theme.cone, pegasus/src/drive.cone
+# Covers: pegasus/src/strip.cone, pegasus/src/inputmap.cone, pegasus/src/surface.cone, pegasus/src/theme.cone, pegasus/src/drive.cone, pegasus/src/pegasus.cone
+# Covers: pegasus/tools/drive-lib.ps1, pegasus/tools/drive/click.drive, pegasus/tools/drive/esc.drive, pegasus/tools/drive/fullview.drive, pegasus/tools/drive/look.drive, pegasus/tools/drive/reserved.drive, pegasus/tools/fixtures/clicks*.ddd, pegasus/tools/fixtures/first.ddd
 # W333: the shell driven in real windows (pegasus.exe): full view, Esc, the right-drag look, the cursor's click, the reserved inputs.
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\drive-shell-test.ps1 [-Mutants]
 # -Mutants adds the runs broken on purpose (pointer-captured, pick-centre), which the test must see. A merge does not run them: whoever
