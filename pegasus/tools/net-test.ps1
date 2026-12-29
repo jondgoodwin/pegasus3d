@@ -3,7 +3,9 @@ param([string]$Scenario = "loop", [string]$World = "tools\fixtures\first.ddd", [
 # -NoCache (NB7): no mesh cache, so each client builds every part itself (with PEGASUS_NATIVE=1, as native code) instead of reading what
 # the server's or another client's build left. PEGASUS_NATIVE and PEGASUS_MESH_HASHES in the environment reach every process.
 # run (W635): A walks, runs, walks and runs (PEGASUS_RUN_AT) with packets lost, B only walks; A's prediction must agree with the server
-# and it must be corrected no more often than B. The mutant server-ignores-run (PEGASUS_MUTANT) must fail it. Exit 1 when the check fails.
+# and it must be corrected no more often than B. The mutant server-ignores-run (PEGASUS_MUTANT) must fail it.
+# The script exits 1 on any DIFFER, and when a client of the scenario never got as far as comparing: its part hashes and its prediction
+# both checked against the server and found "ok" (refuse: the client's REFUSED line instead).
 # The server is pegasus-server (W149; ..\..\pegasusserver\build.ps1 builds it); -ServerExe names another (a pegasus.exe is run as `--serve`, the old way)
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $pg = Split-Path -Parent $here
@@ -26,6 +28,9 @@ function Start-P($name, $argv) {
   $script:procs += $p
   $p
 }
+$bad = 0   # checks that did not hold
+function Verdict([string]$line, $ok) { if (-not $ok) { $script:bad++ }; Write-Host "${line}: $(if ($ok) { 'MATCH' } else { 'DIFFER' })" }
+function Said($name, $pattern) { [bool](Select-String -Path "$out\$name.log" -Pattern $pattern -Quiet -ErrorAction SilentlyContinue) }
 function Wait-Line($file, $pattern, $secs) {
   $end = (Get-Date).AddSeconds($secs)
   while ((Get-Date) -lt $end) {
@@ -152,7 +157,7 @@ if ($Scenario -like "glide*") {
     $got = @(Get-Content "$out\$n.log" -ErrorAction SilentlyContinue | Select-String -Pattern "^net client: person \d+ final part (.*)$" | ForEach-Object { $_.Matches[0].Groups[1].Value })
     if ($n -eq "clientC") { continue }
     $same = ($got.Count -eq $srvParts.Count) -and (($got -join "|") -eq ($srvParts -join "|"))
-    Write-Host "GLIDE-CHECK $n final parts [$($got -join '; ')] vs server [$($srvParts -join '; ')]: $(if ($same) { 'MATCH' } else { 'DIFFER' })"
+    Verdict "GLIDE-CHECK $n final parts [$($got -join '; ')] vs server [$($srvParts -join '; ')]" ($same -and $srvParts.Count -gt 0)
   }
 }
 # light scenario (W142): the server changes the sun's lux at its step 400; each client's Render must end with the server's light
@@ -165,7 +170,8 @@ if ($Scenario -eq "light") {
     $lux = [regex]::Match($srvLight.Groups[1].Value, "lux ([\d.]+)").Groups[1].Value
     $rlux = [regex]::Match($r.Groups[1].Value, "lux ([\d.]+)").Groups[1].Value
     $slux = [regex]::Match($s.Groups[1].Value, "lux ([\d.]+)").Groups[1].Value
-    Write-Host "LIGHT-CHECK $n render: $($r.Groups[1].Value) | sim: $($s.Groups[1].Value): $(if (($lux -eq $rlux) -and ($lux -eq $slux)) { 'MATCH' } else { 'DIFFER' })"
+    # 25000 is what the server changed the sun to: all three still at the old light would agree too
+    Verdict "LIGHT-CHECK $n render: $($r.Groups[1].Value) | sim: $($s.Groups[1].Value)" (($lux -eq "25000.000") -and ($lux -eq $rlux) -and ($lux -eq $slux))
   }
 }
 # lamp scenario (W145, W152): lamp.ddd's `near` lives on the client (`lives: client`, derived from `me`), so each client runs the derive
@@ -177,14 +183,14 @@ if ($Scenario -eq "solid") {
   $sf = [regex]::Match((Get-Content "$out\server.log" | Select-String -Pattern "person 1 left: .* feet (\([^)]*\))").Line, "feet (\([^)]*\))").Groups[1].Value
   $cf = [regex]::Match((Get-Content "$out\clientA.log" | Select-String -Pattern "final feet (\([^)]*\))").Line, "final feet (\([^)]*\))").Groups[1].Value
   $z = [double](($sf.Trim("()") -split ",")[2])
-  Write-Host "SOLID-CHECK $Tag server feet $sf, client feet $cf, stopped by the part (a free walk ends at z 496.2, the part's face is at 497.8): $(if (($sf -eq $cf) -and (($Tag -eq 'free') -or ($z -gt 497.8))) { 'MATCH' } else { 'DIFFER' })"
+  Verdict "SOLID-CHECK $Tag server feet $sf, client feet $cf, stopped by the part (a free walk ends at z 496.2, the part's face is at 497.8)" (($sf -ne "") -and ($sf -eq $cf) -and (($Tag -eq 'free') -or ($z -gt 497.8)))
 }
 if ($Scenario -eq "lamp") {
   $srvLamp = (Get-Content "$out\server.log" | Select-String -Pattern "^sim: light: .*?(\d+) lamps \(first ([\d.]+) cd\)").Matches | Select-Object -First 1
   $cd = $srvLamp.Groups[2].Value
   $sch = [regex]::Match((Get-Content "$out\server.log" | Select-String -Pattern "^sim: light: .* (\d+) look changes").Line, "(\d+) look changes").Groups[1].Value
   $stints = (Get-Content "$out\server.log" | Select-String -Pattern 'tint set to').Count
-  Write-Host "LAMP-CHECK server: lamp $cd cd, $stints tint changes, $sch look changes: $(if (([double]$cd -eq 400) -and ($stints -eq 0) -and ($sch -eq '0')) { 'MATCH' } else { 'DIFFER' })"
+  Verdict "LAMP-CHECK server: lamp $cd cd, $stints tint changes, $sch look changes" (([double]$cd -eq 400) -and ($stints -eq 0) -and ($sch -eq '0'))
   foreach ($n in @(@("clientA", "400", 2), @("clientB", "0", 1))) {
     $name = $n[0]; $want = $n[1]; $wantChanges = $n[2]
     $r = (Get-Content "$out\$name.log" -ErrorAction SilentlyContinue | Select-String -Pattern "^render: light: .*?\(first ([\d.]+) cd\)").Matches | Select-Object -First 1
@@ -192,7 +198,7 @@ if ($Scenario -eq "lamp") {
     $ch = [regex]::Match((Get-Content "$out\$name.log" | Select-String -Pattern "^sim: light: .* (\d+) look changes").Line, "(\d+) look changes").Groups[1].Value
     $hash = (Get-Content "$out\$name.log" | Select-String -Pattern "^check part hashes: .*differed: ok").Count
     $good = ([double]$r.Groups[1].Value -eq [double]$want) -and ([double]$s.Groups[1].Value -eq [double]$want) -and ($ch -eq "$wantChanges") -and ($hash -eq 1)
-    Write-Host "LAMP-CHECK $name render $($r.Groups[1].Value) cd | sim $($s.Groups[1].Value) cd, $ch look changes, part hashes $(if ($hash -eq 1) { 'match' } else { 'DIFFER' }) (wanted $want cd, $wantChanges changes): $(if ($good) { 'MATCH' } else { 'DIFFER' })"
+    Verdict "LAMP-CHECK $name render $($r.Groups[1].Value) cd | sim $($s.Groups[1].Value) cd, $ch look changes, part hashes $(if ($hash -eq 1) { 'match' } else { 'DIFFER' }) (wanted $want cd, $wantChanges changes)" $good
   }
 }
 Remove-Item -Recurse -Force $cacheDir -ErrorAction SilentlyContinue
@@ -203,6 +209,27 @@ if ($Scenario -eq "run") {
     $said[$n] = (Get-Content "$out\$n.log" -ErrorAction SilentlyContinue | Select-String -Pattern "^check prediction: .*?(\d+) corrections.*: (ok|FAILED)$").Matches | Select-Object -First 1
   }
   $good = $said.clientA -and $said.clientB -and ($said.clientA.Groups[2].Value -eq "ok") -and ([int]$said.clientA.Groups[1].Value -le [int]$said.clientB.Groups[1].Value)
-  Write-Host "RUN-CHECK runner $($said.clientA.Groups[1].Value) corrections, walker $($said.clientB.Groups[1].Value): $(if ($good) { 'MATCH' } else { 'DIFFER' })"
-  if (-not $good) { exit 1 }
+  Verdict "RUN-CHECK runner $($said.clientA.Groups[1].Value) corrections, walker $($said.clientB.Groups[1].Value)" $good
 }
+# Did the comparisons happen? A client that crashed, was refused or never joined prints no DIFFER
+$compared = switch ($Scenario) {
+  "avatar" { "clientA" }
+  "solid" { "clientA" }
+  "rejoin" { "clientA1", "clientA2" }
+  "crowd" { "A", "B", "C", "D", "E", "F", "G", "H" | ForEach-Object { "client$_" } }
+  "refuse" { }
+  default { "clientA", "clientB" }
+}
+foreach ($n in $compared) {
+  if (-not (Said $n '^check part hashes: [1-9]\d* shared snapshots compared, 0 differed: ok$')) { Write-Host "FAIL ${n}: its part hashes were not compared with the server's and found the same"; $bad++ }
+  if (-not (Said $n '^check prediction: .*: ok$')) { Write-Host "FAIL ${n}: its prediction was not checked against the server and found ok"; $bad++ }
+}
+if ($Scenario -eq "fly" -and -not (Said "clientA" '^check fly: .*: ok$')) { Write-Host "FAIL clientA: check fly did not say ok"; $bad++ }
+# clientC only watches and takes its picture: it compares nothing, so it must have joined, ended well and written the picture
+if ($Scenario -like "glide*" -or $Scenario -eq "avatar") {
+  if (-not ((Said "clientC" '^sim: joined as person') -and (Said "clientC" '^pegasus: ok$') -and (Test-Path "$out\clientC.bmp"))) { Write-Host "FAIL clientC: it did not join, end well and take its picture"; $bad++ }
+}
+if ($Scenario -eq "refuse" -and -not (Said "clientA" '^REFUSED by the server: this server runs another world')) { Write-Host "FAIL clientA: it was not refused for running another world"; $bad++ }
+if ($bad -gt 0) { Write-Host "NET TEST $Scenario FAILED ($bad)"; exit 1 }
+Write-Host "NET TEST $Scenario PASSED"
+exit 0
