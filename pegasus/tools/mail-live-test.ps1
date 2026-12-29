@@ -1,3 +1,4 @@
+# By hand: it sends a real email.
 # One live code mail (W303): the account service started with --smtp FILE sends ONE sign-in code to the address given (default
 # jondgoodwin@gmail.com, Jon's own). Passes when the service's log says the relay accepted the message (its 250 after DATA).
 # Usage: mail-live-test.ps1 [-Smtp C:\Users\jondg\.secrets\pegasus-smtp.env] [-To jondgoodwin@gmail.com]
