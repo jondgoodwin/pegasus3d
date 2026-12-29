@@ -1,3 +1,4 @@
+# Covers: pegasus/src/marker.cone, pegasus/src/xrhands.cone, pegasus/src/xrsim.cone, pegasus/src/panelproof.cone, pegasus/tools/fixtures/first.ddd
 # W444: the marker, driven with no headset (PEGASUS_XR_SIM, src\xrsim.cone). The controller waves in front of the person with the
 # trigger held. Marker mode on: the stroke shows in the window's picture as the right hand's magenta glow (counted in the BMP).
 # Marker mode off (the trigger alone): none. Marker mode on, then Clear: none. Also the desktop's proof picture (--panel-proof marker).

@@ -1,3 +1,4 @@
+# Covers: pegasus/src/launch.cone, accountservice/src/accountservice.cone, pegasus/tools/fixtures/portala.ddd, pegasus/tools/worldserve.py
 # Launch-file `service` directive test (W406): pegasus --launch with a file server, a server and a `service` line that runs the
 # account service on 127.0.0.1:18480. Cases:
 #   A  the service answers GET / while pegasus runs, and none of ours is left after pegasus ends (--steps)
