@@ -21,7 +21,7 @@
 #   -List      with -Since: print the picks and stop
 # A world that is broken on purpose says so in its first 10 lines (tools\opened.ps1).
 # Exit 0 only if every step passed (2: the arguments, or git could not list the changes); stops at the first failure. Never refreshes
-# or touches the hub (C:\src\pegasus-hub), from any tree.
+# or writes the hub (C:\src\pegasus-hub), from any tree.
 # Never runs --xr or a window that needs a person; stops only the processes it started, by their ids (a step that outlives its
 # limit is stopped by its id; the test scripts stop their own servers). Does not call loaded-run.ps1: wrap it from outside.
 # The conformance step compares against the guide browser: $env:GUIDE_EXE, else this tree's own, built here (an old one cannot read today's worlds).
