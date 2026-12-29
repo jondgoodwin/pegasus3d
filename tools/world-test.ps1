@@ -76,7 +76,7 @@ try {
 
   Write-File "$tree\stray.txt" 'not a world'
   Invoke-World '-Keep', 'a change'
-  Check 'refuses to keep when a file outside the two folders changed' ($code -ne 0 -and ($said -match 'stray\.txt') -and (git -C $origin rev-list --count master) -eq '1')
+  Check 'refuses to keep when a file outside the two folders changed' ($code -ne 0 -and ($said -match 'refused') -and ($said -match 'stray\.txt') -and (git -C $origin rev-list --count master) -eq '1')
   Remove-Item "$tree\stray.txt"
 
   # master has moved, in a file of its own
