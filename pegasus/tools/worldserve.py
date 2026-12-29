@@ -1,7 +1,9 @@
 """A local file server that serves a world's files over a slowed link, for arrival tests.
 
-    python worldserve.py ROOT_DIR [--port N] [--mbit RATE] [--latency-ms MS] [--delay NAME=MS ...] [--tls CERT.pem KEY.pem]
+    python worldserve.py ROOT_DIR [--port N] [--mbit RATE] [--latency-ms MS] [--delay NAME=MS ...] [--redirect /PATH=LOCATION ...]
+                               [--tls CERT.pem KEY.pem]
 
+--redirect answers a GET of /PATH with status 302 and LOCATION as its address, for the tests of redirects.
 --tls serves https:// (HTTP/1.1 over TLS) with the given certificate, for the loopback tests of the https path; pegasus trusts a
 self-signed one only through its test switch PEGASUS_TEST_TRUST_CA (see tools\selfsigned.ps1 for making one).
 Binds 127.0.0.1 only. GET /PATH answers the file ROOT_DIR/PATH (HTTP/1.1, keep-alive, Content-Length). The link is ONE pipe
@@ -64,6 +66,12 @@ def main():
         name, _, ms = args[i + 1].partition("=")
         delays[name] = float(ms)
         del args[i:i + 2]
+    redirects = {}                    # --redirect /PATH=LOCATION (repeatable)
+    while "--redirect" in args:
+        i = args.index("--redirect")
+        name, _, to = args[i + 1].partition("=")
+        redirects[name] = to
+        del args[i:i + 2]
     root = os.path.abspath(args[0])
     link = Link(mbit)
 
@@ -71,6 +79,13 @@ def main():
         protocol_version = "HTTP/1.1"
 
         def do_GET(self):
+            moved = redirects.get(self.path.split("?")[0])
+            if moved is not None:
+                self.send_response(302)
+                self.send_header("Location", moved)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             path = os.path.normpath(os.path.join(root, self.path.split("?")[0].lstrip("/")))
             if not path.startswith(root) or not os.path.isfile(path):
                 self.send_response(404)
