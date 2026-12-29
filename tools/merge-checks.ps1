@@ -1,7 +1,7 @@
 # Is this tree fit for master? (W369) One command for the merge checks: builds pegasus, the server and the account service with the
 # given compiler, runs both --checks, and prints PASS or FAIL at the first failing step. A merge tests what it changed: the change's own
-# tests are the ones its builder hands in, which the merge runs beside this. -Full adds the end-to-end scripts, the
-# conformance run and the island browser's build and checks, for a run of everything.
+# tests are the ones its builder hands in, which the merge runs beside this. -Full runs everything there is to check, goes on
+# after a failure and names each with the command that runs it alone: see tools\full-checks.ps1.
 # -Since runs only what covers the change since a git ref (the ref to the working tree, and the untracked files), as picked by
 # tools\pick-checks.ps1: nothing for documents, the worlds that use a changed world file opened off screen, the test scripts that
 # cover the change, a changed program built and checked, a changed library's tests, the tests of the libraries that use it and the
@@ -11,25 +11,25 @@
 # tree: what fails with it is tried again with this tree's own build, and that result counts. With none installed, Pegasus is built
 # as for any change.
 # The picked libraries' tests and the program builds run together, at most $env:PYTHON_CPU_COUNT / 2 at once (4 when it is
-# not set; a share of 2 runs them in turn), and -Full's ten end-to-end scripts run all together. In both, the first to
-# fail stops the others. Everything else runs one step at a time.
-# Usage: pwsh -NoProfile -File tools\merge-checks.ps1 [-Compiler <cone tree>] [-LogDir <dir>] [-Full | -Since <git ref> [-List]]
+# not set; a share of 2 runs them in turn), and the first to fail stops the others. Everything else runs one step at a time.
+# Usage: pwsh -NoProfile -File tools\merge-checks.ps1 [-Compiler <cone tree>] [-LogDir <dir>] [-Full [-Only <name>] [-List] | -Since <git ref> [-List]]
 #   -Compiler  the Cone tree whose conec, conestd and congo build (default: what tools\coneenv.ps1 decides)
 #   -LogDir    one log per step (default <tree>\build\merge-checks)
-#   -Full      also the end-to-end scripts, conformance and the island browser
+#   -Full      everything (tools\full-checks.ps1)
+#   -Only      with -Full: run that one check, building first what it needs
 #   -Since     only what covers the change since this ref; not with -Full
-#   -List      with -Since: print the picks and stop
+#   -List      with -Since or -Full: print what would run and stop
 # A world that is broken on purpose says so in its first 10 lines (tools\opened.ps1). With -Since, once the picked worlds have opened
 # cleanly they are read for surfaces the change laid in the same place (opened.ps1 Find-Flicker): a new pair is FAIL at flicker.
-# Exit 0 only if every step passed (2: the arguments, or git could not list the changes); stops at the first failure. Never refreshes
+# Exit 0 only if every step passed (2: the arguments, or git could not list the changes); without -Full stops at the first failure. Never refreshes
 # or writes the hub (C:\src\pegasus-hub), from any tree.
 # Never runs --xr or a window that needs a person; stops only the processes it started, by their ids (a step that outlives its
 # limit is stopped by its id; the test scripts stop their own servers). Does not call loaded-run.ps1: wrap it from outside.
 # The conformance step compares against the guide browser: $env:GUIDE_EXE, else this tree's own, built here (an old one cannot read today's worlds).
-param([string]$Compiler = '', [string]$LogDir = '', [switch]$Full, [string]$Since = '', [switch]$List)
+param([string]$Compiler = '', [string]$LogDir = '', [switch]$Full, [string]$Since = '', [switch]$List, [string]$Only = '')
 $ErrorActionPreference = 'Stop'
 $tree = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')).TrimEnd('\')
-if (($Since -and $Full) -or ($List -and -not $Since)) { Write-Output 'merge-checks: -Since and -Full cannot be given together, and -List needs -Since'; exit 2 }
+if (($Since -and $Full) -or ($List -and -not $Since -and -not $Full) -or ($Only -and -not $Full)) { Write-Output 'merge-checks: -Since and -Full cannot be given together, -List needs one of them, and -Only needs -Full'; exit 2 }
 $picks = $null
 if ($Since) {
   # --no-renames: a renamed file's old name counts as a change too
@@ -162,13 +162,12 @@ function Step([string]$Name, [string]$Needs, [string]$Prog, [string[]]$ArgList, 
 }
 
 . "$PSScriptRoot\opened.ps1"  # what is wrong with a world's opening, and with directory.txt
+. "$PSScriptRoot\pick-checks.ps1"  # Test-PackageTests
 
 # How many steps run at once: decided here only. Builds and library tests keep processors busy: half the cores the caller was
-# given (loaded-run sets PYTHON_CPU_COUNT), at least 1; 4 when it says nothing. The end-to-end scripts mostly wait, so their
-# number does not follow the cores.
+# given (loaded-run sets PYTHON_CPU_COUNT), at least 1; 4 when it says nothing.
 $cores = $env:PYTHON_CPU_COUNT -as [int]
 $buildsAtOnce = if ($cores) { [Math]::Max(1, [int][Math]::Floor($cores / 2)) } else { 4 }
-$scriptsAtOnce = 10
 # Steps 0 and 1 run together: none of them opens a window, uses a port or measures time, and congo writes each one's output
 # under its own package's build folder.
 # 0. the picked libraries' tests (test.ps1 where one has it)
@@ -182,15 +181,21 @@ $checks = if ($picks) { $picks.Checks } else { 'pegasus', 'server' }
 $build = if ($picks) { $picks.Build } else { 'pegasus', 'server', 'accountservice' }
 function New-PegasusBuild { New-Step 'build-pegasus' $congo $py @($congo, 'build', '--release') "$tree\pegasus" }
 function Add-Loader { if (Test-Path $xrLoader) { Copy-Item $xrLoader "$tree\pegasus\build\release\" -Force } }   # beside the exe, as pegasus\build.ps1 does
-if ('pegasus' -in $build) { $group += New-PegasusBuild }
-if ('server' -in $build) { $group += New-Step 'build-server' $congo $py @($congo, 'build', '--release') "$tree\pegasusserver" }
-if ($Full -or 'browser' -in $build) { $group += New-Step 'build-browser' $congo $py @($congo, 'build', '--release') "$tree\browser" }
-# (checkhashes.py checks this tree's own guide browser, so it is built even when GUIDE_EXE names another for conformance)
-if (($Full -or 'guide' -in $build) -and (-not $env:GUIDE_EXE -or ($picks -and $picks.Tests.Contains('tools/checkhashes.py')))) {
-  # its two C shims are built by hand (cef\build-shim.ps1, shim\build-shim.ps1) and not kept in git: a fresh worktree takes the main checkout's
+# the guide browser's two C shims are built by hand (cef\build-shim.ps1, shim\build-shim.ps1) and not kept in git: a fresh worktree
+# takes the main checkout's
+function Add-GuideShims {
   foreach ($d in 'cef\bin', 'shim\out') {
     if (-not (Test-Path "$tree\guidebrowser\$d\*.lib")) { New-Item -ItemType Directory -Force "$tree\guidebrowser\$d" | Out-Null; Copy-Item "C:\src\pegasus3d\guidebrowser\$d\*shim.*" "$tree\guidebrowser\$d\" }
   }
+}
+# (full-checks.ps1 sets $fullRc and returns: `exit` in a dot-sourced script only returns to here)
+if ($Full) { $fullRc = 1; . "$PSScriptRoot\full-checks.ps1"; exit $fullRc }
+if ('pegasus' -in $build) { $group += New-PegasusBuild }
+if ('server' -in $build) { $group += New-Step 'build-server' $congo $py @($congo, 'build', '--release') "$tree\pegasusserver" }
+if ('browser' -in $build) { $group += New-Step 'build-browser' $congo $py @($congo, 'build', '--release') "$tree\browser" }
+# (checkhashes.py checks this tree's own guide browser, so it is built even when GUIDE_EXE names another for conformance)
+if ('guide' -in $build -and (-not $env:GUIDE_EXE -or ($picks -and $picks.Tests.Contains('tools/checkhashes.py')))) {
+  Add-GuideShims
   $group += New-Step 'build-guide' $congo $py @($congo, 'build', '--release') "$tree\guidebrowser"
 }
 if ('accountservice' -in $build) { $group += New-Step 'build-accountservice' $congo $py @($congo, 'build') "$tree\accountservice" }     # debug: signin-test starts build\debug\accountservice.exe
@@ -262,15 +267,5 @@ if ($picks) {
   Write-Output ('merge-checks: PASS ({0:N0}s; what covers the change since {1})' -f ((Get-Date) - $t0).TotalSeconds, $Since)
   exit 0
 }
-if (-not $Full) { Write-Output ('merge-checks: PASS ({0:N0}s; builds and both --checks; -Full adds the end-to-end scripts, conformance and the island browser)' -f ((Get-Date) - $t0).TotalSeconds); exit 0 }
-# 3. the end-to-end scripts, together: each has its own folders and takes free ports, and stops only what it started. Then the
-# guide worlds.
-$group = @(foreach ($t in 'gallery-test', 'chess-test', 'store-test', 'gallery-store-test', 'signin-test', 'xrsim-test', 'marker-test', 'pickmove-test', 'xrhands-test', 'watch-test') {
-  New-Step $t "$tree\pegasus\tools\$t.ps1" $pwsh @('-NoProfile', '-File', "$tree\pegasus\tools\$t.ps1") $tree
-})
-Wait-Steps $group $scriptsAtOnce
-Step 'conformance' $guideExe $py @('-I', "$tree\pegasus\tools\conformance.py", '--pegasus', $pegExe, '--guide', $guideExe) $tree
-# 4. last: the island browser's own checks
-& $browserChecks
-Write-Output ('merge-checks: PASS ({0:N0}s)' -f ((Get-Date) - $t0).TotalSeconds)
+Write-Output ('merge-checks: PASS ({0:N0}s; builds and both --checks; -Full runs everything)' -f ((Get-Date) - $t0).TotalSeconds)
 exit 0

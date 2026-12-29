@@ -1,4 +1,5 @@
 # Covers: pegasus/worlds/gallery.ddd, pegasus/worlds/gallery.state.ddd
+# Alone: a server and many clients in step, which the audit never ran beside the others
 # A player's own state in the gallery (W313, a prototype): the `player` block of gallery.state.ddd, one store row per signed-in person.
 #   pwsh tools\gallery-player-test.ps1 [-Mutant NAME]
 # Two signed-in people (Ada, and Konner, the child's profile on her account: the signin test's way of making two statements) shoot

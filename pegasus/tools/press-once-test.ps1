@@ -1,3 +1,4 @@
+# Alone: a server killed at exact moments, which the audit never ran beside the others
 # A press is applied exactly once across a server crash (W321): the chess world's server on --store, killed by its own env var
 # between a press's arrival and its commit (PEGASUS_PRESS_DIE_BEFORE=N) or after the commit and before the acknowledgement
 # (PEGASUS_PRESS_DIE_AFTER=N); the client (--reconnect) dials again and sends its unacknowledged presses again.
