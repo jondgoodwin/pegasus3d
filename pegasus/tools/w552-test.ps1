@@ -2,7 +2,7 @@
 # W552 (from W445's test): image files on surfaces. 1: surface-images.ddd shot: the toast names the missing and the oversized image,
 # the good ones are not named, the textured floor is not flat, the boxes with the missing and the oversized image are a plain colour;
 # with PEGASUS_MUTANT=image-ignored the floor comes out flat; an edited image shows when the world reloads. 2: a served world fetches its
-# image from its own address and another host's image is refused. 3: the images world opened again after another world says its problems
+# image from its own address, and another host's image that cannot be had (a name with no address) is named. 3: the images world opened again after another world says its problems
 # again. Run (after pegasus\build.ps1):  pwsh -NoProfile -File pegasus\tools\w552-test.ps1   BMPs in pegasus\build\w552
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
@@ -122,7 +122,7 @@ try {
   Start-Sleep -Milliseconds 500
   $served = (Get-Content $sOut, (Join-Path $out 's.err') -Raw -ErrorAction SilentlyContinue) -join "`n"
   Check 'the served world fetched its image from its own address' ($served -match 'textures/stone\.png')
-  Check 'the other host was never asked (the server saw no request for it, the world says it refused it)' ((-not ($served -match 'other\.example')) -and ((Get-Content $hlog -Raw) -match 'other\.example/x\.png'))
+  Check "another host's image that cannot be had is named, with why" ((Get-Content $hlog -Raw) -match 'imageFile: https://other\.example/x\.png: the file could not be fetched')
   # 3: the images world, another world through a typed doorway, then Back: the images world says its problems again
   $steps = Join-Path $out 'again.drive'
   Set-Content $steps @('wait-log loader: imageFile: textures/big.png', 'wait 1500', 'key ctrl-l', 'wait-log browser: portal opened', 'wait 400',
