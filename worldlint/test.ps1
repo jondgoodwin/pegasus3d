@@ -45,6 +45,10 @@ try {
   Check 'a part that cannot be built' @('unbuilt.ddd') 1 @(
     "unbuilt.ddd:4:3: part 'flat' left out: bevel: the width must be above 0",
     'worldlint: unbuilt.ddd: 0 mistakes, 1 part not built, 0 flicker')
+  Check 'a shape with a smoothing angle of its own' @('smooth.ddd') 0 @('worldlint: smooth.ddd: clean')
+  Check 'a smoothing angle out of range' @('smoothover.ddd') 1 @(
+    "smoothover.ddd:3:3: part 'drum' left out: smoothShaded: under must be an angle from 0 to 180 deg",
+    'worldlint: smoothover.ddd: 0 mistakes, 1 part not built, 0 flicker')
   Check 'a missing picture' @('nopicture.ddd') 1 @(
     'nopicture.ddd:2:3: imageFile: nothing.png: the file could not be fetched',
     'worldlint: nopicture.ddd: 0 mistakes, 1 part not built, 0 flicker')

@@ -2,7 +2,7 @@
 # (`congo test` takes one name at a time, so the list is here.)
 param([string[]]$Tests)
 . "$PSScriptRoot\..\tools\coneenv.ps1"
-if (-not $Tests) { $Tests = @('bevel', 'deletefaces', 'detaillevel', 'displace', 'frames', 'heightfield', 'holeextras', 'lamplayers', 'landask', 'landquery', 'landtools', 'meshfile', 'newform', 'openpatch', 'plants', 'rock', 'roughen', 'shapes', 'sky', 'surfaces', 'texelbake', 'trees', 'units', 'worldnoise', 'written') }
+if (-not $Tests) { $Tests = @('bevel', 'deletefaces', 'detaillevel', 'displace', 'frames', 'heightfield', 'holeextras', 'lamplayers', 'landask', 'landquery', 'landtools', 'meshfile', 'newform', 'openpatch', 'plants', 'rock', 'roughen', 'shapes', 'sky', 'smooth', 'surfaces', 'texelbake', 'trees', 'units', 'worldnoise', 'written') }
 $failed = 0
 Push-Location $PSScriptRoot
 foreach ($t in $Tests) {
