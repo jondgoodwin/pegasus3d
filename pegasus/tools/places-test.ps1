@@ -24,16 +24,17 @@ function Invoke-Places($name, $address, $jumps, $more = @()) {
 }
 
 $a = Invoke-Places "address" "tools/fixtures/places.ddd#arrivals.pier" "lodge,arrivals.pier"
-Check "the address opened at the pier" ([bool]($a -match "the person arrives at 'arrivals.pier' \(60"))
-Check "both arrivals are listed, the imported one too" ([bool]($a -match "lists 2 places: 'The lodge' \(arrivals.lodge\) 'The pier' \(arrivals.pier\)"))
-Check "a jump reached the lodge and one came back" (@($a -match "player: jumped").Count -eq 2 -and [bool]($a -match "the person arrives at 'arrivals.lodge' \(0") -and @($a -match "the person arrives at 'arrivals.pier'").Count -ge 2)
+# (the imported pier's path has its file's name; the address names it by its own)
+Check "the address opened at the pier" ([bool]($a -match "the person arrives at 'arrivals.places-far.pier' \(60"))
+Check "both arrivals are listed, the imported one too" ([bool]($a -match "lists 2 places: 'The lodge' \(arrivals.lodge\) 'The pier' \(arrivals.places-far.pier\)"))
+Check "a jump reached the lodge and one came back" (@($a -match "player: jumped").Count -eq 2 -and [bool]($a -match "the person arrives at 'arrivals.lodge' \(0") -and @($a -match "the person arrives at 'arrivals.places-far.pier'").Count -ge 2)
 Check "with the world read once" (@($a -match "loader: world .*places.ddd: \d+ parts").Count -eq 1)
 
 $u = Invoke-Places "unknown" "tools/fixtures/places.ddd#arrivals.nowhere" $null
 Check "an unknown name is told, and the person stays at the first" ([bool]($u -match "no arrival named 'arrivals.nowhere': the person is at the first one"))
 
 $d = Invoke-Places "portal" "tools/fixtures/places-door.ddd" $null @("--no-proximity", "--cross-at", "60")
-Check "a portal led to the arrival it names" ([bool]($d -match "the person arrives at 'arrivals.pier' \(60"))
+Check "a portal led to the arrival it names" ([bool]($d -match "the person arrives at 'arrivals.places-far.pier' \(60"))
 
 # a doorway opened to another world (which is made late, so it is still being prepared) closes before a jump
 $testPerson = $env:PEGASUS_BROWSER_FILE
