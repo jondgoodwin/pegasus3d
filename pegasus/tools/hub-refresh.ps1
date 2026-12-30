@@ -1,14 +1,16 @@
 # Refresh C:\src\pegasus-hub\ (W233), the fixed place of pegasus.exe that Quest Link's "Pegasus" entry starts: Link keeps one
 # manifest per executable path, with the first command line it saw. Called by tools\update.ps1, which installs the servers with it.
-# Only the main checkout's build goes there: -Root must be a repository's own checkout (its .git is a folder; a worktree's is a
-# file), and the real hub folder is written only from C:\src\pegasus3d. -Hub and -OpenXR are for testing it elsewhere.
+# Only two folders' builds go there: -Root must be a repository's own checkout (its .git is a folder; a worktree's is a file) or
+# update.ps1 -Commit's standing work tree, C:\src\pegasus3d-publish, and the real hub folder is written only from
+# C:\src\pegasus3d or that one. -Hub and -OpenXR are for testing it elsewhere.
 # worldlint.exe goes with them when it has been built: it is run from there, and the world checks look for it there.
 param([Parameter(Mandatory = $true)][string]$Root, [string]$Hub = 'C:\src\pegasus-hub', [string]$OpenXR = 'C:\src\openxr\openxr_loader_windows-1.1.65\x64\bin\openxr_loader.dll')
 $ErrorActionPreference = 'Stop'
 $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
 $Hub = [IO.Path]::GetFullPath($Hub).TrimEnd('\')
-if (-not (Test-Path (Join-Path $Root '.git') -PathType Container)) { Write-Output "hub: $Root is not a main checkout; $Hub is left as it is"; exit 0 }
-if ($Hub -eq 'C:\src\pegasus-hub' -and $Root -ne 'C:\src\pegasus3d') { Write-Output "hub: only C:\src\pegasus3d writes $Hub (this is $Root)"; exit 0 }
+$standing = $Root -eq 'C:\src\pegasus3d-publish'
+if (-not $standing -and -not (Test-Path (Join-Path $Root '.git') -PathType Container)) { Write-Output "hub: $Root is not a main checkout; $Hub is left as it is"; exit 0 }
+if ($Hub -eq 'C:\src\pegasus-hub' -and -not $standing -and $Root -ne 'C:\src\pegasus3d') { Write-Output "hub: only C:\src\pegasus3d writes $Hub (this is $Root)"; exit 0 }
 $release = Join-Path $Root 'pegasus\build\release'
 $files = @(Join-Path $release 'pegasus.exe') + @(Get-ChildItem $release -Filter *.dll | ForEach-Object FullName)
 if (Test-Path $OpenXR) { $files += $OpenXR } else { Write-Output "hub: no $OpenXR (a launch file's path line must then find it)" }
