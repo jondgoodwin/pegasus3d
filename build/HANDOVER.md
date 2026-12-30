@@ -1,63 +1,54 @@
-# W696 particles(...): handover from lane 6560 (context limit)
+# W696 particles(...): handover from lane 6566 (context limit)
 
-Read: the brief; C:\src\zz-lane-checkpoints\row-W696-design.md (with "Corrections"); C:\src\zz-lane-checkpoints\lane-6560.md.
-Continue on branch lane-6560-high-particles-in-conescript-a (branch from its head, not from master).
+Read: the brief; C:\src\zz-lane-checkpoints\row-W696-design.md (with "Corrections"); C:\src\zz-lane-checkpoints\lane-6566.md;
+this note; C:\src\pegasus3d-wt-6560\build\HANDOVER.md (the earlier one: design facts, what to say in the report).
+Continue on branch lane-6566-high-particles-in-conescript-a (it is lane 6560's three commits rebased onto origin/master
+89e0a7c7, plus this lane's commit).
 
-## Done
-- (6556) partbuild record, vocab row, tool; `/s` unit; conescript/src/particleargs.cone.
-- (6560, commit ac263b09) checker wired: from/size/color go to particleArg in call(); color curves (curve.cone), `name(t)` of one
-  refused; `emitting:` as a formula (followingArg, renamed from lightStrengthArg; P_EMITTING=1031; N_PARTICLES, N_EMITTING).
-  conescript/test.ps1 run on that commit: 35 passed, check_leaves ok (log C:\src\zz-lanes\6560\cs-test1.log).
-- (6560, last commit, NOT COMPILED) pegasuscore: messages (LOOK_PARTICLES=9, PARTICLES_NEVER/ALIVE_MAX/DRAWN_MAX,
-  SHADER_PARTICLES=3, MaterialContent.particles, Snapshot.clockStep); worldimage (particles look part: rate cap told, notes
-  told, seed = hash of path in ParticlesRec.seed, key in look.cone, LookPart.particles); loaderactor sends the record by
-  render.material; simrules (emitNow/takeEmits/clientEmits); simactor (applyEmits, worldAhead/learnClock, clockStep,
-  takeLooksFromView keeps a client formula's look). PARTICLES_SMOKY etc. added to pegasuscore.cone's partbuild import.
-  Things to watch when compiling: fnv64(path.view(), ..) takes &Array[u8] (may need another way from a &str); the
-  `if let Some(x) = special { x }` expression in understand.cone call() compiled fine.
+## Done here
+- Rebased (vocabgen.cone regenerated with partbuild/gen_vocab.py).
+- Render written, NOT COMPILED: pegasus/src/particlefx.cone (all of the drawing: one function makes the Emitter,
+  `ParticleFx.draw` draws); hooked in renderactor.cone (takeMaterial, sceneLook, RenderCore.emitters / shotSeconds /
+  worldSeconds, frame() in drawWith, drawFx two-part route, drawGrass and smokeLight made module fns at the top),
+  eyesmooth.cone (drawEyePicture), pegasus.cone (import vfx use ...).
+- partbuild/tests/particles.cone written (not run), added to partbuild/test.ps1; no .out file yet (make it from the first
+  passing run, as the other tests' .out).
+- worldimage.cone: `p.atmosphere.particles` is ParticlesMade {rec, emitting}; fixed.
+
+## First build (log C:\src\zz-lanes\6566\build1.log, 13 errors, all in pegasuscore; it waited ~30 min for cores)
+- worldimage.cone:656-662: fixed (above).
+- loaderactor.cone:1394: `plainProducts()` needs its arguments (plainProducts(Mesh(), Color, Vec3).material, or another
+  default MaterialRec).
+- simactor.cone:522 `Self(...)` in Sim's init: does not take the new field `worldAhead` (default `0i64`): move the field or
+  pass it.
+Render has not been reached by any compile.
+
+Build command (run in the background, wait with the loop of the protocol):
+`pwsh -NoProfile -File C:\src\factory\tools\loaded-run.ps1 -LrBuild -LrLane <N> -LrCores 2 pwsh -NoProfile -File <wt>\pegasus\build.ps1`
 
 ## Left
-1. Render: new pegasus/src/particlefx.cone. vfx needs no congo.toml line that I could find (pegasus/congo.toml has no
-   [dependencies]; browser just imports it): `import vfx use ...`, package C:\src\cone-official\<hash>\packages\vfx.
-   - takeMaterial (renderactor.cone ~730): FIRST `match c.particles { case Some -> keep (key, rec) in a table; return }`:
-     as it stands SHADER_PARTICLES != SHADER_PLAIN would wait for the land for ever.
-   - Gather emitters where the looks are read (renderactor.cone ~540-590, `kind == LOOK_PARTICLES`: key = u64.from(u32.from(l.cone)),
-     place = self.blendedPlace(k, p), exposure = emitting, amount = start s, reach = stop s).
-   - ONE function makes the vfx Emitter from the record. vfx API: Emitter.make(), fields rate lifetime lifetimeJitter shape
-     radius spread speed speedJitter drag gravity buoyancy cooling wobble wobbleRate sizeStart sizeEnd sizeJitter fadeIn
-     fadeOut colors[4] colorAt[4] layer; Event(seed, start f64, stop f64 = NEVER, placement); ParticleRenderer.create(device,
-     colorFormat, depthFormat), addEmitter(device, STYLE_SPRITES|STYLE_SMOKE), update(device,h,&e,&ev,now) count,
-     render(device,encoder,target,depth,camera). Launch is about local +y: placement = part placement * (rotate +y to facing).
-     Glowing: from browser/src/bakedworld/flame.cone flameTongue (buoyancy, cooling, jitters 0.2, fades) scaled by a dim like
-     FLAME_DIMMED (0.3); world color opacity = strength. Smoky: smoke.cone (drag 0.1, buoyancy 0.12, cooling 0.3, wobble
-     0.05/0.7, fadeIn 0.08, fadeOut 0.65, wind gravity 0.05*(0.9,0,0.44)). The HDR frame holds exposed values (grass gets
-     env.exposure), so smoke colour = albedo * g.renderer.exposure * (luma(g.light.ambient) + luma(g.light.color)*sunShare*0.3183)
-     (see browser renderactor.cone:822 smokeLight); glowing is fixed values, judge from a picture.
-   - Events per part: new start while the old finishes = second Event (own handle, reused after stop+longestLife). Clock =
-     blended newest snapshot clockStep*STEP_NS*1e-9 (clockStep 0 = use step; blendAlpha, renderactor ~1448), NOT renderer.time.
-     Times negative before world start are fine. 20,000 cap, farthest left out, log once per change; smoke drawn farthest
-     first (vfx draws in handle order: keep a pool of smoke handles). Log the count drawn. No renderer made with no particles.
-   - Draw: renderactor.cone drawFx (~1725): take the renderScene/renderFinish route when there are particles, grass or not,
-     draw after renderScene+grass into g.post.hdr / g.fx.depth with g.fx.sceneCamera; eyesmooth.cone drawEyePicture: after
-     g.renderer.render into g.post.hdr / g.target.depth, before post.apply (each eye its own submit; the eye bench at
-     renderactor ~2095 calls it too). g.renderer.keepDepth = true whenever particles. Gfx struct ~150, constructors 2731, 2791.
-     vfx discards depth at end of its pass: check a fog picture.
-2. Build pegasus (pegasus/build.ps1 via loaded-run), pegasuscore checks (pegasus.exe --checks), partbuild/test.ps1,
-   conescript/test.ps1 again, partbuild/gen_vocab.py --check, C:\src\factory\tools\names-check.ps1, tools\merge-checks.ps1.
-3. Tests: conescript (`400/s`, `30 deg / s`, `1/2 m`, inline and let color curve, too many points, `var` colors named in an
-   inline curve: may need values put in by expand); a world under pegasus/tools (brief's burner with `var burning`, smoky
-   chimney) + script: no part left out, burning false -> 0 drawn, false->true gives two events (log lines
-   "sim: particles: ... started/stopped emitting"), a PEGASUS_MUTANT (emitting ignored) it catches. Set
-   PEGASUS_BROWSER_FILE to a scratch file, dot-source pegasus\tools\testenv.ps1, Start-Process -NoNewWindow.
-   Pictures: burner day, smoke day, night, later step (smoke already there), eye bench (PEGASUS_EYE_BENCH +
-   PEGASUS_EYE_SHOT), fog.
+1. Compile to clean; conescript/test.ps1 (35/35 before this lane), partbuild/test.ps1, `pegasus.exe --checks`,
+   partbuild/gen_vocab.py --check, C:\src\factory\tools\names-check.ps1, tools\merge-checks.ps1 -Since master -List.
+   (Checks that build RenderCore/Gfx or WorldLook by position may need the new field: the compiler will say.)
+2. Test world + script under pegasus/tools (brief's burner with `var burning` and named colors, smoky chimney): no part
+   left out; burning false -> render log "0 particles drawn" for the flame; false->true gives "2 events" (Render's line
+   "render: particles: part N at T s: E events, D particles drawn", Sim's "sim: particles: step S, NAME started/stopped
+   emitting"); a PEGASUS_MUTANT (emitting ignored) it catches. Model: pegasus/tools/light-formula-test.ps1 (set
+   PEGASUS_BROWSER_FILE, testenv.ps1, `--steps`, `--no-audio`). Note: a part whose formula is false at load: the Sim's
+   first word is applied only if the part is already in `Sim.parts` (simactor applyEmits); the test will show it.
+3. Pictures (off screen, silent): burner day, smoke day, night, a later step (smoke already there at first frames), eye
+   bench (PEGASUS_EYE_BENCH + PEGASUS_EYE_SHOT), one with heightFog (vfx discards depth at the end of its pass). Tune
+   PARTICLES_GLOW_STRENGTH / SMOKE_OPACITY / motion numbers in particlefx.cone from the pictures.
 4. Docs: pegasus/doc/design/content-language.md, pegasus/doc/actors/render.md, sim.md or messages.md.
+5. Quality pass, report, result.json, land.
 
-## To say in the report
-speed/spread default 0; rate, lasts, size, color required; color values are color()/srgb() with written numbers or let names;
-`name(t)` of a color curve refused; size curve times not used; other changing settings follow W250 (part left out; calc keeps
-first value); no world wind; old emitters' f32 time not mended; client clock ahead-offset moves only past 30 steps.
-New public names: ParticlesRec (+seed), ParticlesMade, noParticles, PARTICLES_GLOWING/SMOKY, ATMOS_PARTICLES,
-ToolValue.Particles, Ty.Rate, N_PER_S, N_PARTICLES, N_EMITTING, P_EMITTING, followingArg, LOOK_PARTICLES, PARTICLES_NEVER,
-PARTICLES_ALIVE_MAX, PARTICLES_DRAWN_MAX, SHADER_PARTICLES, MaterialContent.particles, Snapshot.clockStep,
-LookPart.particles, SimRules.takeEmits/clientEmits.
+## Judgement calls so far (this lane; earlier ones in 6560's note)
+- Particles: each place in vfx's draw order has one glow and one smoke emitter, so emitters of both looks are drawn
+  farthest first together; the farthest are left out over 20,000.
+- Glow strength 0.3 x opacity, smoke opacity 0.5 x opacity; glow: drag 2, buoyancy 3, cooling 3, wobble 0.1/9, stretch 0.02,
+  fade 0.06/0.45; smoke: smoke.cone's numbers; jitters 0.2. Not yet judged from a picture.
+- Render keeps a part's record by its look's key and never drops it (a few hundred bytes a key).
+- A particle part's spells: a new start ends an older running one at the part's last stop.
+- New names: ParticleFx, EmitterPart(s), Spell(s), EmitterSpells, KeptRec, EmitterDraw, DrawPlace, particlesEmitter,
+  particlesPlacement, drawNothing, drawGrass, smokeLight, luminance, worldSeconds, shotSeconds, RenderCore.emitters,
+  Gfx.particles, PARTICLES_GLOW_STRENGTH, PARTICLES_SMOKE_OPACITY, PARTICLES_WIND_PUSH/X/Z.

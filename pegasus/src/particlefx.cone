@@ -1,0 +1,334 @@
+// W696: the drawing of `particles(...)`, in one place. A `particles` part has no mesh. What never changes about it is a
+// `ParticlesRec`, which the Loader sends once by the key the part's look carries; what changes, whether it emits and when it
+// last started and stopped, is in the look (LOOK_PARTICLES, pegasuscore's messages.cone). From those two and the world's
+// clock every particle follows (vfx's emitters are closed forms: no particle is stored or sent), so every visitor sees the
+// same ones.
+//
+// vfx draws in a pass of its own, after the scene and tested against it, so it cannot be sorted with Render's see-through
+// meshes: a particle behind a pane of glass looks in front of it. The emitters are drawn farthest first, glow and smoke
+// together. vfx draws in the order its emitters were added, so each place in that order has one emitter of each style, and
+// each frame the farthest emitter takes the first place.
+
+// How strong one glowing particle is, as a part of its color's opacity: a flame's many particles add up, and the old
+// balloon's burner, its flame dimmed to 0.3, is what read well
+const PARTICLES_GLOW_STRENGTH: f32 = 0.3;
+// How opaque one puff of smoke is, as a part of its color's opacity (the cottage chimney's smoke was born at half)
+const PARTICLES_SMOKE_OPACITY: f32 = 0.5;
+// The push the wind gives smoke, in m/s^2, in the direction the grass leans (drawFx's windX and windZ). Pegasus has no
+// world wind
+const PARTICLES_WIND_PUSH: f32 = 0.05;
+const PARTICLES_WIND_X: f32 = 0.9;
+const PARTICLES_WIND_Z: f32 = 0.44;
+
+// The one place that makes vfx's `Emitter` from a part's record: what the world wrote, and the motion its look has that no
+// setting names. Glowing rises a little, with heat that cools, and is drawn a little stretched along its motion; smoke rises
+// and slows, and the wind carries it. `light` is what smoke is lit by, in the frame's units (glowing adds its own)
+fn particlesEmitter(r: &ParticlesRec, light: f32) Emitter {
+  var e = Emitter.make();
+  e.layer = 1u32;
+  e.rate = r.rate;
+  e.lifetime = r.lifetime;
+  e.lifetimeJitter = 0.2;
+  e.shape = r.shape;
+  e.radius = r.radius;
+  e.spread = r.spread;
+  e.speed = r.speed;
+  e.speedJitter = 0.2;
+  e.sizeStart = r.sizeStart;
+  e.sizeEnd = r.sizeEnd;
+  e.sizeJitter = 0.2;
+  e.colorAt = r.colorAt;
+  var colors = r.colors;
+  if r.look == PARTICLES_SMOKY {
+    e.drag = 0.1;
+    e.buoyancy = 0.12;
+    e.cooling = 0.3;
+    e.wobble = 0.05;
+    e.wobbleRate = 0.7;
+    e.gravity = Vec3(PARTICLES_WIND_X * PARTICLES_WIND_PUSH, 0., PARTICLES_WIND_Z * PARTICLES_WIND_PUSH);
+    e.fadeIn = 0.08;
+    e.fadeOut = 0.65;
+    var i = 0usize;
+    while i < 4usize {
+      colors[i].red = colors[i].red * light;
+      colors[i].green = colors[i].green * light;
+      colors[i].blue = colors[i].blue * light;
+      colors[i].alpha = colors[i].alpha * PARTICLES_SMOKE_OPACITY;
+      i = i + 1usize;
+    }
+  } else {
+    e.drag = 2.;
+    e.buoyancy = 3.;
+    e.cooling = 3.;
+    e.wobble = 0.1;
+    e.wobbleRate = 9.;
+    e.stretch = 0.02;
+    e.fadeIn = 0.06;
+    e.fadeOut = 0.45;
+    var i = 0usize;
+    while i < 4usize {
+      colors[i].alpha = colors[i].alpha * PARTICLES_GLOW_STRENGTH;
+      i = i + 1usize;
+    }
+  }
+  e.colors = colors;
+  e
+}
+
+// Where a `particles` part stands: its frame turned so that vfx's launch direction, +y, is the record's `facing`
+fn particlesPlacement(place: &Mat4, facing: Vec3) Mat4 {
+  let y = facing.normalize();
+  let beside = if libc.fabsf(y.z) < 0.99 { Vec3(0., 0., 1.) } else { Vec3(1., 0., 0.) };
+  let x = y.cross(beside).normalize();
+  let z = x.cross(y);
+  *place * Mat4([x.x, x.y, x.z, 0.,  y.x, y.y, y.z, 0.,  z.x, z.y, z.z, 0.,  0., 0., 0., 1.])
+}
+
+// One `particles` part as the newer snapshot has it: where it stands, the key of its record, whether it emits, and when it
+// last began and stopped (seconds of the world's clock)
+struct EmitterPart {
+  id: PartId;
+  key: ContentKey;
+  place: Mat4;
+  on: bool;
+  start: f32;
+  stop: f32;
+}
+alias EmitterParts = List[EmitterPart];
+
+// One stretch of emitting: from 'start' until 'stop' (vfx's NEVER while it goes on)
+struct Spell { start: f64; stop: f64; }
+alias Spells = List[Spell];
+
+// What Render remembers of one part: its spells of emitting still seen, and what was last printed of it
+struct EmitterSpells {
+  id: PartId;
+  key: ContentKey;
+  spells: Spells;
+  saidSpells: usize;
+  saidDrawing: bool;
+  said: bool;
+}
+
+struct KeptRec {
+  key: ContentKey;
+  rec: ParticlesRec;
+}
+
+// An emitter to draw this frame: a spell of a part
+struct EmitterDraw {
+  at: usize;            // the part's place in `heard`
+  rec: ParticlesRec;
+  place: Mat4;
+  start: f64;
+  stop: f64;
+  far: f32;             // the distance from the eye, squared
+  drawn: u32;
+}
+
+// vfx's emitters at one place in the order of drawing, one of each style: whether each holds anything to draw
+struct DrawPlace {
+  glow: EmitterHandle;
+  smoke: EmitterHandle;
+  glowUsed: bool;
+  smokeUsed: bool;
+}
+
+struct ParticleFx {
+  renderer: Option[ParticleRenderer];       // made at the first part that draws, so a world with no particles costs nothing
+  places: List[DrawPlace];
+  recs: List[KeptRec];
+  heard: List[EmitterSpells];
+  draws: List[EmitterDraw];
+  now: f64;                                 // the world's clock at this frame, in seconds
+  leftOut: usize;                           // the emitters the limit on particles left out, as last printed
+
+  fn none() ParticleFx {
+    ParticleFx(None[ParticleRenderer], List[DrawPlace](), List[KeptRec](), List[EmitterSpells](), List[EmitterDraw](), 0.0, 0usize)
+  }
+
+  // The Loader's record of a `particles` part, kept by its key
+  fn take(self: &uni, key: ContentKey, rec: ParticlesRec) {
+    var i = 0usize;
+    while i < recs.len() {
+      if recs[i].key == key { (&uni recs[i]).rec = rec; return; }
+      i = i + 1usize;
+    }
+    recs.push(KeptRec(key, rec));
+  }
+
+  fn recOf(self: &, key: ContentKey) Option[ParticlesRec] {
+    each k in &recs { if k.key == key { return Some[ParticlesRec](k.rec); } }
+    None[ParticlesRec]
+  }
+
+  // Whether this frame has anything to draw
+  fn any(self: &) bool { draws.len() > 0usize }
+
+  // What this frame's parts say, at 'seconds' of the world's clock: each part's spells brought up to date, and those that may
+  // still have a particle listed for drawing
+  fn frame(self: &uni, parts: &EmitterParts, seconds: f64) {
+    now = seconds;
+    draws.clear();
+    each p in parts {
+      let found = self.recOf(p.key);
+      match found {
+        case var Some(rec) { self.hear(p, &rec); }
+        case is None[ParticlesRec] {}      // (its record is not here yet)
+      }
+    }
+  }
+
+  fn hear(self: &uni, p: &EmitterPart, rec: &ParticlesRec) {
+    var at = 0usize;
+    while at < heard.len() && heard[at].id != p.id { at = at + 1usize; }
+    if at == heard.len() { heard.push(EmitterSpells(p.id, p.key, Spells(), 0usize, false, false)); }
+    let h = &uni heard[at];
+    if h.key != p.key {        // an edited part: what it was is gone
+      h.key = p.key;
+      h.spells.clear();
+    }
+    // (PARTICLES_NEVER is no time: the part has not emitted)
+    if p.start > PARTICLES_NEVER * 0.5 {
+      let start = f64.from(p.start);
+      let stop = if p.on { NEVER } else { f64.from(p.stop) };
+      var i = 0usize;
+      while i < h.spells.len() && h.spells[i].start != start { i = i + 1usize; }
+      if i < h.spells.len() {
+        (&uni h.spells[i]).stop = stop;
+      } else {
+        // a new start: one still going was stopped at the part's last stop, if that came after it began
+        var k = 0usize;
+        while k < h.spells.len() {
+          let s = &uni h.spells[k];
+          if s.stop == NEVER { s.stop = if f64.from(p.stop) >= s.start { f64.from(p.stop) } else { start }; }
+          k = k + 1usize;
+        }
+        h.spells.push(Spell(start, stop));
+      }
+    } else {
+      h.spells.clear();
+    }
+    let longest = f64.from(rec.lifetime * 1.2);
+    var i = 0usize;
+    while i < h.spells.len() {
+      if h.spells[i].stop != NEVER && h.spells[i].stop + longest < now { _ = h.spells.remove(i); }
+      else { i = i + 1usize; }
+    }
+    each s in &h.spells {
+      draws.push(EmitterDraw(at, *rec, p.place, s.start, s.stop, 0., 0u32));
+    }
+  }
+
+  // The particles into 'target' (the HDR frame the scene was drawn into), tested against 'depth', seen by 'camera'. 'light' is
+  // what smoke is lit by, in the frame's units
+  fn draw(self: &uni, device: &uni Device, encoder: &uni CommandEncoder, target: &Texture, depth: &Texture, camera: &Camera,
+      light: f32) {
+    if draws.len() == 0usize { self.say(); return; }
+    match &renderer {
+      case is None[ParticleRenderer] {
+        var made = ParticleRenderer.create(device, TEXTURE_FORMAT_RGBA16_FLOAT, TEXTURE_FORMAT_DEPTH32_FLOAT);
+        if !made.isValid() { print <- "render: particles: the particle renderer could not be made\n"; draws.clear(); return; }
+        renderer = Some[ParticleRenderer](made);
+      }
+      else {}
+    }
+    // How far each is, and how many it would draw
+    let eye = camera.position();
+    var order = List[usize]();
+    var i = 0usize;
+    while i < draws.len() {
+      let d = &uni draws[i];
+      let from = d.place.translation() - eye;
+      d.far = from.dot(from);
+      let e = particlesEmitter(&d.rec, light);
+      let event = Event(d.rec.seed, d.start, d.stop, particlesPlacement(&d.place, d.rec.facing));
+      d.drawn = EmitterParams.bind(&e, &event, now).seeds.w;
+      var k = order.len();
+      order.push(i);
+      while k > 0usize && draws[*order[k - 1usize]].far < draws[i].far {     // farthest first
+        order.set(k, *order[k - 1usize]);
+        k = k - 1usize;
+      }
+      order.set(k, i);
+      i = i + 1usize;
+    }
+    // Over the limit, the farthest are left out: the nearest are counted first
+    var total = 0u32;
+    var out = 0usize;
+    var k = order.len();
+    while k > 0usize {
+      k = k - 1usize;
+      let d = &uni draws[*order[k]];
+      if total + d.drawn > PARTICLES_DRAWN_MAX { d.drawn = 0u32; out = out + 1usize; }
+      else { total = total + d.drawn; }
+    }
+    if out != leftOut {
+      leftOut = out;
+      print <- "render: particles: over "; print <- u64.from(PARTICLES_DRAWN_MAX); print <- " to draw: "; print <- u64.from(out);
+      print <- " of the farthest emitters are left out\n";
+    }
+    var place = 0usize;
+    match &uni renderer {
+      case var &uni Some(r) {
+        each n in &order {
+          let d = &draws[*n];
+          if d.drawn == 0u32 { continue; }
+          if place == places.len() {
+            let glow = r.addEmitter(device, STYLE_SPRITES);
+            let smoke = r.addEmitter(device, STYLE_SMOKE);
+            places.push(DrawPlace(glow, smoke, false, false));
+          }
+          let at = &uni places[place];
+          let smoky = d.rec.look == PARTICLES_SMOKY;
+          let e = particlesEmitter(&d.rec, light);
+          let event = Event(d.rec.seed, d.start, d.stop, particlesPlacement(&d.place, d.rec.facing));
+          _ = r.update(device, if smoky { at.smoke } else { at.glow }, &e, &event, now);
+          if smoky {
+            at.smokeUsed = true;
+            if at.glowUsed { drawNothing(&uni *r, device, at.glow, now); at.glowUsed = false; }
+          } else {
+            at.glowUsed = true;
+            if at.smokeUsed { drawNothing(&uni *r, device, at.smoke, now); at.smokeUsed = false; }
+          }
+          place = place + 1usize;
+        }
+        while place < places.len() {
+          let at = &uni places[place];
+          if at.glowUsed { drawNothing(&uni *r, device, at.glow, now); at.glowUsed = false; }
+          if at.smokeUsed { drawNothing(&uni *r, device, at.smoke, now); at.smokeUsed = false; }
+          place = place + 1usize;
+        }
+        r.render(device, encoder, target, depth, camera);
+      }
+      else {}
+    }
+    self.say();
+  }
+
+  // A line for each part whose spells of emitting changed in number, or that began or ceased to have particles to draw
+  fn say(self: &uni) {
+    var at = 0usize;
+    while at < heard.len() {
+      var drawn = 0u32;
+      each d in &draws { if d.at == at { drawn = drawn + d.drawn; } }
+      let h = &uni heard[at];
+      let drawing = drawn > 0u32;
+      if !h.said || h.spells.len() != h.saidSpells || drawing != h.saidDrawing {
+        h.said = true;
+        h.saidSpells = h.spells.len();
+        h.saidDrawing = drawing;
+        print <- "render: particles: part "; print <- u64.from(h.id); print <- " at "; printF(f32.from(now)); print <- " s: ";
+        print <- u64.from(h.spells.len()); print <- " events, "; print <- u64.from(drawn); print <- " particles drawn\n";
+      }
+      at = at + 1usize;
+    }
+  }
+}
+
+// An emitter of vfx's left with nothing to draw: its event has not begun
+fn drawNothing(r: &uni ParticleRenderer, device: &uni Device, h: EmitterHandle, now: f64) {
+  let e = Emitter.make();
+  let later = Event(0u32, now + 1.0e9, now + 1.0e9, Mat4.identity());
+  _ = r.update(device, h, &e, &later, now);
+}
