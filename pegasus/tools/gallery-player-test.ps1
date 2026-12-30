@@ -1,3 +1,4 @@
+# Alone: a server and many clients in step, which the audit never ran beside the others
 # Covers: pegasus/worlds/gallery.ddd, pegasus/worlds/gallery.state.ddd, pegasuscore/src/namedstore.cone, pegasuscore/src/simactor.cone, worldstore/src/*.cone
 # Covers: pegasus/tools/fixtures/portala.ddd, pegasus/tools/store-dump.py, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # A player's own state in the gallery (W313, a prototype): the `player` block of gallery.state.ddd, one store row per signed-in person.

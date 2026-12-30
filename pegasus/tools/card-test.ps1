@@ -2,7 +2,8 @@
 # Covers: pegasus/tools/fixtures/cards*.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # Portal cards (W198): crossing with a card, both ways, prepared and cold; the click, the reach and what pointing may prepare; the bound on
 # prepared worlds (W206). Serves a copy of worlds\
-# (cardshub.ddd with @PORT@ made the server's port, so its "Desert elsewhere" card is another origin: localhost, not 127.0.0.1) over https on
+# (cardshub.ddd with @PORT@ made the server's port; its "Desert elsewhere" card is pointed at a second server, so it is another origin: the same
+# host, another port. A web world may not name another address on this computer, such as localhost from 127.0.0.1) over https on
 # loopback with a self-signed certificate, and drives the headless person's pointer with --card-press STEP,HOLD_MS,INDEX (cards in the
 # order cardshub.ddd writes them: 0 Desert (same origin), 1 Desert elsewhere (another origin: crosses on a click like any card, but is not prepared by pointing), 2 Far card (4.5 m
 # away)).
@@ -18,7 +19,7 @@ $fixtures = Join-Path $worlds '..\tools\fixtures'
 $tmp = Join-Path $env:TEMP "card-test-$PID"
 New-Item -ItemType Directory -Force "$tmp\w" | Out-Null
 foreach ($f in 'cardshub.ddd', 'cardsb.ddd', 'cardshub.preview.png', 'cardsb.preview.png') { Copy-Item (Join-Path $fixtures $f) "$tmp\w\$f" }
-$server = $null; $fails = 0
+$server = $null; $server2 = $null; $fails = 0
 function Expect($name, $ok, $detail) { if ($ok) { Write-Output "  ok   $name" } else { Write-Output "  FAIL $name  $detail"; $script:fails++ } }
 try {
   $certs = Join-Path $tmp 'certs'
@@ -29,7 +30,13 @@ try {
   $port = 0
   for ($i = 0; $i -lt 50 -and $port -eq 0; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'on (\d+)')) { $port = [int]$Matches[1] } }
   if ($port -eq 0) { Write-Output 'the server did not start'; exit 3 }
-  (Get-Content "$tmp\w\cardshub.ddd" -Raw).Replace('@PORT@', "$port") | Set-Content "$tmp\w\cardshub.ddd" -NoNewline
+  $out2 = Join-Path $tmp 's2.out'
+  $server2 = Start-Process python -ArgumentList @('-u', (Join-Path $here 'worldserve.py'), "$tmp\w", '--port', '0', '--tls', (Join-Path $certs 'cert.pem'), (Join-Path $certs 'key.pem')) `
+    -RedirectStandardOutput $out2 -RedirectStandardError (Join-Path $tmp 's2.err') -PassThru -WindowStyle Hidden
+  $port2 = 0
+  for ($i = 0; $i -lt 50 -and $port2 -eq 0; $i++) { Start-Sleep -Milliseconds 100; if ((Test-Path $out2) -and ((Get-Content $out2 -Raw) -match 'on (\d+)')) { $port2 = [int]$Matches[1] } }
+  if ($port2 -eq 0) { Write-Output 'the second server did not start'; exit 3 }
+  (Get-Content "$tmp\w\cardshub.ddd" -Raw).Replace('https://localhost:@PORT@/', "https://127.0.0.1:$port2/").Replace('@PORT@', "$port") | Set-Content "$tmp\w\cardshub.ddd" -NoNewline
   $env:PEGASUS_TEST_TRUST_CA = Join-Path $certs 'cert.pem'
   $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
   $base = "https://127.0.0.1:$port"
@@ -48,7 +55,7 @@ try {
   $o = Run 'same-prepared' @('--card-press', '100,0,0', '--card-press', '500,50,0')   # (a hover with no press at step 100: the world is prepared by pointing at it)
   Expect 'same-origin card, prepared by pointing at it' (($o -match 'completes: crossing to') -and ($o -match 'crossing to cardsb.ddd \(prepared, ready\)')) ''
   $o = Run 'away-cold' @('--no-proximity', '--card-press', '120,50,1')
-  Expect 'another origin: a plain click crosses, cold' (($o -match 'completes: crossing to https://localhost') -and ($o -match 'the person inhabits zone 1')) ''
+  Expect 'another origin: a plain click crosses, cold' (($o -match "completes: crossing to https://127\.0\.0\.1:$port2/") -and ($o -match 'the person inhabits zone 1')) ''
   $o = Run 'away-click' @('--card-press', '120,60,1')
   $clicked = $o.IndexOf('completes: crossing to'); $started = $o.IndexOf('player: zone 1 started')
   Expect 'another origin: pointed at, nothing is prepared before the click; the 60 ms click crosses' (($clicked -ge 0) -and ($started -gt $clicked) -and ($o -match 'the person inhabits zone 1')) ''
@@ -88,6 +95,7 @@ try {
 }
 finally {
   if ($server) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
+  if ($server2) { Stop-Process -Id $server2.Id -Force -ErrorAction SilentlyContinue }
 }
 Write-Output "card-test: $fails failure(s); runs saved in $tmp"
 exit ([int]($fails -gt 0))

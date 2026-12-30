@@ -10,7 +10,10 @@ if ($LASTEXITCODE -ne 0) { "FAILED: check_encodings (exit $LASTEXITCODE)"; $fail
 # The mutants that crash the process: the test binary run under each must fail (a nonzero exit; a crash is one)
 #   CODEGEN_MUTANT=no-trap-switch   a trap's unwind leaves rsp on the native stack: the first trap (the gate refusing) crashes
 #   CODEGEN_MUTANT=gg               no gate thunk: the gate runs on the native stack, and a 64 KiB import at depth 1023 runs out of it
-$exe = "$PSScriptRoot\build\release\tests\native\native.exe"
+# (congo puts the test programs in build\release-nolto from Cone row 1775 on, and in build\release before it)
+$tests = "$PSScriptRoot\build\release-nolto\tests"
+if (-not (Test-Path $tests)) { $tests = "$PSScriptRoot\build\release\tests" }
+$exe = "$tests\native\native.exe"
 foreach ($m in @("no-trap-switch", "gg")) {
   $env:CODEGEN_MUTANT = $m
   & $exe 2>&1 | Select-Object -Last 2 | Out-Null
@@ -35,7 +38,7 @@ foreach ($m in @("no-trap-switch", "gg")) {
 #   leaf CODEGEN_MUTANT=no-leaf-stack     no room is kept for a helper: stackNeed lacks it, and helpers run too near the limit
 foreach ($pair in @(@("teb", "no-teb-trap-restore"), @("dump", "no-teb-swap"), @("thunk", "no-teb-resave"), @("thunk", "teb-host-late"),
                     @("reentry", "no-gate-fuel"), @("reentry", "no-teb-resave"), @("leaf", "no-leaf-gate"), @("leaf", "no-leaf-stack"))) {
-  $exe2 = "$PSScriptRoot\build\release\tests\$($pair[0])\$($pair[0]).exe"
+  $exe2 = "$tests\$($pair[0])\$($pair[0]).exe"
   $env:CODEGEN_MUTANT = $pair[1]
   & $exe2 2>&1 | Select-Object -Last 2 | Out-Null
   $code = $LASTEXITCODE

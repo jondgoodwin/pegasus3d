@@ -1,3 +1,4 @@
+# Alone: it counts the steps a server drops as late
 # Covers: worldstore/src/*.cone, pegasuscore/src/namedstore.cone, pegasuscore/src/simactor.cone, pegasus/worlds/chess.ddd, pegasus/worlds/chess.state.ddd
 # Covers: pegasus/tools/fixtures/portala.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # The world store's writer (W386): the step does not wait for the disk, and a clean stop commits what was queued.

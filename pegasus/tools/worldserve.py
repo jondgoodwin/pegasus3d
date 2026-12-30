@@ -120,7 +120,9 @@ def main():
         import ssl
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(tls[0], tls[1])
-        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        # the handshake is left to the connection's own thread: done in accept, one client that connects and says nothing
+        # holds up everybody behind it
+        server.socket = ctx.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     print("serving %s on %d" % (root, server.server_address[1]), flush=True)
     server.serve_forever()
 

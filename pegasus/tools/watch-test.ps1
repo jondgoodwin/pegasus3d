@@ -1,3 +1,4 @@
+# Alone: it wants a saved file shown within 1.5 s
 # Covers: pegasus/worlds/room.ddd, pegasus/src/playeractor.cone, pegasus/tools/drive/watch*.drive, pegasus/tools/shotdiff.py
 # W450: a world opened from a local file follows the file. Run from anywhere:  pwsh -NoProfile -File pegasus\tools\watch-test.ps1
 # 1. one run (a real window, --drive walks the person a little): a file written by another program (a temporary file renamed into place)

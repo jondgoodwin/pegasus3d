@@ -17,6 +17,7 @@ New-Item -ItemType Directory -Force $tmp | Out-Null
 $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
 $env:PEGASUS_BROWSER_FILE = Join-Path $tmp 'browser.ddd'
 $failed = 0
+$done = $false
 $procs = @()
 $serial = 0
 function Check($what, $ok) { if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
@@ -90,10 +91,13 @@ world hopstore {
   $second = Stored $s
   Kill-Server $s
   Check 'a second restart reads the same values' ((Shown $first) -ne '' -and (Shown $second) -eq (Shown $first))
+  $done = $true
 }
 finally {
   foreach ($p in $procs) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
-  if ($env:STORE_LOGS) { New-Item -ItemType Directory -Force $env:STORE_LOGS | Out-Null; Copy-Item (Join-Path $tmp '*.out'), (Join-Path $tmp '*.err') $env:STORE_LOGS -Force }
+  # the logs are kept where STORE_LOGS says, and after a failure in any case, under build\
+  $keep = if ($env:STORE_LOGS) { $env:STORE_LOGS } elseif ($failed -or -not $done) { Join-Path $here "..\build\since-store-test\$PID" }
+  if ($keep) { New-Item -ItemType Directory -Force $keep | Out-Null; Copy-Item (Join-Path $tmp '*.out'), (Join-Path $tmp '*.err') $keep -Force; Write-Output "logs kept in $([IO.Path]::GetFullPath($keep))" }
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
 if ($failed -eq 0) { Write-Output 'since-store-test: all passed'; exit 0 } else { Write-Output "since-store-test: $failed FAILED"; exit 1 }

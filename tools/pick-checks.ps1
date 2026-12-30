@@ -6,7 +6,10 @@
 # A kind of file not named below picks the whole default merge check, so a new kind is one more branch in Get-CheckPicks.
 # A world file (pegasus\worlds, pegasus\marketplace) picks the worlds that use it, directly or through another file, and never the
 # whole check. A change of world files only compiles no Pegasus: the installed program opens them (merge-checks.ps1).
+# Has this package tests of its own? (merge-checks.ps1 -Full asks too)
+function Test-PackageTests([string]$Root, [string]$lib) { (Test-Path -LiteralPath "$Root/$lib/test.ps1") -or (Test-Path -LiteralPath "$Root/$lib/tests") }
 function Get-CheckPicks([string[]]$Changed, [string]$Root) {
+  function Test-HasTests([string]$lib) { Test-PackageTests $Root $lib }
   $new = { , [Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
   # Whole: today's default merge check. Worlds: world files to open (from pegasus\). Conformance: guidebrowser\worlds names to compare.
   # Installed: only world files changed. Directory: check worlds\directory.txt. Uses: the picked scripts that run pegasus.exe.
@@ -49,7 +52,6 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
     } while ($more)
     $reach | Where-Object { $_ -ne $name } | Sort-Object
   }
-  function Test-HasTests([string]$lib) { (Test-Path -LiteralPath "$Root/$lib/test.ps1") -or (Test-Path -LiteralPath "$Root/$lib/tests") }
   # (door-mail-test.ps1 takes over a minute: it runs only when it or its fake relay changes)
   $accountTests = 'approved', 'device', 'register' | ForEach-Object { "accountservice/$_-live-test.ps1" }
   function Add-Program([string]$key) {

@@ -59,10 +59,16 @@ try {
   $end = (Get-Date).AddSeconds(60)
   do { Start-Sleep -Milliseconds 500; try { Invoke-WebRequest "$url/jwks.json" -OutFile "$out\jwks.json" -UseBasicParsing } catch {} }
   until ((Test-Path "$out\jwks.json") -or (Get-Date) -gt $end)
+  # Servers started together with no key yet each make their own (a fault of pegasusserver), as on a fresh computer: so this
+  # test's servers have a key folder of their own, made by one server alone before any of them
+  $keys = "$out\serverkey"
+  $maker = Start-P "serverKey" $srvExe @("--port", "0", "--loopback", "--dev-names", "--steps", "1", "--world-dir", "tools\fixtures", "--world-url", "https://localhost/first.ddd", "--key-dir", $keys)
+  Wait-Exit $maker 60
+  if (-not (Has "$out\serverKey.log" "the server's key")) { throw "no server key was made" }
   # no fixed step count: the servers run until this script stops them (the finally block), so they outlive clients A, B and C
-  $srvA = Start-P "serverA" $srvExe @("--port", "0", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--allow-guests")
-  $srvB = Start-P "serverB" $srvExe @("--port", "0", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json")
-  $srvC = Start-P "serverC" $srvExe @("--port", "0", "--loopback", "--world", $world, "--world-id", "far-world", "--account-keys", "$out\jwks.json")
+  $srvA = Start-P "serverA" $srvExe @("--port", "0", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--allow-guests", "--key-dir", $keys)
+  $srvB = Start-P "serverB" $srvExe @("--port", "0", "--loopback", "--world", $world, "--world-id", "test-world", "--account-keys", "$out\jwks.json", "--key-dir", $keys)
+  $srvC = Start-P "serverC" $srvExe @("--port", "0", "--loopback", "--world", $world, "--world-id", "far-world", "--account-keys", "$out\jwks.json", "--key-dir", $keys)
   $portA = Bound-Port $srvA "$out\serverA.log" "Serving on UDP port "
   $portB = Bound-Port $srvB "$out\serverB.log" "Serving on UDP port "
   $portC = Bound-Port $srvC "$out\serverC.log" "Serving on UDP port "
@@ -151,9 +157,9 @@ try {
   until ((Test-Path "$out\jwks2.json") -or (Get-Date) -gt $end)
   # closed-door servers: they take statements only, and their world id is the address the portal leads to
   $srvArgs = @("--port", "0", "--loopback", "--world-dir", $wdir, "--account-keys", "$out\jwks2.json", "--dev-names")
-  $sB = Start-P "serverE" $srvExe (@("--port", "$udpB", "--loopback", "--world-dir", $wdir, "--world-url", "$base/osb.ddd", "--world-id", "$base/osb.ddd", "--account-keys", "$out\jwks2.json", "--dev-names"))
-  $sC = Start-P "serverF" $srvExe (@("--port", "$udpC", "--loopback", "--world-dir", $wdir, "--world-url", "$base/osc.ddd", "--world-id", "$base/osc.ddd", "--account-keys", "$out\jwks2.json", "--dev-names"))
-  $sX = Start-P "serverG" $srvExe (@("--port", "$udpX", "--loopback", "--world-dir", $wdir, "--world-url", "$base/xsx.ddd", "--world-id", "$base/xsx.ddd", "--account-keys", "$out\jwks2.json", "--dev-names"))
+  $sB = Start-P "serverE" $srvExe (@("--port", "$udpB", "--loopback", "--world-dir", $wdir, "--world-url", "$base/osb.ddd", "--world-id", "$base/osb.ddd", "--account-keys", "$out\jwks2.json", "--dev-names", "--key-dir", $keys))
+  $sC = Start-P "serverF" $srvExe (@("--port", "$udpC", "--loopback", "--world-dir", $wdir, "--world-url", "$base/osc.ddd", "--world-id", "$base/osc.ddd", "--account-keys", "$out\jwks2.json", "--dev-names", "--key-dir", $keys))
+  $sX = Start-P "serverG" $srvExe (@("--port", "$udpX", "--loopback", "--world-dir", $wdir, "--world-url", "$base/xsx.ddd", "--world-id", "$base/xsx.ddd", "--account-keys", "$out\jwks2.json", "--dev-names", "--key-dir", $keys))
   foreach ($n in @(@("serverE", $udpB), @("serverF", $udpC), @("serverG", $udpX))) { if (-not (Wait-Line "$out\$($n[0]).log" "Serving on UDP port $($n[1])" 60)) { throw "$($n[0]) did not start" } }
   # a kept sign-in, as Jon had: the sheet signs a new address in, and the refresh token stays in dirX
   $env:PEGASUS_SHEET = "120,jon@door.test"

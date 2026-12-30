@@ -1,3 +1,4 @@
+# Alone: a server killed at exact moments, which the audit never ran beside the others
 # Covers: pegasuscore/src/simactor.cone, pegasuscore/src/netplay.cone, pegasuscore/src/namedstore.cone, worldstore/src/storewriter.cone, pegasus/worlds/chess.ddd, pegasus/worlds/chess.state.ddd
 # Covers: pegasus/tools/fixtures/portala.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # A press is applied exactly once across a server crash (W321): the chess world's server on --store, killed by its own env var
