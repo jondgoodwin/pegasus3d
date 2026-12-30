@@ -90,6 +90,7 @@ try {
   Check 'headset sign-in: the script ran to its end with every step and expect ok' $r.ok
   Check 'headset sign-in: the register sheet reached the code screen (the service mailed a code)' ($null -ne $r.code)
   Check 'headset sign-in: the code typed on the keyboard signed in (the headset has no toast: the signer says so)' ((Lines $r.log 'signin: signed in as Ada').Count -ge 1)
+  Check 'headset sign-in: the Vulkan validation layer was on' ([bool](Select-String -Path $r.log -Pattern 'render: Vulkan validation layer on' -Quiet))
   Check 'headset sign-in: no Vulkan validation error' (-not (Select-String -Path "$($r.log).err" -Pattern 'Vulkan error' -Quiet))
   # W678: Render steers the headset's sticks, so it must be told the choice, and that an open menu holds them
   Check 'walking: Render is told the way, free before the menu opens and held while it is open' (((Lines $r.log '^walking: way \d turning \d held 0').Count -ge 1) -and ((Lines $r.log '^walking: way \d turning \d held 1').Count -ge 1))
