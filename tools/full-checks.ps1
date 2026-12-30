@@ -12,10 +12,6 @@ $command = 'pwsh -NoProfile -File tools\merge-checks.ps1 -Full'
 $appData = Join-Path $LogDir 'appdata'
 $personDir = Join-Path $LogDir 'person'
 
-function Get-Mark([string]$File, [string]$Mark) {
-  foreach ($line in @(Get-Content -LiteralPath $File -TotalCount 15)) { if ($line -match "^# ${Mark}:\s*(\S.*)$") { return $Matches[1].Trim() } }
-}
-
 # The builds a script needs, read from its text (comments apart) and that of the helpers it uses. One too many costs time; one
 # too few would let a script take another tree's program.
 function Get-ScriptNeeds([IO.FileInfo]$File) {
@@ -232,7 +228,13 @@ try {
     Invoke-Checks @($run | Where-Object { $_.Kind -eq 'library' -and $_.Needs }) $buildsAtOnce
   }
   Invoke-Stage 'programs'' checks' { Invoke-Checks @($run | Where-Object Kind -eq 'checks') 1 }
-  Invoke-Stage 'test scripts' { Invoke-Checks @($run | Where-Object Kind -eq 'script') 3 }
+  Invoke-Stage 'test scripts' {
+    if (@($run | Where-Object Kind -eq 'script').Count -gt 1 -and -not $broken.Contains('build-server')) {
+      $person = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $appData
+      try { New-ServerKeys } finally { $env:LOCALAPPDATA = $person }
+    }
+    Invoke-Checks @($run | Where-Object Kind -eq 'script') 3
+  }
   Invoke-Stage 'test scripts that need the machine quiet' { Invoke-Checks @($run | Where-Object Kind -eq 'alone') 1 }
   Invoke-Stage 'failed scripts again, alone' { Invoke-Checks @($retry) 1 -Again }
   Invoke-Stage 'conformance' { Invoke-Checks @($run | Where-Object Kind -eq 'conformance') 1 }

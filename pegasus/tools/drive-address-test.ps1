@@ -2,10 +2,9 @@
 # Covers: pegasus/tools/drive-lib.ps1, pegasus/tools/drive/showcase.drive, pegasus/tools/drive/home.drive, pegasus/tools/fixtures/first.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # W628: the menu's cards open their worlds wherever Pegasus was started (pegasus.exe), and a full path typed in the address field opens that world.
 # The start folder is empty (no worlds in it); the web world is served by worldserve.py over https with a throwaway certificate.
-# Run from the pegasus folder:  pwsh -NoProfile -File tools\drive-address-test.ps1 [-Mutants]
-# -Mutants adds the run broken on purpose (portal-opens-local: a portal's 'to' is taken as written), which the test must see. A merge does
-# not run it: whoever changes this test runs it once with -Mutants and puts the log in their report.
-param([switch]$Mutants)
+# Run from the pegasus folder:  pwsh -NoProfile -File tools\drive-address-test.ps1
+# No mutant run: portal-opens-local (a portal's 'to' is taken as written) can't be seen here any more. The loader refuses a web
+# world's door to a local file when it reads the line, so the player's code that the mutant breaks is never reached.
 $out = Join-Path (Split-Path -Parent $PSScriptRoot) 'build\drive-address'
 . (Join-Path $PSScriptRoot 'testenv.ps1')
 . (Join-Path $PSScriptRoot 'drive-lib.ps1')
@@ -62,12 +61,6 @@ try {
     @{ Name = 'typed-missing'; World = $web; Script = $typedMissing; Cwd = $empty; Env = $trust }
   )
   foreach ($door in $doors) { $windows += @{ Name = $door; World = "https://127.0.0.1:$port/$door.ddd"; Script = $localDoor; Cwd = $empty; Env = $trust } }
-  if ($Mutants) {
-    # the mutant portal-opens-local: the loader is given the file on this computer, and the check below sees it
-    $mutantSteps = Join-Path $out 'local-door-mutant.drive'
-    Set-Content $mutantSteps @('wait-log arrival: all parts drawn', 'wait 1500', 'key right down', 'wait 800', 'key right up', 'wait 500', 'key w down', 'wait-log player: crossing to', 'wait 5000', 'key w up')
-    $windows += @{ Name = 'local-door-mutant'; World = "https://127.0.0.1:$port/local-door.ddd"; Script = $mutantSteps; Cwd = $empty; Broken = $true; Env = $trust + @{ PEGASUS_MUTANT = 'portal-opens-local' } }
-  }
   $r = Run-Script $windows
 
   foreach ($card in 'showcase', 'home') {
@@ -85,9 +78,6 @@ try {
     $l = $r[$door].Log
     Check "${door}: a web world's door to a local file is refused" ((Lines $l '^https://127\.0\.0\.1:\d+/.*there\.ddd.*is refused: a file from the web cannot name a file on this computer').Count -ge 1)
     Check "${door}: the file on this computer was not opened" ((Lines $l '^(player: |loader:|fetch:).*there\.ddd').Count -eq 0 -and (Lines $l '^player: the person inhabits zone').Count -eq 0)
-  }
-  if ($Mutants) {
-    Check 'local-door MUTANT portal-opens-local: the loader was given the local file, and the test sees it' (@(Lines $r['local-door-mutant'].Log '^(player: zone|loader:|fetch:).*there\.ddd' | Where-Object { $_ -notmatch 'https://' }).Count -ge 1)
   }
 } finally {
   Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
