@@ -1,0 +1,300 @@
+// The driven check of the movements (bodycycles.cone), on skeletons made here: the person of bodysharecheck.cone,
+// bonepose's humanoid with toes that bend, and creaturerig's plain four-legs.
+// The mutant `walk-slides` moves the body a sixth faster than the walk says it goes, so its planted feet slide: the check
+// must fail.
+
+// Samples of one cycle that are looked at
+const CYCLE_CHECK_SAMPLES = 256usize;
+
+// Every joint's place and turn in the body's frame
+struct CycleCheckPose {
+  places: List[Vec3];
+  turns: List[Quat];
+}
+
+fn cycleCheckPose(joints: &List[BodyJoint], cycle: &BodyCycle, time: f64) CycleCheckPose {
+  var q = List[Quat]();
+  let shift = cycle.at(time, &uni q);
+  var places = List[Vec3].withCapacity(joints.len());
+  var turns = List[Quat].withCapacity(joints.len());
+  var i = 0usize;
+  while i < joints.len() {
+    let p = jointParent(joints, i);
+    let at = joints[i].at;
+    if p < 0i32 {
+      places.push(at + shift);
+      turns.push(*q[i]);
+    } else {
+      let pp = *places[usize.from(p)];
+      let pt = *turns[usize.from(p)];
+      places.push(pp + pt * at);
+      turns.push((pt * *q[i]).normalize());
+    }
+    i = i + 1usize;
+  }
+  CycleCheckPose(places, turns)
+}
+
+// The farthest any joint of one pose is from its place in the other, millimetres
+fn cycleCheckApart(a: &CycleCheckPose, b: &CycleCheckPose) f32 {
+  var worst = 0.f;
+  var i = 0usize;
+  while i < a.places.len() {
+    worst = worst.max((*a.places[i] - *b.places[i]).length());
+    i = i + 1usize;
+  }
+  worst * 1000.
+}
+
+// The joints of a rig as it is written for creaturerig
+fn cycleCheckFromSpec(spec: &creaturerig.RigSpec) List[BodyJoint] {
+  var out = List[BodyJoint]();
+  var first = List[usize]();       // each chain's first joint
+  var count = List[usize]();       // and how many it has
+  var c = 0usize;
+  while c < spec.chains.len() {
+    let kind = spec.chains[c].kind;
+    var parent = -1i32;
+    let p = spec.find(spec.chains[c].parent.view());
+    if p >= 0i32 {
+      var b = spec.chains[c].parentBone;
+      if b < 0i32 { b = b + i32.from(*count[usize.from(p)]); }
+      parent = i32.from(*first[usize.from(p)]) + b;
+    }
+    first.push(out.len());
+    count.push(spec.chains[c].bones.len());
+    var i = 0usize;
+    while i < spec.chains[c].bones.len() {
+      var role = -1i32;
+      if i == 0usize && (kind == creaturerig.KIND_LEG || kind == creaturerig.KIND_ARM || kind == creaturerig.KIND_NECK ||
+          kind == creaturerig.KIND_HEAD || kind == creaturerig.KIND_TAIL || kind == creaturerig.KIND_WING) {
+        role = i32.from(kind);
+      }
+      var name = String.from("j");
+      name <- i64.from(out.len());
+      let at = spec.chains[c].bones[i].offset;
+      let up = if i == 0usize { parent } else { i32.from(out.len()) - 1i32 };
+      out.push(BodyJoint(name, up, at, role));
+      i = i + 1usize;
+    }
+    c = c + 1usize;
+  }
+  out
+}
+
+// bonepose's humanoid with a joint the toes bend at and a toe tip in each foot
+fn cycleCheckHumanoid(height: f32) List[BodyJoint] {
+  let skel = bonepose.humanoid(height);
+  let rest = skel.restPose();
+  var models = List[Transform3]();
+  skel.modelTransforms(&rest, &uni models);
+  var out = List[BodyJoint]();
+  var i = 0usize;
+  while i < skel.boneCount() {
+    let p = skel.parentOf(i);
+    var at = (*models[i]).translation;
+    if p >= 0i32 { at = at - (*models[usize.from(p)]).translation; }
+    var role = -1i32;
+    if i == 3usize { role = i32.from(creaturerig.KIND_NECK); }
+    if i == 4usize { role = i32.from(creaturerig.KIND_HEAD); }
+    if i == 5usize || i == 6usize { role = i32.from(creaturerig.KIND_ARM); }
+    if i == 13usize || i == 14usize { role = i32.from(creaturerig.KIND_LEG); }
+    var name = String.from("b");
+    name <- i64.from(i);
+    out.push(BodyJoint(name, p, at, role));
+    i = i + 1usize;
+  }
+  var foot = 17i32;
+  while foot < 19i32 {
+    let ball = i32.from(out.len());
+    out.push(BodyJoint(String.from("ball"), foot, Vec3(0., -0.032 * height, -0.075 * height), -1i32));
+    out.push(BodyJoint(String.from("toe"), ball, Vec3(0., -0.007 * height, -0.04 * height), -1i32));
+    foot = foot + 1i32;
+  }
+  out
+}
+
+// What the check has found
+struct CycleCheckFound {
+  wrap: f32;               // mm: the pose a moment before a cycle's end from the pose at its start
+  jump: f32;               // the step across the end over the largest step elsewhere
+  again: f32;              // mm: the same time asked again, and of a movement made again
+  cycles: f32;             // mm: a time and the same time some cycles later
+  drift: f32;              // mm: how far a planted heel or toe moves over the ground
+  planted: f32;            // the least share of the cycle any foot is down
+  far: f32;                // mm: a time of a million seconds from its remainder by the cycle
+}
+
+// Follows each leg of `joints` over the walk's samples, the body going `speed` m/s: how far a heel or a toe moves over the
+// ground while it is down, and how long each foot is down at all
+fn cycleCheckFeet(joints: &List[BodyJoint], frames: &List[CycleCheckPose], period: f64, speed: f32, found: &uni CycleCheckFound) {
+  let at = jointPlaces(joints);
+  var feet = List[usize]();        // each leg's hip, ankle and tip
+  var ground = 1000000.f;
+  var i = 0usize;
+  while i < joints.len() {
+    if joints[i].role == i32.from(creaturerig.KIND_LEG) {
+      var tip = i;
+      var ankle = i;
+      var below = 0u32;
+      var k = i + 1usize;
+      while k < joints.len() {
+        if jointParent(joints, k) == i32.from(tip) && joints[k].role < 0i32 {
+          tip = k;
+          below = below + 1u32;
+          if below == 2u32 { ankle = k; }
+        }
+        k = k + 1usize;
+      }
+      feet.push(ankle);
+      feet.push(tip);
+      ground = ground.min((*at[tip]).y);
+    }
+    i = i + 1usize;
+  }
+  let n = frames.len();
+  var leg = 0usize;
+  while leg + 1usize < feet.len() {
+    let ankle = *feet[leg];
+    let tip = *feet[leg + 1usize];
+    let foot = *at[tip] - *at[ankle];
+    // A long sole has a heel behind the ankle as well
+    let heel = Vec3(0., foot.y, 0.3 * foot.length());
+    let parts = if Vec3(foot.x, 0., foot.z).length() > 0.7 * foot.length() { 2usize } else { 1usize };
+    var down = List[bool].withCapacity(n);
+    var k = 0usize;
+    while k < n { down.push(false); k = k + 1usize; }
+    var part = 0usize;
+    while part < parts {
+      var on = false;
+      var low = Vec3(0., 0., 0.);
+      var high = Vec3(0., 0., 0.);
+      k = 0usize;
+      while k < 2usize * n {
+        let f = &frames[k % n];
+        var p = *f.places[tip];
+        if part == 1usize { p = *f.places[ankle] + *f.turns[ankle] * heel; }
+        if p.y - ground < 0.004 {
+          p = p + Vec3(0., 0., -speed * f32.from(period) * f32.from(k) / f32.from(n));
+          down.set(k % n, true);
+          if !on { low = p; high = p; on = true; }
+          low = Vec3(low.x.min(p.x), 0., low.z.min(p.z));
+          high = Vec3(high.x.max(p.x), 0., high.z.max(p.z));
+          found.drift = found.drift.max((high.x - low.x).max(high.z - low.z) * 1000.);
+        } else {
+          on = false;
+        }
+        k = k + 1usize;
+      }
+      part = part + 1usize;
+    }
+    var count = 0u32;
+    k = 0usize;
+    while k < n { if *down[k] { count = count + 1u32; } k = k + 1usize; }
+    found.planted = found.planted.min(f32.from(count) / f32.from(n));
+    leg = leg + 2usize;
+  }
+  if feet.len() == 0usize { found.planted = 0.; }
+}
+
+// One movement of one skeleton; false when the skeleton was refused
+fn cycleCheckMovement(joints: &List[BodyJoint], movement: &str, faster: f32, found: &uni CycleCheckFound) bool {
+  let built = bodyCycle(joints, movement);
+  if !built.ok { return false; }
+  let cycle = built.take();
+  let second = bodyCycle(joints, movement);
+  if !second.ok { return false; }
+  let made = second.take();
+  let period = cycle.period;
+  var frames = List[CycleCheckPose].withCapacity(CYCLE_CHECK_SAMPLES);
+  var k = 0usize;
+  while k < CYCLE_CHECK_SAMPLES {
+    frames.push(cycleCheckPose(joints, &cycle, period * f64.from(k) / f64.from(CYCLE_CHECK_SAMPLES)));
+    k = k + 1usize;
+  }
+  var largest = 0.f;
+  k = 0usize;
+  while k + 1usize < CYCLE_CHECK_SAMPLES {
+    largest = largest.max(cycleCheckApart(&frames[k], &frames[k + 1usize]));
+    k = k + 1usize;
+  }
+  // (a movement that hardly moves has steps of almost nothing: a step under 2 mm is no jump)
+  let across = cycleCheckApart(&frames[CYCLE_CHECK_SAMPLES - 1usize], &frames[0usize]);
+  found.jump = found.jump.max(across / largest.max(2.));
+  let end = cycleCheckPose(joints, &cycle, period - 0.0000001);
+  found.wrap = found.wrap.max(cycleCheckApart(&end, &frames[0usize]));
+  // Some times of the cycle, asked again after all the others and of the second movement, and cycles later
+  k = 3usize;
+  while k < CYCLE_CHECK_SAMPLES {
+    let t = period * f64.from(k) / f64.from(CYCLE_CHECK_SAMPLES);
+    let again = cycleCheckPose(joints, &cycle, t);
+    let other = cycleCheckPose(joints, &made, t);
+    let later = cycleCheckPose(joints, &cycle, t + period * 1000.0);
+    found.again = found.again.max(cycleCheckApart(&again, &frames[k])).max(cycleCheckApart(&other, &frames[k]));
+    found.cycles = found.cycles.max(cycleCheckApart(&later, &frames[k]));
+    k = k + 37usize;
+  }
+  let million = 1000000.0;
+  let remainder = million - period * libc.floor(million / period);
+  let far = cycleCheckPose(joints, &cycle, million);
+  let near = cycleCheckPose(joints, &cycle, remainder);
+  found.far = found.far.max(cycleCheckApart(&far, &near));
+  cycleCheckFeet(joints, &frames, period, cycle.speed * faster, found);
+  true
+}
+
+// Whether the movement is refused, in words that begin with `words`
+fn cycleCheckRefused(joints: &List[BodyJoint], movement: &str, words: &str) bool {
+  let built = bodyCycle(joints, movement);
+  !built.ok && built.error.view().startsWith(words)
+}
+
+/// Runs the driven check of the movements on made-up skeletons: a cycle closes on itself; the same time gives the same
+/// pose; a planted heel or toe moves less than 10 mm over the ground as the body goes at the walk's speed; a standing
+/// body's feet stay; and a skeleton or name that cannot be is refused in words. With `slides` the body goes a sixth faster
+/// than the walk says, and the check must fail. Prints one line and returns true when the check passes.
+pub fn checkBodyCycles(slides: bool) bool {
+  let person = bodyCheckSkeleton();
+  let humanoid = cycleCheckHumanoid(1.75);
+  let params = creaturerig.BodyParams.quadruped();
+  let spec = creaturerig.plainBody(&params);
+  let quad = cycleCheckFromSpec(&spec);
+  let faster: f32 = if slides { 1.1667 } else { 1. };
+  var walk = CycleCheckFound(0., 0., 0., 0., 0., 1., 0.);
+  var made = cycleCheckMovement(&person, "walk", faster, &uni walk);
+  // Each skeleton's drift is kept apart, to be printed
+  let first = walk.drift;
+  walk.drift = 0.;
+  made = cycleCheckMovement(&humanoid, "walk", faster, &uni walk) && made;
+  let second = walk.drift;
+  walk.drift = 0.;
+  made = cycleCheckMovement(&quad, "walk", faster, &uni walk) && made;
+  let third = walk.drift;
+  walk.drift = first.max(second).max(third);
+  var stand = CycleCheckFound(0., 0., 0., 0., 0., 1., 0.);
+  made = cycleCheckMovement(&person, "stand", 1., &uni stand) && made;
+  made = cycleCheckMovement(&humanoid, "stand", 1., &uni stand) && made;
+  made = cycleCheckMovement(&quad, "stand", 1., &uni stand) && made;
+
+  let none = List[BodyJoint]();
+  var lone = List[BodyJoint]();
+  lone.push(BodyJoint(String.from("a"), -1i32, Vec3(0., 1., 0.), -1i32));
+  let refused = cycleCheckRefused(&none, "walk", "the skeleton has no joints") &&
+    cycleCheckRefused(&lone, "walk", "\"walk\" needs legs") &&
+    cycleCheckRefused(&lone, "stand", "\"stand\" needs a spine") &&
+    cycleCheckRefused(&person, "run", "there is no movement called \"run\"");
+
+  let wrap = walk.wrap.max(stand.wrap);
+  let jump = walk.jump.max(stand.jump);
+  let again = walk.again.max(stand.again);
+  let later = walk.cycles.max(stand.cycles);
+  let far = walk.far.max(stand.far);
+  let ok = made && refused && wrap < 1. && jump < 1.5 && again < 0.001 && later < 0.1 && far < 0.1 &&
+    walk.drift < 10. && stand.drift < 10. && walk.planted > 0.4 && stand.planted > 0.99;
+  print <- "check body cycles: the end from the start ", wrap, " mm, step across it ", jump,
+    " of the largest, same time again ", again, " mm, 1000 cycles on ", later, " mm, at a million seconds ", far, " mm from its remainder, planted feet drift ", walk.drift,
+    " mm walking (person ", first, ", toed humanoid ", second, ", four legs ", third, ") and ", stand.drift, " standing, down ", walk.planted, " of a walk, refusals ",
+    if refused { "worded" } else { "WRONG" }, if made { "" } else { ", a skeleton refused" },
+    if ok { ": ok\n" } else { ": FAILED\n" };
+  ok
+}
