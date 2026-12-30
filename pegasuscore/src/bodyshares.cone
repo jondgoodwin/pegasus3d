@@ -13,6 +13,12 @@
 //     of the lesser one, and as much of the greater, goes to the joint they both hang from. This is continuous: at the
 //     middle of the crotch both legs' shares go to the hips.
 //
+//  4. COPIES. Points in the same place (a hard edge, a seam of texture coordinates) are one point to the solve and are
+//     given the same shares, so a mesh split there cannot crack when it bends.
+//  5. PIECES. Where separate pieces come within a few millimetres of each other (they touch, or one runs into the other),
+//     each point there takes the average of its own shares and those of the nearest point of each other piece, the less
+//     the farther that is, so both sides move nearly together. Not between two limbs of which neither hangs from the other.
+//
 // Cost: once, when a body is made. No file, no state.
 
 // Heat's C in H = c / d^2 (creaturerig's WeightParams.heat). d is the distance to the capsule's surface, floored at a
@@ -22,6 +28,10 @@ const SHARE_HEAT: f32 = 0.25;
 // Taken off every share before the rest are made to add up to one again, so that a joint comes in from nothing where it
 // starts to reach: a share cut off outright at some size leaves a crease along the skin.
 const SHARE_FLOOR: f32 = 0.025;
+// How near, in metres, points of two pieces are before their shares are averaged
+const SHARE_REACH: f32 = 0.015;
+// How far the heat solve runs: creaturerig's tolerance
+const SHARE_TOLERANCE: f32 = 0.0005;
 
 const SHARE_BINS = 400usize;          // the radius histogram: 2.5 mm a bin, up to 1 m
 const SHARE_BIN: f32 = 0.0025;
@@ -128,6 +138,190 @@ fn shareLimbs(joints: &List[BodyJoint]) List[usize] {
   out
 }
 
+// A whole number for each cell of a grid: 21 bits a side
+fn shareCell(x: i32, y: i32, z: i32) u64 {
+  (u64.from(u32.from(x + 1048576i32)) << 42u32) | (u64.from(u32.from(y + 1048576i32)) << 21u32) | u64.from(u32.from(z + 1048576i32))
+}
+
+fn shareStep(a: f32, size: f32) i32 {
+  i32.from((a / size).clamp(-1000000., 1000000.).floor())
+}
+
+// `m` with the points that are in one place made one (within a tenth of a millimetre), and in `to`, for each point of `m`,
+// which it became. Only positions and triangles: what the solve reads.
+fn shareWeld(m: &Mesh, to: &uni List[u32]) Mesh {
+  var out = Mesh();
+  var seen = Dict[u64, u32]();
+  var v = 0usize;
+  while v < m.positions.len() {
+    let p = *m.positions[v];
+    let key = shareCell(shareStep(p.x + 0.00005, 0.0001), shareStep(p.y + 0.00005, 0.0001), shareStep(p.z + 0.00005, 0.0001));
+    var at = u32.from(out.positions.len());
+    match seen.getCopy(&key) {
+      case let Some(x) { at = x; }
+      case is None { seen.insert(key, at); out.positions.push(p); }
+    }
+    to.push(at);
+    v = v + 1usize;
+  }
+  var t = 0usize;
+  while t + 2usize < m.indices.len() {
+    let a = *to[usize.from(*m.indices[t])];
+    let b = *to[usize.from(*m.indices[t + 1usize])];
+    let c = *to[usize.from(*m.indices[t + 2usize])];
+    if a != b && b != c && c != a { out.indices.push(a); out.indices.push(b); out.indices.push(c); }
+    t = t + 3usize;
+  }
+  out
+}
+
+fn shareRoot(up: &uni List[u32], i: usize) usize {
+  var x = i;
+  while usize.from(*up[x]) != x {
+    let above = *up[usize.from(*up[x])];
+    up.set(x, above);
+    x = usize.from(above);
+  }
+  x
+}
+
+// Which piece each point is of: points joined by triangles have the same number
+fn sharePieces(m: &Mesh) List[u32] {
+  let n = m.positions.len();
+  var up = List[u32].withCapacity(n);
+  var i = 0usize;
+  while i < n { up.push(u32.from(i)); i = i + 1usize; }
+  var t = 0usize;
+  while t + 2usize < m.indices.len() {
+    let a = shareRoot(&uni up, usize.from(*m.indices[t]));
+    let b = shareRoot(&uni up, usize.from(*m.indices[t + 1usize]));
+    up.set(b, u32.from(a));
+    let c = shareRoot(&uni up, usize.from(*m.indices[t + 2usize]));
+    let d = shareRoot(&uni up, a);
+    up.set(c, u32.from(d));
+    t = t + 3usize;
+  }
+  var out = List[u32].withCapacity(n);
+  i = 0usize;
+  while i < n { out.push(u32.from(shareRoot(&uni up, i))); i = i + 1usize; }
+  out
+}
+
+// The shares as four places a point, the joints and their shares apart
+struct ShareRows {
+  js: List[u32];
+  ws: List[f32];
+}
+
+// Whether two points may move together: the limbs of their joints are one, or one hangs from the other
+fn shareKin(joints: &List[BodyJoint], limb: &List[usize], a: usize, b: usize) bool {
+  let n = joints.len();
+  let la = *limb[a];
+  let lb = *limb[b];
+  if la >= n || lb >= n || la == lb { return true; }
+  let c = shareCommon(joints, la, lb);
+  c == la || c == lb
+}
+
+// 5. PIECES: each point near another piece takes the average of its own shares and those of that piece's nearest point,
+// weighted 1 for its own and 1 - d / reach for each other; the best four of that, adding up to one. `rows` is in the
+// joints' own places, the most of each point first.
+fn shareMend(m: &Mesh, rows: &ShareRows, joints: &List[BodyJoint], reach: f32) ShareRows {
+  let n = joints.len();
+  let nv = m.positions.len();
+  let limb = shareLimbs(joints);
+  let piece = sharePieces(m);
+  var head = Dict[u64, u32]();        // the last point put in each cell
+  var next = List[u32].withCapacity(nv);
+  var v = 0usize;
+  while v < nv {
+    let p = *m.positions[v];
+    let key = shareCell(shareStep(p.x, reach), shareStep(p.y, reach), shareStep(p.z, reach));
+    var was = u32.from(nv);
+    match head.getCopy(&key) {
+      case let Some(x) { was = x; }
+      case is None {}
+    }
+    next.push(was);
+    head.insert(key, u32.from(v));
+    v = v + 1usize;
+  }
+  var js = List[u32].withCapacity(nv * 4usize);
+  var ws = List[f32].withCapacity(nv * 4usize);
+  var sum = List[f32].withCapacity(n);
+  var i = 0usize;
+  while i < n { sum.push(0.); i = i + 1usize; }
+  var near = List[u32]();         // the nearest point of each other piece in reach
+  var away = List[f32]();
+  v = 0usize;
+  while v < nv {
+    let p = *m.positions[v];
+    near.clear();
+    away.clear();
+    var c = 0i32;
+    while c < 27i32 {
+      let key = shareCell(shareStep(p.x, reach) + c % 3i32 - 1i32, shareStep(p.y, reach) + c / 3i32 % 3i32 - 1i32, shareStep(p.z, reach) + c / 9i32 - 1i32);
+      var u = nv;
+      match head.getCopy(&key) {
+        case let Some(x) { u = usize.from(x); }
+        case is None {}
+      }
+      while u < nv {
+        if *piece[u] != *piece[v] {
+          let d = (*m.positions[u] - p).length();
+          if d < reach && shareKin(joints, &limb, usize.from(*rows.js[v * 4usize]), usize.from(*rows.js[u * 4usize])) {
+            var k = 0usize;
+            while k < near.len() && *piece[usize.from(*near[k])] != *piece[u] { k = k + 1usize; }
+            if k == near.len() { near.push(u32.from(u)); away.push(d); }
+            else if d < *away[k] { near.set(k, u32.from(u)); away.set(k, d); }
+          }
+        }
+        u = usize.from(*next[u]);
+      }
+      c = c + 1i32;
+    }
+    if near.len() == 0usize {
+      var k = 0usize;
+      while k < 4usize { js.push(*rows.js[v * 4usize + k]); ws.push(*rows.ws[v * 4usize + k]); k = k + 1usize; }
+    } else {
+      i = 0usize;
+      while i < n { sum.set(i, 0.); i = i + 1usize; }
+      var q = 0usize;
+      while q <= near.len() {
+        let u = if q == 0usize { v } else { usize.from(*near[q - 1usize]) };
+        let part = if q == 0usize { 1.f } else { 1. - *away[q - 1usize] / reach };
+        var k = 0usize;
+        while k < 4usize {
+          let j = usize.from(*rows.js[u * 4usize + k]);
+          sum.set(j, *sum[j] + part * *rows.ws[u * 4usize + k]);
+          k = k + 1usize;
+        }
+        q = q + 1usize;
+      }
+      var total: f32 = 0.;
+      var out = [0u32, 0u32, 0u32, 0u32];
+      var share = [0.f, 0., 0., 0.];
+      var k = 0usize;
+      while k < 4usize {
+        var best = 0usize;
+        i = 1usize;
+        while i < n { if *sum[i] > *sum[best] { best = i; } i = i + 1usize; }
+        if *sum[best] > 0. {
+          out[k] = u32.from(best);
+          share[k] = *sum[best];
+          total = total + share[k];
+          sum.set(best, 0.);
+        }
+        k = k + 1usize;
+      }
+      k = 0usize;
+      while k < 4usize { js.push(out[k]); ws.push(share[k] / total); k = k + 1usize; }
+    }
+    v = v + 1usize;
+  }
+  ShareRows(js, ws)
+}
+
 // Everything on one joint: a skeleton of one joint, or none
 fn shareAllOne(vertices: usize) creaturerig.VertexWeights {
   var js = List[u32].withCapacity(vertices * 4usize);
@@ -146,13 +340,17 @@ fn shareAllOne(vertices: usize) creaturerig.VertexWeights {
 /// points). A joint is its place in `joints`. The mesh is in the skeleton's own frame, at rest; it may be one skin or
 /// several closed pieces buried in each other. Worked out once for a body: tens to hundreds of milliseconds.
 pub fn bodyShares(m: &Mesh, joints: &List[BodyJoint]) creaturerig.VertexWeights {
-  bodySharesAt(m, joints, SHARE_HEAT)
+  bodySharesAt(m, joints, SHARE_HEAT, SHARE_TOLERANCE, SHARE_REACH)
 }
 
-fn bodySharesAt(m: &Mesh, joints: &List[BodyJoint], heat: f32) creaturerig.VertexWeights {
+// The same with the numbers given, for measuring them; a reach of 0 leaves the pieces as the solve gave them
+fn bodySharesAt(mesh: &Mesh, joints: &List[BodyJoint], heat: f32, tolerance: f32, reach: f32) creaturerig.VertexWeights {
   let n = joints.len();
+  if n < 2usize || mesh.positions.len() == 0usize { return shareAllOne(mesh.positions.len()); }
+  // 4. copies made one for everything below
+  var to = List[u32].withCapacity(mesh.positions.len());
+  let m = shareWeld(mesh, &uni to);
   let nv = m.positions.len();
-  if n < 2usize || nv == 0usize { return shareAllOne(nv); }
   let places = jointPlaces(joints);
   var bones = List[ShareBone].withCapacity(n);
   var i = 1usize;
@@ -166,8 +364,8 @@ fn bodySharesAt(m: &Mesh, joints: &List[BodyJoint], heat: f32) creaturerig.Verte
   var none = List[f32].withCapacity(n);
   i = 0usize;
   while i < n { none.push(0.); i = i + 1usize; }
-  let first = shareRadiiPass(m, &bones, &none, joints);
-  let radii = shareRadiiPass(m, &bones, &first, joints);
+  let first = shareRadiiPass(&m, &bones, &none, joints);
+  let radii = shareRadiiPass(&m, &bones, &first, joints);
 
   // 2. tips: for each joint with nothing under it, the surface that runs on beyond it
   var leaf = List[bool].withCapacity(n);
@@ -236,7 +434,8 @@ fn bodySharesAt(m: &Mesh, joints: &List[BodyJoint], heat: f32) creaturerig.Verte
   var params = creaturerig.WeightParams.standard();
   params.heat = heat;
   params.prune = 0.001;       // SHARE_FLOOR does the dropping
-  let w = creaturerig.heatWeights(&made.rig, m, &params);
+  params.tolerance = tolerance;
+  let w = creaturerig.heatWeights(&made.rig, &m, &params);
 
   // 3. back to the joints' own places, and no point on two limbs
   let limb = shareLimbs(joints);
@@ -330,5 +529,17 @@ fn bodySharesAt(m: &Mesh, joints: &List[BodyJoint], heat: f32) creaturerig.Verte
     while k < 4usize { js.push(out[k]); ws.push(share[k] / total); k = k + 1usize; }
     v = v + 1usize;
   }
-  creaturerig.VertexWeights(js, ws, w.steps)
+  var rows = ShareRows(js, ws);
+  if reach > 0. { rows = shareMend(&m, &rows, joints, reach); }
+  // each of the mesh's points takes the shares of the one it was made one with
+  var allJs = List[u32].withCapacity(mesh.positions.len() * 4usize);
+  var allWs = List[f32].withCapacity(mesh.positions.len() * 4usize);
+  v = 0usize;
+  while v < mesh.positions.len() {
+    let u = usize.from(*to[v]);
+    var k = 0usize;
+    while k < 4usize { allJs.push(*rows.js[u * 4usize + k]); allWs.push(*rows.ws[u * 4usize + k]); k = k + 1usize; }
+    v = v + 1usize;
+  }
+  creaturerig.VertexWeights(allJs, allWs, w.steps)
 }
