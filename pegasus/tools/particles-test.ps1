@@ -1,6 +1,6 @@
 # Covers: pegasus/src/particlefx.cone, pegasus/src/renderactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/simactor.cone, pegasus/tools/fixtures/particles.ddd
 # W696: `particles(...)`. Pictures off screen of the fixture (the burner as the brief writes it and a smoky chimney): day,
-# night, and the chimney already smoking at the first step; the burner drawing nothing while `burning` is false; two events
+# night, in fog, and the chimney already smoking at the first step; the burner drawing nothing while `burning` is false; two events
 # when `emitting:` goes false and true again while the old particles finish; the headset path (the eye bench); and a mutant
 # (PEGASUS_MUTANT=emitting-ignored) the checks must catch. Build first (pegasus\build.ps1).
 #   pwsh tools\particles-test.ps1 [-Exe <pegasus.exe>] [-OutDir <dir>]   (exit 0 = all pass; the pictures are left in -OutDir)
@@ -47,7 +47,8 @@ function Get-Drawn($log) {
 }
 function Format-Drawn($d) { ($d | ForEach-Object { "$($_.events) events $($_.drawn)" }) -join '; ' }
 
-$view = @('--shot-view', '30,200,720,30,210,0,50')
+$fog = New-World 'fog' ($day -replace 'part ground:', "part haze: heightFog(density: 0.02 per m, falloff: 0.05 per m, base: 0 m);`n  part ground:")
+$view = @('--shot-view', '30,200,820,30,320,0,55')
 $r = Invoke-Shot 'day' $fixture 240 $view
 Check "the world is read with no problem and no part left out (exit $($r.exit))" ($r.exit -eq 0 -and $r.ok -and [bool](Select-String -LiteralPath $r.log -Pattern ', 0 problems, 0 parts dropped' -Quiet))
 $d = Get-Drawn $r.log
@@ -61,6 +62,10 @@ Check "at step 2 the chimney already smokes, as much as at step 240 ($(Format-Dr
 $r = Invoke-Shot 'night' $night 240 $view
 $d = Get-Drawn $r.log
 Check "by night both draw ($(Format-Drawn $d))" ($r.exit -eq 0 -and $d.Count -eq 2 -and $d[0].drawn -gt 60 -and $d[1].drawn -gt 40)
+
+$r = Invoke-Shot 'fog' $fog 240 $view
+$d = Get-Drawn $r.log
+Check "in fog both draw, and the picture is written ($(Format-Drawn $d))" ($r.exit -eq 0 -and $r.ok -and $d.Count -eq 2 -and $d[0].drawn -gt 60 -and $d[1].drawn -gt 40)
 
 $r = Invoke-Shot 'out' $out 120 $view
 $d = Get-Drawn $r.log
