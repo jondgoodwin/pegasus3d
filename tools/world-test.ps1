@@ -29,6 +29,16 @@ function Check([string]$Name, [bool]$Ok) {
 function Get-Text([string]$File) { if (Test-Path -LiteralPath $File) { (Get-Content -Raw -LiteralPath $File).Replace("`r", '').TrimEnd() } else { '' } }
 $one = 'pegasus\worlds\one.ddd'; $hubOne = "$hub\worlds\one.ddd"
 try {
+  # ---- the check of the list of worlds (opened.ps1 Test-Directory): a whole path is taken as it stands, not from pegasus\
+  . "$here\tools\opened.ps1"
+  Write-File "$dir\listed\elsewhere\far.ddd" 'a world'
+  Write-File "$dir\listed\pegasus\worlds\directory.txt" "Far | $($dir.Replace('\', '/'))/listed/elsewhere/far.ddd | there"
+  $script:said = @(Test-Directory "$dir\listed\pegasus")
+  Check 'the list takes a whole path that is there' ($said.Count -eq 0)
+  Write-File "$dir\listed\pegasus\worlds\directory.txt" "Gone | $($dir.Replace('\', '/'))/listed/elsewhere/gone.ddd | not there"
+  $script:said = @(Test-Directory "$dir\listed\pegasus")
+  Check 'and tells of one that is not' ($said.Count -eq 1 -and $said[0] -like 'directory.txt: no world *gone.ddd')
+
   git init -q --bare -b master $origin
   git clone -q $origin $tree 2>$null
   git -C $tree config user.name test; git -C $tree config user.email test@example.invalid; git -C $tree config core.autocrlf false
