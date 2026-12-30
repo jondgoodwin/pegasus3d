@@ -107,7 +107,28 @@ Check 'over 20,000 the two farthest are left out, and said' ($d.Count -eq 7 -and
 $held = New-World 'held' ($day -replace 'var burning: bool = true;', "var burning: bool = true;`n  var drift: speed = 0.9 m/s;" -replace 'speed: 0\.9 m/s, spread: 10 deg', 'speed: drift, spread: 10 deg' -replace 'facing: up, spread: 8 deg', 'facing: (1, 0, 0), spread: 8 deg')
 $r = Invoke-Shot 'held' $held 120 $view
 $d = Get-Drawn $r.log
-Check "a setting that changes is told, and the rest works ($(Format-Drawn $d))" ($r.ok -and $d.Count -eq 1 -and $d[0].drawn -gt 60 -and [bool](Select-String -LiteralPath $r.log, "$($r.log).err" -Pattern "reads 'drift' on its line" -Quiet))
+Check "a setting that changes is told, and the rest works ($(Format-Drawn $d))" ($r.exit -eq 1 -and $r.ok -and $d.Count -eq 1 -and $d[0].drawn -gt 60 -and [bool](Select-String -LiteralPath $r.log, "$($r.log).err" -Pattern "reads 'drift' on its line" -Quiet))
+
+# `rotation:` and a place that moves: the burner rides 0.5 m/s toward the chimney, tipped a quarter turn onto its side. Against the
+# picture with the burner off (the same step, so the same smoke), nothing differs above the post, and the flame is beside it
+# (the pictures are BMPs; a pixel in two each way is compared, the answer the mean difference of red, green and blue)
+Add-Type -AssemblyName System.Drawing
+function Get-Difference($a, $b, $x0, $y0, $x1, $y1) {
+  $one = [System.Drawing.Bitmap]::new($a); $two = [System.Drawing.Bitmap]::new($b)
+  $sum = 0.0; $n = 0
+  for ($y = $y0; $y -lt $y1; $y += 2) { for ($x = $x0; $x -lt $x1; $x += 2) {
+    $p = $one.GetPixel($x, $y); $q = $two.GetPixel($x, $y)
+    $sum += ([math]::Abs($p.R - $q.R) + [math]::Abs($p.G - $q.G) + [math]::Abs($p.B - $q.B)) / 3; $n++ } }
+  $one.Dispose(); $two.Dispose()
+  [math]::Round($sum / $n, 2)
+}
+$moved = New-World 'moved' ($day -replace 'at: \(-1\.5, 2\.2, 0\);', 'at: (-1.5 + now(world) * 0.5, 2.2, 0), rotation: rotation(-90 deg, about: (0, 0, 1));')
+$r = Invoke-Shot 'moved' $moved 120 $view
+$d = Get-Drawn $r.log
+$off = Join-Path $OutDir 'out.png'
+$above = 99; $beside = 0
+if ($r.ok -and (Test-Path -LiteralPath $off)) { $above = Get-Difference $r.png $off 340 150 390 300; $beside = Get-Difference $r.png $off 430 305 550 360 }
+Check "a turned, moving burner leaves nothing above the post ($above) and burns beside it ($beside)" ($r.exit -eq 0 -and $d.Count -eq 2 -and $d[0].drawn -gt 60 -and $above -lt 1 -and $beside -gt 3)
 
 # a visitor of a shared world: its particles are timed by the server's clock, which has run at least 5 s before it joins,
 # not by its own 30 steps
