@@ -48,7 +48,8 @@ Check 'portal: a doorway opened to portalb' ((Lines $l 'a doorway opens to tools
 Check 'portal: the person stepped into it and went through' ((Lines $l 'through the doorway').Count -ge 1)
 
 $l = $r['menu'].Log
-Check 'menu: Esc opened the menu, and the click on the world strip and Ctrl+H each opened Travel' ((Lines $l 'browser: menu Travel').Count -ge 2)
+Check 'menu: as the character the world strip listed this world''s places, and picking one asked for the jump and shut the menu' ((Lines $l 'browser: menu Waypoints').Count -ge 1 -and (Lines $l 'browser: jump to lodge').Count -eq 1)
+Check 'menu: as the person the click on the world strip and Ctrl+H each opened Travel' ((Lines $l 'browser: menu Travel').Count -ge 2)
 Check 'menu: Ctrl+L opened the portal' ((Lines $l 'browser: portal opened').Count -ge 1)
 Check 'menu: Ctrl+D bookmarked the world' ((Lines $l 'browser: bookmarked').Count -eq 1)
 Check 'menu: a click off the card shut the menu' ((Lines $l 'shell: menu shut').Count -ge 4)
