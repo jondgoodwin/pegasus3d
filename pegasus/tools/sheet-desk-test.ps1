@@ -95,6 +95,7 @@ try {
   Check 'register: the sheet asked for a code' ($null -ne $r.code)
   Check 'register: a wrong code shows its error under the boxes' ((Lines $r.log "browser: sheet: error: That code didn't match").Count -ge 1)
   Check 'register: the pasted code signed in, the toast shows' ((Lines $r.log 'browser: toast: Signed in as Ada').Count -ge 1)
+  Check 'register: the Vulkan validation layer was on' ([bool](Select-String -Path $r.log -Pattern 'render: Vulkan validation layer on' -Quiet))
   Check 'register: no Vulkan validation error' (-not (Select-String -Path "$($r.log).err" -Pattern 'Vulkan error' -Quiet))
   Remove-Item "$($s.st)\dir\refresh.sec" -ErrorAction SilentlyContinue      # signed out; this device has signed in before
   $r = Run-Flow $s 'signin' 'signin-more' 'type' $null
