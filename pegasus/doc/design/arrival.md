@@ -26,6 +26,10 @@ Inherits: [The frame and its deadlines](frame-and-deadlines.md) (nothing delays 
 - **A refused certificate is refused, with no fallback.** The browser does not open the world, says once why, and offers no kept copy and no "open anyway", as web browsers do. A refused certificate can mean someone in the middle, and a fallback would hide it; and an attacker who can refuse the connection could otherwise hold a person on an old copy that a fixed version has replaced. `[design choice]`
 - **An unreachable origin may offer the kept copy, on the person's choice, shown as offline.** When the origin cannot be reached at all (no answer, no route), and the cache holds a copy whose every file was verified by its hash, the browser offers to open it. It is never opened silently. It is marked "offline, last verified at T" for as long as it is open. Nothing is sent to that origin while it is open. It runs as local play only (a whole Sim, no joining, since its definition differs from a live instance's), and anything saved stays on this machine. A world that declares it needs its server is not offered. The first browser refuses both cases and says so once; the offline offer comes later. `[design choice]`
 
+### What opens at the start
+
+The browser opens the world named by `--world`. With `--home` it opens the person's home instead: the address their file names, else the island that ships with the program, decided in the one place the Home button asks (`Chrome.homeAddr`), once, before the first world is opened (`--world` wins if both are given). With neither it starts on the built-in scene. A home that cannot be opened is not replaced by another world: the browser says so. `[design choice]`
+
 ### What crosses the wire
 
 - The wire carries the description of a world: a program in the content language, with its data embedded. Meshes and textures are built on the person's machine and stay there.
