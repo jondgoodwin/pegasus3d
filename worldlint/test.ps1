@@ -37,6 +37,16 @@ try {
   }
 
   Check 'clean, with a piece in a subfolder and an item with its picture' @('clean/clean.ddd') 0 @('worldlint: clean/clean.ddd: clean')
+  # --obj writes the triangles and tells each part's mesh counts; without it (every other case) no count is told
+  $obj = Join-Path ([IO.Path]::GetTempPath()) "worldlint-test-$PID.obj"
+  $box = 'triangles 12, points 8, open edges 0, edges with 3+ faces 0, crossing edges 0'
+  Check '--obj: the mesh counts' @('--obj', $obj, 'clean/clean.ddd') 0 @("stats: floor: $box", "stats: postOne.shaft: $box",
+    "stats: lampOne.stand: $box", 'worldlint: clean/clean.ddd: clean')
+  $lines = @(Get-Content $obj -ErrorAction SilentlyContinue)
+  $groups = @($lines -like 'g *').Count; $faces = @($lines -like 'f *').Count
+  if ($groups -eq 3 -and $faces -eq 36) { Write-Host 'ok   --obj: the file has each part and its triangles' }
+  else { $fail++; Write-Host "FAIL --obj: the file has $groups parts and $faces triangles, expected 3 and 36" }
+  Remove-Item $obj -ErrorAction SilentlyContinue
   Check 'mistakes in the main file, an imported file and the state file' @('mistakes/main.ddd') 1 @(
     "wing.ddd:2:91: expected ',' or ')' in the call, not 'roughness'",
     "mistakes/main.ddd:5:62: nothing named 'noSuchMaterial' is in reach here",
