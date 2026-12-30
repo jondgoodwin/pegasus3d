@@ -122,7 +122,7 @@ function Get-Difference($a, $b, $x0, $y0, $x1, $y1) {
   $one.Dispose(); $two.Dispose()
   [math]::Round($sum / $n, 2)
 }
-$moved = New-World 'moved' ($day -replace 'at: \(-1\.5, 2\.2, 0\);', 'at: (-1.5 + now(world) * 0.5, 2.2, 0), rotation: rotation(-90 deg, about: (0, 0, 1));')
+$moved = New-World 'moved' ($day -replace 'at: \(-1\.5, 2\.2, 0\);', 'at: (-1.5 m + now(world) * 0.5 m, 2.2, 0), rotation: rotation(-90 deg, about: (0, 0, 1));')
 $r = Invoke-Shot 'moved' $moved 120 $view
 $d = Get-Drawn $r.log
 $off = Join-Path $OutDir 'out.png'
