@@ -120,6 +120,8 @@ check 'a unit that does not start: nonzero, named, published.old named' '[ $code
 check 'and the published copy stays' '[ "$(record)" = $c3 ] && [[ $(cat "$LIVE/published.old/worlds/chess/chess.ddd") == *aside* && $(chess) != *aside* ]]'
 publish "$c3"
 check 'the same commit again, the unit still down: nonzero' '[ $code != 0 ] && [[ $(last) == *"NOT ACTIVE"* ]]'
+publish "$c1"
+check 'an older one is passed over with exit 0 whatever the units do' '[ $code = 0 ] && [ -z "$calls" ] && [ "$(record)" = $c3 ]'
 rm "$t/dead/pegasus-world-chess"
 
 # ---- the install step of update-server.sh: publish-worlds.sh comes with the programs, and the record says what runs

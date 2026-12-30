@@ -5,7 +5,8 @@
 # without one, from the latest master, checks that each world's files are there, puts the copy where the world servers and nginx read
 # it, and restarts the servers of the worlds that changed. The published commit is written in live/published.commit.
 # With a commit it never goes back: if a newer one is published it says so and changes nothing (exit 0), and the same one is left as
-# it is. Unless --no-restart, every world server must then be active, or it says which isn't and the exit code is not 0.
+# it is. Unless --no-restart, every world server must be active after publishing, or for the same one again (so a failed restart
+# doesn't read as done on a second run); it says which isn't and the exit code is not 0.
 # Only one runs at a time: another waits for it, up to 15 minutes.
 # A saved state (a server's --store) is never read, sent or changed here. Published files can be read by anyone on the web, so a world
 # or a shelf of parts is published only by being named here.
@@ -58,7 +59,6 @@ if [ -n "$commit" ]; then
       [ $restart = 0 ] || check_units
       echo "publish-worlds: nothing to do, ${commit:0:8} is published"; exit 0
     elif in_history "$commit" "$have"; then
-      [ $restart = 0 ] || check_units
       echo "publish-worlds: nothing published: ${have:0:8} is published, newer than ${commit:0:8}"; exit 0
     elif ! in_history "$have" "$commit"; then
       echo "publish-worlds: nothing published: ${have:0:8} is published, which is neither before nor after ${commit:0:8}"; exit 1

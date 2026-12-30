@@ -115,7 +115,11 @@ try {
     $stands = @(foreach ($side in $sides) { Compare-Installed $side })
     $has = { param($how) @(for ($i = 0; $i -lt 2; $i++) { if ($stands[$i] -eq $how) { "$($sides[$i].Name) has $($sides[$i].Commit.Substring(0, 8))" } }) -join ' and ' }
     if ($stands -contains 'apart') { Stop-Update "$(& $has 'apart'), which is neither before nor after $short" }
-    if ($stands -contains 'newer') { Write-Output "Nothing installed: $(& $has 'newer'), newer than $short."; exit 0 }
+    if ($stands -contains 'newer') {
+      # nothing at all is installed then, so a side that is older stays so: said, for whoever reads the line
+      Write-Output "Nothing installed: $(& $has 'newer'), newer than $short$(if ($stands -contains 'behind') { '; the other side is older and stays so' })."
+      exit 0
+    }
     $doPegasus = $stands[0] -eq 'behind'
     $doServers = $stands[1] -eq 'behind'
     if (-not $doPegasus -and -not $doServers) { Write-Output "Nothing to do: Pegasus and the servers are at $short with Cone $($Cone.Substring(0, 9))."; exit 0 }

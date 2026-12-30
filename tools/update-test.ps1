@@ -121,7 +121,7 @@ try {
   Check 'newer on the server, its Cone unrecorded: passed over, nothing overwritten' ($code -eq 0 -and $calls.Count -eq 0 -and (Get-Record $serverRecord) -eq $c3)
   Set-Records "$c3 $cone" "$c1 $cone"
   Invoke-Update -Commit $c2
-  Check 'newer on the laptop, older server: nothing installed' ($code -eq 0 -and $calls.Count -eq 0)
+  Check 'newer on the laptop, older server: nothing installed, and both said' ($code -eq 0 -and $calls.Count -eq 0 -and (Get-Last) -match 'laptop has' -and (Get-Last) -match 'the other side is older')
   Set-Records "$off $cone" "$c2 $cone"
   Invoke-Update -Commit $c3
   Check 'installed neither before nor after: nonzero' ($code -ne 0 -and $calls.Count -eq 0 -and (Get-Last) -match 'neither before nor after')

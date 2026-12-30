@@ -10,7 +10,7 @@ $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
 $Hub = [IO.Path]::GetFullPath($Hub).TrimEnd('\')
 $standing = $Root -eq 'C:\src\pegasus3d-publish'
 if (-not $standing -and -not (Test-Path (Join-Path $Root '.git') -PathType Container)) { Write-Output "hub: $Root is not a main checkout; $Hub is left as it is"; exit 0 }
-if ($Hub -eq 'C:\src\pegasus-hub' -and -not $standing -and $Root -ne 'C:\src\pegasus3d') { Write-Output "hub: only C:\src\pegasus3d writes $Hub (this is $Root)"; exit 0 }
+if ($Hub -eq 'C:\src\pegasus-hub' -and -not $standing -and $Root -ne 'C:\src\pegasus3d') { Write-Output "hub: only C:\src\pegasus3d and C:\src\pegasus3d-publish write $Hub (this is $Root)"; exit 0 }
 $release = Join-Path $Root 'pegasus\build\release'
 $files = @(Join-Path $release 'pegasus.exe') + @(Get-ChildItem $release -Filter *.dll | ForEach-Object FullName)
 if (Test-Path $OpenXR) { $files += $OpenXR } else { Write-Output "hub: no $OpenXR (a launch file's path line must then find it)" }
