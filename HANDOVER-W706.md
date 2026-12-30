@@ -1,35 +1,34 @@
-# HANDOVER W706 (skeletons 1), from lane 6568 (third builder; 6563 and 6565 before)
+# HANDOVER W706 (skeletons 1), from lane 6569 (fourth builder; 6563, 6565, 6568 before)
 
 Brief: `C:\Users\jondg\MyDrive\Incubator\3D Web\Sessions\brief-skeleton-1-joints-2026-12-29.md`.
 Design: `C:\src\zz-lane-checkpoints\row-W706-design.md` (its last section wins). Words: `3D Web\WI\skeletons-2026-12-29.md`.
-Process: `scripts\work\code.md`, step 6. Branch `lane-6568-high-feature-skeletons-1-a-tre`, worktree `C:\src\pegasus3d-wt-6568`.
+Process: `scripts\work\code.md`, step 6. Branch `lane-6569-high-feature-skeletons-1-a-tre`, worktree `C:\src\pegasus3d-wt-6569`,
+rebased on origin/master 258f3cbd (after W703; its one conflict, the mutant list in pegasus.cone, resolved).
 
 ## Done
-- conescript side (lanes before). The `files`/`given` panic is fixed (`boneOf` met `N_HOLDER`); `files`, `given`,
-  `skeletons` pass (`C:\src\zz-lanes\6568\cs2.log`; failing before: `cs1-before.log`).
-- pegasuscore: new `pose.cone` (PoseData, PoseJoint, PoseStep, Poses, posesOf); `Behaviour.poses`; SimRules applies it after
-  the derives, marks posed joints movable and formula-placed, and logs a pose that reads `me` in a shared world. Image,
-  worldlint and worldedit measure places by `Node.frame`; worldedit refuses to drag a part hung from a joint.
-- `simrulescheck.cone`: `checkSkeleton` (chain, hinge, ball, two turns, a var) and `checkHorse` (43 joints from horse.rig;
-  generator `C:\src\zz-lanes\6568\horsegen.py`), both in `checkRules`. Mutant `PEGASUS_MUTANT=pose-turns-reversed`.
-- `pegasus\worlds\joints.ddd` written, NOT yet opened.
-- `pegasus\build.ps1` built clean (`C:\src\zz-lanes\6568\build1.log`), BEFORE `checkHorse` was appended to
-  simrulescheck.cone: the horse check has never been compiled.
+- All the code (lanes before). `pegasus\build.ps1` builds (pre-W703 head; `C:\src\zz-lanes\6569\build1.log`).
+- Design notes written: `content-language.md` ("Skeletons"), `sim.md` (design choice).
+- Fixed: the horse check asked for `elbowF.L` (no such joint; now `elbowFL`, `stifleHL`); a folder's dotted `at:` is excused
+  from "a folder has none" only where it names a joint (`namesSkeleton`, with a test).
+- `test-conescript` passed (merge-checks, `...\6569\merge-checks\01-test-conescript.log`, head with that test).
 
-## Next
-1. Build (browser-turn until 11:00 on 30 Dec: `sh C:/src/zz-lanes/6568/run.sh <log> <script.ps1>` wraps browser-turn and
-   loaded-run), then `pegasus --checks --no-audio` from `pegasus\` (dot-source `pegasus\tools\testenv.ps1`, set
-   PEGASUS_BROWSER_FILE, `Start-Process -NoNewWindow`). Then once with `PEGASUS_MUTANT=pose-turns-reversed`: the "two turns"
-   line must fail (save both logs).
-2. `joints.ddd`: pictures at three moments (`--world worlds/joints.ddd --shot F --shot-after N --no-audio`, N about 30, 150,
-   400), small, look once: pieces joined, lantern in the grip, elbow stops at 145 deg by step 220. Adjust the camera if
-   needed. `worldlint` it; start a `pegasusserver` on it.
-3. Notes: `pegasus\doc\design\content-language.md` (the words and rules), `pegasus\doc\actors\sim.md` (where a pose is worked
-   out, and why there: Sim, so a hat, a press and a wall know where the head is).
-4. `tools\merge-checks.ps1 -Since master -List` picks: library tests conescript, partbuild; builds and --checks of guide,
-   pegasus, server; scripts marketplace-test, pickmove-test, unbuilt-test, uses-test, values-test, tools\checkhashes.py,
-   worldlint\test.ps1. Run the whole thing without `-List` through run.sh (a wrapper .ps1).
-5. Quality pass, report, result.json (outcome report, with checks), land.ps1 -Lane <N>.
+## Failing: the next thing to fix
+- `C:\src\zz-lanes\6569\checks-mutant.log` (build1's exe): EVERY line of `checkSkeleton` and `checkHorse` is WRONG, the
+  first "a world with three skeletons is read". (Run with the mutant on, but reading is not mutated.) So the two check
+  worlds in `simrulescheck.cone` do not read, or `refusedCount() > 0`, or slot names are not found. The checks never
+  passed. I added a print of `image.problems` to both: build, run `--checks`, read the lines. (`material: stone` with a
+  materials folder is what other check worlds write, so it is likely not that.)
+
+## Then
+1. Run `bash C:/src/zz-lanes/6569/run.sh all.log C:/src/zz-lanes/6569/all.ps1` with `run_in_background` and a timeout of
+   7200000 (NOT a foreground call: it is stopped at 10 min). It does merge-checks, the mutant (the "two turns" line must
+   fail), pictures at steps 30/90/270 (`shots\*.bmp`; look once: pieces joined, lantern in the grip, elbow held at 145 deg at
+   270), worldlint and a server on `joints.ddd`. It needs the build of worldlint and server that merge-checks makes.
+   It waits long for browser-turn (until 11:00 on 30 Dec); a whole run is about 30-40 min.
+2. merge-checks stopped at `test-partbuild`: the `worldnoise` test printed an extra line, `build: displace: 1106 vertices
+   took 81.6 ms (interpreted)` (partbuild `displace.cone` 49: told only above a time floor, so it is load, not this change).
+   Run it again.
+3. Quality pass (`scripts\quality-pass.md`), report, result.json (outcome report, with checks), `land.ps1 -Lane <N>`.
 
 ## Judgement calls so far (for the report)
 - The words are words only where they mean something; `skeleton` only under world/folder/template.
@@ -42,7 +41,9 @@ Process: `scripts\work\code.md`, step 6. Branch `lane-6568-high-feature-skeleton
   skeleton at rest and logs it.
 - `SlotFrame.parent` is now the frame (joint), so names made from frames (the server's store, a loader message) spell a
   hung part through its joint; glide, click and tint "inside" follow the joint, as "hangs from it" means.
+- Design line: nothing when no number changed (`Poses.apply` returns at `!any`); else the turned joints of changed
+  skeletons; joints are no drawn parts, so `Sim.remember` keeps no history of them.
 
 New public names: conescript `BONE_*`, `ROLE_NONE`, `LIMIT_*`, `STEP_TURN`, `JointInfo`, `PoseStepInfo`, `P_POSE`, `N_POSE`,
-`Node.frame`, `Node.bone`, `Understood.joints`, `Understood.poseSteps`; pegasuscore `PoseData`, `PoseJoint`, `PoseStep`,
-`Poses`, `posesOf`, `Behaviour.poses`.
+`Node.frame`, `Node.bone`, `Understood.joints`, `Understood.poseSteps`, `isSkeletonWord`; pegasuscore `PoseData`,
+`PoseJoint`, `PoseStep`, `Poses`, `posesOf`, `Behaviour.poses`; mutant `pose-turns-reversed`.
