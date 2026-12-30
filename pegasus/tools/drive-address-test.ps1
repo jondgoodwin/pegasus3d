@@ -52,7 +52,7 @@ try {
   # place, and no local file is opened
   $localDoor = Join-Path $out 'local-door.drive'
   Set-Content $localDoor @('wait-log arrival: all parts drawn', 'wait 1500', 'key right down', 'wait 800', 'key right up', 'wait 500', 'key w down',
-    'wait 8000', 'key w up', 'wait 2000')
+    'wait 13000', 'key w up', 'wait 2000')      # (the door is 16 m along; at 1.4 m/s this walks up to it)
   $doors = 'local-door', 'local-door-file', 'local-door-backslash'     # the drive path with '/', the file:/// form, and with '\'
   $windows = @(
     @{ Name = 'showcase'; World = $first; Script = $showcase; Cwd = $empty }
