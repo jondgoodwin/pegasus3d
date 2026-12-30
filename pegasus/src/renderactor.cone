@@ -361,6 +361,7 @@ pub struct Chosen {
   pub usableWithin: f32 = 0.;       // how near one must be for the dot (PartState); 0 any distance
   pub boneFirst: u32 = 0u32;        // a body that bends: where its matrices start in Render's bones, and how many
   pub boneCount: u32 = 0u32;        // they are (0 for a mesh drawn as it is)
+  pub inScene: bool = false;        // W721: drawn as a scene item of render's (sceneparts.cone): its mesh's bounds say where it is
 }
 alias MaterialArrivals = List[MaterialContent];
 alias SetArrivals = List[TextureSetContent];
@@ -476,6 +477,7 @@ pub struct RenderCore {
   drawInstances: u32;
   drawTriangles: u64;
   drawItems: usize;
+  drawInView: u32;                  // W721: the draw list's items and the scene items the main view's frustum let through
   nearDrawnNs: u64;                 // W182, arrival: when every part within NEAR_METRES of the eye as the first snapshot had it was drawn (0: not yet)
   nearEye: Vec3;                    // that eye
   nearSet: bool;
@@ -517,6 +519,8 @@ pub struct RenderCore {
   shadowTune: String;               // W666: PEGASUS_SHADOW_TUNE, a measuring hook for the shadows' settings ("": none)
   bodies: BodiesKept;               // W708: the meshes that bend
   bones: List[Mat4];                // W708: the matrices of the bodies `chooseDrawnAt` chose last, refilled each frame
+  sceneParts: SceneParts;           // W721: the drawn parts' scene items in render, by part id (sceneparts.cone)
+  residentIndex: ResidentIndex;     // W721: `residents` and `materials` by key, filled before every part is looked up in them
   shotUnwritten: bool = false;      // a shot's picture could not be written: the run fails
   worldHour: f32 = -1.;             // W680: the hour of the day the drawn world's sky keeps, for the menu (under 0: none)
   saidHour: f32 = -1.;              // ... and the last one a menu was told, so it is printed once
@@ -533,12 +537,13 @@ pub struct RenderCore {
       0u32, None[Published], 0u32, false, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false,
       TerrainContent.empty(), false, MaterialArrivals(), List[TextureHandle](), MaterialArrivals(), None[IslandPipelines],
       0u64, 0usize, 0usize, 0u64, (libc.getenv("PEGASUS_TRACE_UPLOADS") as usize) != 0usize,
-      List[u64](), (libc.getenv("PEGASUS_DRAW_TIMES") as usize) != 0usize, List[u64](), List[u64](), List[u64](), 0u32, 0u32, 0u64, 0usize,
+      List[u64](), (libc.getenv("PEGASUS_DRAW_TIMES") as usize) != 0usize, List[u64](), List[u64](), List[u64](), 0u32, 0u32, 0u64, 0usize, 0u32,
       0u64, Vec3(0., 0., 0.), false, CardArt.empty(),
       ReferenceSpec.none(), MeshHandle.none(), MaterialHandle.none(), false, 0u64, PartPicks(), LevelWants(), ZoneLoaders(), 0.,
       ChromeArt.empty(), StripArt.empty(), 0u64, KitProof.make(false, 1.), String(), OverlayArt.make(1.), XrPanels.make(0u32), false, Marker.none(), false, Inspector.none(), PanelProof.make(false),
       ViewSurfaces.make(1u32), ViewProof.make(0u32), 0u32, CapProof.make(false), SkyDraw.make(), FogTimer.make(), airFromEnv(),
-      WorldFogs(), false, ShadowBox.none(), 0., envText("PEGASUS_SHADOW_TUNE"), BodiesKept(), List[Mat4]())
+      WorldFogs(), false, ShadowBox.none(), 0., envText("PEGASUS_SHADOW_TUNE"), BodiesKept(), List[Mat4](),
+      SceneParts.make(), ResidentIndex.make())
   }
 
   // A snapshot from zone 'z': drawn if the person is in that zone; else the newest of them waits for the person to cross into it
@@ -1012,15 +1017,16 @@ pub struct RenderCore {
   // (its mesh resident with nothing in it, a refused material grey). A part whose material is changing draws with the one before
   pub fn wholeDrawable(self: &uni) bool {
     if tilesAwaited > 0usize { return false; }
+    self.residentIndex.fill(&residents, &materials);
     let snap = newer;
     match &snap {
       case let Some(s) {
         if !s.wholeWorldRead { return false; }
         each p in &s.parts {
           if p.key == NO_CONTENT { continue; }
-          if !self.meshResident(self.drawKeyOf(p)) { return false; }
+          if residentIndex.firstMesh(self.drawKey(p, true)) == NO_RESIDENT { return false; }
           // a part with a pick waits (for a shot) for the level picked, not only for the nearest resident one
-          if p.levels.keys.len() > 0usize && hasPick(&picks, zone, p.id) && !self.meshResident(levelKey(p.key, &p.levels, pickedLevel(&picks, zone, p.id))) { return false; }
+          if p.levels.keys.len() > 0usize && hasPick(&picks, zone, p.id) && residentIndex.firstMesh(levelKey(p.key, &p.levels, pickedLevel(&picks, zone, p.id))) == NO_RESIDENT { return false; }
           if self.materialToDraw(p) is None[MaterialResident] { return false; }
         }
         true
@@ -1060,11 +1066,18 @@ pub struct RenderCore {
   // The mesh key Render draws for part 'p' (W190 d): its own key when it has no levels; else the resident level nearest the level
   // last picked for it (`pickLevels`; the finest before any pick), a tie going to the finer, so that until a level lands the nearest
   // one resident is drawn (the coarsest, which the Loader builds at load). NO_CONTENT: none of its levels is resident
-  pub fn drawKeyOf(self: &, p: &PartState) ContentKey {
+  pub fn drawKeyOf(self: &, p: &PartState) ContentKey { self.drawKey(p, false) }
+
+  // drawKeyOf, looking each level up in `residentIndex` (filled by the caller) when `indexed`, else in `residents`
+  fn drawKey(self: &, p: &PartState, indexed: bool) ContentKey {
     if p.levels.keys.len() == 0usize { return p.key; }
     var have = List[bool]();
     var k = 0usize;
-    while k < levelCount(&p.levels) { have.push(self.meshResident(levelKey(p.key, &p.levels, k))); k = k + 1usize; }
+    while k < levelCount(&p.levels) {
+      let key = levelKey(p.key, &p.levels, k);
+      have.push(if indexed { residentIndex.firstMesh(key) != NO_RESIDENT } else { self.meshResident(key) });
+      k = k + 1usize;
+    }
     drawKeyFor(p.key, &p.levels, &have, pickedLevel(&picks, zone, p.id))
   }
 
@@ -1641,19 +1654,20 @@ pub struct RenderCore {
   }
 
   // The material to draw part 'p' with: its own once resident, else the one the part was last drawn with, while that is
-  // resident; none when the part has had no material yet (it is not shown until its first is resident)
+  // resident; none when the part has had no material yet (it is not shown until its first is resident). Looked up in
+  // `residentIndex`, which the caller fills
   fn materialToDraw(self: &uni, p: &PartState) Option[MaterialResident] {
     let id = usize.from(p.id);
     while shownMaterial.len() <= id { shownMaterial.push(0u64); }
     var want = p.material;
     if mutantStaleMaterial && *shownMaterial[id] != 0u64 { want = *shownMaterial[id]; }      // the mutant: never changes
-    each m in &materials {
-      if m.key == want { shownMaterial.set(id, want); return Some[MaterialResident](*m); }
-    }
+    var at = residentIndex.materialAt(want);
+    if at != NO_RESIDENT { shownMaterial.set(id, want); return Some[MaterialResident](*materials[at]); }
     if mutantNoShow { return None[MaterialResident]; }                                        // the mutant: waits, drawing nothing
     let last = *shownMaterial[id];
     if last != 0u64 {
-      each m in &materials { if m.key == last { return Some[MaterialResident](*m); } }
+      at = residentIndex.materialAt(last);
+      if at != NO_RESIDENT { return Some[MaterialResident](*materials[at]); }
     }
     None[MaterialResident]
   }
@@ -1673,7 +1687,9 @@ pub struct RenderCore {
     shadowBox = ShadowBox.none();
     bones.clear();
     let landIgnored = mutantIs("reach-land-ignored");      // shadowcheck.cone's mutant: the land does not keep the full reach
+    let firstOnly = mutantIs("index-first-only");      // scenecheck.cone's mutant: only a key's first resident mesh is drawn
     if space { return out; }       // the crossing space holds no part of any world
+    self.residentIndex.fill(&residents, &materials);
     let snap = newer;
     match &snap {
       case let Some(s) {
@@ -1684,31 +1700,34 @@ pub struct RenderCore {
           if placedAtCamera(&p.look) && !stayed { place.m[12] = eye.x; place.m[13] = eye.y; place.m[14] = eye.z; }
           match self.materialToDraw(p) {
             case let Some(mat) {
-              let drawKey = self.drawKeyOf(p);      // (p.key for a part with no levels)
-              each r in &residents {
-                if r.key == drawKey {
-                  var drawn = Chosen(p.id, drawKey, mat.key, r.mesh, mat.material, place, p.usable, placedAtCamera(&p.look), p.usableWithin);
-                  // a body that bends: its matrices, and the box it stays in while it does, for the shadows' reach
-                  var held = r.bounds;
-                  var b = 0usize;
-                  while b < bodies.len() {
-                    if bodies[b].key == drawKey {
-                      held = bodies[b].reach;
-                      if usize.from(p.jointCount) == bodies[b].rest.len() {
-                        drawn.boneFirst = u32.from(bones.len());
-                        drawn.boneCount = p.jointCount;
-                        jointMatrices(&**s, &older, k, p, blendAlpha, &bodies[b].rest, &uni bones);
-                      }
-                      break;
+              let drawKey = self.drawKey(p, true);      // (p.key for a part with no levels)
+              var at = residentIndex.firstMesh(drawKey);
+              while at != NO_RESIDENT {
+                let r = &residents[at];
+                var drawn = Chosen(p.id, drawKey, mat.key, r.mesh, mat.material, place, p.usable, placedAtCamera(&p.look), p.usableWithin);
+                // (the island's land and sea are flat meshes their vertex shader lifts: render cannot tell where they are drawn)
+                drawn.inScene = mat.shader == SHADER_PLAIN;
+                // a body that bends: its matrices, and the box it stays in while it does, for the shadows' reach
+                var held = r.bounds;
+                var b = 0usize;
+                while b < bodies.len() {
+                  if bodies[b].key == drawKey {
+                    held = bodies[b].reach;
+                    if usize.from(p.jointCount) == bodies[b].rest.len() {
+                      drawn.boneFirst = u32.from(bones.len());
+                      drawn.boneCount = p.jointCount;
+                      jointMatrices(&**s, &older, k, p, blendAlpha, &bodies[b].rest, &uni bones);
                     }
-                    b = b + 1usize;
+                    break;
                   }
-                  out.push(drawn);
-                  if !placedAtCamera(&p.look) {      // W666: the sky's own parts, the land and the sea are no measure of the reach
-                    if mat.shader == SHADER_TERRAIN { box.land = !landIgnored; }      // (land keeps the full reach)
-                    else if mat.shader != SHADER_WATER { box.add(&held, &place); }
-                  }
+                  b = b + 1usize;
                 }
+                out.push(drawn);
+                if !placedAtCamera(&p.look) {      // W666: the sky's own parts, the land and the sea are no measure of the reach
+                  if mat.shader == SHADER_TERRAIN { box.land = !landIgnored; }      // (land keeps the full reach)
+                  else if mat.shader != SHADER_WATER { box.add(&held, &place); }
+                }
+                at = if firstOnly { NO_RESIDENT } else { residentIndex.nextMesh(at) };
               }
             }
             case is None[MaterialResident] {}
@@ -1751,6 +1770,7 @@ pub struct RenderCore {
     var total = 0usize;
     var nearTotal = 0usize;
     var nearDrawn = 0usize;
+    self.residentIndex.fill(&residents, &materials);
     let snap = newer;
     match &snap {
       case let Some(s) {
@@ -1771,7 +1791,7 @@ pub struct RenderCore {
           let isNear = nearSet && dx * dx + dy * dy + dz * dz <= NEAR_METRES * NEAR_METRES;
           if isNear { nearTotal = nearTotal + 1usize; }
           match self.materialToDraw(p) {
-            case is Some { if self.meshResident(self.drawKeyOf(p)) { drawn = drawn + 1usize; if isNear { nearDrawn = nearDrawn + 1usize; } } }
+            case is Some { if residentIndex.firstMesh(self.drawKey(p, true)) != NO_RESIDENT { drawn = drawn + 1usize; if isNear { nearDrawn = nearDrawn + 1usize; } } }
             case is None[MaterialResident] {}
           }
         }
@@ -1939,6 +1959,20 @@ pub struct RenderCore {
     stripArt.compose(encoder, target, &uni g.device);
   }
 
+  // How far along the ray from `from` it first meets one of the parts chosen (MARK_FAR: none), whether a camera sees it or not
+  pub fn rayToChosen(self: &, chosen: &List[Chosen], from: Vec3, along: Vec3) f32 {
+    var t = MARK_FAR;
+    each c in chosen {
+      each r in &residents {
+        if r.key == c.meshKey {
+          let h = rayPlaced(from, along, &c.place, &r.bounds, false);
+          if h >= 0. && h < t { t = h; }
+        }
+      }
+    }
+    t
+  }
+
   // W444: Player's orders to the marker (marker.cone), carried out against this frame's parts, and the strokes into the draw list
   fn drawMarker(self: &uni, g: &uni Gfx, chosen: &List[Chosen], eye: Vec3, ahead: Vec3) {
     if markerProof {      // (remade each frame, so it follows the camera: the first frames' eye is not the shot's)
@@ -1970,15 +2004,7 @@ pub struct RenderCore {
       else if m.cmd == MK_ADD {
         var at = m.from + m.along * MARK_TIP;
         if m.cast {
-          var t = MARK_FAR;
-          each c in chosen {
-            each r in &residents {
-              if r.key == c.meshKey {
-                let h = rayPlaced(m.from, m.along, &c.place, &r.bounds, false);
-                if h >= 0. && h < t { t = h; }
-              }
-            }
-          }
+          let t = self.rayToChosen(chosen, m.from, m.along);
           at = m.from + m.along * (if t < MARK_FAR { t - 0.01 } else { t });
         }
         marker.add(at, m.hand, zone);
@@ -1986,6 +2012,11 @@ pub struct RenderCore {
     }
     marker.pending = List[MarkCmd]();
     marker.draw(&uni g.list, &uni g.renderer, &uni g.device, zone);
+  }
+
+  // W721: the parts chosen put where render draws them from: a scene item each where render can cull it, the draw list the rest
+  pub fn keepWorld(self: &uni, g: &uni Gfx, chosen: &List[Chosen]) {
+    self.sceneParts.keep(&uni g.renderer, &uni g.list, chosen, &bones);
   }
 
   // W528: 'camera' made the proof's eye number 'eyeAt' (0 left, 1 right) of a picture 'w' by 'h': 32 mm each side of the viewer, the axes
@@ -2049,16 +2080,9 @@ pub struct RenderCore {
       // W565's hook: the sky alone, no part of the world (W570: with PEGASUS_SKY_WORLD, the world's parts too)
       sky.draw(g, relit, if (shot.len() > 0usize || drawTimes) && self.view.set { self.view.eye.y } else { eye.y }, scene.exposure);
     }
-    if !sky.set || sky.world {
-      each c in &chosen {
-        if !c.mesh.isNone() {
-          if c.boneCount > 0u32 {
-            let first = usize.from(c.boneFirst);
-            BendingBody.of(c.mesh, c.material).draw(&uni g.list, c.place, &bones.view()[first ..< first + usize.from(c.boneCount)]);
-          } else { g.list.add(c.mesh, c.material, c.place); }
-        }
-      }
-    }
+    // W721: what render can cull as scene items, the rest into the list; a hook's sky alone takes every part's item out
+    if !sky.set || sky.world { self.keepWorld(g, &chosen); }
+    else { self.keepWorld(g, &List[Chosen]()); }
     viewProof.frame(g, &uni views);      // W528: the proof's room, mirror and screen (--panel-proof view...): in the list for the world and the view surfaces' pictures
     if zone == 0u32 {                    // W703: the mannequin walks in the world it was opened with, not in one travelled to
       match &uni mannequin { case var &uni Some(m) { m.frame(&uni g.list, u64.from(Instant.now().nanos())); } else {} }
@@ -2142,7 +2166,8 @@ pub struct RenderCore {
             drawCalls = g.renderer.drawCalls;
             drawInstances = g.renderer.instancesDrawn;
             drawTriangles = g.renderer.triangles;
-            drawItems = g.list.len();
+            drawItems = g.list.len() + g.renderer.vis.count();
+            drawInView = u32.from(g.list.len()) + g.renderer.vis.stats.drawn;
           }
           let took = u64.from(Instant.now().nanos()) - begun;
           if took > 8333333u64 { mark(" slow draw ends (us)\n", took / 1000u64); }
@@ -2192,7 +2217,7 @@ pub struct RenderCore {
               let picture = Image.fromTexels(readback.mappedBytes(), i32.from(w), i32.from(h), false);
               let written = savePicture(&picture, file.view());
               if !written { shotUnwritten = true; }
-              print <- "render: "; print <- u64.from(g.list.len()); print <- " parts drawn to "; printStr(file.view());
+              print <- "render: "; print <- u64.from(g.list.len()) + u64.from(g.renderer.vis.stats.drawn); print <- " parts drawn to "; printStr(file.view());
               if written { print <- "\n"; } else { print <- " (NOT written)\n"; }
               eyeAt = eyeAt + 1u32;
             }
@@ -2464,7 +2489,7 @@ pub struct RenderCore {
     print <- " median "; print <- cpu[n / 2usize]; print <- " p95 "; print <- cpu[n * 95usize / 100usize]; print <- " max "; print <- cpu[n - 1usize];
     print <- "; to GPU idle mean "; print <- allSum / u64.from(n); print <- " median "; print <- all[n / 2usize]; print <- " p95 "; print <- all[n * 95usize / 100usize];
     print <- " max "; print <- all[n - 1usize]; print <- "; last frame: "; print <- drawCalls; print <- " draw calls, ";
-    print <- drawInstances; print <- " instances, "; print <- drawTriangles; print <- " triangles, "; print <- u64.from(drawItems); print <- " items\n";
+    print <- drawInstances; print <- " instances, "; print <- drawTriangles; print <- " triangles, "; print <- u64.from(drawItems); print <- " items, "; print <- drawInView; print <- " in view\n";
   }
 
   pub fn printStats(self: &) {
