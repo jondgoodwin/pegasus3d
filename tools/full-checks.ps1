@@ -133,6 +133,8 @@ foreach ($l in $leftOut) { "by hand, left out: $l" }
 # ---- the run
 $env:SDL_AUDIODRIVER = 'dummy'; $env:SDL_AUDIO_DRIVER = 'dummy'   # (SDL3's name, and the one the audiodevice package gives)
 $env:PEGASUS_TEST_WINDOW = 'away'
+# congo's downloaded native libraries are under LOCALAPPDATA: a check that builds keeps using them, not a new download of its own
+if (-not $env:CONGO_NATIVE_CACHE -and $env:LOCALAPPDATA) { $env:CONGO_NATIVE_CACHE = Join-Path $env:LOCALAPPDATA 'congo\native' }
 Remove-Item Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
 # no "stopped working" box, and no sound of one: inherited by everything started from here
 Add-Type -Namespace FullChecks -Name Native -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);'
@@ -146,7 +148,7 @@ $script:ran = 0; $script:notRun = 0; $script:flicker = 0
 
 function Start-Check($c) {
   $s = New-Step $c.Name $c.File $c.Prog $c.ArgList $c.Cwd $null
-  if ($c.Kind -notin 'build', 'library') {
+  if ($c.Kind -ne 'build') {   # (a library's tests are checks too: none of them reads it)
     $vars = @{ LOCALAPPDATA = $appData; PEGASUS_BROWSER_FILE = $(if ($c.Kind -in 'script', 'alone') { $null } else { "$personDir\$($c.Name).txt" }) }
   } else { $vars = @{} }
   $before = @{}
