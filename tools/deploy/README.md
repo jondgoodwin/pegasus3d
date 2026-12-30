@@ -57,3 +57,7 @@ A unit file is rolled back from its `.bak-<time>` beside it, or from an older co
 ## Tests
 `pwsh -NoProfile -File tools\deploy\test-deploy.ps1` (hash checks, the keep-3 prune list, secret files, the unit diff);
 `pwsh -NoProfile -File tools\deploy\mutant-w423.ps1` (mutant `prune-current`: the test must fail on it).
+
+## Worlds from their own repository
+
+`ssh` to the box and run `~/pegasus/live/bin/publish-worlds.sh` (source: `tools/deploy/remote/publish-worlds.sh`): it fetches the latest of island-worlds with a key that can only read, publishes the worlds named at its top (chess on 40002, the bird gallery on 40001) and the parts they use, and restarts the servers of those that changed. Saved states are never touched. `-What worlds` above stays for the old hub's files.
