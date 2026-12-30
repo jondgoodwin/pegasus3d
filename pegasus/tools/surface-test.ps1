@@ -10,7 +10,7 @@
 # set-per-material (each material uploads its own) and sets-never-freed (a gone world's textures stay).
 # Run from the repository root:  pwsh -NoProfile -File pegasus\tools\surface-test.ps1   (after pegasus\build.ps1)
 # -Mutants adds the runs broken on purpose (surface-drop-maps, mips-on-frame, set-per-material, sets-never-freed, sets-unchained,
-# pictures-early), which the test must see. A merge does not run them: whoever changes this test runs it once with -Mutants and puts the
+# picture-opaque, pictures-early), which the test must see. A merge does not run them: whoever changes this test runs it once with -Mutants and puts the
 # log in their report.
 param([switch]$Mutants, [switch]$AllowNoGpu)
 $here = Split-Path -Parent $PSCommandPath
@@ -52,6 +52,8 @@ try {
       Check 'surface: with the set-per-material mutant the checks FAIL (more than 3 textures uploaded)' ($sp.rc -ne 0 -and $sp.line -match 'textures uploaded (?!3;)\d+;')
       $env:PEGASUS_MUTANT = 'sets-never-freed'; $nf = Run-Checks 'mutant-never-freed'; Remove-Item Env:PEGASUS_MUTANT
       Check 'surface: with the sets-never-freed mutant the checks FAIL (the textures stay)' ($nf.rc -ne 0 -and $nf.line -match 'the last world.s going frees them false' -and $nf.line -match 'first load held false')
+      $env:PEGASUS_MUTANT = 'picture-opaque'; $po = Run-Checks 'mutant-picture-opaque'; Remove-Item Env:PEGASUS_MUTANT
+      Check 'surface: with the picture-opaque mutant the checks FAIL (translucent on a picture does nothing)' ($po.rc -ne 0 -and $po.line -match 'blends a pictured material false')
     }
     foreach ($f in 'planks.bmp', 'planks-island.bmp') { Remove-Item -LiteralPath (Join-Path $out $f) -ErrorAction SilentlyContinue }
     $env:PEGASUS_SURFACE_SHOTS = $out; $s = Run-Checks 'shots'; Remove-Item Env:PEGASUS_SURFACE_SHOTS
