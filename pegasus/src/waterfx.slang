@@ -9,14 +9,19 @@
 //    direction painted), with churning foam at its foot;
 //  - a pool is a normal made from two layers of scrolling value noise and rings spreading from the impact, shaded by
 //    Schlick's Fresnel between a dark body and the sky it mirrors (the same terms water.slang uses for the sea);
-//  - mist is a fog shell whose density falls to nothing where the surface turns edge-on to the eye, with slow noise.
+//  - mist is a fog shell whose density falls to nothing where the surface turns edge-on to the eye, with slow noise;
+//  - W714, a flowing pool (`flowing(speed:)`): its mesh's normal stream holds the direction of flow (partbuild's flowpack.cone), and
+//    its ripples are 3-D noise taken from the place in the world, moved back along that direction by speed times time, as two
+//    copies half a round apart that fade in and out so no reset shows (Vlachos, "Water Flow in Portal 2", SIGGRAPH 2010). The
+//    place in the world, so that two pieces of one stream show no join, and a cascade needs no special case. No impact point:
+//    no rings, foam, splash or calming with distance. The surface's own normal comes from the world position.
 // The value noise is the usual hash lattice (as water.slang's, in turn after Inigo Quilez's article on noise).
 
 import renderframe;
 
 struct Params {
     float4 a;                      // rgb the water's body colour (linear), w the kind
-    float4 b;                      // x cover (0..1), y speed, z time scale (0 freezes the water), w unused
+    float4 b;                      // x cover (0..1), y speed, z time scale (0 freezes the water), w a pool's flow, m/s (0 still)
     float4 c;                      // a fall: x half width (m); a pool: xyz the impact point (local space)
 };
 
@@ -34,6 +39,7 @@ struct VertexOutput {
     float3 local : TEXCOORD0;
     float3 world : TEXCOORD1;
     float3 normal : TEXCOORD2;
+    float3 flow : TEXCOORD3;       // a flowing pool: the direction of flow in the world (its mesh's normal stream)
 };
 
 [shader("vertex")]
@@ -45,6 +51,7 @@ VertexOutput vertexMain(VertexInput input, uint id : SV_VulkanInstanceID) {
     output.local = input.position;
     output.world = world.xyz;
     output.normal = worldNormal(inst.model, input.normal);
+    output.flow = mul(inst.model, float4(input.normal, 0.0)).xyz;     // a direction, not a normal: the model's linear part
     return output;
 }
 
@@ -88,6 +95,56 @@ float4 premul(float3 color, float alpha) {
     return float4(color * alpha * frame.exposure.x, alpha);
 }
 
+float hash31(int3 p) {
+    uint3 q = uint3(p) * 1664525u + 1013904223u;
+    q.x += q.y * q.z;
+    q.y += q.z * q.x;
+    q.z += q.x * q.y;
+    q ^= q >> 16u;
+    q.x += q.y * q.z;
+    return float(q.x >> 8u) * (1.0 / 16777216.0);
+}
+
+// The gradient of 3-D value noise at p (Quilez, "Value noise derivatives"), with cubic fades as vnoise's
+float3 noiseGradient(float3 p) {
+    int3 i = int3(floor(p));
+    float3 f = frac(p);
+    float3 u = f * f * (3.0 - 2.0 * f);
+    float3 du = 6.0 * f * (1.0 - f);
+    float a = hash31(i);
+    float b = hash31(i + int3(1, 0, 0));
+    float c = hash31(i + int3(0, 1, 0));
+    float d = hash31(i + int3(1, 1, 0));
+    float e = hash31(i + int3(0, 0, 1));
+    float g = hash31(i + int3(1, 0, 1));
+    float h = hash31(i + int3(0, 1, 1));
+    float k = hash31(i + int3(1, 1, 1));
+    float k1 = b - a, k2 = c - a, k3 = e - a, k4 = a - b - c + d, k5 = a - c - e + h, k6 = a - b - e + g;
+    float k7 = -a + b + c - d + e - g - h + k;
+    return du * float3(k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+                       k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x,
+                       k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y);
+}
+
+// A flowing pool's ripples: the slope of the water's height at `world`, moving along `along` at `flow` m/s. Each of two copies
+// lives for one round, starts somewhere new at its next and fades to nothing where it does, so only the other shows there
+float3 flowSlope(float3 world, float3 along, float flow, float t) {
+    static const float ROUND = 1.6;
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float weights = 0.0;
+    for (int k = 0; k < 2; k++) {
+        float cycle = t / ROUND + 0.5 * float(k);
+        float phase = frac(cycle);
+        float w = 1.0 - abs(2.0 * phase - 1.0);
+        int lap = int(floor(cycle));
+        float3 start = 7.0 * float3(hash31(int3(lap, k, 1)), hash31(int3(lap, k, 2)), hash31(int3(lap, k, 3)));
+        float3 q = world - along * (flow * phase * ROUND) + start;
+        sum += w * (noiseGradient(q * 3.2) * 0.02 + noiseGradient(q * 9.0 + 11.0) * 0.01);
+        weights += w * w;
+    }
+    return sum / sqrt(weights);          // two copies averaged would flatten the ripples where both are half there
+}
+
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target {
     float t = frame.viewport.z * params.b.z;
@@ -125,6 +182,21 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
             alpha = saturate(alpha + foam * 0.8 * edge);
         }
         return premul(color, alpha);
+    }
+
+    if (kind < 4.0 && params.b.w != 0.0) {
+        // ---- a flowing pool (W714) ----
+        float3 n0 = normalize(cross(ddx(input.world), ddy(input.world)));
+        if (dot(n0, V) < 0.0) n0 = -n0;
+        float3 g = flowSlope(input.world, normalize(input.flow), params.b.w, t);
+        float3 n = normalize(n0 - 4.5 * (g - n0 * dot(g, n0)));
+        float F = 0.02 + 0.98 * pow(1.0 - saturate(dot(n, V)), 5.0);
+        float3 R = reflect(-V, n);
+        float3 sky = frame.ambient.rgb * (1.2 + 0.5 * (1.0 - saturate(abs(R.y)))) * float3(0.85, 1.0, 0.9);
+        float3 color = body * lightOn * (1.0 - F) + sky * F;
+        float glint = pow(saturate(dot(n, normalize(L + V))), 400.0) * 3.0;
+        color += frame.lightColor.rgb * glint / RENDER_PI;
+        return premul(color, cover);
     }
 
     if (kind < 4.0) {
