@@ -1,4 +1,4 @@
-# Covers: pegasus/src/pegasus.cone, pegasus/src/chrome.cone, pegasus/src/launch.cone, pegasus/src/renderactor.cone, pegasus/tools/testenv.ps1, pegasus/tools/fixtures/first.ddd, pegasus/tools/fixtures/portala.ddd, pegasus/worlds/island.ddd
+# Covers: pegasus/src/pegasus.cone, pegasus/src/chrome.cone, pegasus/src/launch.cone, pegasus/src/renderactor.cone, pegasus/tools/testenv.ps1, pegasuscore/src/loaderactor.cone, pegasus/tools/fixtures/first.ddd, pegasus/tools/fixtures/portala.ddd, pegasus/worlds/island.ddd
 # W717: `pegasus --home` opens the person's home world (the Home button's: their file's `home ADDRESS`, else the island that ships with the
 # program); --world wins over it; it works from a launch file; a home that cannot be opened is said on the screen. With neither flag
 # Pegasus starts as before. Also: the Vulkan validation layer is off unless PEGASUS_VALIDATE (testenv.ps1 sets it).
@@ -58,6 +58,11 @@ $drive = Join-Path $out 'gone.drive'
 Set-Content $drive @('wait-log player: notice: Could not open', 'wait 700', 'shot gone.bmp')
 $r = Start-Run 'gone' @('home tools/fixtures/no-such-home.ddd') @('--home', '--no-audio', '--drive', "`"$drive`"", '--drive-log', "`"$(Join-Path $out 'gone.log')`"", '--drive-dir', "`"$out`"")
 Check 'a home that cannot be opened: said on the screen' ((Has $r.Log 'drive: done') -and (Has $r.Log '^player: notice: Could not open tools/fixtures/no-such-home\.ddd'))
+
+$drive = Join-Path $out 'folder.drive'
+Set-Content $drive @('wait-log player: notice: Could not open', 'wait 100')
+$r = Start-Run 'folder' @('home tools/fixtures') @('--home', '--no-audio', '--drive', "`"$drive`"", '--drive-log', "`"$(Join-Path $out 'folder.log')`"", '--drive-dir', "`"$out`"")
+Check 'a home that is a folder: said on the screen' ((Has $r.Log 'drive: done') -and (Has $r.Log '^player: notice: Could not open tools/fixtures$'))
 
 if ($fail -gt 0) { Write-Host "$fail failed"; exit 1 }
 Write-Host 'all ok'
