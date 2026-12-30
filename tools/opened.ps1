@@ -35,7 +35,9 @@ function Test-Directory([string]$Pegasus) {
     if ($line -match '^\s*(#|$)') { continue }
     $f = @($line -split '\|' | ForEach-Object { $_.Trim() })
     if ($f.Count -lt 2 -or -not $f[1]) { "directory.txt: no address: $line"; continue }
-    if ($f[1] -notmatch '://' -and -not (Test-Path -LiteralPath "$Pegasus\$($f[1])" -PathType Leaf)) { "directory.txt: no world $($f[1])" }
+    # (a whole path is another repository's world on this laptop, such as C:/src/island-worlds/...)
+    $file = if ([IO.Path]::IsPathRooted($f[1])) { $f[1] } else { "$Pegasus\$($f[1])" }
+    if ($f[1] -notmatch '://' -and -not (Test-Path -LiteralPath $file -PathType Leaf)) { "directory.txt: no world $($f[1])" }
     if ($f[3] -and $f[3] -notmatch '://' -and -not (Test-Path -LiteralPath "$Pegasus\worlds\$($f[3])" -PathType Leaf)) { "directory.txt: no picture $($f[3])" }
   }
 }
