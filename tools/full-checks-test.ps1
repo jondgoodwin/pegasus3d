@@ -30,8 +30,9 @@ try {
   New-Item -ItemType Directory -Force $flags | Out-Null
   $env:CONE_ROOT = $cone; $env:FC_STUB = $flags; $env:GUIDE_EXE = $null
 
-  # the one program every stub build makes: it says a world opened cleanly, and ends 0
-  Write-File "$dir\stub.cs" 'class S { static void Main() { System.Console.WriteLine(" 0 problems, 0 parts dropped"); System.Console.WriteLine("after the builds: 0 parts left out, 0 refusals"); } }'
+  # the one program every stub build makes: it says a world opened cleanly, and ends 0, except when asked for a server's key,
+  # where it ends 1 as the real server does after a driven run that nobody joined
+  Write-File "$dir\stub.cs" 'class S { static int Main(string[] a) { System.Console.WriteLine(" 0 problems, 0 parts dropped"); System.Console.WriteLine("after the builds: 0 parts left out, 0 refusals"); if (System.Array.IndexOf(a, "--key-dir") < 0) return 0; System.Console.WriteLine("the server''s key"); return 1; } }'
   & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo "/out:$flags\stub.exe" "$dir\stub.cs" | Out-Null
   if (-not (Test-Path "$flags\stub.exe")) { 'FAIL csc.exe made no stub'; exit 1 }
   Write-File "$cone\tools\congo\congo.py" @'

@@ -178,8 +178,14 @@ function New-ServerKeys {
     if (Test-Path -LiteralPath "$d\serverkey\serverkey.sec") { continue }
     $s = New-Step 'server-key' $srvExe $srvExe @('--port', '0', '--loopback', '--dev-names', '--steps', '1', '--world-dir', "`"$tree\pegasus\tools\fixtures`"",
       '--world-url', 'https://localhost/first.ddd', '--key-dir', "`"$d\serverkey`"") $tree
+    # not through Wait-Steps: a driven run that nobody joins ends with 1, and no outcome here may end the run. Without a key the
+    # scripts run as they would have.
     $s.Lim = 1
-    Wait-Steps @($s) 1
+    Start-Step $s
+    while (-not (Test-Ended $s)) { Start-Sleep -Milliseconds 100 }
+    if (-not $s.P.HasExited) { Stop-Step $s }
+    Add-Stderr $s
+    Write-Output "server key in $d\serverkey: $(if (Select-String -LiteralPath $s.Log -Pattern "the server's key" -Quiet) { 'made' } else { "NOT made, see $($s.Log)" })"
   }
 }
 
