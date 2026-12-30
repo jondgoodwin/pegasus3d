@@ -103,11 +103,11 @@ Check "and its rate is cut ($(Format-Drawn $d))" ($d.Count -eq 7 -and $d[2].draw
 Check 'over 20,000 the two farthest are left out, and said' ($d.Count -eq 7 -and $d[4].drawn -gt 4500 -and $d[5].drawn -eq 0 -and $d[6].drawn -eq 0 -and [bool](Select-String -LiteralPath $r.log -Pattern 'over 20000 to draw: 2 of the farthest' -Quiet))
 
 # a setting other than `emitting:` that changes (W250): the chimney's smoke reads a var, is told and left out; the burner,
-# here facing sideways, draws
+# here facing sideways, draws. (A shot of a world with a part left out ends with exit 1.)
 $held = New-World 'held' ($day -replace 'var burning: bool = true;', "var burning: bool = true;`n  var drift: speed = 0.9 m/s;" -replace 'speed: 0\.9 m/s, spread: 10 deg', 'speed: drift, spread: 10 deg' -replace 'facing: up, spread: 8 deg', 'facing: (1, 0, 0), spread: 8 deg')
 $r = Invoke-Shot 'held' $held 120 $view
 $d = Get-Drawn $r.log
-Check "a setting that changes is told, and the rest works ($(Format-Drawn $d))" ($r.exit -eq 0 -and $d.Count -eq 1 -and $d[0].drawn -gt 60 -and [bool](Select-String -LiteralPath $r.log, "$($r.log).err" -Pattern "reads 'drift' on its line" -Quiet))
+Check "a setting that changes is told, and the rest works ($(Format-Drawn $d))" ($r.ok -and $d.Count -eq 1 -and $d[0].drawn -gt 60 -and [bool](Select-String -LiteralPath $r.log, "$($r.log).err" -Pattern "reads 'drift' on its line" -Quiet))
 
 # a visitor of a shared world: its particles are timed by the server's clock, which has run at least 5 s before it joins,
 # not by its own 30 steps
