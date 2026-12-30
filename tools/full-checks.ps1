@@ -78,14 +78,17 @@ foreach ($f in $scripts) {
 Add-Check 'conformance' 'conformance' $py @('-I', "`"$tree\pegasus\tools\conformance.py`"", '--pegasus', "`"$pegExe`"", '--guide', "`"$guideExe`"") $tree @('build-pegasus', 'build-guide') $guideExe
 
 # every world: under pegasus\worlds, what has a `world` block or stands where a world stands; of the marketplace, the try-it
-# worlds. State files are not worlds.
+# worlds. State files are not worlds, nor are template files (Pegasus refuses to open one; the worlds that import it open it).
 $pg = "$tree\pegasus"
 $worlds = @(
   Get-ChildItem -LiteralPath "$pg\worlds", "$pg\marketplace" -Filter *.ddd -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
     $rel = $_.FullName.Substring($pg.Length + 1).Replace('\', '/')
     if ($rel -like '*.state.ddd') { return }
     if ($rel -like 'marketplace/*') { if ($rel -like '*/try/try.ddd') { $rel } }
-    elseif ($rel -match '^worlds/[^/]+$' -or [IO.File]::ReadAllText($_.FullName) -match '(?m)^\s*world\s+\w') { $rel }
+    else {
+      $text = [IO.File]::ReadAllText($_.FullName)
+      if ($text -match '(?m)^\s*world\s+\w' -or ($rel -match '^worlds/[^/]+$' -and $text -notmatch '(?m)^template\s+\w')) { $rel }
+    }
   } | Sort-Object)
 $lintExe = "$tree\worldlint\build\release\worldlint.exe"
 foreach ($w in $worlds) {
