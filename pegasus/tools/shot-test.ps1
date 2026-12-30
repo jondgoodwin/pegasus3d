@@ -1,3 +1,4 @@
+# Covers: pegasus/src/pegasus.cone, pegasus/src/renderactor.cone, pegasus/tools/fixtures/first.ddd
 # W667: a picture another program can rely on. --shot-size gives that size and refuses a bad one by name; a program reading the
 # picture's file over and over while pictures are written to it never sees a short one; a picture that cannot be written fails
 # the run; and the run ends its GPU before it returns.

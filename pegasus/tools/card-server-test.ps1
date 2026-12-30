@@ -1,3 +1,5 @@
+# Covers: pegasus/src/crossing.cone, pegasus/src/playeractor.cone, pegasuscore/src/simactor.cone, pegasuscore/src/netplay.cone
+# Covers: pegasus/tools/fixtures/cardshub.ddd, pegasus/tools/fixtures/cardsb.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # A portal card to a world run by pegasus-server (W198), end to end on loopback: the card admits the person and the Home card releases them;
 # and a prepared zone the server drops (PEGASUS_PREPARED_LIMIT_STEPS shortens its 60 s) is prepared again by the next hover or click, and the
 # crossing completes. Worlds are made in a temp folder from cardshub.ddd and cardsb.ddd. Run from anywhere:  pwsh tools\card-server-test.ps1

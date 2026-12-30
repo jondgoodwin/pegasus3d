@@ -1,4 +1,4 @@
-# Covers: pegasuscore/src/worldfetch.cone
+# Covers: pegasuscore/src/worldfetch.cone, pegasuscore/src/loaderactor.cone, conescript/src/imports.cone, conescript/src/worldfiles.cone, pegasus/tools/shotdiff.py, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # W636, driven: a world brings in other files with `import "path";`. The lodge cut into a main file and four pieces (two in a
 # subfolder) is the lodge: 0 left out, the same mesh hashes and picture, with both opening times printed. A marketplace beside two
 # worlds, one item placed three times; two items with the same names and their own wood.png keep their own; an item imported by two

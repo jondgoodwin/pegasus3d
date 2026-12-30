@@ -1,4 +1,4 @@
-# Covers: pegasuscore/src/simslots.cone
+# Covers: pegasuscore/src/simslots.cone, pegasuscore/src/simactor.cone, pegasus/tools/store-dump.py
 # A formula on a part's place (W624), driven. Headless: no window. Build first (pegasus\build.ps1 and pegasusserver\build.ps1).
 #   pwsh tools\at-formula-test.ps1 [-Mutant first-derive-late|formula-place-unsent|client-body-at-once]
 # A. a whole run on the island: a solid part placed by the clock, one by a `var` and one by a `calc` on its zone. Each body is made where

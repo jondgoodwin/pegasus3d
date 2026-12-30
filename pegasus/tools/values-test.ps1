@@ -1,3 +1,4 @@
+# Covers: conescript/src/understand.cone, pegasuscore/src/loaderactor.cone
 # W587, driven: (a) `pbr(...)` builds the same material as `physical(...)`: one world written both ways gives the same meshhash lines
 # and the same counts of parts and keys; (b) a world with a dependency loop does not load: the loader says so and the world has no parts.
 # Headless: no window.   pwsh tools\values-test.ps1

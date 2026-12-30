@@ -1,4 +1,4 @@
-# Covers: pegasuscore/src/loaderactor.cone
+# Covers: pegasuscore/src/loaderactor.cone, pegasus/worlds/lamp.ddd
 # W602: the Loader prints the world's triangle total as built at load, and with PEGASUS_MESH_COUNTS set a line for each built
 # mesh, whose triangles add up to the totals. Usage: pwsh -NoProfile -File pegasus\tools\mesh-counts-test.ps1 [-Exe <pegasus.exe>] [-World <name>]   (exit 0 = pass)
 param([string]$Exe = '', [string]$World = 'lamp')

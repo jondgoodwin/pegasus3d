@@ -1,4 +1,5 @@
-# Covers: pegasus/worlds/island.ddd, guidebrowser/worlds/land-heightfield.ddd
+# Covers: pegasus/worlds/island.ddd, guidebrowser/worlds/land-heightfield.ddd, pegasus/tools/fixtures/two-lands.ddd, pegasus/tools/fixtures/hills-red.ddd
+# Covers: pegasuscore/src/landbake.cone, partbuild/src/heightfield.cone, pegasus/src/renderactor.cone
 # W556: a heightfield land through the whole program. Three shots with pegasus.exe (the window stays away, and the person file is a scratch one):
 #   1. worlds/island.ddd, the island's land alone (the picture the others are compared with);
 #   2. tools/fixtures/two-lands.ddd, the island's land and a heightfield in one world: the Loader says the heightfield is left out (one land to a

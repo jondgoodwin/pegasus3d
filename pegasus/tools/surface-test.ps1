@@ -1,3 +1,4 @@
+# Covers: pegasus/src/renderactor.cone, pegasuscore/src/loaderactor.cone, pegasus/worlds/surface-plate.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # W548: a material's texture set and surface modifiers, driven through `pegasus.exe --checks` (src\surfacecheck.cone).
 # W554: it also runs pegasus.exe on surface-plate.ddd, a plate with holes that is solid white without its set, and needs Python with
 # Pillow: a --shot of it (the holes; with the mutant sets-unchained none, and with pictures-early, which tells Render no picture is

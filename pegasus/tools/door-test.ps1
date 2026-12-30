@@ -1,3 +1,4 @@
+# Covers: pegasus/src/playeractor.cone, pegasus/src/chrome.cone, pegasus/tools/fixtures/portala.ddd, pegasus/tools/fixtures/portalb.ddd
 # Doorway test (W322): a headless browser opens the portal, chooses a marked local world and walks through the doorway.
 # R: the person arrives at the place remembered for that world (3.0, 2.0 m), not at its arrival point (0, 6.0 m).
 # H: with the world made 3 s late (PEGASUS_DOOR_SLOW), stepping in holds the person until it is ready.

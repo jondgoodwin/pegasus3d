@@ -1,3 +1,4 @@
+# Covers: pegasus/src/chrome.cone, pegasus/src/menuscreens.cone, pegasus/src/playeractor.cone, pegasus/tools/drive/home.drive, pegasus/tools/fixtures/first.ddd, pegasus/worlds/island.ddd
 # W490: Home is the island, from any world, whatever the person's file holds. From tools\fixtures\first.ddd the menu's Home row (tools\drive\home.drive)
 # must take the person to worlds\island.ddd, and the island must be let in (ready) though nothing is built within 30 m of the beach where the
 # person arrives (the menu's Travel, its Home tab, the card there, then the door it opens). Two runs side by side, one with an empty person

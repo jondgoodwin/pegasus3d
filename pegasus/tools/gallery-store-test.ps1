@@ -1,4 +1,5 @@
-# Covers: pegasus/worlds/gallery.ddd, pegasus/worlds/gallery.state.ddd
+# Covers: pegasus/worlds/gallery.ddd, pegasus/worlds/gallery.state.ddd, pegasuscore/src/namedstore.cone, pegasuscore/src/simactor.cone, worldstore/src/*.cone
+# Covers: pegasus/tools/fixtures/portala.ddd, pegasus/tools/store-dump.py, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # The boids shooting gallery's server comes back where it was, from its SQLite store (W311): gallery.ddd run by pegasus-server --store.
 #   pwsh tools\gallery-store-test.ps1 [-Mutant NAME]
 # gallery-store-test.ps1 ported to --store, with one part first:

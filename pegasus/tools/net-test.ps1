@@ -1,3 +1,4 @@
+# Covers: pegasuscore/src/netplay.cone, pegasuscore/src/partsync.cone, pegasuscore/src/simactor.cone, pegasusserver/src/pegasusserver.cone, pegasus/tools/fixtures/first.ddd
 # Two-client loopback tests (W117, W125): a server and headless clients, as processes. Build first (build.ps1); output goes to build\run-<scenario>. Usage: net-test.ps1 loop|loss|glide|glideloss|avatar|rejoin|refuse [world]
 param([string]$Scenario = "loop", [string]$World = "tools\fixtures\first.ddd", [string]$Tag = "", [string]$AfterSteps = "60", [string]$ServerExe = "", [switch]$NoCache)
 # -NoCache (NB7): no mesh cache, so each client builds every part itself (with PEGASUS_NATIVE=1, as native code) instead of reading what

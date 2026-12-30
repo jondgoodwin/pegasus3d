@@ -1,3 +1,5 @@
+# Covers: pegasus/src/xrhands.cone, pegasus/src/xrsim.cone, pegasus/src/xrscreens.cone, pegasus/src/playeractor.cone, pegasus/src/chrome.cone
+# Covers: pegasus/tools/fixtures/cards*.ddd, pegasus/worlds/gallery.ddd, pegasus/worlds/gallery.state.ddd, pegasus/worlds/pamela.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # W479: the headset's hands, driven with no headset (PEGASUS_XR_SIM, src\xrsim.cone; the simulator goes through handsRay as Render does).
 #   pwsh -NoProfile -File tools\xrhands-test.ps1 [-Mutant NAME]
 # Worlds are made in a temp folder: hub.ddd (cardshub, its "Elsewhere" card to galleryg) and galleryg.ddd (the gallery with ONE still

@@ -1,3 +1,4 @@
+# Covers: webfetch/src/webfetch.cone, pegasuscore/src/worldfetch.cone, pegasuscore/src/netplay.cone, pegasus/tools/fixtures/first.ddd, pegasus/tools/splitworld.py, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # Worlds over https, end to end on loopback with a self-signed certificate (tools\selfsigned.ps1; pegasus trusts it only through its
 # test switch PEGASUS_TEST_TRUST_CA). Run from anywhere:  pwsh tools\https-test.ps1
 # 1. first.ddd and the split world (cut from first.ddd as the test starts) open over https, cold (a fresh cache) and warm (the cache filled): the run's checks pass, and the

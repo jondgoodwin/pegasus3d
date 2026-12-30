@@ -1,4 +1,4 @@
-# Covers: pegasuscore/src/simactor.cone
+# Covers: pegasuscore/src/simactor.cone, pegasus/tools/fixtures/guide2-examples.ddd
 # `approach` on a visitor's own machine (W660): a server and one joined visitor on Guide 2's examples. The visitor's
 # scripted walk passes the lantern, whose tint reads `by: me`, so the visitor's client Sim works it out on its own step
 # clock: it must brighten to 1.4 and dim back to 1, and the server must make no tint of it. Headless. Build first

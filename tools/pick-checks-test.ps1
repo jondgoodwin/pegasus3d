@@ -126,6 +126,24 @@ Check 'the picker itself' @('tools/pick-checks.ps1') "whole Tests=pick-checks-te
 Check 'testenv is machinery' @('pegasus/tools/testenv.ps1') "whole Tests=window-away-check.ps1 $all"
 Check 'a mixed change: nothing lowers the whole check' @('README.md', 'conescript/src/x.cone', 'pegasus/worlds/a.ddd', 'guidebrowser/worlds/g.ddd') "whole Worlds=a Conformance=g Tests=a-test.ps1 Checks=pegasus,server Build=accountservice,guide,pegasus,server"
 Remove-Item -LiteralPath $tree -Recurse -Force
+
+# The real tree's scripts, because a script nothing picks, or a Covers path that names no file, is never noticed: each test script
+# says in its first 10 lines what picks it (# Covers:) or that a person runs it (# By hand:, or a *live-test*), and each path names a file.
+$root = Split-Path $PSScriptRoot
+function Test-Covered([string]$path) {   # as the picker matches: -like, so * spans folders
+  if (-not $path.Contains('*')) { return Test-Path -LiteralPath "$root/$path" -PathType Leaf }
+  $folder = $path.Substring(0, $path.IndexOf('*')) -replace '[^/]*$'
+  [bool]@(Get-ChildItem -LiteralPath "$root/$folder" -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') -like $path }).Count
+}
+foreach ($s in Get-ChildItem -LiteralPath "$root/pegasus/tools" -File | Where-Object Extension -in '.ps1', '.py', '.bat') {
+  $head = @(Get-Content -LiteralPath $s.FullName -TotalCount 10)
+  $covers = @($head | ForEach-Object { if ($_ -match '^\s*#\s*Covers:\s*(.+)$') { $Matches[1] -split ',' | ForEach-Object { $_.Trim().Replace('\', '/') } } })
+  if ($s.Name -like '*-test.ps1' -and $s.Name -notlike '*live-test*' -and -not $covers -and -not @($head -match '^\s*#\s*By hand:').Count) {
+    "FAIL  pegasus/tools/$($s.Name): no '# Covers:' or '# By hand:' line in its first 10 lines"; $script:bad++
+  }
+  foreach ($c in $covers) { if (-not (Test-Covered $c)) { "FAIL  pegasus/tools/$($s.Name): Covers '$c', which matches no file"; $script:bad++ } }
+}
 if ($script:bad) { "pick-checks-test: $($script:bad) FAILED"; exit 1 }
 'pick-checks-test: ok'
 exit 0

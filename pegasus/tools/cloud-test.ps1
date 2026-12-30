@@ -1,3 +1,4 @@
+# Covers: pegasus/src/cloudfx.cone, pegasus/src/cloudfx.slang, pegasus/src/cloudfx.spv, pegasus/worlds/island.ddd, pegasus/tools/shotdiff.py
 # W567 (Sky 3): the static clouds' pictures. Runs pegasus.exe --shot of worlds\island.ddd from the island's start place (the cove's
 # beach, x -22 m, z 499 m, eye 1.6 m, facing -z), looking 20 degrees up and at the zenith, with the test hook PEGASUS_CLOUDS (an internal
 # hook, not a world's word: fair | clear | overcast; unset draws no clouds). Passes when

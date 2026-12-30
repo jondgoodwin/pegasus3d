@@ -1,4 +1,5 @@
 # Covers: pegasus/src/desksheet.cone, pegasus/src/sheet.cone, pegasus/src/signin.cone, pegasus/src/strip.cone, pegasus/src/surface.cone, pegasus/src/theme.cone, pegasus/src/drive.cone
+# Covers: accountservice/src/accountservice.cone, accounts/src/*.cone, pegasus/tools/drive/register.drive, pegasus/tools/drive/signin.drive, pegasus/tools/drive/waiting.drive, pegasus/tools/fixtures/first.ddd
 # W420: the desktop sheets driven on the real keyboard path (drive\register.drive, drive\signin.drive, drive\waiting.drive) against a local account service and a server
 # that takes guests, in an away window (testenv.ps1). Codes come from the service's log ("the code for E is NNNNNN").
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\sheet-desk-test.ps1 [-Scale 1.25]

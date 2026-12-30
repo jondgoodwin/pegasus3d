@@ -1,3 +1,4 @@
+# Covers: pegasuscore/src/namedstore.cone, worldstore/src/*.cone, pegasus/worlds/gallery.ddd, pegasus/worlds/gallery.state.ddd, pegasus/tools/store-dump.py, pegasus/tools/store-seed.py
 # The world store's upgrade at open (W311): a gallery served with --store, then started again on an edited copy of the world.
 #   pwsh tools\store-upgrade-test.ps1 [-Mutant NAME]
 # A first server makes the store; the test writes the fields into it (shot, tally, bonus; only a click can set a world field,

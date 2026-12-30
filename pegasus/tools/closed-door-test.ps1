@@ -1,3 +1,5 @@
+# Covers: pegasus/src/playeractor.cone, pegasus/src/signin.cone, pegasus/src/pegasus.cone, pegasuscore/src/simactor.cone, pegasuscore/src/netplay.cone
+# Covers: accountservice/src/accountservice.cone, accounts/src/*.cone, pegasus/tools/fixtures/portal*.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # Closed-door test (W396): what the shell shows when the account service runs --approved-only, driven by script.
 # A: a new address signs in by the sheet (the server admits guests, so the browser is in first); its statement is refused not_ready, so the
 #    sheet says "not ready" and the badge never reads private.

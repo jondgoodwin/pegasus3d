@@ -1,4 +1,5 @@
 # By hand: it puts a console window on the screen and captures the desktop, so it cannot run unseen
+# Covers: pegasus/src/panelcapture.cone, pegasus/src/panelproof.cone, pegasus/tools/capture-counter.ps1, pegasus/tools/fixtures/first.ddd
 # W527: a captured window and the desktop on a part's surface (`pegasus --panel-proof capture`, src\panelcapture.cone), by the screencapture package.
 # Opens a console that changes every 100 ms (capture-counter.ps1), captures it at 1600 x 1000 for about 40 s with the counter read back from
 # the texture after every captured frame (PEGASUS_CAPTURE_VERIFY), and writes the window's shot. It then sets the count each frame showed

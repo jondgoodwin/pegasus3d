@@ -1,4 +1,4 @@
-# Covers: pegasuscore/src/simactor.cone
+# Covers: pegasuscore/src/simactor.cone, pegasuscore/src/simslots.cone, pegasus/tools/fixtures/light-formula.ddd
 # W671: a lamp's strength written as a formula (fixtures\light-formula.ddd). One run of the scripted walk, two refusals,
 # then a server with a walking visitor and one that stands still: a lamp following `by: visitors` shows the same on both,
 # one following `by: me` differs. Then `approach` of a strength (W676), in worlds the script writes: the same values as the

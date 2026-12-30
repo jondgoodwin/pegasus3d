@@ -1,4 +1,4 @@
-# Covers: pegasuscore/src/worldfetch.cone, webfetch/src/webfetch.cone
+# Covers: pegasuscore/src/worldfetch.cone, webfetch/src/webfetch.cone, pegasuscore/src/loaderactor.cone, conescript/src/imports.cone, pegasusserver/src/pegasusserver.cone, pegasus/tools/worldserve.py
 # One way to load a world's files (29 Dec): the same small world (a main file, a piece in a subfolder, an item from ../shelf/ with
 # its own picture, that item importing another, and a state file whose rule names an imported part) opened from disk, by HTTP, and
 # from a server with a visitor; a server started with --world-dir and --world-url; a disk world importing a library from the web;

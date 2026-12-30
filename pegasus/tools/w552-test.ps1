@@ -1,4 +1,5 @@
-# Covers: pegasus/worlds/surface-images.ddd, pegasus/worlds/surface-imagehost.ddd
+# Covers: pegasus/worlds/surface-images.ddd, pegasus/worlds/surface-imagehost.ddd, pegasuscore/src/imagefile.cone, pegasuscore/src/loaderactor.cone, partbuild/src/surfacetools.cone, pegasus/src/renderactor.cone
+# Covers: pegasus/tools/drive/w552-shots.drive, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
 # W552 (from W445's test): image files on surfaces. 1: surface-images.ddd shot: the toast names the missing and the oversized image,
 # the good ones are not named, the textured floor is not flat, the boxes with the missing and the oversized image are a plain colour;
 # with PEGASUS_MUTANT=image-ignored the floor comes out flat; an edited image shows when the world reloads. 2: a served world fetches its

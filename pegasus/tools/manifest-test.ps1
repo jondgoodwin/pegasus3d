@@ -1,3 +1,4 @@
+# Covers: pegasuscore/src/worldfetch.cone, pegasuscore/src/loaderactor.cone, conescript/src/worldfiles.cone, pegasus/tools/splitworld.py, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1, pegasus/tools/fixtures/first.ddd
 # The manifest's driven tests, end to end: serve a split world (tools\worldserve.py, over a slowed link), open it with pegasus
 # headless, and read the server's request log and the run's own lines. Run from anywhere:
 #   pwsh tools\manifest-test.ps1 [-Mbit 1] [-LatencyMs 100]
