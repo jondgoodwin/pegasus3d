@@ -60,7 +60,8 @@ Check "B: the service answered while pegasus ran" $answered
 Stop-Process -Id $p.Id -Force
 Wait-None
 Check "B: no accountservice left after pegasus was killed" (-not (Get-Ours))
-Get-Process -Name pegasus-server, pegasusserver -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $srv } | Stop-Process -Force -ErrorAction SilentlyContinue
+# a server the kill came too early to end (started, not yet in pegasus's job): only this pegasus's own, never another test's
+Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='pegasusserver.exe'" | Where-Object { $_.ExecutablePath -eq $srv } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
 # C
 $first = Start-Process -FilePath $acc -ArgumentList @("$Port", "$out\first.db") -PassThru -WindowStyle Hidden -RedirectStandardOutput "$out\first.log" -RedirectStandardError "$out\first.err"

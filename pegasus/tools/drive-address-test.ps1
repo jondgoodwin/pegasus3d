@@ -48,10 +48,11 @@ try {
   $typedMissing = Join-Path $out 'typed-missing.drive'
   Set-Content $typedMissing @('wait-log arrival: all parts drawn', 'wait 300', 'key esc', 'wait-log shell: menu open', 'wait 400', 'key ctrl-l', 'wait 500',
     "type $($typed -replace 'there\.ddd', 'gone.ddd')", 'wait 300', 'key enter', 'wait-log cannot be opened', 'wait 1000')
-  # a web world's own door to a file on this computer (it is there): the loader asks the web for it and opens no local file
+  # a web world's own door to a file on this computer (it is there): the loader refuses the line, the person walks into the doorway's
+  # place, and no local file is opened
   $localDoor = Join-Path $out 'local-door.drive'
   Set-Content $localDoor @('wait-log arrival: all parts drawn', 'wait 1500', 'key right down', 'wait 800', 'key right up', 'wait 500', 'key w down',
-    'wait-log could not be fetched', 'key w up', 'wait 2000')
+    'wait 8000', 'key w up', 'wait 2000')
   $doors = 'local-door', 'local-door-file', 'local-door-backslash'     # the drive path with '/', the file:/// form, and with '\'
   $windows = @(
     @{ Name = 'showcase'; World = $first; Script = $showcase; Cwd = $empty }
@@ -82,10 +83,8 @@ try {
   Check 'typed path that is not there: it cannot be opened' ((Lines $r['typed-missing'].Log 'loader: .*gone\.ddd cannot be opened').Count -ge 1)
   foreach ($door in $doors) {
     $l = $r[$door].Log
-    Check "${door}: a web world's door to a local file is fetched from the web, which fails" ((Lines $l 'https://127\.0\.0\.1:\d+/.*there\.ddd could not be fetched').Count -ge 1)
-    # (the sim's own line names the door's 'to' as written; what matters is what the loader and the zone were given)
-    $asked = @(Lines $l '^(player: zone|loader:|fetch:).*there\.ddd')
-    Check "${door}: the file on this computer was not opened" ($asked.Count -ge 1 -and @($asked | Where-Object { $_ -notmatch 'https://127\.0\.0\.1' }).Count -eq 0 -and (Lines $l '^player: the person inhabits zone').Count -eq 0)
+    Check "${door}: a web world's door to a local file is refused" ((Lines $l '^https://127\.0\.0\.1:\d+/.*there\.ddd.*is refused: a file from the web cannot name a file on this computer').Count -ge 1)
+    Check "${door}: the file on this computer was not opened" ((Lines $l '^(player: |loader:|fetch:).*there\.ddd').Count -eq 0 -and (Lines $l '^player: the person inhabits zone').Count -eq 0)
   }
   if ($Mutants) {
     Check 'local-door MUTANT portal-opens-local: the loader was given the local file, and the test sees it' (@(Lines $r['local-door-mutant'].Log '^(player: zone|loader:|fetch:).*there\.ddd' | Where-Object { $_ -notmatch 'https://' }).Count -ge 1)
