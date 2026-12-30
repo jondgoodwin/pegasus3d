@@ -1,0 +1,163 @@
+# Covers: pegasus/src/particlefx.cone, pegasus/src/renderactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/simactor.cone, pegasus/tools/fixtures/particles.ddd
+# W696: `particles(...)`. Pictures off screen of the fixture (the burner as the brief writes it and a smoky chimney): day,
+# night, in fog, and the chimney already smoking at the first step; the burner drawing nothing while `burning` is false; two events
+# when `emitting:` goes false and true again while the old particles finish; the headset path (the eye bench); the limits (5,000
+# alive for one emitter, 20,000 drawn in all); a setting that changes told (W250), with a flame facing sideways; a visitor of
+# pegasus-server timed by the server's clock; and a mutant (PEGASUS_MUTANT=emitting-ignored) the checks must catch. Build first
+# (pegasus\build.ps1 and pegasusserver\build.ps1).
+#   pwsh tools\particles-test.ps1 [-Exe <pegasus.exe>] [-OutDir <dir>]   (exit 0 = all pass; the pictures are left in -OutDir)
+param([string]$Exe = '', [string]$OutDir = '')
+. (Join-Path $PSScriptRoot 'testenv.ps1')      # (first: the window stays away, and the test's own person file)
+$root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+if (-not $Exe) { $Exe = Join-Path $root 'build\release\pegasus.exe' }
+if (-not $OutDir) { $OutDir = Join-Path $root 'build\particles-test' }
+if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Write-Output "FAIL: no exe at $Exe (build it)"; exit 1 }
+New-Item -ItemType Directory -Force $OutDir | Out-Null
+$env:PEGASUS_MESH_CACHE = Join-Path $OutDir 'cache'
+$env:PEGASUS_BROWSER_FILE = Join-Path $OutDir 'person.txt'
+Set-Location $root
+$script:failed = 0
+function Check($what, $ok) { if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
+
+$fixture = Join-Path $PSScriptRoot 'fixtures\particles.ddd'
+$day = Get-Content -LiteralPath $fixture -Raw
+function New-World($name, $text) { $f = Join-Path $OutDir "$name.ddd"; Set-Content -LiteralPath $f -Value $text; $f }
+$night = New-World 'night' ($day -replace 'let clock: number = 12.0;', 'let clock: number = 23.0;' -replace 'let moonWay: direction = \([^)]*\);', 'let moonWay: direction = (0.504, 0.785, 0.361);')
+$out = New-World 'out' ($day -replace 'var burning: bool = true;', 'var burning: bool = false;')
+$again = New-World 'again' ($day -replace 'emitting: burning', 'emitting: now(world) < 1 || now(world) > 1.2')
+
+# One picture of 'world' after 'step': its log, with every line of the run
+function Invoke-Shot($tag, $world, $step, [string[]]$more = @(), $mutant = '') {
+  $png = Join-Path $OutDir "$tag.png"
+  $log = Join-Path $OutDir "$tag.log"
+  Remove-Item -LiteralPath $png -ErrorAction SilentlyContinue
+  $env:PEGASUS_MUTANT = $mutant
+  $argv = @('--world', "`"$world`"", '--shot', "`"$png`"", '--shot-after', "$step", '--shot-size', '960x540', '--no-audio') + $more
+  $p = Start-Process -FilePath $Exe -ArgumentList $argv -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+  if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force }
+  $env:PEGASUS_MUTANT = ''
+  [pscustomobject]@{ exit = $p.ExitCode; log = $log; png = $png; ok = (Test-Path -LiteralPath $png) }
+}
+# The count of particles the last line for part 'id' says were drawn (-1: no line)
+function Get-Drawn($log) {
+  $by = @{}
+  Select-String -LiteralPath $log -Pattern 'render: particles: part (\d+) at .* (\d+) events, (\d+) particles drawn' | ForEach-Object {
+    $by[[int]$_.Matches[0].Groups[1].Value] = [pscustomobject]@{ events = [int]$_.Matches[0].Groups[2].Value; drawn = [int]$_.Matches[0].Groups[3].Value }
+  }
+  # the flame is the first particles part declared, the smoke the second
+  @($by.Keys | Sort-Object | ForEach-Object { $by[$_] })
+}
+function Format-Drawn($d) { ($d | ForEach-Object { "$($_.events) events $($_.drawn)" }) -join '; ' }
+
+$fog = New-World 'fog' ($day -replace 'part ground:', "part haze: heightFog(density: 0.02 per m, falloff: 0.05 per m, base: 0 m);`n  part ground:")
+$view = @('--shot-view', '30,200,820,30,320,0,55')
+$r = Invoke-Shot 'day' $fixture 240 $view
+Check "the world is read with no problem and no part left out (exit $($r.exit))" ($r.exit -eq 0 -and $r.ok -and [bool](Select-String -LiteralPath $r.log -Pattern ', 0 problems, 0 parts dropped' -Quiet))
+$d = Get-Drawn $r.log
+Check "the burner and the chimney both draw ($(Format-Drawn $d))" ($d.Count -eq 2 -and $d[0].drawn -gt 60 -and $d[1].drawn -gt 40)
+$full = if ($d.Count -eq 2) { $d[1].drawn } else { 0 }
+
+$r = Invoke-Shot 'early' $fixture 2 $view
+$d = Get-Drawn $r.log
+Check "at step 2 the chimney already smokes, as much as at step 240 ($(Format-Drawn $d) against $full)" ($d.Count -eq 2 -and $full -gt 0 -and $d[1].drawn -ge $full * 0.8)
+
+$r = Invoke-Shot 'night' $night 240 $view
+$d = Get-Drawn $r.log
+Check "by night both draw ($(Format-Drawn $d))" ($r.exit -eq 0 -and $d.Count -eq 2 -and $d[0].drawn -gt 60 -and $d[1].drawn -gt 40)
+
+$r = Invoke-Shot 'fog' $fog 240 $view
+$d = Get-Drawn $r.log
+Check "in fog both draw, and the picture is written ($(Format-Drawn $d))" ($r.exit -eq 0 -and $r.ok -and $d.Count -eq 2 -and $d[0].drawn -gt 60 -and $d[1].drawn -gt 40)
+
+$r = Invoke-Shot 'out' $out 120 $view
+$d = Get-Drawn $r.log
+Check "with burning false the burner draws 0 ($(Format-Drawn $d))" ($d.Count -eq 2 -and $d[0].drawn -eq 0 -and $d[1].drawn -gt 40)
+
+$r = Invoke-Shot 'again' $again 80 $view
+$d = Get-Drawn $r.log
+Check "emitting false then true: the Sim says stopped, then started" ([bool](Select-String -LiteralPath $r.log -Pattern 'sim: particles: step \d+, \S*flame stopped emitting' -Quiet) -and [bool](Select-String -LiteralPath $r.log -Pattern 'sim: particles: step \d+, \S*flame started emitting' -Quiet))
+Check "and Render draws two events ($(Format-Drawn $d))" ($d.Count -eq 2 -and $d[0].events -eq 2 -and $d[0].drawn -gt 60)
+
+# the headset's path: the eye bench draws each eye and writes its picture
+$env:PEGASUS_EYE_BENCH = '-20,170,450,0,230,0'
+$env:PEGASUS_EYE_SIZE = '960,1056'
+$env:PEGASUS_EYE_SHOT = Join-Path $OutDir 'eye'
+$r = Invoke-Shot 'bench' $fixture 120 $view
+$env:PEGASUS_EYE_BENCH = ''; $env:PEGASUS_EYE_SHOT = ''; $env:PEGASUS_EYE_SIZE = ''
+$eyes = @(Get-ChildItem -LiteralPath $OutDir -Filter 'eye*' | Where-Object { $_.Extension -in '.png', '.bmp' })
+Check "the eye bench draws them and writes its picture ($(($eyes | ForEach-Object Name) -join ', '))" ($r.exit -eq 0 -and $eyes.Count -gt 0)
+
+# the limits: five more emitters behind the chimney, the nearest of them over 5,000 alive (its rate is cut), and a small one
+# farthest of all. With the burner and the chimney the first three of 5,000 fit under 20,000; the fourth does not, and the
+# small one behind it, which would fit, is left out with it. (vfx draws 1.2 times the number alive, for the jitter on life.)
+$more = @('  part m1: particles(rate: 6000/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -5);',
+  '  part m2: particles(rate: 5000/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -10);',
+  '  part m3: particles(rate: 5000/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -15);',
+  '  part m4: particles(rate: 5000/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -20);',
+  '  part m5: particles(rate: 10/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -25);') -join "`n"
+$many = New-World 'many' ($day -replace 'folder arrivals', "$more`n  folder arrivals")
+$r = Invoke-Shot 'many' $many 120 $view
+$d = Get-Drawn $r.log
+Check 'over 5,000 alive for one emitter is told' ([bool](Select-String -LiteralPath $r.log, "$($r.log).err" -Pattern 'rate times lasts is over 5,000 alive' -Quiet))
+Check "and its rate is cut ($(Format-Drawn $d))" ($d.Count -eq 7 -and $d[2].drawn -gt 4500 -and $d[2].drawn -le 6100)
+Check 'over 20,000 the two farthest are left out, and said' ($d.Count -eq 7 -and $d[4].drawn -gt 4500 -and $d[5].drawn -eq 0 -and $d[6].drawn -eq 0 -and [bool](Select-String -LiteralPath $r.log -Pattern 'over 20000 to draw: 2 of the farthest' -Quiet))
+
+# a setting other than `emitting:` that changes (W250): the chimney's smoke reads a var, is told and left out; the burner,
+# here facing sideways, draws. (A shot of a world with a part left out ends with exit 1.)
+$held = New-World 'held' ($day -replace 'var burning: bool = true;', "var burning: bool = true;`n  var drift: speed = 0.9 m/s;" -replace 'speed: 0\.9 m/s, spread: 10 deg', 'speed: drift, spread: 10 deg' -replace 'facing: up, spread: 8 deg', 'facing: (1, 0, 0), spread: 8 deg')
+$r = Invoke-Shot 'held' $held 120 $view
+$d = Get-Drawn $r.log
+Check "a setting that changes is told, and the rest works ($(Format-Drawn $d))" ($r.exit -eq 1 -and $r.ok -and $d.Count -eq 1 -and $d[0].drawn -gt 60 -and [bool](Select-String -LiteralPath $r.log, "$($r.log).err" -Pattern "reads 'drift' on its line" -Quiet))
+
+# `rotation:` and a place that moves: the burner rides 0.5 m/s toward the chimney, tipped a quarter turn onto its side. Against the
+# picture with the burner off (the same step, so the same smoke), nothing differs above the post, and the flame is beside it
+# (the pictures are BMPs; a pixel in two each way is compared, the answer the mean difference of red, green and blue)
+Add-Type -AssemblyName System.Drawing
+function Get-Difference($a, $b, $x0, $y0, $x1, $y1) {
+  $one = [System.Drawing.Bitmap]::new($a); $two = [System.Drawing.Bitmap]::new($b)
+  $sum = 0.0; $n = 0
+  for ($y = $y0; $y -lt $y1; $y += 2) { for ($x = $x0; $x -lt $x1; $x += 2) {
+    $p = $one.GetPixel($x, $y); $q = $two.GetPixel($x, $y)
+    $sum += ([math]::Abs($p.R - $q.R) + [math]::Abs($p.G - $q.G) + [math]::Abs($p.B - $q.B)) / 3; $n++ } }
+  $one.Dispose(); $two.Dispose()
+  [math]::Round($sum / $n, 2)
+}
+$moved = New-World 'moved' ($day -replace 'at: \(-1\.5, 2\.2, 0\);', 'at: (-1.5 m + now(world) * 0.5 m, 2.2, 0), rotation: rotation(-90 deg, about: (0, 0, 1));')
+$r = Invoke-Shot 'moved' $moved 120 $view
+$d = Get-Drawn $r.log
+$off = Join-Path $OutDir 'out.png'
+$above = 99; $beside = 0
+if ($r.ok -and (Test-Path -LiteralPath $off)) { $above = Get-Difference $r.png $off 340 150 390 300; $beside = Get-Difference $r.png $off 430 305 550 360 }
+Check "a turned, moving burner leaves nothing above the post ($above) and burns beside it ($beside)" ($r.exit -eq 0 -and $d.Count -eq 2 -and $d[0].drawn -gt 60 -and $above -lt 1 -and $beside -gt 3)
+
+# a visitor of a shared world: its particles are timed by the server's clock, which has run at least 5 s before it joins,
+# not by its own 30 steps
+$srvExe = Join-Path $root '..\pegasusserver\build\release\pegasus-server.exe'
+$hasServer = Test-Path -LiteralPath $srvExe -PathType Leaf
+Check "the server is built ($srvExe)" $hasServer
+if ($hasServer) {
+  $u = New-Object System.Net.Sockets.UdpClient 0; $port = $u.Client.LocalEndPoint.Port; $u.Close()
+  $srvLog = Join-Path $OutDir 'server.log'
+  Remove-Item -LiteralPath $srvLog -ErrorAction SilentlyContinue
+  $server = Start-Process -FilePath $srvExe -ArgumentList @('--port', "$port", '--world', "`"$fixture`"", '--loopback', '--dev-names') -RedirectStandardOutput $srvLog -RedirectStandardError "$srvLog.err" -PassThru -NoNewWindow
+  try {
+    $end = (Get-Date).AddSeconds(120)
+    while ((Get-Date) -lt $end -and -not $server.HasExited -and -not ((Test-Path $srvLog) -and (Select-String -LiteralPath $srvLog -Pattern "Serving on UDP port $port" -Quiet))) { Start-Sleep -Milliseconds 150 }
+    Start-Sleep -Seconds 5
+    $r = Invoke-Shot 'visitor' $fixture 30 ($view + @('--join', "127.0.0.1:$port"))
+  }
+  finally { if (-not $server.HasExited) { Stop-Process -Id $server.Id -Force } }
+  $d = Get-Drawn $r.log
+  $times = @(Select-String -LiteralPath $r.log -Pattern 'render: particles: part \d+ at (\S+) s: \d+ events, [1-9]\d* particles drawn' | ForEach-Object { [double]$_.Matches[0].Groups[1].Value })
+  $latest = if ($times.Count) { ($times | Measure-Object -Maximum).Maximum } else { 0 }
+  Check "a visitor's particles are timed by the server's clock (latest line at $latest s; $(Format-Drawn $d))" ($r.exit -eq 0 -and $r.ok -and $latest -ge 5 -and $d.Count -eq 2 -and $d[1].drawn -gt 40)
+}
+
+# the mutant: `emitting:` ignored, so a burner that is off still burns
+$r = Invoke-Shot 'mutant' $out 120 $view 'emitting-ignored'
+$d = Get-Drawn $r.log
+Check "PEGASUS_MUTANT=emitting-ignored is caught: the burner that is off draws $(Format-Drawn $d)" ($d.Count -eq 2 -and $d[0].drawn -gt 60)
+
+if ($script:failed) { Write-Output "particles-test: FAIL ($($script:failed))"; exit 1 }
+Write-Output 'particles-test: PASS'
+exit 0
