@@ -58,6 +58,15 @@ A unit file is rolled back from its `.bak-<time>` beside it, or from an older co
 `pwsh -NoProfile -File tools\deploy\test-deploy.ps1` (hash checks, the keep-3 prune list, secret files, the unit diff);
 `pwsh -NoProfile -File tools\deploy\mutant-w423.ps1` (mutant `prune-current`: the test must fail on it).
 
+## Installing Pegasus, its linter and the servers: `tools\update.ps1`
+
+`pwsh -NoProfile -File C:\src\pegasus3d\tools\update.ps1` installs the latest master. `-Commit <40 hex>` installs that commit of
+master (the nightly run's), built in `C:\src\pegasus3d-publish`; `-BuildOnly` installs nothing. With `-Commit` it never goes back
+(a newer installed commit: exit 0, nothing done), and leaves alone a side that already has the commit with the same Cone. Only one
+runs at a time. Exit 0 means everything is in place or there was nothing to do; the last line says which. `-Commit` needs the
+main checkout's `update.ps1` to be one that has it: run it once without `-Commit` (or `git pull`) after this arrives.
+`tools\update-test.ps1` tests it with a pretend repository, server and folders.
+
 ## Worlds from their own repository
 
-`ssh` to the box and run `~/pegasus/live/bin/publish-worlds.sh` (source: `tools/deploy/remote/publish-worlds.sh`): it fetches the latest of island-worlds with a key that can only read, publishes the worlds named at its top (chess on 40002, the bird gallery on 40001) and the parts they use, and restarts the servers of those that changed. Saved states are never touched. `-What worlds` above stays for the old hub's files.
+`ssh` to the box and run `~/pegasus/live/bin/publish-worlds.sh [<commit>] [--no-restart]` (source: `tools/deploy/remote/publish-worlds.sh`; `update.ps1` puts it there with the servers it installs): with a key that can only read, it publishes that commit of island-worlds' master, or the latest, the worlds named at its top (chess on 40002, the bird gallery on 40001) and the parts they use, and restarts the servers of those that changed. The published commit is in `~/pegasus/live/published.commit`; an older commit than that is passed over (exit 0). A server that isn't active afterwards makes the exit code nonzero, and the copy before is in `live/published.old`. Saved states are never touched. A copy from before `<commit>` ignores it and publishes the latest, so run `update.ps1` first. `-What worlds` above stays for the old hub's files. `tools/deploy/test-publish-worlds.sh` tests it, and `update-server.sh`'s install step, on any Linux shell.

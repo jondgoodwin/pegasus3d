@@ -3,6 +3,8 @@
 # One standing folder, ~/pegasus/server: src (a clone, so only what changed is compiled) and bin (what the services run).
 # build changes nothing that runs. install stops the services, keeps the old programs (*.before) and a copy of the saved data
 # (data.before), puts the new programs in, and starts the services; if one doesn't answer, the old programs go back.
+# bin/installed records "<pegasus3d commit> <cone commit>" of what runs; update.ps1 reads it. There is none while the programs
+# are being changed. With them, install puts that commit's publish-worlds.sh into ~/pegasus/live/bin.
 set -euo pipefail
 DO=$1; COMMIT=$2; CONE=$3
 P=$HOME/pegasus; S=$P/server; C=$P/cone-${CONE:0:9}
@@ -54,19 +56,28 @@ answers() {   # every service answers within 30 s of $1
 }
 # the first time, the programs running now become this folder's old ones
 for prog in $PROGRAMS; do [ -e "$S/bin/$prog" ] || cp -p "$P/current/bin/$prog" "$S/bin/$prog"; done
+was=$(cat "$S/bin/installed" 2>/dev/null || true)
 since=$(date '+%Y-%m-%d %H:%M:%S')
 sudo -n systemctl stop $UNITS
 rm -rf "$S/data.before"; cp -a "$P/live/data" "$S/data.before"
+rm -f "$S/bin/installed"      # a half install then reads as nothing installed
 for prog in $PROGRAMS; do mv -f "$S/bin/$prog" "$S/bin/$prog.before"; mv -f "$S/bin/$prog.new" "$S/bin/$prog"; done
 rm -f "$S/bin/built"
 ln -sfn "$S" "$P/current.new" && mv -T "$P/current.new" "$P/current"
 sudo -n systemctl start $UNITS || true
-if answers "$since"; then echo "$COMMIT" > "$S/bin/installed"; echo "Servers restarted, and all three answer."; exit 0; fi
+if answers "$since"; then
+  # the worlds' publisher comes with the programs, whole or not at all (a rename); before the record, so a failure is tried again
+  git -C "$S/src" show "$COMMIT:tools/deploy/remote/publish-worlds.sh" > "$P/live/bin/publish-worlds.sh.new"
+  chmod 755 "$P/live/bin/publish-worlds.sh.new"
+  mv -f "$P/live/bin/publish-worlds.sh.new" "$P/live/bin/publish-worlds.sh"
+  echo "$COMMIT $CONE" > "$S/bin/installed"
+  echo "Servers restarted, and all three answer."; exit 0
+fi
 echo "A service does not answer. Going back to the old programs. What they said:"
 for u in $UNITS; do echo "-- $u"; journalctl -u $u --since "$since" --no-pager -o cat | tail -8; done
 sudo -n systemctl stop $UNITS || true
 for prog in $PROGRAMS; do mv -f "$S/bin/$prog.before" "$S/bin/$prog"; done
 since=$(date '+%Y-%m-%d %H:%M:%S')
 sudo -n systemctl start $UNITS || true
-if answers "$since"; then echo "The old programs are back and answer."; else echo "THE OLD PROGRAMS DON'T ANSWER EITHER. Saved data from before: $S/data.before"; fi
+if answers "$since"; then [ -z "$was" ] || echo "$was" > "$S/bin/installed"; echo "The old programs are back and answer."; else echo "THE OLD PROGRAMS DON'T ANSWER EITHER. Saved data from before: $S/data.before"; fi
 exit 1
