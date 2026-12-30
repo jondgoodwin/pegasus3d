@@ -23,6 +23,7 @@ OUT = HERE / "src" / "gen" / "vocabgen.cone"
 FIRST_EIGHT = ["box", "plain", "srgb", "color", "rotation", "sunLight", "physical", "sphere"]
 
 NUMBERS = {"Pure", "Length", "Angle", "Illuminance", "Duration", "Intensity", "Luminance", "Temperature", "PerLength", "Text", "TexelRate",
+           "Speed", "Rate",
            # a list of light layer names, which the checker turns into a mask of bits
            "LightLayers"}
 # Ty -> slots
