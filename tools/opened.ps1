@@ -32,8 +32,8 @@ function Test-Directory([string]$Pegasus) {
   $list = "$Pegasus\worlds\directory.txt"
   if (-not (Test-Path -LiteralPath $list)) { return 'worlds\directory.txt is missing' }
   foreach ($line in Get-Content -LiteralPath $list) {
-    if ($line -match '^\s*(#|$)') { continue }
-    $f = @($line -split '\|' | ForEach-Object { $_.Trim() })
+    if ($line -match '^\s*(#|$|\[[^|]*$)') { continue }   # ([Showcase] and the like head a list's part)
+    $f =@($line -split '\|' | ForEach-Object { $_.Trim() })
     if ($f.Count -lt 2 -or -not $f[1]) { "directory.txt: no address: $line"; continue }
     if ($f[1] -notmatch '://' -and -not (Test-Path -LiteralPath "$Pegasus\$($f[1])" -PathType Leaf)) { "directory.txt: no world $($f[1])" }
     if ($f[3] -and $f[3] -notmatch '://' -and -not (Test-Path -LiteralPath "$Pegasus\worlds\$($f[3])" -PathType Leaf)) { "directory.txt: no picture $($f[3])" }

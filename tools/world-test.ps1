@@ -38,7 +38,7 @@ try {
   }
   Write-File "$tree\.gitignore" 'build'
   Write-File "$tree\$one" (New-World 'srgb(150, 146, 136)')
-  Write-File "$tree\pegasus\worlds\directory.txt" 'One | worlds/one.ddd | one floor'
+  Write-File "$tree\pegasus\worlds\directory.txt" "[Showcase]`nOne | worlds/one.ddd | one floor"
   git -C $tree add -A; git -C $tree commit -q -m start; git -C $tree push -q origin HEAD:master
   New-Item -ItemType Directory -Force "$hub\worlds" | Out-Null
   Copy-Item "$installed\pegasus.exe", "$installed\*.dll" $hub
