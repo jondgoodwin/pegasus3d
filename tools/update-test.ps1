@@ -17,10 +17,12 @@ function Set-Text([string]$File, [string]$Text) { New-Item -ItemType Directory -
 function Invoke-Git { git -C $main @args; if ($LASTEXITCODE -ne 0) { throw "git $args failed" } }
 function Save-Commit([string]$Message) { Invoke-Git add -A; Invoke-Git commit --quiet -m $Message; git -C $main rev-parse HEAD }
 
-# ---- the pretend machines: what they are asked goes to calls.log; PRETEND_FAIL names what fails; PRETEND_SLEEP slows a build
+# ---- the pretend machines: what each is asked is a file of its own in calls\ (builds run at once, so one file would lose
+# lines); PRETEND_FAIL names what fails; PRETEND_SLEEP slows a build
+New-Item -ItemType Directory -Force "$t\calls" | Out-Null
 Set-Text "$t\bin\python.ps1" @'
 $leaf = Split-Path (Get-Location) -Leaf
-Add-Content "$env:PRETEND\calls.log" "build $leaf"
+Set-Content "$env:PRETEND\calls\$([guid]::NewGuid())" "build $leaf"
 if ($env:PRETEND_SLEEP) { Start-Sleep ([int]$env:PRETEND_SLEEP) }
 if ($env:PRETEND_FAIL -eq $leaf) { 'pretend: the build failed'; exit 1 }
 New-Item -ItemType Directory -Force build\release | Out-Null
@@ -33,7 +35,7 @@ if ($env:PRETEND_FAIL -eq 'unreachable') { exit 255 }
 $installed = "$env:PRETEND\box\installed"
 if ($command -match '^bash -s -- (build|install) (\S+) (\S+)$') {
   $do, $commit, $cone = $Matches[1], $Matches[2], $Matches[3]
-  Add-Content "$env:PRETEND\calls.log" "server-$do $commit $cone"
+  Set-Content "$env:PRETEND\calls\$([guid]::NewGuid())" "server-$do $commit $cone"
   if ($env:PRETEND_FAIL -eq "server-$do") { "pretend: the server's $do failed"; exit 1 }
   if ($do -eq 'install') { Set-Content $installed "$commit $cone" }
 } elseif (Test-Path $installed) { Get-Content $installed }
@@ -75,14 +77,16 @@ $env:PATH = "$t\bin;$env:PATH"
 $env:TEMP = (New-Item -ItemType Directory -Force "$t\temp").FullName
 $pwsh = (Get-Process -Id $PID).Path
 $updater = "$main\tools\update.ps1"
+function Clear-Calls { Get-ChildItem "$t\calls" -File | Remove-Item }
+function Test-Called { @(Get-ChildItem "$t\calls" -File).Count -gt 0 }
 function Invoke-Update {     # runs $updater with the arguments given; leaves $out, $code and $calls
-  Remove-Item "$t\calls.log" -ErrorAction SilentlyContinue
+  Clear-Calls
   $script:out = @(& $pwsh -NoProfile -File $updater @args 2>&1 | ForEach-Object { "$_" })
   $script:code = $LASTEXITCODE
-  $script:calls = @(if (Test-Path "$t\calls.log") { Get-Content "$t\calls.log" })
+  $script:calls = @(Get-ChildItem "$t\calls" -File | Get-Content)
 }
 function Start-Update([string]$Log) {     # the same, beside this script
-  Remove-Item "$t\calls.log" -ErrorAction SilentlyContinue
+  Clear-Calls
   $p = Start-Process $pwsh -ArgumentList '-NoProfile', '-File', $updater, '-Commit', $c3 -NoNewWindow -PassThru -RedirectStandardOutput "$t\$Log"
   $null = $p.Handle      # without it the exit code is lost
   $p
@@ -192,7 +196,7 @@ try {
   $held = [IO.File]::Open("$t\pegasus-update.lock", 'OpenOrCreate', 'ReadWrite', 'None')
   $second = Start-Update second.log
   Start-Sleep 6
-  Check 'a second run waits' (-not $second.HasExited -and -not (Test-Path "$t\calls.log"))
+  Check 'a second run waits' (-not $second.HasExited -and -not (Test-Called))
   $held.Dispose()
   Check 'and goes on when the first has ended' ($second.WaitForExit(120000) -and $second.ExitCode -eq 0 -and (Get-Record $laptopRecord) -eq "$c3 $cone")
 
@@ -207,7 +211,7 @@ try {
   Set-Records "$c2 $cone" "$c2 $cone"
   $env:PRETEND_SLEEP = '60'
   $killed = Start-Update killed.log
-  foreach ($i in 1..120) { if (Test-Path "$t\calls.log") { break }; Start-Sleep -Milliseconds 500 }
+  foreach ($i in 1..120) { if (Test-Called) { break }; Start-Sleep -Milliseconds 500 }
   Stop-Process -Id $killed.Id -Force
   $killed.WaitForExit()
   $env:PRETEND_SLEEP = ''
