@@ -90,29 +90,7 @@ function Say-Board($who, $seen, $want) {
   Write-Output "   $who sees $($seen.Count) pieces moved (expected $($want.Count))$(if ($wrong) { '; wrong: ' + ($wrong -join ', ') })$(if ($extra) { '; unexpected: ' + ($extra -join ', ') })"
 }
 function Board-Now($join, $tag) { $c = Start-Client $tag ($join + @('--steps', '240')); $t = Finish $c 60; Read-Board $t }
-function Applied-Count($servers, $seq) {
-  $n = 0
-  foreach ($s in $servers) { $n += @(Select-String -Path $s.out -Pattern "press applied who=.* seq=$seq step" -ErrorAction SilentlyContinue).Count }
-  $n
-}
 $move = @(, @('wp[4]', 28))
-
-# One case: a server with 'srvVars' runs a client playing one move (--reconnect, 'cliVars'); when the server ends by its own
-# hand it is started again after 'downSecs' on the same store, with 'srvVars2'. Returns the board the client's own final
-# read sees, the board a fresh client sees, and the servers.
-function Run-Case($name, $srvVars, $cliVars, $downSecs, $srvVars2 = @{}) {
-  $db = Join-Path $tmp "$name.db"
-  $s1 = Start-Server $script:dir $script:udp $db $srvVars
-  $c = Start-Client $name ($script:join + @('--reconnect', '--steps', '900') + (Moves-Args 120 $move)) $cliVars
-  $null = $s1.proc.WaitForExit(60000)
-  if (-not $s1.proc.HasExited) { Write-Output "   the server did not end by its own hand ($name)"; Kill-Server $s1 }
-  Start-Sleep -Seconds $downSecs
-  $s2 = Start-Server $script:dir $script:udp $db $srvVars2
-  $text = Finish $c 150
-  $board = Board-Now $script:join "$name-after"
-  Kill-Server $s2
-  [pscustomobject]@{ board = $board; text = $text; servers = @($s1, $s2) }
-}
 
 try {
   $dir = Join-Path $tmp 'w'
@@ -134,7 +112,6 @@ try {
   $script:base = "https://127.0.0.1:$fport"
   $join = @('--join', "127.0.0.1:$udp", '--world-from-server', '--stand')
   $want = Expected $move
-  $long = @{ PEGASUS_PRESS_TOO_LATE_MS = '120000' }    # a restart takes seconds: only case C wants a press to go stale
 
   function Late-Of($file) { if ((Get-Content $file -Raw) -match 'sim: (\d+) steps, (\d+) dropped as late') { [int]$Matches[2] } else { -1 } }
   function Run-Steady($name, $vars, $moveFrom) {

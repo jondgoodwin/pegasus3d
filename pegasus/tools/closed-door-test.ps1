@@ -200,14 +200,32 @@ try {
   Check "I: the person is a guest (the closed-door server turned the guest away)" ((Has "$out\clientI.log" "REFUSED by the server: guests are not admitted") -and -not (Has "$out\clientI.log" "sim: joined as person"))
   if ($Mutant) { Remove-Item Env:PEGASUS_MUTANT }
 
-  # S: a shot of each stage
+  # S: a shot of each stage, against a shot of the same world with no sheet: the card stands over the middle of the picture,
+  # and the two stages say different things
+  $p0 = Start-P "shot-plain" $exe @("--no-audio", "--world", $world, "--shot", "$out\shot-plain.bmp", "--shot-after", "200", "--account-url", $url, "--signin-dir", "$out\dirS")
+  Wait-Exit $p0 120
+  # measured: a sheet differs from the world alone over 0.97 and 0.98 of the middle (asked: over 0.5), note from shut over 0.39 (asked: over 0.1)
+  # the share of the middle of picture a (the middle half each way) that differs from picture b; -1 if either is missing
+  Set-Content "$out\differ.py" @'
+import sys
+from PIL import Image, ImageChops
+a, b = [Image.open(p).convert('RGB') for p in sys.argv[1:3]]
+w, h = a.size
+box = (w // 4, h // 4, w * 3 // 4, h * 3 // 4)
+d = ImageChops.difference(a.crop(box), b.resize(a.size).crop(box)).convert('L').point(lambda v: 255 if v > 16 else 0)
+print(round(sum(1 for v in d.tobytes() if v) / (d.size[0] * d.size[1]), 4))
+'@
+  function Differs($a, $b) { if ((Test-Path "$out\$a") -and (Test-Path "$out\$b")) { [double](& python "$out\differ.py" "$out\$a" "$out\$b") } else { -1.0 } }
   foreach ($which in @("note", "shut")) {
     $env:PEGASUS_SHEET = "60,"
     $env:PEGASUS_SHEET_SHOW = $which
     $s = Start-P "shot-$which" $exe @("--no-audio", "--world", $world, "--shot", "$out\shot-$which.bmp", "--shot-after", "200", "--account-url", $url, "--signin-dir", "$out\dirS")
     Wait-Exit $s 120
-    Check "S: a shot of the $which sheet was taken" ((Test-Path "$out\shot-$which.bmp") -and (Get-Item "$out\shot-$which.bmp").Length -gt 1000)
+    $share = Differs "shot-$which.bmp" "shot-plain.bmp"
+    Check "S: the $which sheet shows in its shot (share of the middle that differs from the world alone: $share)" ($share -gt 0.5)
   }
+  $share = Differs "shot-note.bmp" "shot-shut.bmp"
+  Check "S: the note sheet and the shut-door sheet are different sheets (share that differs: $share)" ($share -gt 0.1)
   Remove-Item Env:PEGASUS_SHEET, Env:PEGASUS_SHEET_SHOW
 } catch { Write-Host "ERROR: $_"; $fail++ } finally {
   foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }

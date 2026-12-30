@@ -20,10 +20,9 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $fail = 0
 function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
 function Lines($log, $pat) { @(Select-String -Path $log -Pattern $pat | ForEach-Object { $_.Line }) }
-# The account service must be this checkout's (it has POST /signout); the server may come from the main checkout (a worktree builds only pegasus)
+# The account service and the server are this checkout's own, never another tree's: one not built is a failure
 $accExe = Join-Path $root 'accountservice\build\debug\accountservice.exe'
 $srvExe = Join-Path $root 'pegasusserver\build\release\pegasusserver.exe'
-if (-not (Test-Path -LiteralPath $srvExe -PathType Leaf)) { $srvExe = 'C:\src\pegasus3d\pegasusserver\build\release\pegasusserver.exe' }
 foreach ($need in $accExe, $srvExe) {
   if (-not (Test-Path -LiteralPath $need -PathType Leaf)) { Write-Output "FAIL: no exe: looked for $need (build it)"; exit 1 }
 }
@@ -114,7 +113,9 @@ try {
   $r2 = Run-Flow $s1 'circle-restore' 'none' 'type' $null $true
   Check 'restore: ran to its end' $r2.ok
   Check 'restore: signed in from the kept token alone' ((Lines $r2.log 'browser: who: Ada signed in').Count -ge 1)
-  Check 'restore: signed out from the card' ((Lines $r2.log 'browser: who: signed out').Count -ge 1)
+  # "Sign out my other devices": the service answered 200 and this device stayed signed in until the card's Sign out
+  Check 'restore: Sign out my other devices was done by the service' ((Lines $r2.log 'signin: the other devices were signed out').Count -ge 1)
+  Check 'restore: signed out from the card'((Lines $r2.log 'browser: who: signed out').Count -ge 1)
   Check 'restore: the toast says Signed out' ((Lines $r2.log 'browser: toast: Signed out').Count -ge 1)
   Check 'sign out: the token files are gone' (-not (Test-Path "$($s1.st)\dir\refresh.sec") -and -not (Test-Path "$($s1.st)\dir\refresh.txt") -and -not (Test-Path "$($s1.st)\dir\signedin.txt"))
   Check 'sign out: the account service ended the token' ((Lines "$($s1.st)\account.log" 'a device signed out').Count -ge 1)

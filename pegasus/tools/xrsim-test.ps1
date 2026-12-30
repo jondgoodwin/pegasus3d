@@ -18,11 +18,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $fail = 0
 function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
 function Lines($log, $pat) { @(Select-String -Path $log -Pattern $pat | ForEach-Object { $_.Line }) }
-$exeRoot = $root       # the server and the account service come from this checkout, else from the main one (a worktree builds only pegasus)
-foreach ($need in 'pegasusserver\build\release\pegasusserver.exe', 'accountservice\build\debug\accountservice.exe') {
-  if (-not (Test-Path -LiteralPath (Join-Path $root $need) -PathType Leaf)) { $exeRoot = 'C:\src\pegasus3d' }
-}
-$root = $exeRoot
+# the server and the account service are this checkout's own, never another tree's: one not built is a failure
 foreach ($need in 'pegasusserver\build\release\pegasusserver.exe', 'accountservice\build\debug\accountservice.exe') {
   if (-not (Test-Path -LiteralPath (Join-Path $root $need) -PathType Leaf)) { Write-Output "FAIL: no exe: looked for $(Join-Path $root $need) (build it)"; exit 1 }
 }

@@ -6,13 +6,13 @@
 # The check passes; with the surface-drop-maps mutant (the upload leaves the maps out) it FAILS, and so does it with the mips-on-frame
 # mutant (W554: the upload builds the chains itself, 3 builds on the render thread, 0 expected); with PEGASUS_SURFACE_SHOTS set it draws
 # the plank siding on a flat quad offscreen, twice, and writes the two pictures (BMP) into build\drive. With no GPU the check says so and
-# the mutant cannot fail: that case is told, not failed. W630: it also counts the textures sets put on the GPU, and fails with
+# the mutant cannot fail: the run FAILS, unless -AllowNoGpu says to take it as it is. W630: it also counts the textures sets put on the GPU, and fails with
 # set-per-material (each material uploads its own) and sets-never-freed (a gone world's textures stay).
 # Run from the repository root:  pwsh -NoProfile -File pegasus\tools\surface-test.ps1   (after pegasus\build.ps1)
 # -Mutants adds the runs broken on purpose (surface-drop-maps, mips-on-frame, set-per-material, sets-never-freed, sets-unchained,
 # pictures-early), which the test must see. A merge does not run them: whoever changes this test runs it once with -Mutants and puts the
 # log in their report.
-param([switch]$Mutants)
+param([switch]$Mutants, [switch]$AllowNoGpu)
 $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 . (Join-Path $here 'testenv.ps1')
@@ -55,7 +55,22 @@ try {
     }
     foreach ($f in 'planks.bmp', 'planks-island.bmp') { Remove-Item -LiteralPath (Join-Path $out $f) -ErrorAction SilentlyContinue }
     $env:PEGASUS_SURFACE_SHOTS = $out; $s = Run-Checks 'shots'; Remove-Item Env:PEGASUS_SURFACE_SHOTS
-    Check 'surface: the two pictures are drawn' ($s.rc -eq 0 -and (Test-Path (Join-Path $out 'planks.bmp')) -and (Test-Path (Join-Path $out 'planks-island.bmp')))
+    Check 'surface: the two pictures are written' ($s.rc -eq 0 -and (Test-Path (Join-Path $out 'planks.bmp')) -and (Test-Path (Join-Path $out 'planks-island.bmp')))
+    # the quad fills the middle of each picture: the siding's boards and grain make it uneven (measured 5.5), a picture of the sky alone
+    # or of an untextured quad is flat
+    $flat = Join-Path $out 'unevenness.py'
+    Set-Content $flat @'
+import sys
+from PIL import Image, ImageStat
+im = Image.open(sys.argv[1]).convert('L')
+w, h = im.size
+print(round(ImageStat.Stat(im.crop((w // 4, h // 4, w * 3 // 4, h * 3 // 4))).stddev[0], 3))
+'@
+    foreach ($f in 'planks.bmp', 'planks-island.bmp') {
+      $bmp = Join-Path $out $f
+      $u = if (Test-Path $bmp) { [double](& python $flat $bmp) } else { -1.0 }
+      Check "surface: $f shows the siding, not a flat colour (unevenness $u)" ($u -gt 2.5)
+    }
     # W554: pegasus.exe itself gives its Loader the chain builder, and a shot waits for a world function's set: a cold pattern cache and
     # no --shot-after, so the shot has only the Loader's picture count to wait by. surface-plate.ddd is a grey sheet with holes cut
     # out over an orange board; without its set the sheet is solid white.
@@ -122,8 +137,10 @@ print(round(sum(1 for i in range(n) if px[3 * i] > 120 and px[3 * i] - px[3 * i 
         Check "surface: with the sets-unchained mutant the plate through a doorway is solid (orange share $du)" ($du -ge 0 -and $du -lt 0.01)
       }
     } finally { Stop-Process -Id $server.Id -ErrorAction SilentlyContinue; Remove-Item Env:PEGASUS_TEST_TRUST_CA -ErrorAction SilentlyContinue }
+  } elseif ($AllowNoGpu) {
+    Write-Host 'told: no GPU here (allowed by -AllowNoGpu), so the maps, the pictures and the doorway were not checked'
   } else {
-    Write-Host 'told: no GPU here, so the maps were not checked and the mutant cannot fail'
+    Check 'surface: there is a graphics card (without one the maps, the pictures and the doorway are not checked; -AllowNoGpu allows that)' $false
   }
 } catch { Write-Host "ERROR: $_"; $fail++ }
 if ($fail -gt 0) { Write-Host "$fail failed"; exit 1 }
