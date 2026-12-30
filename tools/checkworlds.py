@@ -46,8 +46,6 @@ def main() -> int:
     exe = Path(args.exe)
     worlds = sorted(WORLDS.glob("*.ddd")) + sorted(PEGASUS_WORLDS.glob("*.ddd"))
     worlds = [w for w in worlds if not w.name.endswith(".state.ddd")]    # a state file is no world: it is read against its rendering (D3)
-    # nor is a template file (a line begins "template"): the worlds that import it check it
-    worlds = [w for w in worlds if not any(line.startswith("template ") for line in w.read_text(encoding="utf-8").splitlines())]
     bad = 0
     if args.update:
         EXPECTED.mkdir(exist_ok=True)
