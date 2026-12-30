@@ -11,13 +11,29 @@ $root = Join-Path $dir 'root'
 $hub = Join-Path $dir 'hub'
 $wrong = @()
 try {
-  New-Item -ItemType Directory -Force "$root\.git", "$root\pegasus\build\release", "$hub\worlds", "$hub\marketplace" | Out-Null
+  New-Item -ItemType Directory -Force "$root\pegasus\build\release", "$hub\worlds", "$hub\marketplace" | Out-Null
+  git init -q $root                                                     # a real repository: hub-edited.ps1 asks it what it has had
   Copy-Item "$release\pegasus.exe", "$release\*.dll" "$root\pegasus\build\release"
   foreach ($f in 'data', 'fonts', 'worlds', 'marketplace') { Copy-Item (Join-Path $pegasus $f) "$root\pegasus" -Recurse }
   'kept' | Set-Content "$hub\worlds\only-in-hub.txt", "$hub\marketplace\only-in-hub.txt"
-  & (Join-Path $PSScriptRoot 'hub-refresh.ps1') -Root $root -Hub $hub
+  # two files both sides have. 'edited': the hub's text was never in the repository, so it is the person's and is kept.
+  # 'old': the hub's text is what the repository had before, so it is brought up to date.
+  foreach ($d in 'worlds', 'marketplace') {
+    'as it was' | Set-Content "$root\pegasus\$d\probe-old.txt"
+    git -C $root -c core.safecrlf=false add "pegasus/$d/probe-old.txt"
+    Copy-Item "$root\pegasus\$d\probe-old.txt" "$hub\$d\probe-old.txt"
+    'as it is now' | Set-Content "$root\pegasus\$d\probe-old.txt", "$root\pegasus\$d\probe-edited.txt"
+    'changed in the hub' | Set-Content "$hub\$d\probe-edited.txt"
+  }
+  $said = @(& (Join-Path $PSScriptRoot 'hub-refresh.ps1') -Root $root -Hub $hub)
+  $said | ForEach-Object { Write-Output $_ }
   foreach ($f in 'worlds\only-in-hub.txt', 'marketplace\only-in-hub.txt', 'marketplace\outdoors.ddd') {
     if (-not (Test-Path "$hub\$f")) { $wrong += "the hub has no $f" }
+  }
+  foreach ($d in 'worlds', 'marketplace') {
+    if ((Get-Content "$hub\$d\probe-edited.txt" -Raw).Trim() -ne 'changed in the hub') { $wrong += "a file edited in the hub was overwritten: $d\probe-edited.txt" }
+    if (-not ($said -match [regex]::Escape("  $d\probe-edited.txt"))) { $wrong += "the refresh did not name the file it kept: $d\probe-edited.txt" }
+    if ((Get-Content "$hub\$d\probe-old.txt" -Raw).Trim() -ne 'as it is now') { $wrong += "a file the hub had not edited was not brought up to date: $d\probe-old.txt" }
   }
   $out = @(& "$hub\pegasus.exe" --world "$hub\worlds\island\island.ddd" --shot "$dir\island.bmp" --no-audio 2>&1 | ForEach-Object { "$_" })
   $code = $LASTEXITCODE

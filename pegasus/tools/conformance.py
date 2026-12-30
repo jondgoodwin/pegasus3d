@@ -4,7 +4,7 @@
     python pegasus/tools/conformance.py knight board    only these worlds
     python pegasus/tools/conformance.py --steps 600     steps pegasus runs every world (default: see STEPS_CLICKED)
     python pegasus/tools/conformance.py --pegasus PATH --guide PATH     (or the GUIDE_EXE environment variable; the default
-                                                                         is the main checkout's guide browser build)
+                                                                         is this tree's own guide browser build)
 
 The programs of up to AT_ONCE worlds run at once; the worlds are compared and printed one at a time, in name order.
 
@@ -37,7 +37,7 @@ WORLDS = REPO / "guidebrowser" / "worlds"
 TOOLS = REPO / "tools"
 SDL3 = os.environ.get("SDL3_LIB", r"C:\libs\SDL3-3.4.16\lib\x64")
 CEF = os.environ.get("CEF_RELEASE", r"C:\src\cef\cef_binary_156.0.28+g57389f0+chromium-156.0.8078.88_windows64_minimal\Release")
-GUIDE = Path(os.environ.get("GUIDE_EXE", r"C:\src\pegasus3d\guidebrowser\build\release\guidebrowser.exe"))
+GUIDE = Path(os.environ.get("GUIDE_EXE") or REPO / "guidebrowser" / "build" / "release" / "guidebrowser.exe")
 # The clicks of W119's behaviour baselines (tools/behaviour-logs.py) as presses on named parts: (step, part path). The
 # guide clicked at screen fractions; pegasus presses along the ray from its own eye to the part's middle, so picking decides
 # what is hit. board: a piece, then a square; guide2: the block; the knight and rook worlds have no click rule. The square

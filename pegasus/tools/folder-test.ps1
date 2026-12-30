@@ -54,7 +54,7 @@ try {
   $port1 = [int](Select-String -Path "$tmp\s1.out" -Pattern 'Serving on UDP port (\d+)' | Select-Object -First 1).Matches[0].Groups[1].Value
   $c =& $exe --join "127.0.0.1:$port1" --world-from-server --steps 400 2>&1 | Out-String
   Check 'folder server: the client was told the address, fetched from there, and joined' (($c -match [regex]::Escape("the server runs the world at $Url")) -and ($c -match 'answered over') -and ($c -match 'sim: joined as person 1'))
-  Check 'folder server: client checks pass, 0 part-hash differences' (($c -match 'check join: .*: ok') -and ($c -match 'check part hashes: .*0 (differ|different)' -or $c -match 'check part hashes[^\r\n]*: ok'))
+  Check 'folder server: client checks pass, 0 part-hash differences' (($c -match 'check join: .*: ok') -and ($c -match 'check part hashes: [1-9]\d* shared snapshots compared, 0 differed: ok'))
   if ($c -notmatch 'sim: joined as person 1') {
     Write-Output '   --- client output (not joined) ---'; ($c -split "`n") | Where-Object { $_ -notmatch '^step ' } | Select-Object -Last 25 | ForEach-Object { Write-Output "   $_" }
     Write-Output '   --- server output ---'; Get-Content "$tmp\s1.out" | Where-Object { $_ -notmatch '^step ' } | Select-Object -Last 15 | ForEach-Object { Write-Output "   $_" }

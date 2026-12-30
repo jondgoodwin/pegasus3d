@@ -22,6 +22,7 @@ Remove-Item "$out\*" -Recurse -Force -ErrorAction SilentlyContinue
 $procs = @()
 function Start-P($name, $file, $argv) {
   $p = Start-Process -FilePath $file -ArgumentList $argv -WorkingDirectory $pg -RedirectStandardOutput "$out\$name.log" -RedirectStandardError "$out\$name.err" -PassThru -WindowStyle Hidden
+  $null = $p.Handle   # so its exit code can be read once it has gone
   $script:procs += $p; $p
 }
 function Has($file, $pattern) { (Test-Path $file) -and (Select-String -Path $file -Pattern $pattern -Quiet) }
@@ -99,7 +100,11 @@ try {
   Wait-Exit $p1 120
   Remove-Item Env:PEGASUS_SHEET, Env:PEGASUS_XR_LOG
   Check "the press reaches the world with no sheet" (Has "$out\press-free.txt" "press from")
-  Check "with the sheet up, the press does nothing" ((Test-Path "$out\clientP1.log") -and -not (Has "$out\press-sheet.txt" "press from"))
+  # "nothing happened" counts only if the client was there for it: it ran past the press (step 240) to its end. A headless run has no line
+  # for the sheet being up; a sheet that never came up lets the press in, as P0 shows, and fails here
+  $ran = [regex]::Match("$(Get-Content "$out\clientP1.log" -Raw -ErrorAction SilentlyContinue)", '(?m)^sim: (\d+) steps,').Groups[1].Value
+  $there = ($ran -ne "") -and ([int]$ran -gt 240) -and (Has "$out\clientP1.log" '^pegasus: ok') -and ($p1.ExitCode -eq 0)
+  Check "with the sheet up, the press does nothing (the client ran $ran steps, exit $($p1.ExitCode))" ($there -and -not (Has "$out\press-sheet.txt" "press from"))
 } catch { Write-Host "ERROR: $_"; $fail++ } finally {
   foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
   Remove-Item Env:PEGASUS_MUTANT, Env:PEGASUS_CHROME_STORE -ErrorAction SilentlyContinue
