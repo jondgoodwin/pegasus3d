@@ -107,9 +107,11 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
     for ($i = 0; $i -lt $reach.Count; $i++) {
       if ($users[$reach[$i]]) { foreach ($u in $users[$reach[$i]].Keys) { if ($reach -notcontains $u) { $reach.Add($u) } } }
     }
-    # a world says so; one broken so that it no longer does is still known by where it is
+    # a world says so; one broken so that it no longer does is still known by where it is. A template file is not a world
+    # (Pegasus refuses to open one): the worlds that import it open it
     $reach | Where-Object { $texts.ContainsKey($_) -and $_ -notlike '*.state.ddd' -and
-      ($texts[$_] -match '(?m)^\s*world\s+\w' -or $_ -match '^worlds/[^/]+$|^worlds/(.+/)?([^/]+)/\2\.ddd$|/try/try\.ddd$') } | Sort-Object
+      ($texts[$_] -match '(?m)^\s*world\s+\w' -or
+        ($_ -match '^worlds/[^/]+$|^worlds/(.+/)?([^/]+)/\2\.ddd$|/try/try\.ddd$' -and $texts[$_] -notmatch '(?m)^template\s+\w')) } | Sort-Object
   }
 
   # the tests whose text names this file (a fixture in a folder of its own: or the folder)
