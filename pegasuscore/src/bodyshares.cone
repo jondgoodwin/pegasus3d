@@ -1,0 +1,334 @@
+// The shares: which joints of a skeleton carry each point of a mesh, and how much (bodyrig.cone has the joints).
+//
+// THE WEIGHTS are creaturerig's bone heat (`heatWeights`), for one connected skin and for several closed pieces alike.
+// Around it, what a world's joints and a plain surface need:
+//
+//  1. RADII from the surface. A world's joints give no thickness. Each point is given to the bone nearest it (the second
+//     time by the distance to the bone's capsule) and each joint's radius is the MEDIAN distance of its points: the typical
+//     thickness there, not the nearest point's, which on a torso is its back and on buried pieces is some cap inside.
+//  2. TIPS. A joint with nothing under it carries nothing in creaturerig, so a head joint's skull would follow the neck.
+//     Where the surface runs on beyond such a joint (a skull, a hand, toes) a tip is added past it for the solve: the joint
+//     then carries that. A tip never carries anything itself.
+//  3. TWO LIMBS. No point follows two limbs of which neither hangs from the other (two legs, an arm and a leg). What it has
+//     of the lesser one, and as much of the greater, goes to the joint they both hang from. This is continuous: at the
+//     middle of the crotch both legs' shares go to the hips.
+//
+// Cost: once, when a body is made. No file, no state.
+
+// Heat's C in H = c / d^2 (creaturerig's WeightParams.heat). d is the distance to the capsule's surface, floored at a
+// quarter of the radius, so with radii taken from the surface the spread of a weight along the skin is about
+// radius / (4 sqrt(c)).
+const SHARE_HEAT: f32 = 0.25;
+// Taken off every share before the rest are made to add up to one again, so that a joint comes in from nothing where it
+// starts to reach: a share cut off outright at some size leaves a crease along the skin.
+const SHARE_FLOOR: f32 = 0.025;
+
+const SHARE_BINS = 400usize;          // the radius histogram: 2.5 mm a bin, up to 1 m
+const SHARE_BIN: f32 = 0.0025;
+
+struct ShareBone {
+  from: usize;       // the joint that carries it
+  to: usize;
+  a: Vec3;
+  b: Vec3;
+}
+
+// Where along the bone the nearest place to p is: below 0 before its start, over 1 past its end
+fn shareAlong(p: Vec3, s: &ShareBone) f32 {
+  let ab = s.b - s.a;
+  let len2 = ab.lengthSquared();
+  if len2 <= 0.0000000001 { return 0.; }
+  (p - s.a).dot(ab) / len2
+}
+
+fn shareAway(p: Vec3, s: &ShareBone, t: f32) f32 {
+  (p - (s.a + (s.b - s.a) * t.clamp(0., 1.))).length()
+}
+
+// The bone whose capsule's surface is nearest p
+fn shareNearest(bones: &List[ShareBone], radii: &List[f32], p: Vec3) usize {
+  var best = 3.0e38f;
+  var at = 0usize;
+  var k = 0usize;
+  while k < bones.len() {
+    let s = &bones[k];
+    let t = shareAlong(p, s).clamp(0., 1.);
+    let ra = *radii[s.from];
+    let d = shareAway(p, s, t) - (ra + (*radii[s.to] - ra) * t);
+    if d < best { best = d; at = k; }
+    k = k + 1usize;
+  }
+  at
+}
+
+// Each joint's radius: the median distance from the bones to the points that are nearest them, at the joint's end
+fn shareRadiiPass(m: &Mesh, bones: &List[ShareBone], radii: &List[f32], joints: &List[BodyJoint]) List[f32] {
+  let n = joints.len();
+  var hist = List[u32].withCapacity(n * SHARE_BINS);
+  var count = List[u32].withCapacity(n);
+  var i = 0usize;
+  while i < n * SHARE_BINS { hist.push(0u32); i = i + 1usize; }
+  i = 0usize;
+  while i < n { count.push(0u32); i = i + 1usize; }
+  i = 0usize;
+  while i < m.positions.len() {
+    let p = *m.positions[i];
+    let s = &bones[shareNearest(bones, radii, p)];
+    let t = shareAlong(p, s);
+    let j = if t < 0.5 { s.from } else { s.to };
+    var bin = usize.from(u32.from(shareAway(p, s, t) / SHARE_BIN));
+    if bin >= SHARE_BINS { bin = SHARE_BINS - 1usize; }
+    let at = j * SHARE_BINS + bin;
+    hist.set(at, *hist[at] + 1u32);
+    count.set(j, *count[j] + 1u32);
+    i = i + 1usize;
+  }
+  var out = List[f32].withCapacity(n);
+  i = 0usize;
+  while i < n {
+    var r: f32 = 0.;
+    if *count[i] >= 3u32 {
+      var seen = 0u32;
+      var bin = 0usize;
+      while seen * 2u32 < *count[i] { seen = seen + *hist[i * SHARE_BINS + bin]; bin = bin + 1usize; }
+      r = (f32.from(u32.from(bin)) - 0.5) * SHARE_BIN;
+    } else {
+      // no surface of its own: as thick as its parent, which comes before it
+      let p = jointParent(joints, i);
+      r = if p >= 0i32 { *out[usize.from(p)] } else { 0.05f };
+    }
+    out.push(r.clamp(0.01, 0.4));
+    i = i + 1usize;
+  }
+  out
+}
+
+// The nearest joint both a and b hang from (or are)
+fn shareCommon(joints: &List[BodyJoint], a: usize, b: usize) usize {
+  var x = a;
+  var y = b;
+  while x != y {
+    if x > y { x = usize.from(jointParent(joints, x)); }
+    else { y = usize.from(jointParent(joints, y)); }
+  }
+  x
+}
+
+// Each joint's limb: the first joint of it, the nearest joint at or above it that has a role; n for none
+fn shareLimbs(joints: &List[BodyJoint]) List[usize] {
+  let n = joints.len();
+  var out = List[usize].withCapacity(n);
+  var i = 0usize;
+  while i < n {
+    let p = jointParent(joints, i);
+    let limb = if joints[i].role >= 0i32 { i } else if p >= 0i32 { *out[usize.from(p)] } else { n };
+    out.push(limb);
+    i = i + 1usize;
+  }
+  out
+}
+
+// Everything on one joint: a skeleton of one joint, or none
+fn shareAllOne(vertices: usize) creaturerig.VertexWeights {
+  var js = List[u32].withCapacity(vertices * 4usize);
+  var ws = List[f32].withCapacity(vertices * 4usize);
+  var v = 0usize;
+  while v < vertices {
+    js.push(0u32); js.push(0u32); js.push(0u32); js.push(0u32);
+    ws.push(1.); ws.push(0.); ws.push(0.); ws.push(0.);
+    v = v + 1usize;
+  }
+  creaturerig.VertexWeights(js, ws, 0u32)
+}
+
+/// Which joints carry each point of `m`, and how much: up to four joints a point, their shares adding up to one, as
+/// `render`'s `Skin` takes them (`Skin.push` of `joint(v, k)` and `weight(v, k)` for k 0 to 3, in the order of the mesh's
+/// points). A joint is its place in `joints`. The mesh is in the skeleton's own frame, at rest; it may be one skin or
+/// several closed pieces buried in each other. Worked out once for a body: tens to hundreds of milliseconds.
+pub fn bodyShares(m: &Mesh, joints: &List[BodyJoint]) creaturerig.VertexWeights {
+  bodySharesAt(m, joints, SHARE_HEAT)
+}
+
+fn bodySharesAt(m: &Mesh, joints: &List[BodyJoint], heat: f32) creaturerig.VertexWeights {
+  let n = joints.len();
+  let nv = m.positions.len();
+  if n < 2usize || nv == 0usize { return shareAllOne(nv); }
+  let places = jointPlaces(joints);
+  var bones = List[ShareBone].withCapacity(n);
+  var i = 1usize;
+  while i < n {
+    let p = usize.from(jointParent(joints, i));
+    bones.push(ShareBone(p, i, *places[p], *places[i]));
+    i = i + 1usize;
+  }
+
+  // 1. radii from the surface
+  var none = List[f32].withCapacity(n);
+  i = 0usize;
+  while i < n { none.push(0.); i = i + 1usize; }
+  let first = shareRadiiPass(m, &bones, &none, joints);
+  let radii = shareRadiiPass(m, &bones, &first, joints);
+
+  // 2. tips: for each joint with nothing under it, the surface that runs on beyond it
+  var leaf = List[bool].withCapacity(n);
+  var sum = List[Vec3].withCapacity(n);
+  var beyond = List[u32].withCapacity(n);
+  var extent = List[f32].withCapacity(n);
+  i = 0usize;
+  while i < n { leaf.push(true); sum.push(Vec3(0., 0., 0.)); beyond.push(0u32); extent.push(0.); i = i + 1usize; }
+  i = 1usize;
+  while i < n { leaf.set(usize.from(jointParent(joints, i)), false); i = i + 1usize; }
+  var past = List[usize].withCapacity(nv);      // the leaf each point is beyond, or n
+  var v = 0usize;
+  while v < nv {
+    let p = *m.positions[v];
+    let s = &bones[shareNearest(&bones, &radii, p)];
+    var l = n;
+    if *leaf[s.to] && shareAlong(p, s) > 1. {
+      l = s.to;
+      sum.set(l, *sum[l] + (p - *places[l]));
+      beyond.set(l, *beyond[l] + 1u32);
+    }
+    past.push(l);
+    v = v + 1usize;
+  }
+  v = 0usize;
+  while v < nv {
+    let l = *past[v];
+    if l < n {
+      let s = *sum[l];
+      let len = s.length();
+      if len > 0.000001 {
+        let e = (*m.positions[v] - *places[l]).dot(s) / len;
+        if e > *extent[l] { extent.set(l, e); }
+      }
+    }
+    v = v + 1usize;
+  }
+
+  var list = List[BodyJoint].withCapacity(n * 2usize);
+  var thick = List[f32].withCapacity(n * 2usize);
+  i = 0usize;
+  while i < n {
+    let j = &joints[i];
+    list.push(BodyJoint(String.from(j.name.view()), jointParent(joints, i), j.at, j.role));
+    thick.push(*radii[i]);
+    i = i + 1usize;
+  }
+  i = 1usize;
+  while i < n {
+    let parentRadius = *radii[usize.from(jointParent(joints, i))];
+    if *leaf[i] && *beyond[i] >= 4u32 && *extent[i] > (0.75 * parentRadius).clamp(0.04, 0.2) {
+      let s = *sum[i];
+      let to = s * (0.85 * (*extent[i]) / s.length());
+      list.push(BodyJoint(String.from("tip"), i32.from(i), to, -1i32));
+      thick.push(*radii[i]);
+    }
+    i = i + 1usize;
+  }
+
+  var made = rigOf(&list);
+  i = 0usize;
+  while i < list.len() {
+    made.rig.radii.set(usize.from(*made.boneOf[i]), *thick[i]);
+    i = i + 1usize;
+  }
+  var params = creaturerig.WeightParams.standard();
+  params.heat = heat;
+  params.prune = 0.001;       // SHARE_FLOOR does the dropping
+  let w = creaturerig.heatWeights(&made.rig, m, &params);
+
+  // 3. back to the joints' own places, and no point on two limbs
+  let limb = shareLimbs(joints);
+  var js = List[u32].withCapacity(nv * 4usize);
+  var ws = List[f32].withCapacity(nv * 4usize);
+  v = 0usize;
+  while v < nv {
+    var at = [0usize, 0usize, 0usize, 0usize, 0usize];
+    var has = [0.f, 0., 0., 0., 0.];
+    var used = 0usize;
+    var k = 0usize;
+    while k < 4usize {
+      let x = w.weight(v, k) - SHARE_FLOOR;
+      if x > 0. { at[used] = usize.from(*made.jointOf[w.joint(v, k)]); has[used] = x; used = used + 1usize; }
+      k = k + 1usize;
+    }
+    // the limb that has most of the point
+    var top = n;
+    var topSum: f32 = 0.;
+    var a = 0usize;
+    while a < used {
+      let la = *limb[at[a]];
+      if la < n {
+        var s: f32 = 0.;
+        var b = 0usize;
+        while b < used { if *limb[at[b]] == la { s = s + has[b]; } b = b + 1usize; }
+        if s > topSum { topSum = s; top = la; }
+      }
+      a = a + 1usize;
+    }
+    if top < n {
+      // the most that any limb unrelated to it has
+      var other = n;
+      var otherSum: f32 = 0.;
+      a = 0usize;
+      while a < used {
+        let la = *limb[at[a]];
+        if la < n && la != top {
+          let c = shareCommon(joints, la, top);
+          if c != la && c != top {
+            var s: f32 = 0.;
+            var b = 0usize;
+            while b < used { if *limb[at[b]] == la { s = s + has[b]; } b = b + 1usize; }
+            if s > otherSum { otherSum = s; other = la; }
+          }
+        }
+        a = a + 1usize;
+      }
+      if other < n {
+        let common = shareCommon(joints, other, top);
+        var moved: f32 = 0.;
+        let keep = (topSum - otherSum) / topSum;
+        a = 0usize;
+        while a < used {
+          let la = *limb[at[a]];
+          if la == top {
+            moved = moved + has[a] * (1. - keep);
+            has[a] = has[a] * keep;
+          } else if la < n {
+            let c = shareCommon(joints, la, top);
+            if c != la && c != top { moved = moved + has[a]; has[a] = 0.; }
+          }
+          a = a + 1usize;
+        }
+        var found = used;
+        a = 0usize;
+        while a < used { if at[a] == common { found = a; } a = a + 1usize; }
+        if found == used { at[used] = common; has[used] = 0.; used = used + 1usize; }
+        has[found] = has[found] + moved;
+      }
+    }
+    // the best four, in order, adding up to one
+    var out = [0u32, 0u32, 0u32, 0u32];
+    var share = [0.f, 0., 0., 0.];
+    var total: f32 = 0.;
+    k = 0usize;
+    while k < 4usize {
+      var best = used;
+      var a = 0usize;
+      while a < used { if has[a] > 0. && (best == used || has[a] > has[best]) { best = a; } a = a + 1usize; }
+      if best < used {
+        out[k] = u32.from(at[best]);
+        share[k] = has[best];
+        total = total + has[best];
+        has[best] = 0.;
+      }
+      k = k + 1usize;
+    }
+    if total <= 0. { share[0] = 1.; total = 1.; }
+    k = 0usize;
+    while k < 4usize { js.push(out[k]); ws.push(share[k] / total); k = k + 1usize; }
+    v = v + 1usize;
+  }
+  creaturerig.VertexWeights(js, ws, w.steps)
+}
