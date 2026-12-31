@@ -1,4 +1,4 @@
-# Covers: pegasus/src/particlefx.cone, pegasus/src/renderactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/simactor.cone, pegasus/tools/fixtures/particles.ddd, pegasus/tools/fixtures/smoke-moving.ddd, pegasus/tools/fixtures/smoke-star.png
+# Covers: pegasus/src/particlefx.cone, pegasus/src/renderactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/simactor.cone, pegasuscore/src/loaderactor.cone, pegasus/tools/fixtures/particles.ddd, pegasus/tools/fixtures/smoke-moving.ddd, pegasus/tools/fixtures/smoke-star.png
 # W696: `particles(...)`. Pictures off screen of the fixture (the burner as the brief writes it and a smoky chimney): day,
 # night, in fog, and the chimney already smoking at the first step; the burner drawing nothing while `burning` is false; two events
 # when `emitting:` goes false and true again while the old particles finish; the headset path (the eye bench); the limits (5,000
@@ -6,7 +6,9 @@
 # pegasus-server timed by the server's clock; and a mutant (PEGASUS_MUTANT=emitting-ignored) the checks must catch. Build first
 # (pegasus\build.ps1 and pegasusserver\build.ps1).
 # W698: the second fixture (fixtures\smoke-moving.ddd): a car with a burner and a chimney, a burst, a swirl, a picture and smoke
-# against a wall; mutants short-trail (no places kept) and hard-smoke (the headset's depth not swapped for one readable as a texture).
+# against a wall; mutants short-trail (no places kept), hard-smoke (the headset's depth not swapped for one readable as a texture),
+# no-picture (no emitter is given its picture) and, on a world whose picture stops so another emitter takes its place in vfx,
+# no-disc (the picture stays on that place).
 #   pwsh tools\particles-test.ps1 [-Exe <pegasus.exe>] [-OutDir <dir>]   (exit 0 = all pass; the pictures are left in -OutDir)
 param([string]$Exe = '', [string]$OutDir = '')
 . (Join-Path $PSScriptRoot 'testenv.ps1')      # (first: the window stays away, and the test's own person file)
@@ -201,6 +203,21 @@ $kept = @(Select-String -LiteralPath $r.log -Pattern 'moving: (\d+) places kept'
 Check "the two emitters on the car keep their places ($($kept -join ', '))" ($kept.Count -eq 2 -and ($kept | Measure-Object -Minimum).Minimum -ge 20)
 Check 'the picture of the stars came and is drawn' ([bool](Select-String -LiteralPath $r.log -Pattern 'render: particles: a picture, 64 x 64' -Quiet))
 $carDayPng = $r.png
+$r = Invoke-Shot 'car-nopicture' $car 360 $carView 'no-picture'
+$apart = if ($r.ok) { Get-Difference $carDayPng $r.png 480 215 545 290 } else { 0 }
+Check "PEGASUS_MUTANT=no-picture is caught: the stars are not where they were drawn ($apart)" ($r.exit -eq 0 -and $apart -gt 0.5)
+
+# a picture that stops leaves its place in vfx to the next emitter, which must draw vfx's own glow again. Every frame is drawn, so
+# that the place held the picture first; with only the shot's frame drawn, the next emitter gets a place that never held one
+$swap = New-World 'swap' ($day -replace 'waypoint start', "part stars: particles(emitting: now(world) < 2, rate: 30/s, lasts: 1 s, speed: 1 m/s, size: 60 cm, color: color(1, 0.9, 0.3), picture: imageFile(`"smoke-star.png`")), at: (0, 3, -6);`n  part after: particles(rate: 30/s, lasts: 2 s, speed: 1 m/s, size: 60 cm, color: color(1, 0.9, 0.3)), at: (0, 3, -4);`n  waypoint start")
+$fresh = Invoke-Shot 'swap-fresh' $swap 300 $view
+$env:PEGASUS_DRAW_EVERY_FRAME = '1'
+$held = Invoke-Shot 'swap-held' $swap 300 $view
+$kept = Invoke-Shot 'swap-nodisc' $swap 300 $view 'no-disc'
+$env:PEGASUS_DRAW_EVERY_FRAME = ''
+$same = if ($fresh.ok -and $held.ok) { Get-Difference $fresh.png $held.png 420 140 540 290 } else { 99 }     # (clear of the
+$apart = if ($fresh.ok -and $kept.ok) { Get-Difference $fresh.png $kept.png 420 140 540 290 } else { 0 }    #  HUD, not drawn here)
+Check "an emitter that takes a stopped picture's place draws as in a place that never held one ($same, against $apart for PEGASUS_MUTANT=no-disc)" ($fresh.exit -eq 0 -and $held.exit -eq 0 -and $kept.exit -eq 0 -and $apart -gt 2 * $same + 0.05)
 # a visitor who has just arrived has no history of the car: what was made before is drawn from the oldest place known
 if ($hasServer) {
   $r = Invoke-Visit 'car-visitor' $car $carView
