@@ -9,7 +9,8 @@ param([string]$Mutant = "")
 $out = Join-Path (Split-Path -Parent $PSScriptRoot) "build\run-places$Mutant"
 New-Item -ItemType Directory -Force $out | Out-Null
 Remove-Item "$out\*" -Recurse -Force -ErrorAction SilentlyContinue
-. (Join-Path $PSScriptRoot 'drive-lib.ps1')   # $pg, $exe, $fail, Check, Run-Script; it dot-sources testenv.ps1
+. (Join-Path $PSScriptRoot 'testenv.ps1')
+. (Join-Path $PSScriptRoot 'drive-lib.ps1')   # $pg, $exe, $fail, Check, Run-Script
 $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "places-test-cache-$PID"
 
 function Invoke-Places($name, $address, $jumps, $more = @()) {
