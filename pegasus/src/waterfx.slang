@@ -10,11 +10,15 @@
 //  - a pool is a normal made from two layers of scrolling value noise and rings spreading from the impact, shaded by
 //    Schlick's Fresnel between a dark body and the sky it mirrors (the same terms water.slang uses for the sea);
 //  - mist is a fog shell whose density falls to nothing where the surface turns edge-on to the eye, with slow noise;
-//  - W714, a flowing pool (`flowing(speed:)`): its mesh's normal stream holds the direction of flow (partbuild's flowpack.cone), and
-//    its ripples are 3-D noise taken from the place in the world, moved back along that direction by speed times time, as two
-//    copies half a round apart that fade in and out so no reset shows (Vlachos, "Water Flow in Portal 2", SIGGRAPH 2010). The
-//    place in the world, so that two pieces of one stream show no join, and a cascade needs no special case. No impact point:
-//    no rings, foam, splash or calming with distance. The surface's own normal comes from the world position.
+//  - W714, a flowing pool (`flowing(speed:)`): its mesh is packed by partbuild's flowpack.cone (the direction of flow and, in its
+//    length, how steep the water is; uv the metres across from the middle and half the width), and its ripples are 3-D noise
+//    taken from the place in the world, moved back along that direction by speed times time, as two copies half a round apart
+//    that fade in and out so no reset shows (Vlachos, "Water Flow in Portal 2", SIGGRAPH 2010). The place in the world, so that
+//    two pieces of one stream show no join, and a cascade needs no special case. No impact point: no rings, splash or calming
+//    with distance. The surface's own normal comes from the world position. W715, its looks: two sizes of ripple with narrow
+//    crests and wide troughs, faster mid-stream and rougher the faster it flows; the sky's own colour (render's environment) and
+//    the sun's glint; dark and less see-through in the middle, clear and fading at the edges; lace foam where it is steep; fine
+//    detail fading where a ripple nears a pixel.
 // The value noise is the usual hash lattice (as water.slang's, in turn after Inigo Quilez's article on noise).
 
 import renderframe;
@@ -27,6 +31,9 @@ struct Params {
 
 [[vk::binding(0, 1)]] ConstantBuffer<Params> params;
 [[vk::binding(1, 1)]] SamplerState unused;
+// Group 2 is render's environment (pbr.slang's): a flowing pool mirrors its prefiltered sky
+[[vk::binding(2, 2)]] TextureCube specularCube;
+[[vk::binding(4, 2)]] SamplerState environmentSampler;
 
 struct VertexInput {
     float3 position : POSITION;
@@ -40,6 +47,7 @@ struct VertexOutput {
     float3 world : TEXCOORD1;
     float3 normal : TEXCOORD2;
     float3 flow : TEXCOORD3;       // a flowing pool: the direction of flow in the world (its mesh's normal stream)
+    float3 stream : TEXCOORD4;     // a flowing pool: metres across from the middle, half the width, how steep (0 to 1)
 };
 
 [shader("vertex")]
@@ -51,7 +59,9 @@ VertexOutput vertexMain(VertexInput input, uint id : SV_VulkanInstanceID) {
     output.local = input.position;
     output.world = world.xyz;
     output.normal = worldNormal(inst.model, input.normal);
-    output.flow = mul(inst.model, float4(input.normal, 0.0)).xyz;     // a direction, not a normal: the model's linear part
+    float3 along = normalize(input.normal);
+    output.flow = mul(inst.model, float4(along, 0.0)).xyz;            // a direction, not a normal: the model's linear part
+    output.stream = float3(input.uv, max(length(input.normal) - 1.0, 0.0));
     return output;
 }
 
@@ -105,8 +115,8 @@ float hash31(int3 p) {
     return float(q.x >> 8u) * (1.0 / 16777216.0);
 }
 
-// The gradient of 3-D value noise at p (Quilez, "Value noise derivatives"), with cubic fades as vnoise's
-float3 noiseGradient(float3 p) {
+// 3-D value noise at p with cubic fades as vnoise's: x the value, yzw its gradient (Quilez, "Value noise derivatives")
+float4 noiseAndGradient(float3 p) {
     int3 i = int3(floor(p));
     float3 f = frac(p);
     float3 u = f * f * (3.0 - 2.0 * f);
@@ -121,28 +131,138 @@ float3 noiseGradient(float3 p) {
     float k = hash31(i + int3(1, 1, 1));
     float k1 = b - a, k2 = c - a, k3 = e - a, k4 = a - b - c + d, k5 = a - c - e + h, k6 = a - b - e + g;
     float k7 = -a + b + c - d + e - g - h + k;
-    return du * float3(k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
-                       k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x,
-                       k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y);
+    float value = a + k1 * u.x + k2 * u.y + k3 * u.z + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z;
+    float3 gradient = du * float3(k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+                                  k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x,
+                                  k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y);
+    return float4(value, gradient);
 }
 
-// A flowing pool's ripples: the slope of the water's height at `world`, moving along `along` at `flow` m/s. Each of two copies
-// lives for one round, starts somewhere new at its next and fades to nothing where it does, so only the other shows there
-float3 flowSlope(float3 world, float3 along, float flow, float t) {
-    static const float ROUND = 1.6;
+// ---- A flowing pool: a brook (W714, its looks W715). The numbers two places share and the main ones to tune are named here ----
+
+// The speed in m/s under which the water is nearly smooth, and the one at which it is as rough as it gets
+static const float SMOOTH_SPEED = 0.1, ROUGH_SPEED = 1.1;
+// The two sizes of ripple: noise cells a metre, the height in metres, how fast it runs against the water, how long one copy lives (s)
+static const float BIG_CELLS = 2.3, BIG_HEIGHT = 0.026, BIG_PACE = 1.0, BIG_ROUND = 1.9;
+static const float SMALL_CELLS = 6.5, SMALL_HEIGHT = 0.009, SMALL_PACE = 1.55, SMALL_ROUND = 1.15;
+// The steepness (the sine of the slope) at which foam begins and at which it covers
+static const float FOAM_FROM = 0.05, FOAM_FULL = 0.32;
+// The foam's two sizes of lace, noise cells a metre, and the metres between the samples that draw it out along the flow
+static const float FOAM_CELLS = 9.0, FOAM_FINE_CELLS = 23.0, FOAM_STREAK = 0.05;
+// The lace's mean over the water: what its contrast is stretched about, and what stands for it where it is too fine to see
+static const float FOAM_MEAN = 0.7;
+// How much further the small ripples are tilted for the sun's glint than for everything else
+static const float GLINT_BREAK = 5.0;
+
+// One copy's place in the water and its share: it lives for `round` seconds, starts somewhere new at its next and fades to
+// nothing where it does, so only the other (half a round apart) shows there (Vlachos, "Water Flow in Portal 2", SIGGRAPH 2010)
+float3 carried(float3 world, float3 along, float speed, float t, float round, int k, out float share) {
+    float cycle = t / round + 0.5 * float(k);
+    float phase = frac(cycle);
+    share = 1.0 - abs(2.0 * phase - 1.0);
+    int lap = int(floor(cycle));
+    float3 start = 7.0 * float3(hash31(int3(lap, k, 1)), hash31(int3(lap, k, 2)), hash31(int3(lap, k, 3)));
+    return world - along * (speed * phase * round) + start;
+}
+
+// The slope of one size of ripple at `world`: narrow crests and wide troughs (the height is the square of a soft ridge
+// running where the noise crosses its middle), carried along `along` at `speed`
+float3 rippleSlope(float3 world, float3 along, float speed, float t, float cells, float height, float round) {
     float3 sum = float3(0.0, 0.0, 0.0);
     float weights = 0.0;
     for (int k = 0; k < 2; k++) {
-        float cycle = t / ROUND + 0.5 * float(k);
-        float phase = frac(cycle);
-        float w = 1.0 - abs(2.0 * phase - 1.0);
-        int lap = int(floor(cycle));
-        float3 start = 7.0 * float3(hash31(int3(lap, k, 1)), hash31(int3(lap, k, 2)), hash31(int3(lap, k, 3)));
-        float3 q = world - along * (flow * phase * ROUND) + start;
-        sum += w * (noiseGradient(q * 3.2) * 0.02 + noiseGradient(q * 9.0 + 11.0) * 0.01);
-        weights += w * w;
+        float share;
+        float3 q = carried(world, along, speed, t, round, k, share);
+        float4 n = noiseAndGradient(q * cells);
+        float u = 2.0 * n.x - 1.0;
+        float s = sqrt(u * u + 0.015);
+        float ridge = max(1.0 - s, 0.0);
+        sum += share * (-4.0 * ridge * u / s) * n.yzw;
+        weights += share * share;
     }
-    return sum / sqrt(weights);          // two copies averaged would flatten the ripples where both are half there
+    return sum * (cells * height / sqrt(weights));   // two copies averaged would flatten the ripples where both are half there
+}
+
+// Foam as lace, 0 to 1: the soft ridges of two sizes of noise, carried with the water and drawn out into streaks along the
+// flow (the mean of samples a little apart along it)
+float foamAt(float3 world, float3 along, float speed, float t) {
+    float sum = 0.0;
+    float weights = 0.0;
+    for (int k = 0; k < 2; k++) {
+        float share;
+        float3 q = carried(world, along, speed, t, BIG_ROUND, k, share);
+        float coarse = 0.0;                                           // only the coarse lace is drawn out: the fine would double
+        for (int j = 0; j < 3; j++) {
+            coarse += (1.0 - abs(2.0 * noiseAndGradient((q + along * (FOAM_STREAK * float(j))) * FOAM_CELLS).x - 1.0)) / 3.0;
+        }
+        float fine = 1.0 - abs(2.0 * noiseAndGradient(q * FOAM_FINE_CELLS + 7.0).x - 1.0);
+        sum += share * (coarse * 0.65 + fine * 0.35 - FOAM_MEAN);
+        weights += share * share;
+    }
+    return saturate(FOAM_MEAN + 1.3 * sum / sqrt(weights));   // the contrast the samples' mean took away
+}
+
+// The water of a brook at one point. `across` is metres from the middle and `half` half the width (0 for a closed section),
+// `steep` how steep the water is there or was just upstream; premultiplied, as every water
+float4 brook(VertexOutput input, float t, float3 body, float cover, float3 L, float3 lightOn, float3 V) {
+    float3 n0 = normalize(cross(ddx(input.world), ddy(input.world)));
+    if (dot(n0, V) < 0.0) n0 = -n0;
+    float3 along = normalize(input.flow);
+    float across = input.stream.x, half = input.stream.y, steep = input.stream.z;
+    float a = half > 0.0 ? saturate(abs(across) / half) : 0.0;
+    float mid = 1.0 - a * a;                                          // 1 mid-stream, 0 at the edges
+    float speed = params.b.w * (0.65 + 0.5 * mid);                    // the middle runs faster than the edges
+    // The metres of water a pixel covers: fine detail fades as it nears that size, so far water neither sparkles nor crawls
+    float pixel = sqrt(length(ddx(input.world)) * length(ddy(input.world)));
+    float far = smoothstep(0.02, 0.12, pixel);
+    float rough = lerp(0.12, 1.0, smoothstep(SMOOTH_SPEED, ROUGH_SPEED, abs(params.b.w)));
+    float bigFade = 1.0 - smoothstep(0.35 / BIG_CELLS, 0.9 / BIG_CELLS, pixel);
+    float smallFade = 1.0 - smoothstep(0.2 / SMALL_CELLS, 0.6 / SMALL_CELLS, pixel);
+    float3 g = float3(0.0, 0.0, 0.0);                                 // the slope the two sizes of ripple give
+    float3 fine = float3(0.0, 0.0, 0.0);                              // and the small ripples' share of it, for the glint
+    if (bigFade > 0.0) g = bigFade * rippleSlope(input.world, along, speed * BIG_PACE, t, BIG_CELLS, BIG_HEIGHT, BIG_ROUND);
+    if (smallFade > 0.0) {
+        fine = smallFade * rippleSlope(input.world + 11.0, along, speed * SMALL_PACE, t, SMALL_CELLS, SMALL_HEIGHT, SMALL_ROUND);
+    }
+    g = (g + fine) * rough;
+    fine *= rough;
+    float3 n = normalize(n0 - (g - n0 * dot(g, n0)));
+
+    // The sky's own colour, from the environment made of it (the lower half of a reflection is mirrored: the banks are not there)
+    float nv = saturate(dot(n, V));
+    float F = min(0.03 + 0.97 * pow(1.0 - nv, 4.0), 0.7);             // Schlick's, a little raised: the sky shows from a walker's height
+    F = lerp(F, max(F, 0.3), far);                                    // far water is in effect rough and reflects more
+    float3 R = reflect(-V, n);
+    R.y = abs(R.y) + 0.03;
+    float3 sky = specularCube.SampleLevel(environmentSampler, normalize(R), lerp(0.6, 2.5, far)).rgb * frame.viewport.w;
+
+    // Deeper in the middle: darker and less see-through there, clear at the edges, which fade and do not cut
+    float3 deep = body * lightOn * lerp(1.0, 0.75, mid);
+    float cloudy = saturate(cover * lerp(0.75, 1.3, mid));
+    float alpha = cloudy + F * (1.0 - cloudy);
+    float3 color = deep * cloudy * (1.0 - F) + sky * F;
+
+    // Foam where the water tilts steeply and below a step, torn into lace
+    float amount = smoothstep(FOAM_FROM, FOAM_FULL, steep);
+    float foam = 0.0;
+    if (amount > 0.0) {
+        float lace = lerp(foamAt(input.world, along, speed, t), FOAM_MEAN, far);
+        foam = smoothstep(0.95 - 0.55 * amount, 1.3 - 0.45 * amount, lace) * saturate(amount * 4.0);
+        float3 white = float3(0.9, 0.93, 0.93) * (frame.ambient.rgb + frame.lightColor.rgb * (max(L.y, 0.0) / RENDER_PI));
+        float covers = foam * (0.45 + 0.35 * amount);                 // part see-through: the water shows in it
+        color = lerp(color, white, covers);
+        alpha = lerp(alpha, 1.0, covers);
+    }
+
+    // The sun's glint off the ripples, broader and fainter far off
+    // the small ripples tilted further, so the sun's patch breaks into sparks
+    float3 tilt = g + (GLINT_BREAK - 1.0) * fine;
+    float3 steeper = normalize(n0 - (tilt - n0 * dot(tilt, n0)));
+    float glint = pow(saturate(dot(steeper, normalize(L + V))), lerp(1800.0, 120.0, far)) * lerp(1.2, 0.5, far);
+    color += frame.lightColor.rgb * (glint * (1.0 - foam) * step(0.0, L.y) / RENDER_PI);
+
+    float edge = half > 0.0 ? 1.0 - smoothstep(0.8, 1.0, a) : 1.0;
+    return float4(color * edge * frame.exposure.x, alpha * edge);
 }
 
 [shader("fragment")]
@@ -185,18 +305,7 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
     }
 
     if (kind < 4.0 && params.b.w != 0.0) {
-        // ---- a flowing pool (W714) ----
-        float3 n0 = normalize(cross(ddx(input.world), ddy(input.world)));
-        if (dot(n0, V) < 0.0) n0 = -n0;
-        float3 g = flowSlope(input.world, normalize(input.flow), params.b.w, t);
-        float3 n = normalize(n0 - 4.5 * (g - n0 * dot(g, n0)));
-        float F = 0.02 + 0.98 * pow(1.0 - saturate(dot(n, V)), 5.0);
-        float3 R = reflect(-V, n);
-        float3 sky = frame.ambient.rgb * (1.2 + 0.5 * (1.0 - saturate(abs(R.y)))) * float3(0.85, 1.0, 0.9);
-        float3 color = body * lightOn * (1.0 - F) + sky * F;
-        float glint = pow(saturate(dot(n, normalize(L + V))), 400.0) * 3.0;
-        color += frame.lightColor.rgb * glint / RENDER_PI;
-        return premul(color, cover);
+        return brook(input, t, body, cover, L, lightOn, V);           // ---- a flowing pool (W714, W715) ----
     }
 
     if (kind < 4.0) {
