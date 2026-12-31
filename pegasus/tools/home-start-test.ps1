@@ -1,6 +1,6 @@
-# Covers: pegasus/src/pegasus.cone, pegasus/src/chrome.cone, pegasus/src/launch.cone, pegasus/src/renderactor.cone, pegasus/tools/testenv.ps1, pegasuscore/src/loaderactor.cone, pegasus/tools/fixtures/first.ddd, pegasus/tools/fixtures/portala.ddd, pegasus/worlds/island.ddd
-# W717: `pegasus --home` opens the person's home world (the Home button's: their file's `home ADDRESS`, else the island that ships with the
-# program); --world wins over it; it works from a launch file; a home that cannot be opened is said on the screen. With neither flag
+# Covers: pegasus/src/pegasus.cone, pegasus/src/chrome.cone, pegasus/src/launch.cone, pegasus/src/renderactor.cone, pegasus/tools/testenv.ps1, pegasuscore/src/loaderactor.cone, pegasus/tools/fixtures/first.ddd, pegasus/tools/fixtures/portala.ddd, pegasus/tools/fixtures/home-list.txt, pegasus/worlds/island.ddd
+# W717: `pegasus --home` opens the person's home world (the Home button's: their file's `home ADDRESS`, else the list of worlds'
+# [Home]); --world wins over it; it works from a launch file; a home that cannot be opened is said on the screen. With neither flag
 # Pegasus starts as before. Also: the Vulkan validation layer is off unless PEGASUS_VALIDATE (testenv.ps1 sets it).
 # Every run is off screen or in an away window, silent, with its own person file. Usage: pwsh -NoProfile -File tools\home-start-test.ps1
 $here = Split-Path -Parent $PSCommandPath
@@ -10,6 +10,8 @@ $exe = Join-Path $pg 'build\release\pegasus.exe'
 $out = Join-Path $pg 'build\home-start'
 New-Item -ItemType Directory -Force $out | Out-Null
 $testPerson = $env:PEGASUS_BROWSER_FILE
+# the tests' own list of worlds: its [Home] is worlds/island.ddd
+$env:PEGASUS_DIRECTORY = Join-Path $here 'fixtures\home-list.txt'
 $fail = 0
 function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
 function Has($log, $pat) { [bool](Select-String -Path $log -Pattern $pat -Quiet) }
@@ -35,7 +37,20 @@ Check '--home with a home line: opens that world' ($r.Code -eq 0 -and (Has $r.Lo
 Check '--home with a home line: the run had the validation layer on (testenv.ps1)' (Has $r.Log '^render: Vulkan validation layer on')
 
 $r = Start-Run 'home-none' @() (@('--home') + (Shot-Args 'home-none'))
-Check '--home with no home line: opens the shipped island' ($r.Code -eq 0 -and (Has $r.Log '^pegasus: home is .*worlds[\\/]island\.ddd$'))
+Check '--home with no home line: opens the list''s home' ($r.Code -eq 0 -and (Has $r.Log '^pegasus: home is .*worlds[\\/]island\.ddd$'))
+
+# The list's home isn't there: the next world of the list is opened and the log says so. A list that gives no home: no world
+$list = $env:PEGASUS_DIRECTORY
+$env:PEGASUS_DIRECTORY = Join-Path $out 'gone-list.txt'
+Set-Content $env:PEGASUS_DIRECTORY @('[Home] no-such/home.ddd', 'First | tools/fixtures/first.ddd | A test world')
+$r = Start-Run 'list-gone' @() (@('--home') + (Shot-Args 'list-gone'))
+Check 'the list''s home missing: the next world is opened' ($r.Code -eq 0 -and (Has $r.Log '^pegasus: home is tools/fixtures/first\.ddd$'))
+Check 'the list''s home missing: the log says so' (Has $r.Log '^chrome: the list''s home no-such/home\.ddd isn''t there: home is tools/fixtures/first\.ddd$')
+$env:PEGASUS_DIRECTORY = Join-Path $out 'empty-list.txt'
+Set-Content $env:PEGASUS_DIRECTORY '# no worlds'
+$r = Start-Run 'list-empty' @() (@('--home') + (Shot-Args 'list-empty'))
+Check 'no home anywhere: starts with no world, and says why' ($r.Code -eq 0 -and (Has $r.Log '^pegasus: --home: no home is set') -and -not (Has $r.Log '^arrival: opened at'))
+$env:PEGASUS_DIRECTORY = $list
 
 $r = Start-Run 'home-world' @($first) (@('--home', '--world', 'tools\fixtures\portala.ddd') + (Shot-Args 'home-world'))
 Check '--world with --home: a line says --world wins' ($r.Code -eq 0 -and (Has $r.Log '^pegasus: --home and --world were both given: --world wins$'))

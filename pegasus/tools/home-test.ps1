@@ -1,4 +1,4 @@
-# Covers: pegasus/src/chrome.cone, pegasus/src/menuscreens.cone, pegasus/src/playeractor.cone, pegasus/tools/drive/home.drive, pegasus/tools/fixtures/first.ddd, pegasus/worlds/island.ddd
+# Covers: pegasus/src/chrome.cone, pegasus/src/menuscreens.cone, pegasus/src/playeractor.cone, pegasus/tools/drive/home.drive, pegasus/tools/fixtures/first.ddd, pegasus/tools/fixtures/home-list.txt, pegasus/worlds/island.ddd
 # W490: Home is the island, from any world, whatever the person's file holds. From tools\fixtures\first.ddd the menu's Home row (tools\drive\home.drive)
 # must take the person to worlds\island.ddd, and the island must be let in (ready) though nothing is built within 30 m of the beach where the
 # person arrives (the menu's Travel, its Home tab, the card there, then the door it opens). Two runs side by side, one with an empty person
@@ -9,6 +9,7 @@ $here = Split-Path -Parent $PSCommandPath
 $pg = Split-Path -Parent $here
 . (Join-Path $here 'testenv.ps1')
 $env:PEGASUS_UI_SCALE = '1.0'
+$env:PEGASUS_DIRECTORY = Join-Path $here 'fixtures\home-list.txt'   # the home is the list's: worlds/island.ddd
 $exe = Join-Path $pg 'build\release\pegasus.exe'
 $out = Join-Path $pg 'build\home'
 New-Item -ItemType Directory -Force $out | Out-Null

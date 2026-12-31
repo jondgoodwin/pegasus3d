@@ -27,11 +27,21 @@ function Test-Opened([string]$World, [string]$Log, [int]$Rc) {
   $wrong
 }
 
-# Each line of worlds\directory.txt (title | address | one line | picture) names a world file that is there, and a picture that is.
+# Each line of worlds\directory.txt (title | address | one line | picture) names a world file that is there, and a picture that is;
+# its one `[Home] ADDRESS` line, if any, a world file that is there too.
 function Test-Directory([string]$Pegasus) {
   $list = "$Pegasus\worlds\directory.txt"
   if (-not (Test-Path -LiteralPath $list)) { return 'worlds\directory.txt is missing' }
+  $homes = 0
   foreach ($line in Get-Content -LiteralPath $list) {
+    if ($line -cmatch '^\s*\[Home\]([^|]*)$') {   # (a [Home] line with no address names no home, as the browser reads it)
+      $at = $Matches[1].Trim()
+      if (-not $at) { continue }
+      if ($homes++) { "directory.txt: a second [Home] line: $line"; continue }
+      $file = if ([IO.Path]::IsPathRooted($at)) { $at } else { "$Pegasus\$at" }
+      if ($at -notmatch '://' -and -not (Test-Path -LiteralPath $file -PathType Leaf)) { "directory.txt: no world $at" }
+      continue
+    }
     if ($line -match '^\s*(#|$|\[[^|]*$)') { continue }   # ([Showcase] and the like head a list's part)
     $f =@($line -split '\|' | ForEach-Object { $_.Trim() })
     if ($f.Count -lt 2 -or -not $f[1]) { "directory.txt: no address: $line"; continue }
