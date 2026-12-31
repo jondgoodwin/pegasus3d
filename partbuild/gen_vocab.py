@@ -41,7 +41,7 @@ HANDLES = {
 }
 RESULTS = {"Shape", "Material", "Color", "Rotation", "Light", "Volume", "SimTime", "Outline", "Spine", "Modifier",
            "Camera", "Stroke", "SweepTrack", "FaceSet", "HeightPatch", "Height", "Pure", "Pattern",
-           "Atmosphere", "CloudLayer", "Direction"}
+           "Atmosphere", "CloudLayer", "Direction", "Sound"}
 
 
 def slots_of(ty):
