@@ -149,7 +149,11 @@ try {
 
   # --- H (W387): an old journal folder (written by the retired --journal, after six moves) beside a store file not yet there is
   #     read into it once: the board is the six moves, the folder is kept as journal.migrated-<time>, and a restart still has them
+  #     (a snapshot lists every part by its number, so it only fits the world as it was then: with its waypoint in a folder of the
+  #     old word, which counts as a part)
+  $then = $g -replace '(?m)^  waypoint (start,.*;)', "  folder arrivals {`n    arrival `$1`n  }"
   foreach ($fx in @('chess-journal', 'chess-journal-snap')) {
+    if ($fx -eq 'chess-journal-snap') { Set-Content -Path (Join-Path $dir 'chessg.ddd') -Value $then -NoNewline }
     $hd = Join-Path $tmp "h-$fx"
     New-Item -ItemType Directory -Force $hd | Out-Null
     Copy-Item -Recurse (Join-Path $here "fixtures\$fx") (Join-Path $hd 'journal')
@@ -166,6 +170,7 @@ try {
     Check "H $fx : a restart on the store alone has the same board" (Same $mig2 (Expected $game[0..5]))
     Kill-Server $s
   }
+  Set-Content -Path (Join-Path $dir 'chessg.ddd') -Value $g -NoNewline
 
   # --- B: killed in the middle of the moves
   $j2 = Join-Path $tmp 'j2.db'
