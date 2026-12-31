@@ -7,13 +7,61 @@
 //   snapshot(Published)    the newest snapshot: where each part is
 //   playOn(key, part)      play sound 'key' as a 3-D source on part 'part' (distance attenuation, pan and head shadow by the mixer)
 //   listen(eye, yaw, pitch) the listener: the head as Render drew it (PEGASUS_MUTANT=listener-ignored never moves it)
-//   follow(dt)             each playing voice follows its part; a finished voice is forgotten
+//   follow(dt)             each playing voice follows its part; a finished voice is forgotten; the sounding parts get voices
+//
+// A sounding part is one whose look is `LOOK_SOUND`: it says where it is, how loud it is now, how far it is heard and which
+// recording it plays. One pass over each new snapshot lists them; each tick a voice is started, moved, turned up or down or
+// stopped to match the list. A placed sound's gain is its loudness times an easing that is 1 up to 60% of `heardTo:` and falls
+// smoothly to 0 at it (the mixer's inverse curve stops falling at its limit but is not silent there). At most PLACED_VOICES
+// placed sounds hold a voice, the loudest at the listener. PEGASUS_MUTANT=sound-no-easing leaves out the easing, and
+// sound-gain-at-once sets every gain with no ramp; `--checks` catches both.
 
 const SOUND_GAIN: f32 = 0.8;
 const REF_DISTANCE: f32 = 1.5;          // a source nearer than this is at full gain
 const MAX_DISTANCE: f32 = 40.;          // the gain stops falling here
 const ROLLOFF: f32 = 1.0;               // the inverse-distance model's steepness
 const TAIL_SECONDS: f64 = 0.1;          // a voice is forgotten this long after its sound ended
+const SOUND_SILENT: f32 = 0.003;        // a sounding part quieter than this holds no voice
+const SOUND_RAMP: f32 = 0.05;           // seconds a new gain takes: this is what keeps a jump from clicking
+const SOUND_FADE_OUT: f32 = 0.1;        // seconds a voice takes to stop
+const SOUND_CHANGE: f32 = 0.02;         // a gain is sent again when it changed by more than this part of itself
+const PLACED_VOICES: u32 = 24u32;       // the most of the mixer's voices that placed sounds hold
+
+// A part of the newest snapshot that sounds
+struct Sounding {
+  part: PartId;
+  key: ContentKey;                      // which recording
+  at: Vec3;                             // where the part is
+  loudness: f32;
+  heardTo: f32;                         // metres; SOUND_EVERYWHERE for a sound with no place
+  loops: bool;
+}
+
+// The voice a sounding part holds
+struct Voiced {
+  part: PartId;
+  key: ContentKey;
+  id: u32;                              // the mixer's voice id
+  gain: f32;                            // the gain last sent
+  at: Vec3;                             // where it was last put
+  placed: bool;
+}
+
+// Returns the part of a sound's loudness that is left 'd' metres away, when it is heard to 'heardTo' metres
+fn soundEasing(d: f32, heardTo: f32) f32 {
+  let from = 0.6 * heardTo;
+  if d <= from { return 1.; }
+  if d >= heardTo { return 0.; }
+  let t = (d - from) / (heardTo - from);
+  1. - t * t * (3. - 2. * t)
+}
+
+// How a placed sound falls off with distance inside `heardTo`
+fn soundAttenuation(heardTo: f32) Attenuation {
+  var near = heardTo / 2.;
+  if near > REF_DISTANCE { near = REF_DISTANCE; }
+  Attenuation.inverse(near, heardTo, 1.)
+}
 
 struct Playing {
   id: u32;                              // the mixer's voice id
@@ -35,15 +83,23 @@ pub struct AudioMix {
   pub missed: u32;                      // events that did not: no such sound yet, or no such part in the snapshot
   pub listens: u32;                     // listener updates sent
   pub ignorePose: bool;                 // the mutant: the head pose never reaches the listener
+  sounding: List[Sounding];             // the sounding parts of the newest snapshot
+  voiced: List[Voiced];                 // those that hold a voice
+  want: List[f32];                      // working storage of a tick: the gain each sounding part wants ...
+  level: List[f32];                     // ... and how loud a placed one is at the listener
+  pub noEasing: bool;                   // the mutant: a sound does not fade out toward `heardTo`
+  pub gainAtOnce: bool;                 // the mutant: a gain is set with no ramp
 
   pub fn make(control: Control, ignorePose: bool) AudioMix {
     AudioMix(control, List[ContentKey](), List[u32](), List[f32](), List[Playing](), None[Published], Listener.make(), 0.0, 0u32, 0u32,
-      0u32, ignorePose)
+      0u32, ignorePose, List[Sounding](), List[Voiced](), List[f32](), List[f32](),
+      false, false)
   }
 
   // A sound decoded by the Loader, moved here (its one user)
   pub fn learn(self: &uni, c: SampleContent) {
     let key = c.key;
+    if self.slotOf(key) < keys.len() { return; }   // already in the table (another world's Loader sent it)
     var s = Sound(c.rate, c.channels, List[f32]());
     var whole = c;
     s.samples <-> whole.samples;
@@ -54,7 +110,31 @@ pub struct AudioMix {
     seconds.push(secs);
   }
 
-  pub fn snapshot(self: &uni, s: Published) { newest = Some[Published](s); }
+  pub fn snapshot(self: &uni, s: Published) {
+    newest = Some[Published](s);
+    sounding.clear();
+    match &newest {
+      case let Some(now) {
+        let parts = &(**now).parts;
+        var i = 0usize;
+        while i < parts.len() {
+          let l = &parts[i].look;
+          if lookKindOf(l) == LOOK_SOUND {
+            sounding.push(Sounding(parts[i].id, soundKeyOfLook(l), parts[i].placement.translation(), l.amount, l.reach, l.source > 0.5));
+          }
+          i = i + 1usize;
+        }
+      }
+      case is None[Published] {}
+    }
+  }
+
+  // Where 'key' is in the sound table, or the table's length when it is not there
+  fn slotOf(self: &, key: ContentKey) usize {
+    var k = 0usize;
+    while k < keys.len() { if keys[k] == key { break; } k = k + 1usize; }
+    k
+  }
 
   // Where part 'part' is in the newest snapshot
   fn whereIs(self: &, part: PartId) Option[Vec3] {
@@ -74,10 +154,8 @@ pub struct AudioMix {
 
   // Play sound 'key' on part 'part' (an event from Sim). False when it could not start
   pub fn playOn(self: &uni, key: ContentKey, part: PartId) bool {
-    var k = 0usize;
-    var found = false;
-    while k < keys.len() { if keys[k] == key { found = true; break; } k = k + 1usize; }
-    if !found { missed = missed + 1u32; return false; }
+    let k = self.slotOf(key);
+    if k == keys.len() { missed = missed + 1u32; return false; }
     match self.whereIs(part) {
       case let Some(pos) {
         let att = Attenuation.inverse(REF_DISTANCE, MAX_DISTANCE, ROLLOFF);
@@ -126,7 +204,112 @@ pub struct AudioMix {
         i = i + 1usize;
       }
     }
+    self.voiceSounding();
+  }
+
+  // Gives the sounding parts their voices, as the newest snapshot and the listener say
+  fn voiceSounding(self: &uni) {
+    // the gain each part wants now, and for a placed one how loud that is at the listener
+    want.clear();
+    level.clear();
+    var i = 0usize;
+    while i < sounding.len() {
+      let s = *sounding[i];
+      var g = s.loudness;
+      if g > 4. { g = 4.; }
+      var heard = 0.f;
+      if s.heardTo > 0. {
+        let d = (s.at - listener.position).length();
+        if !noEasing { g = g * soundEasing(d, s.heardTo); }
+        let att = soundAttenuation(s.heardTo);
+        heard = g * att.gain(d);
+      }
+      if !(g >= SOUND_SILENT) || self.slotOf(s.key) == keys.len() { g = 0.; heard = 0.; }
+      want.push(g);
+      level.push(heard);
+      i = i + 1usize;
+    }
+    // of the placed ones, only the loudest keep their gain (of two as loud, the earlier part's)
+    i = 0usize;
+    while i < sounding.len() {
+      if sounding[i].heardTo > 0. && *want[i] > 0. {
+        let mine = *level[i];
+        var louder = 0u32;
+        var j = 0usize;
+        while j < sounding.len() {
+          let other = *level[j];
+          if other > mine || (other == mine && j < i) { louder = louder + 1u32; }
+          j = j + 1usize;
+        }
+        if louder >= PLACED_VOICES { want.set(i, 0.); level.set(i, 0.); }
+      }
+      i = i + 1usize;
+    }
+    var ramp = SOUND_RAMP;
+    var fade = SOUND_FADE_OUT;
+    if gainAtOnce { ramp = 0.; fade = 0.; }
+    // the voices held: turned, moved or stopped
+    var v = 0usize;
+    while v < voiced.len() {
+      let held = *voiced[v];
+      var at = 0usize;
+      while at < sounding.len() {
+        if sounding[at].part == held.part && sounding[at].key == held.key { break; }
+        at = at + 1usize;
+      }
+      if at == sounding.len() || *want[at] <= 0. || (sounding[at].heardTo > 0.) != held.placed {
+        control.stop(held.id, fade);
+        _ = voiced.swapRemove(v);
+      } else {
+        let g = *want[at];
+        let pos = sounding[at].at;
+        var gain = held.gain;
+        var put = held.at;
+        if libc.fabsf(g - gain) > SOUND_CHANGE * gain {
+          control.setGain(held.id, g, ramp);
+          gain = g;
+        }
+        if held.placed && (pos.x != put.x || pos.y != put.y || pos.z != put.z) {
+          control.setPosition(held.id, pos, Vec3(0., 0., 0.));
+          put = pos;
+        }
+        voiced.set(v, Voiced(held.part, held.key, held.id, gain, put, held.placed));
+        v = v + 1usize;
+      }
+    }
+    // the parts that want a voice and have none
+    i = 0usize;
+    while i < sounding.len() {
+      let g = *want[i];
+      if g > 0. {
+        let s = *sounding[i];
+        var h = 0usize;
+        while h < voiced.len() {
+          if voiced[h].part == s.part { break; }
+          h = h + 1usize;
+        }
+        if h == voiced.len() {
+          let slot = *slots[self.slotOf(s.key)];
+          let placed = s.heardTo > 0.;
+          var id: u32;
+          if placed {
+            // starts silent and ramps to its gain
+            let att = soundAttenuation(s.heardTo);
+            let first = if gainAtOnce { g } else { 0.f };
+            id = control.playAt(slot, BUS_EFFECTS, first, s.loops, 1i32, s.at, Vec3(0., 0., 0.), &att);
+            control.setGain(id, g, ramp);
+          } else {
+            id = control.playFading(slot, BUS_AMBIENCE, g, 1., 0., s.loops, 1i32, ramp);
+          }
+          voiced.push(Voiced(s.part, s.key, id, g, s.at, placed));
+        }
+      }
+      i = i + 1usize;
+    }
   }
 
   pub fn voices(self: &) usize { playing.len() }
+
+  // How many sounding parts hold a voice
+  pub fn soundVoices(self: &) usize { voiced.len() }
 }
