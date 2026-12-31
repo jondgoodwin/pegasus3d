@@ -6,13 +6,14 @@
 # bird, 3.5 m up, run by pegasusserver). Local files over https on loopback; nothing from the live site.
 #   1 menu:    the left hand on the beam to a menu option (4 cm off it): the pull does the option, the menu stays; Menu opens the menu,
 #              Go to a world opens the list, a left-trigger pull does an option; marker on then Menu: menu open, marker off, a pull
-#              reaches the world (no stroke); Pamela's garden pulled and entered without scrolling
+#              reaches the world (no stroke); Pamela's garden pulled and entered without scrolling; a right pull through the left
+#              grip presses the card behind it and opens no menu
 #   2 Jon's path: marker on with B, the Elsewhere card pulled and held (left hand away): it crosses, no stroke is drawn, the marker is
 #              off on the far side, and a pull on the bird there brings it down (the server logs `shot is now`)
 #   3 building: the Build row on, then a crossing: the mode is Using
 #   4 reload:   the menu's Reload in a shared world (W635): the menu shuts and the person is joined to the server again
 #   5 keep:     the menu's Reload in a local world keeps where the person stands
-# -Mutant NAME runs the client with PEGASUS_MUTANT=NAME (pen-takes-cards, marker-stays, build-follows, summon-not-a-pull,
+# -Mutant NAME runs the client with PEGASUS_MUTANT=NAME (pen-takes-cards, marker-stays, build-follows,
 # pointer-one-frame, reload-forgets-place): the run must then FAIL. Every run is --no-audio and the window is away. Exit 0 only if all passed.
 param([string]$Mutant = '')
 $here = Split-Path -Parent $PSCommandPath
@@ -31,7 +32,7 @@ $env:PEGASUS_MESH_CACHE = Join-Path $tmp 'cache'
 $failed = 0
 $procs = @()
 $checked = 0
-$wantChecks = 12     # a run that breaks off part-way must not read as a pass
+$wantChecks = 13    # a run that breaks off part-way must not read as a pass
 function Check($what, $ok) { $script:checked++; if ($ok) { Write-Output "PASS: $what" } else { Write-Output "FAIL: $what"; $script:failed++ } }
 function Wait-Text($file, $pattern, $secs, $proc = $null) {
   $end = (Get-Date).AddSeconds($secs)
@@ -120,6 +121,10 @@ try {
   # (e) Travel's star keeps the world as a favourite and leaves the menu open
   $l = Run-Case 'mark' @('menu', 'wait 800', 'expect menu', 'aim menu You', 'pull', 'wait 800', 'aim menu Travel', 'pull', 'wait 800', 'aim menu Favorite this world', 'pull', 'wait 800', 'expect menu')
   Check '1e the star keeps the world and leaves the menu open' ((Ran $l) -and (Has $l 'browser: bookmarked'))
+
+  # (f) a right pull whose line passes through the left grip is a pull like any other: the card behind it is pressed, and no menu opens
+  $l = Run-Case 'grip' @('lefthand near 0', 'aim at 28 112 -100', 'pull', 'wait 6000', 'expect closed')
+  Check '1f a right pull through the left grip presses the card behind it (crosses to the gallery); no menu opens' ((Ran $l) -and (Has $l 'completes: crossing to .*gallery'))
 
   # --- 2: Jon's path
   $l = Run-Case 'jon' @('button b', 'wait 300', 'expect marker on', 'aim at 28 112 -100', 'hold on', 'wait 3000', 'hold off', 'aim away', 'wait 12000',
