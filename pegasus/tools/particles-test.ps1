@@ -1,10 +1,12 @@
-# Covers: pegasus/src/particlefx.cone, pegasus/src/renderactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/simactor.cone, pegasus/tools/fixtures/particles.ddd
+# Covers: pegasus/src/particlefx.cone, pegasus/src/renderactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/simactor.cone, pegasus/tools/fixtures/particles.ddd, pegasus/tools/fixtures/smoke-moving.ddd, pegasus/tools/fixtures/smoke-star.png
 # W696: `particles(...)`. Pictures off screen of the fixture (the burner as the brief writes it and a smoky chimney): day,
 # night, in fog, and the chimney already smoking at the first step; the burner drawing nothing while `burning` is false; two events
 # when `emitting:` goes false and true again while the old particles finish; the headset path (the eye bench); the limits (5,000
 # alive for one emitter, 20,000 drawn in all); a setting that changes told (W250), with a flame facing sideways; a visitor of
 # pegasus-server timed by the server's clock; and a mutant (PEGASUS_MUTANT=emitting-ignored) the checks must catch. Build first
 # (pegasus\build.ps1 and pegasusserver\build.ps1).
+# W698: the second fixture (fixtures\smoke-moving.ddd): a car with a burner and a chimney, a burst, a swirl, a picture and smoke
+# against a wall; mutants short-trail (no places kept) and hard-smoke (the headset's depth not readable as a texture).
 #   pwsh tools\particles-test.ps1 [-Exe <pegasus.exe>] [-OutDir <dir>]   (exit 0 = all pass; the pictures are left in -OutDir)
 param([string]$Exe = '', [string]$OutDir = '')
 . (Join-Path $PSScriptRoot 'testenv.ps1')      # (first: the window stays away, and the test's own person file)
@@ -157,6 +159,46 @@ if ($hasServer) {
 $r = Invoke-Shot 'mutant' $out 120 $view 'emitting-ignored'
 $d = Get-Drawn $r.log
 Check "PEGASUS_MUTANT=emitting-ignored is caught: the burner that is off draws $(Format-Drawn $d)" ($d.Count -eq 2 -and $d[0].drawn -gt 60)
+
+# W698: smoke that stays behind, a burst, a swirl, a picture, whole curves and soft edges (fixtures\smoke-moving.ddd)
+$car = Join-Path $PSScriptRoot 'fixtures\smoke-moving.ddd'
+$carDay = Get-Content -LiteralPath $car -Raw
+$carNight = New-World 'car-night' ($carDay -replace 'let clock: number = 12.0;', 'let clock: number = 23.0;' -replace 'let moonWay: direction = \([^)]*\);', 'let moonWay: direction = (0.504, 0.785, 0.361);')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures\smoke-star.png') -Destination $OutDir -Force
+$carView = @('--shot-view', '0,350,1400,0,300,0,55')
+# the parts, in the order declared: flame, smoke (both on the car), pop (the burst), plain, curled, stars, against (the wall's)
+$r = Invoke-Shot 'car-day' $car 360 $carView
+$d = Get-Drawn $r.log
+Check "the car's world has no problem, no part left out and no curve cut (exit $($r.exit))" ($r.exit -eq 0 -and $r.ok -and [bool](Select-String -LiteralPath $r.log -Pattern ', 0 problems, 0 parts dropped' -Quiet) -and -not (Select-String -LiteralPath $r.log, "$($r.log).err" -Pattern 'points of a' -Quiet))
+Check "all seven emitters draw, the burst 300 of them ($(Format-Drawn $d))" ($d.Count -eq 7 -and ($d | Where-Object { $_.drawn -eq 0 }).Count -eq 0 -and $d[2].drawn -eq 300)
+$kept = @(Select-String -LiteralPath $r.log -Pattern 'moving: (\d+) places kept' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
+Check "the two emitters on the car keep their places ($($kept -join ', '))" ($kept.Count -eq 2 -and ($kept | Measure-Object -Minimum).Minimum -ge 20)
+Check 'the picture of the stars came and is drawn' ([bool](Select-String -LiteralPath $r.log -Pattern 'render: particles: a picture, 64 x 64' -Quiet))
+$carDayPng = $r.png
+
+$r = Invoke-Shot 'car-night' $carNight 360 $carView
+$d = Get-Drawn $r.log
+Check "by night all seven draw ($(Format-Drawn $d))" ($r.exit -eq 0 -and $r.ok -and $d.Count -eq 7 -and ($d | Where-Object { $_.drawn -eq 0 }).Count -eq 0)
+
+# the mutant keeps no places, so the smoke rises over the car and goes with it, not along its path
+$r = Invoke-Shot 'car-short' $car 360 $carView 'short-trail'
+$apart = if ($r.ok) { Get-Difference $carDayPng $r.png 320 180 540 340 } else { 0 }
+Check "PEGASUS_MUTANT=short-trail is caught: no places kept, and the smoke is not where the trail lies ($apart)" (-not (Select-String -LiteralPath $r.log -Pattern 'places kept' -Quiet) -and $apart -gt 1.5)
+
+# the headset's path against a wall: with the depth read as a texture the smoke's edge is soft; the mutant leaves that out
+function Invoke-WallEye($tag, $mutant) {
+  $env:PEGASUS_EYE_BENCH = '1250,180,-50,850,100,-190'
+  $env:PEGASUS_EYE_SIZE = '960,1056'
+  $env:PEGASUS_EYE_SHOT = Join-Path $OutDir $tag
+  $shot = Invoke-Shot $tag $car 360 @('--shot-view', '1250,180,-50,850,100,-190,55') $mutant
+  $env:PEGASUS_EYE_BENCH = ''; $env:PEGASUS_EYE_SHOT = ''; $env:PEGASUS_EYE_SIZE = ''
+  $shot
+}
+$soft = Invoke-WallEye 'car-wall' ''
+$hard = Invoke-WallEye 'car-wallhard' 'hard-smoke'
+$a = Join-Path $OutDir 'car-wall-eye-0.bmp'; $b = Join-Path $OutDir 'car-wallhard-eye-0.bmp'
+$apart = if ((Test-Path -LiteralPath $a) -and (Test-Path -LiteralPath $b)) { Get-Difference $a $b 370 300 680 650 } else { 0 }
+Check "PEGASUS_MUTANT=hard-smoke is caught: the eye's smoke at the wall differs from the soft one ($apart)" ($soft.exit -eq 0 -and $hard.exit -eq 0 -and $apart -gt 0.5)
 
 if ($script:failed) { Write-Output "particles-test: FAIL ($($script:failed))"; exit 1 }
 Write-Output 'particles-test: PASS'
