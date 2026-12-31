@@ -81,8 +81,11 @@ desktop places the same card in the window (`menuDeskSheet`).
   tile with the character's name, the `character = <name>` line of the person's file (with no such line, the profile's name; a
   world can't name one yet). As the person it shows their picture (`personPicturePath()`) when it can be read, else the first
   letter of their name (`nameInitial`) on a colour the name chooses (`nameColour`). **Where:** the world strip (the world's
-  picture in a circle over its tile, the compass sign, its name and address) opens **Travel**, for both. A long name takes two
-  lines and the address gives way. **When:** the time and under it the date; the world's own time where its sky keeps one (the
+  picture in a circle over its tile, the compass sign, its name and address) opens **Travel** as the person, and as the
+  character the list of this world's places (headed "Waypoints", `PLACES_HEADING`; picking one goes there; `placesstandin.cone`
+  stands in for the list and the jump). A long name takes two lines and the address gives way. Beside it **Reload**
+  (every world; the menu shuts, and the person stays where they stand, except in a shared world, where the server places a
+  person who joins at the arrival). **When:** the time and under it the date; the world's own time where its sky keeps one (the
   starfield's hour, which Render reads), else the clock on the wall. A world's time has no date, so "in this world" stands under
   it. It opens the **When** screen, which names both ("In this world", "Your own clock"; "This world keeps no time"). Nothing
   there changes the time. The small web3d mark (`web3dmark.png`) is at the right end and is not pressed.
@@ -105,10 +108,12 @@ desktop places the same card in the window (`menuDeskSheet`).
 - **As the character:** "What you can do here" and the activities as tiles: today **Explore**, lit unless building. Choosing it
   shuts the menu. The world's own choices have no row yet, because a world can't declare them.
 - **As the person:** **Build this world** (only where they may: a world loaded from a local file), lit while building; while
-  building, **Fly** and **Done building** (back to Explore); **Reload** (every world; the menu shuts, and the person stays where
-  they stand, except in a shared world, where the server places a person who joins at the arrival). Choosing Build or Done shuts
-  the menu. Under them, You's tabs.
-- **Travel:** the world strip carries a small compass, for "this takes you places". Back, forward, the address field and the Favorite star; tabs Favorites, History (newest first), Home and Showcase;
+  building, **Fly** and **Done building** (back to Explore). Choosing Build or Done shuts the menu. Under them, You's tabs.
+- **Travel:** the world strip carries a small compass, for "this takes you places". Back, forward, the address field and the
+  Favorite star; tabs **Showcase** (the one it opens on: the worlds under `[Showcase]` in the directory, all of them when it has
+  no such line), **Favorites** (the home world, then the favorites, newest first), **History** (one card a world, newest first)
+  and **Builder** (the worlds that are files on this computer, from History and the directory; the tab is there only when there
+  is one);
   cards in two rows of four that the right stick (the right hand's line on the screen) or the wheel scrolls. A card travels there. Its world's picture fills it inside its edge,
   with the name and one line at the bottom over a darkening; without a picture the tile shows.
 - **You:** tabs Me, Buttons and keys, and Walking (W678: how the headset's sticks walk and turn), plus Settings (Full view, Quit) on the desktop only.
