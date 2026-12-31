@@ -74,7 +74,7 @@ try {
   # a portal's arrival that fits two places of the far world is told; one that fits one place is not, nor are two imports
   # that each have a 'pier' while no written name asks for it
   Check 'a doubtful waypoint name, at the portal that writes it' @('doubt/door.ddd') 0 @(
-    "doubt/door.ddd:4:5: the name 'pier' fits both arrivals.east.pier and arrivals.west.pier: a visitor arrives at the first",
+    "doubt/door.ddd:4:5: the name 'pier' fits both east.pier and west.pier: a visitor arrives at the first",
     'worldlint: doubt/door.ddd: clean (1 doubtful name)')
   Check 'the same two piers with no written name' @('doubt/far.ddd') 0 @('worldlint: doubt/far.ddd: clean')
 
