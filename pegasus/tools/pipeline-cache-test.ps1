@@ -24,7 +24,7 @@ $runs = 0
 function Start-Once($what, [switch]$window) {
   $script:runs++
   $out = Join-Path $tmp "run$($script:runs).out"
-  $extra = if ($window) { @('--no-audio', '--drive', "`"$drive`"", '--drive-log', "`"$out`"", '--drive-dir', "`"$tmp`"") } else { @('--steps', '200') }
+  $extra = if ($window) { @('--no-audio', '--drive', "`"$drive`"", '--drive-log', "`"$out`"", '--drive-dir', "`"$tmp`"") } else { @('--shot', "`"$(Join-Path $tmp "run$($script:runs).png")`"") }   # (--steps has no GPU)
   $t0 = [Diagnostics.Stopwatch]::GetTimestamp() * (1e9 / [Diagnostics.Stopwatch]::Frequency)
   $p = Start-Process $exe -ArgumentList (@('--world', "`"$world`"") + $extra) -NoNewWindow -PassThru `
     -RedirectStandardOutput $out -RedirectStandardError "$out.err"
