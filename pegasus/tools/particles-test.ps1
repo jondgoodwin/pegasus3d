@@ -6,7 +6,7 @@
 # pegasus-server timed by the server's clock; and a mutant (PEGASUS_MUTANT=emitting-ignored) the checks must catch. Build first
 # (pegasus\build.ps1 and pegasusserver\build.ps1).
 # W698: the second fixture (fixtures\smoke-moving.ddd): a car with a burner and a chimney, a burst, a swirl, a picture and smoke
-# against a wall; mutants short-trail (no places kept) and hard-smoke (the headset's depth not readable as a texture).
+# against a wall; mutants short-trail (no places kept) and hard-smoke (the headset's depth not swapped for one readable as a texture).
 #   pwsh tools\particles-test.ps1 [-Exe <pegasus.exe>] [-OutDir <dir>]   (exit 0 = all pass; the pictures are left in -OutDir)
 param([string]$Exe = '', [string]$OutDir = '')
 . (Join-Path $PSScriptRoot 'testenv.ps1')      # (first: the window stays away, and the test's own person file)
@@ -104,6 +104,28 @@ Check 'over 5,000 alive for one emitter is told' ([bool](Select-String -LiteralP
 Check "and its rate is cut ($(Format-Drawn $d))" ($d.Count -eq 7 -and $d[2].drawn -gt 4500 -and $d[2].drawn -le 6100)
 Check 'over 20,000 the two farthest are left out, and said' ($d.Count -eq 7 -and $d[4].drawn -gt 4500 -and $d[5].drawn -eq 0 -and $d[6].drawn -eq 0 -and [bool](Select-String -LiteralPath $r.log -Pattern 'over 20000 to draw: 2 of the farthest' -Quiet))
 
+# W698: a burst. From the start of the world it is one burst at the start, drawn while it lives and gone after; each time
+# `emitting:` goes false and true again it is another
+function New-PopWorld($name, $extra) { New-World $name ($day -replace 'waypoint start', "part pop: particles($extra, speed: 1 m/s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, 0);`n  waypoint start") }
+$pop = New-PopWorld 'pop' 'burst: 300, lasts: 2 s'
+$r = Invoke-Shot 'pop' $pop 60 $view
+$d = Get-Drawn $r.log
+Check "a burst with no rate:, from the start of the world, draws its 300 ($(Format-Drawn $d))" ($r.exit -eq 0 -and $d.Count -eq 3 -and $d[2].drawn -eq 300)
+$r = Invoke-Shot 'pop-after' $pop 240 $view
+$d = Get-Drawn $r.log
+Check "and none once its life has passed, as a late arrival sees it ($(Format-Drawn $d))" ($d.Count -eq 3 -and $d[2].drawn -eq 0)
+$r = Invoke-Shot 'pop-again' (New-PopWorld 'pop-again' 'emitting: now(world) < 1 || now(world) > 1.2, burst: 300, lasts: 2 s') 80 $view
+$d = Get-Drawn $r.log
+Check "and another each time emitting: goes true again ($(Format-Drawn $d))" ($d.Count -eq 3 -and $d[2].events -eq 2 -and $d[2].drawn -eq 600)
+# bursts count in the limits: of one part's two bursts of 3,000 alive together the older is left out
+$r = Invoke-Shot 'pop-part' (New-PopWorld 'pop-part' 'emitting: now(world) < 1 || now(world) > 1.2, burst: 3000, lasts: 10 s') 80 $view
+$d = Get-Drawn $r.log
+Check "bursts count in the 5,000 a part keeps alive ($(Format-Drawn $d))" ($d.Count -eq 3 -and $d[2].drawn -eq 3000 -and [bool](Select-String -LiteralPath $r.log -Pattern 'over 5000 alive for one part' -Quiet))
+$bursts = @('  part m1: particles(burst: 6000, lasts: 10 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -5);') + (2..5 | ForEach-Object { "  part m$($_): particles(burst: 5000, lasts: 10 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -$($_ * 5));" }) -join "`n"
+$r = Invoke-Shot 'pop-many' (New-World 'pop-many' ($day -replace 'waypoint start', "$bursts`n  waypoint start")) 60 $view
+$d = Get-Drawn $r.log
+Check "a burst over 5,000 is told and cut, and in the 20,000 the two farthest are left out ($(Format-Drawn $d))" ($d.Count -eq 7 -and $d[2].drawn -eq 5000 -and $d[5].drawn -eq 0 -and $d[6].drawn -eq 0 -and [bool](Select-String -LiteralPath $r.log, "$($r.log).err" -Pattern 'burst is over 5,000' -Quiet) -and [bool](Select-String -LiteralPath $r.log -Pattern 'over 20000 to draw: 2 of the farthest' -Quiet))
+
 # a setting other than `emitting:` that changes (W250): the chimney's smoke reads a var, is told and left out; the burner,
 # here facing sideways, draws. (A shot of a world with a part left out ends with exit 1.)
 $held = New-World 'held' ($day -replace 'var burning: bool = true;', "var burning: bool = true;`n  var drift: speed = 0.9 m/s;" -replace 'speed: 0\.9 m/s, spread: 10 deg', 'speed: drift, spread: 10 deg' -replace 'facing: up, spread: 8 deg', 'facing: (1, 0, 0), spread: 8 deg')
@@ -137,18 +159,22 @@ Check "a turned, moving burner leaves nothing above the post ($above) and burns 
 $srvExe = Join-Path $root '..\pegasusserver\build\release\pegasus-server.exe'
 $hasServer = Test-Path -LiteralPath $srvExe -PathType Leaf
 Check "the server is built ($srvExe)" $hasServer
-if ($hasServer) {
+# One picture of 'world' by a visitor, 5 s after pegasus-server began to serve it
+function Invoke-Visit($tag, $world, [string[]]$more) {
   $u = New-Object System.Net.Sockets.UdpClient 0; $port = $u.Client.LocalEndPoint.Port; $u.Close()
-  $srvLog = Join-Path $OutDir 'server.log'
+  $srvLog = Join-Path $OutDir "$tag-server.log"
   Remove-Item -LiteralPath $srvLog -ErrorAction SilentlyContinue
-  $server = Start-Process -FilePath $srvExe -ArgumentList @('--port', "$port", '--world', "`"$fixture`"", '--loopback', '--dev-names') -RedirectStandardOutput $srvLog -RedirectStandardError "$srvLog.err" -PassThru -NoNewWindow
+  $server = Start-Process -FilePath $srvExe -ArgumentList @('--port', "$port", '--world', "`"$world`"", '--loopback', '--dev-names') -RedirectStandardOutput $srvLog -RedirectStandardError "$srvLog.err" -PassThru -NoNewWindow
   try {
     $end = (Get-Date).AddSeconds(120)
     while ((Get-Date) -lt $end -and -not $server.HasExited -and -not ((Test-Path $srvLog) -and (Select-String -LiteralPath $srvLog -Pattern "Serving on UDP port $port" -Quiet))) { Start-Sleep -Milliseconds 150 }
     Start-Sleep -Seconds 5
-    $r = Invoke-Shot 'visitor' $fixture 30 ($view + @('--join', "127.0.0.1:$port"))
+    Invoke-Shot $tag $world 30 ($more + @('--join', "127.0.0.1:$port"))
   }
   finally { if (-not $server.HasExited) { Stop-Process -Id $server.Id -Force } }
+}
+if ($hasServer) {
+  $r = Invoke-Visit 'visitor' $fixture $view
   $d = Get-Drawn $r.log
   $times = @(Select-String -LiteralPath $r.log -Pattern 'render: particles: part \d+ at (\S+) s: \d+ events, [1-9]\d* particles drawn' | ForEach-Object { [double]$_.Matches[0].Groups[1].Value })
   $latest = if ($times.Count) { ($times | Measure-Object -Maximum).Maximum } else { 0 }
@@ -175,6 +201,12 @@ $kept = @(Select-String -LiteralPath $r.log -Pattern 'moving: (\d+) places kept'
 Check "the two emitters on the car keep their places ($($kept -join ', '))" ($kept.Count -eq 2 -and ($kept | Measure-Object -Minimum).Minimum -ge 20)
 Check 'the picture of the stars came and is drawn' ([bool](Select-String -LiteralPath $r.log -Pattern 'render: particles: a picture, 64 x 64' -Quiet))
 $carDayPng = $r.png
+# a visitor who has just arrived has no history of the car: what was made before is drawn from the oldest place known
+if ($hasServer) {
+  $r = Invoke-Visit 'car-visitor' $car $carView
+  $d = Get-Drawn $r.log
+  Check "a visitor just arrived draws all of the moving smoke ($(Format-Drawn $d))" ($r.exit -eq 0 -and $r.ok -and $d.Count -eq 7 -and $d[0].drawn -ge 140 -and $d[1].drawn -ge 140 -and [bool](Select-String -LiteralPath $r.log -Pattern 'places kept' -Quiet))
+}
 
 $r = Invoke-Shot 'car-night' $carNight 360 $carView
 $d = Get-Drawn $r.log
