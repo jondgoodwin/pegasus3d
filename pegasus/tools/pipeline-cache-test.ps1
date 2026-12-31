@@ -1,10 +1,12 @@
-# Covers: pegasus/src/pipelinefile.cone, pegasus/src/renderactor.cone
+# Covers: pegasus/src/pipelinefile.cone, pegasus/src/renderactor.cone, pegasuscore/src/meshcache.cone
 # W733: Pegasus keeps its compiled shaders, end to end. Run from anywhere:  pwsh tools\pipeline-cache-test.ps1
 # Its own cache folder. Off screen on the fixture world: a first start writes the file; a second reads it, says so, and does not
 # write it; a file cut short still starts and is replaced; a cache folder that can't be made, and a file that can't be replaced,
 # still start. Then a window kept off the screen: with no file it shows that Pegasus is starting, with one it does not.
 # Prints the time from each program's start to "arrival: opened", and PASS or FAIL; exit 0 only if all passed.
-# PEGASUS_MUTANT=pipelines-unkept (the file is never given to the device) must fail it.
+# Also: reading the file counts as using it, and over the cache's size limit an old pipeline file goes and this run's stays.
+# PEGASUS_MUTANT=pipelines-unkept (the file is never given to the device), =pipelines-untouched (a read is not a use) and
+# =cache-ignore-holds must each fail it.
 param([switch]$DriverCacheOff)   # __GL_SHADER_DISK_CACHE=0 for these runs: NVIDIA's own cache does not answer first
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path $here 'testenv.ps1')
@@ -47,13 +49,30 @@ Check 'a first start writes one file' ($files.Count -eq 1 -and $files[0].Length 
 if ($files.Count -ne 1) { Write-Output "FAIL: no file to go on with"; Write-Output $a.text; exit 1 }
 $file = $files[0].FullName
 $size = $files[0].Length
-$stamp = $files[0].LastWriteTimeUtc
+# A write makes a new file in the old one's place (another file ID); a read only sets the file's time, which eviction goes by
+function FileId($path) { (fsutil file queryfileid $path) -join '' }
+$id = FileId $file
+(Get-Item $file).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-2)
 
 $b = Start-Once 'second start'
 Say 'with the file' $b
 Check 'a second start reads the file and says so' ((Fine $b) -and $b.line -match "read $size bytes;")
 $again = Get-Item $file
-Check 'a second start, adding nothing, does not write it' ($again.LastWriteTimeUtc -eq $stamp -and $again.Length -eq $size)
+Check 'a second start, adding nothing, does not write it' ((FileId $file) -eq $id -and $again.Length -eq $size)
+Check 'reading the file counts as using it: its time is new' ($again.LastWriteTimeUtc -gt [DateTime]::UtcNow.AddHours(-1))
+
+# The cache's size limit: an old driver's file that takes the folder over it goes, and this run's own stays. The other file is
+# dated tomorrow, so this run's own is the least recently used and would go first if the Loader did not hold it
+$other = Join-Path $cache "pipelines-$('0' * 48).bin"
+$big = [IO.File]::Create($other)
+$big.SetLength(600MB)
+$big.Close()
+(Get-Item $other).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(1)
+$h = Start-Once 'a folder over its limit'
+Check 'a folder over its limit: an old pipeline file goes' ((Fine $h) -and -not (Test-Path $other))
+Check 'and the one in use stays' ((Test-Path $file) -and (FileId $file) -eq $id)
+Remove-Item $other -Force -ErrorAction SilentlyContinue
+if (-not (Test-Path $file)) { $null = Start-Once 'writing it again' }
 
 $bytes = [IO.File]::ReadAllBytes($file)
 [IO.File]::WriteAllBytes($file, $bytes[0..([int]($bytes.Length / 2))])
