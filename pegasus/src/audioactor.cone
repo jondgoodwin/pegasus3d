@@ -1,11 +1,15 @@
 // Audio (W155): the sound the person hears, on its own clock, never waiting for Sim, the Loader or a world's code
-// (`pegasus\doc\actors\audio.md`). It takes four things, by the kinds of `messages.cone`'s Row 8 and Row 2:
-//   snapshot(Published)  the newest snapshot, a latest value: where the parts (the emitters) are
+// (`pegasus\doc\actors\audio.md`). It takes five things, by the kinds of `messages.cone`'s Row 8 and Row 2:
+//   snapshot(Published)  the newest snapshot of a world, a latest value: where the parts (the emitters) are
 //   sample(SampleContent) a sound the Loader decoded, moved here
 //   playOn(key, part)    "play sound S on part P", an event from Sim
-//   and the head as Render drew it, a latest value it reads itself (the listener)
-// and puts them into `AudioMix` (audiocore.cone), whose commands go to the mixer in a lock-free ring:
-//   AUDIO_DEVICE   the speakers: audiodevice's feeder thread renders on its own buffer clock and pushes to the device
+//   zoneGone(zone)       Player's word that a world is left: its sounds go
+//   and the frame as Render drew it, a latest value it reads itself: the listener, which world the picture shows and how bright
+// and puts them into `AudioMix` (audiocore.cone), whose commands go to the mixer in a lock-free ring. The first three are zone
+// 0's; a later zone's Sim and Loader send theirs through `ZoneAudio` (zonesinks.cone), which calls the `zone...` ones. Audio
+// makes no decision of its own about which world is heard: it follows the drawn frame.
+//   AUDIO_DEVICE   the speakers: audiodevice's feeder thread renders on its own buffer clock and pushes to the device; in the
+//                  headset (--xr), the headset's own device, found by its name
 //   AUDIO_OFFLINE  no device (an automated run, or no device on the machine): the mixer is rendered here, a wall-clock's worth a
 //                  tick, to nowhere (a null device), so a run counts what it would have played; with PEGASUS_AUDIO_WAV=FILE the mix
 //                  is kept and written to FILE (a 16-bit stereo WAV) at stop
@@ -22,12 +26,83 @@ pub const AUDIO_SILENT = 0u32;
 pub const AUDIO_DEVICE = 1u32;
 pub const AUDIO_OFFLINE = 2u32;
 
+// Whether 'name' holds 'want' in any place, ignoring the case of ASCII letters
+fn holdsFold(name: &str, want: &str) bool {
+  let n: &Array[u8] = name;
+  let w: &Array[u8] = want;
+  if w.len == 0usize { return false; }
+  var i = 0usize;
+  while i + w.len <= n.len {
+    var j = 0usize;
+    while j < w.len {
+      var a = n[i + j];
+      var b = w[j];
+      if a >= 65u8 && a <= 90u8 { a = a + 32u8; }
+      if b >= 65u8 && b <= 90u8 { b = b + 32u8; }
+      if a != b { break; }
+      j = j + 1usize;
+    }
+    if j == w.len { return true; }
+    i = i + 1usize;
+  }
+  false
+}
+
+// The headset's own speakers among the playback devices 'names': the first whose name holds Oculus, Quest, Rift or Meta (or
+// 'pick' instead, when it says anything), ignoring case, as the island's browser chooses. `names.len()` when none does
+fn headsetChoice(names: &List[String], pick: &str) usize {
+  var i = 0usize;
+  while i < names.len() {
+    let name = names[i].view();
+    let found = if pick.len > 0usize { holdsFold(name, pick) }
+      else { holdsFold(name, "Oculus") || holdsFold(name, "Quest") || holdsFold(name, "Rift") || holdsFold(name, "Meta") };
+    if found { return i; }
+    i = i + 1usize;
+  }
+  names.len()
+}
+
+// Opens the speakers: in the headset (`xr`), its own device where one is found, else the default one; says which
+fn openSpeakers(xr: bool) Result[audiodevice.Started, audiodevice.DeviceError] {
+  if !xr { return audiodevice.Device.start(AU_RATE, AU_VOICES, AU_AHEAD_MS); }
+  let names = audiodevice.playbackNames();
+  let pick = envText("PEGASUS_XR_AUDIO_DEVICE");
+  let k = headsetChoice(&names, pick.view());
+  var got: Result[audiodevice.Started, audiodevice.DeviceError];
+  if k < names.len() {
+    var wants = List[String]();
+    wants.push(names[k].clone());
+    got = audiodevice.Device.startOn(&wants, AU_RATE, AU_VOICES, AU_AHEAD_MS);
+  } else {
+    var line = String();
+    line <- "audio: no playback device has the headset's name; devices seen:";
+    var i = 0usize;
+    while i < names.len() { line <- " \"", names[i].view(), "\""; i = i + 1usize; }
+    if names.len() == 0usize { line <- " none"; }
+    line <- "\n";
+    printStr(line.view());
+    got = audiodevice.Device.start(AU_RATE, AU_VOICES, AU_AHEAD_MS);
+  }
+  match &got {
+    case let Ok(s) {
+      var line = String();
+      match &s.deviceName {
+        case let Some(name) { line <- "audio: the headset's device, \"", name.view(), "\"\n"; }
+        case is None { line <- "audio: the default device\n"; }
+      }
+      printStr(line.view());
+    }
+    case is Err {}
+  }
+  got
+}
+
 actor Audio {
   mode: u32;
   mix: AudioMix;
   engine: Engine;                     // offline: the mixer rendered here (otherwise never used)
   started: Option[audiodevice.Started];
-  drawn: StateReader[DrawnFrame];     // the head as drawn: the listener
+  drawn: StateReader[DrawnFrame];     // the frame as drawn: the listener, the world shown, how bright
   scratch: List[f32];
   owed: f64;                          // offline: frames of the time passed not yet rendered (the fraction)
   frames: u64;                        // offline: frames rendered
@@ -37,15 +112,18 @@ actor Audio {
   learned: u32;
   wavFile: String;                    // offline: PEGASUS_AUDIO_WAV, the file the mix is written to at stop ("" for none)
   kept: List[f32];                    // ... and the mix kept for it
+  turnedTo: u32;                      // the zone last said to be heard
+  dimmed: f32;                        // the darkest the picture has been since it was last as it is (1: it has not dimmed)
+  saidLeft: u32;                      // the sounds said to have left the mixer's table
 
-  fn init(self: &new, mode: u32, drawn: StateReader[DrawnFrame], ignorePose: bool) {
+  fn init(self: &new, mode: u32, drawn: StateReader[DrawnFrame], ignorePose: bool, xr: bool) {
     var m = mode;
     var c: Control;
     var rx: Receiver[Cmd];
     c, rx = commandQueue(if mode == AUDIO_OFFLINE { 1024u64 } else { 8u64 });
     var st = None[audiodevice.Started];
     if mode == AUDIO_DEVICE {
-      match audiodevice.Device.start(AU_RATE, AU_VOICES, AU_AHEAD_MS) {
+      match openSpeakers(xr) {
         case var Ok(s) {
           c <-> s.control;            // the device's control is ours to drive; the dummy takes its place
           print <- "audio: device opened ("; print <- AU_RATE; print <- " Hz, "; print <- AU_VOICES; print <- " voices, ";
@@ -56,28 +134,44 @@ actor Audio {
       }
       if m == AUDIO_OFFLINE { c, rx = commandQueue(1024u64); }
     }
-    *self = Self(m, AudioMix.make(c, ignorePose), Engine.make(f32.from(AU_RATE), usize.from(AU_VOICES), rx), st, drawn, List[f32](),
-      0.0, 0u64, 0., false, 0u64, 0u32, String(), List[f32]());
+    var mixer = AudioMix.make(c, ignorePose);
+    mixer.anyWorld = mutantIs("sound-any-world");
+    mixer.inStep = mutantIs("sound-in-step");
+    *self = Self(m, mixer, Engine.make(f32.from(AU_RATE), usize.from(AU_VOICES), rx), st, drawn, List[f32](),
+      0.0, 0u64, 0., false, 0u64, 0u32, String(), List[f32](), NO_DRAWN_ZONE, 1., 0u32);
     let out = libc.getenv("PEGASUS_AUDIO_WAV");
     if m == AUDIO_OFFLINE && (out as usize) != 0usize { wavFile = String.fromCStr(cstr.fromPtr(out)); }
   }
 
   // Sim -> Audio (latest): where the parts are
-  pub async fn snapshot(self, s: Published) {
+  pub async fn snapshot(self, s: Published) { self.takeSnapshot(0u32, s); }
+  pub async fn zoneSnapshot(self, zone: u32, s: Published) { self.takeSnapshot(zone, s); }
+
+  fn takeSnapshot(self: &uni, zone: u32, s: Published) {
     snapshots = snapshots + 1u64;
-    if mode != AUDIO_SILENT { mix.snapshot(s); }
+    if mode != AUDIO_SILENT { mix.snapshot(zone, s); }
   }
 
   // Loader -> Audio (move): a sound decoded
-  pub async fn sample(self, c: SampleContent) {
+  pub async fn sample(self, c: SampleContent) { self.takeSample(0u32, c); }
+  pub async fn zoneSample(self, zone: u32, c: SampleContent) { self.takeSample(zone, c); }
+
+  fn takeSample(self: &uni, zone: u32, c: SampleContent) {
     learned = learned + 1u32;
-    if mode != AUDIO_SILENT { mix.learn(c); }
+    if mode != AUDIO_SILENT { mix.learn(zone, c); }
   }
 
   // Sim -> Audio (event): play sound 'key' on part 'part'
   pub async fn playOn(self, key: ContentKey, part: PartId) {
-    if mode == AUDIO_SILENT { return; }
-    _ = mix.playOn(key, part);
+    if mode != AUDIO_SILENT { _ = mix.playOn(0u32, key, part); }
+  }
+  pub async fn zonePlayOn(self, zone: u32, key: ContentKey, part: PartId) {
+    if mode != AUDIO_SILENT { _ = mix.playOn(zone, key, part); }
+  }
+
+  // Player -> Audio (event): the world of zone 'zone' is left
+  pub async fn zoneGone(self, zone: u32) {
+    if mode != AUDIO_SILENT { mix.zoneGone(zone); }
   }
 
   // Audio's own clock: the listener follows the head as drawn, the voices follow their parts, and offline the mixer is rendered
@@ -99,10 +193,43 @@ actor Audio {
 
   fn tick(self: &uni, dt: f64) {
     if mode == AUDIO_SILENT { return; }
-    let d = drawn.newest();
+    let d = drawn.newest();               // one frame says where the listener is, which world is heard and how loudly
+    mix.see(d.zone, d.shown);
     mix.listen(d.eye, d.yaw, d.pitch);
     mix.follow(dt);
+    self.tell(d.zone, d.shown);
     if mode == AUDIO_OFFLINE { self.renderFor(dt); }
+  }
+
+  // The lines that say what is heard, each made whole and printed at once (the tests read them)
+  fn tell(self: &uni, zone: u32, shown: f32) {
+    if zone != turnedTo && zone != NO_DRAWN_ZONE {
+      turnedTo = zone;
+      var line = String();
+      line <- "audio: the sound turns to zone ", u64.from(zone), "; ", u64.from(mix.tableSounds()), " sounds in the mixer\n";
+      printStr(line.view());
+    }
+    var i = 0usize;
+    while i < mix.started.len() {
+      var line = String();
+      line <- "audio: zone ", u64.from(turnedTo), " hears sound ", *mix.started[i], "\n";
+      printStr(line.view());
+      i = i + 1usize;
+    }
+    mix.started.clear();
+    if mix.left != saidLeft {
+      var line = String();
+      line <- "audio: ", u64.from(mix.left - saidLeft), " sounds left the mixer; ", u64.from(mix.tableSounds()), " in it\n";
+      printStr(line.view());
+      saidLeft = mix.left;
+    }
+    if shown < dimmed { dimmed = shown; }
+    if shown >= 1. && dimmed < 1. {
+      var line = String();
+      line <- "audio: the mix fell to ", dimmed, " with the picture and is back\n";
+      printStr(line.view());
+      dimmed = 1.;
+    }
   }
 
   fn renderFor(self: &uni, dt: f64) {
