@@ -104,9 +104,10 @@ Check 'places, in the headset: the script ran to its end with the menu closed' (
 Test-Pick $h 'places, in the headset'
 if ($Mutants) {
   $l = $r['menu-places-mutant'].Log
-  Check 'places, by the mouse: with place-pick-dead nobody jumps' ((Lines $l 'browser: menu Waypoints').Count -ge 1 -and (Lines $l '^player: jumped').Count -eq 0)
+  Check 'places, by the mouse: with place-pick-dead the page opens, the row is pressed and nobody jumps' ((Lines $l 'browser: menu Waypoints').Count -ge 1 -and (Lines $l '^player: jumped').Count -eq 0 -and (Lines $l '^drive: FAILED: the log never held: player: jumped').Count -eq 1)
   $l = Invoke-Headset 'places-xr-mutant' 'place-pick-dead'
-  Check 'places, in the headset: with place-pick-dead nobody jumps and the menu stays' ((Lines $l '^player: jumped').Count -eq 0 -and (Lines $l 'xrsim: FAILED').Count -ge 1)
+  # the one failure must be the script's last line: the page opened, the beam found the second place, and the menu stayed open
+  Check 'places, in the headset: with place-pick-dead nobody jumps and the menu stays' ((Lines $l 'browser: menu Waypoints').Count -ge 1 -and (Lines $l '^player: jumped').Count -eq 0 -and (Lines $l '^xrsim: FAIL closed').Count -eq 1 -and (Lines $l '^xrsim: FAILED \(1\)').Count -eq 1)
 }
 
 $m = Modes $r['menu-build'].Log
