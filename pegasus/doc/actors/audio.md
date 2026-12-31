@@ -16,6 +16,9 @@ The kinds of handshake are those of [Messages](messages.md); the proposed kinds 
 
 - **Player** ([Player](player.md)).
   - In: which avatar the person inhabits, so Audio places the listener for 3-D sound ([The person](../design/person.md)).
+  - In: that a scene is left (`zoneGone`), so its sounds go.
+- **Render** ([Render](render.md)).
+  - In: the frame as drawn, the latest value: the head (the listener), the scene it shows and how brightly. Audio hears that scene and no other, and decides none of this itself.
 - **Sim** ([Sim](sim.md)).
   - In: the newest snapshot Sim publishes after each step, which never changes after publishing; emitters are parts in it ([Sim](sim.md)). Audio runs on its own buffer clock and never holds a buffer back for Sim.
 - **Loader** ([Loader](loader.md)).
@@ -52,7 +55,6 @@ These are proposed settlements, not decided design.
 - **Where Audio runs.** Proposed: on the person's machine only; a server has no Audio. Recommended: yes.
 - **How Audio spreads its work.** Proposed: a thread of its own at high priority, small and always ready; the mixer's render never allocates and never locks, and shares a single-producer queue of plain-data commands with the rest of the program, where a full queue refuses a command and counts it; mixing a few dozen sounds is light work. Recommended: this, as the packages are built.
 - **What the mixer holds.** Proposed: voices, buses, fades, the choice of which voice to drop when there are too many, and the listener's state. Recommended: this.
-- **Whether Audio reads the published head pose.** Proposed: Audio reads the head pose as drawn as the listener's pose, the latest value Render publishes, which Render's note names for Player and Sim only ([Render](render.md)). Recommended: yes.
 - **Sound from the Loader.** Proposed: the Loader sends decoded sound as bulk; sounds that are recipes, not files (wind, a brook, footsteps), are made by Audio's own synthesis. Recommended: this.
 - **Who owns the microphone.** Proposed: Audio owns the device and Player decides who hears it. Reason: capture runs on the audio buffer's clock, and echo cancellation needs the signal being played; every platform separates the device from the permission. Recommended: this. The stream goes to Player (bulk, on Audio's clock), which passes it only to those allowed.
 - **Occlusion.** Sound blocked by geometry needs a number the mixer takes, and the geometry is Sim's collision shapes. Options: Sim sets occlusion per emitter in the snapshot; or Audio reads the immutable shapes. No source recommends.
