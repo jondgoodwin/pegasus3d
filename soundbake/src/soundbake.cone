@@ -1,0 +1,317 @@
+//! Sound made once: a small graph of blocks in, a wave out. A steady graph gives 20 seconds that loop with no
+//! join; a struck graph gives one strike. There is no device and no script here: a caller writes the graph,
+//! asks [`problemOf`] whether it can be made, and calls [`bakeSound`].
+//!
+//! A graph is a flat list of blocks. Each constructor adds one block and returns its index, so an input is
+//! always made before the block that uses it; the last block made is the result.
+//!
+//! ```cone
+//! mod hello;
+//! import collections use *;
+//! import soundbake use *;
+//!
+//! fn main() i32 {
+//!   var graph = SoundGraph.make();
+//!   let rumble = graph.lowPass(graph.deep(), 160.);
+//!   let hiss = graph.product(graph.highPass(graph.white(), 5000.), graph.level(0.03));
+//!   graph.sum(rumble, hiss);
+//!   if problemOf(&graph).len() > 0usize { return 1i32; }
+//!   let wave = bakeSound(&graph, 0u32);
+//!   if wave.samples.len() == SOUND_LOOP_SAMPLES { 0i32 } else { 1i32 }
+//! }
+//! ```
+//!
+//! # What it has
+//!
+//! - [`SoundGraph`]: the blocks `white`, `soft`, `deep`, `lowPass`, `bandPass`, `highPass`, `wavering`, `tone`,
+//!   `struck`, `atRandom`, `level`, `sum` and `product`; `curve`, and `lowPassMoving`, `bandPassMoving`,
+//!   `highPassMoving` and `toneMoving` for a pitch that moves.
+//! - [`problemOf`], [`workOf`], [`keyOf`] and [`isStruck`]: what can be said about a graph without making it.
+//! - [`bakeSound`] and [`BakedSound`]: the wave; [`addAround`]: a strike added into a loop.
+
+// The files:
+//
+//   soundbake.cone  the limits, the graph and its constructors
+//   checks.cone     what is known of a graph before making anything
+//   bake.cone       making the wave
+
+mod soundbake;
+
+import libc;
+import collections use *;
+import audiomixer use *;
+
+/// Samples a second in every wave made here.
+pub const SOUND_RATE: u32 = 48000u32;
+/// The samples of a steady sound's loop: 20 seconds.
+pub const SOUND_LOOP_SAMPLES: usize = 960000usize;
+/// Part of [`keyOf`]: raised when the same graph would give another wave.
+pub const SOUND_BAKE_VERSION: u32 = 1u32;
+/// What a ringing tone's `loudness:` of 1 is multiplied by.
+pub const STRIKE_GAIN: f32 = 14.;
+
+// The limits, all first guesses
+
+/// The most strikes a second `atRandom` makes; a larger number is cut.
+pub const SOUND_MAX_PER_SECOND: f32 = 200.;
+/// The longest `for:`, `rings:` and `lasts:`, in seconds; a larger number is cut.
+pub const SOUND_MAX_SECONDS: f32 = 10.;
+/// The most blocks in a graph.
+pub const SOUND_MAX_NODES: usize = 64usize;
+/// The most tones in one strike.
+pub const SOUND_MAX_TONES: usize = 16usize;
+/// The most points in one curve.
+pub const SOUND_MAX_POINTS: usize = 32usize;
+/// The most work a graph may ask for, counted as samples made (see [`workOf`]).
+pub const SOUND_MAX_WORK: u64 = 400000000u64;
+/// How often, in samples, a moving pitch is read.
+pub const SOUND_PITCH_STEP: usize = 32usize;
+
+// The seconds of a loop, and how much of the loop's end a filter or a noise runs over before its start
+const LOOP_SECONDS: f32 = 20.;
+const WARM: usize = 24000usize;
+
+// What a block is
+const NODE_WHITE: u32 = 0u32;
+const NODE_SOFT: u32 = 1u32;
+const NODE_DEEP: u32 = 2u32;
+const NODE_LOW: u32 = 3u32;
+const NODE_BAND: u32 = 4u32;
+const NODE_HIGH: u32 = 5u32;
+const NODE_WAVERING: u32 = 6u32;
+const NODE_TONE: u32 = 7u32;
+const NODE_STRUCK: u32 = 8u32;
+const NODE_RANDOM: u32 = 9u32;
+const NODE_LEVEL: u32 = 10u32;
+const NODE_SUM: u32 = 11u32;
+const NODE_PRODUCT: u32 = 12u32;
+const NODE_CURVE: u32 = 13u32;
+
+// How a block's wave behaves
+const FORM_FLAT: u32 = 0u32;         // a constant
+const FORM_STRUCK: u32 = 1u32;       // a strike
+const FORM_STEADY: u32 = 2u32;       // a sound that goes on
+const FORM_TONE: u32 = 3u32;         // a ringing tone, heard only when struck
+const FORM_CURVE: u32 = 4u32;        // read only as a pitch
+
+/// One block of a graph, of a fixed size. Made only by [`SoundGraph`]'s constructors.
+pub struct SoundNode {
+  kind: u32;
+  count: u32;                    // inputs given, which may be more than are kept
+  inputs: Array[u32, 16];
+  lo: f32;                       // a frequency, a level, or the low end of a range
+  hi: f32;
+  rate: f32;                     // points or strikes a second; a curve's count of points
+  time: f32;                     // `for:` or `rings:`, in seconds
+  loud: f32;                     // a tone's loudness
+  width: f32;                    // a band pass's width in Hz; 0 for Q 0.7
+  held: f32;                     // a tone's `lasts:`, in seconds; 0 for a ringing one
+  first: u32;                    // a curve's first point in the graph's points
+}
+
+fn blankInputs() Array[u32, 16] {
+  [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+}
+
+/// A recipe's blocks in the order they were made; the last is the result.
+pub struct SoundGraph {
+  nodes: List[SoundNode];
+  points: List[f32];             // every curve's points: time, value, slope
+  /// What the constructors cut to a limit, one sentence each, for the author.
+  pub notes: List[String];
+
+  /// A graph with no blocks yet.
+  pub fn make() SoundGraph { SoundGraph(List[SoundNode](), List[f32](), List[String]()) }
+
+  /// How many blocks the graph has.
+  pub fn size(self: &) usize { nodes.len() }
+
+  fn add(self: &uni, kind: u32, lo: f32, hi: f32, rate: f32, time: f32, loud: f32) u32 {
+    nodes.push(SoundNode(kind, 0u32, blankInputs(), lo, hi, rate, time, loud, 0., 0., 0u32));
+    u32.from(nodes.len() - 1usize)
+  }
+
+  fn link(self: &uni, at: u32, input: u32) {
+    var n = *nodes[usize.from(at)];
+    if n.count < 16u32 { n.inputs[usize.from(n.count)] = input; }
+    n.count = n.count + 1u32;
+    nodes.set(usize.from(at), n);
+  }
+
+  fn setExtra(self: &uni, at: u32, width: f32, held: f32) {
+    var n = *nodes[usize.from(at)];
+    n.width = width;
+    n.held = held;
+    nodes.set(usize.from(at), n);
+  }
+
+  fn cut(self: &uni, value: f32, most: f32, what: &str) f32 {
+    if value <= most { return value; }
+    var s = String();
+    s <- what, " is at most ", most, ": ", value, " was cut to ", most;
+    notes.push(s);
+    most
+  }
+
+  /// White noise, -1 to 1 (`noise.white`).
+  pub fn white(self: &uni) u32 { self.add(NODE_WHITE, 0., 0., 0., 0., 0.) }
+  /// Pink noise (`noise.soft`).
+  pub fn soft(self: &uni) u32 { self.add(NODE_SOFT, 0., 0., 0., 0., 0.) }
+  /// Brown noise (`noise.deep`).
+  pub fn deep(self: &uni) u32 { self.add(NODE_DEEP, 0., 0., 0., 0., 0.) }
+
+  /// `x` with what is above `freq` Hz taken away.
+  pub fn lowPass(self: &uni, x: u32, freq: f32) u32 {
+    let at = self.add(NODE_LOW, freq, freq, 0., 0., 0.);
+    self.link(at, x);
+    at
+  }
+
+  /// `x` around `freq` Hz alone, `width` Hz of it (Q = freq / width); a width of 0 gives Q 0.7.
+  pub fn bandPass(self: &uni, x: u32, freq: f32, width: f32 = 0.) u32 {
+    let at = self.add(NODE_BAND, freq, freq, 0., 0., 0.);
+    self.link(at, x);
+    self.setExtra(at, width, 0.);
+    at
+  }
+
+  /// `x` with what is below `freq` Hz taken away.
+  pub fn highPass(self: &uni, x: u32, freq: f32) u32 {
+    let at = self.add(NODE_HIGH, freq, freq, 0., 0., 0.);
+    self.link(at, x);
+    at
+  }
+
+  /// [`lowPass`](SoundGraph.lowPass) at a moving pitch: `pitch` is a `wavering` or a `curve` block.
+  pub fn lowPassMoving(self: &uni, x: u32, pitch: u32) u32 {
+    let at = self.lowPass(x, 0.);
+    self.link(at, pitch);
+    at
+  }
+
+  /// [`bandPass`](SoundGraph.bandPass) at a moving pitch: `pitch` is a `wavering` or a `curve` block.
+  pub fn bandPassMoving(self: &uni, x: u32, pitch: u32, width: f32 = 0.) u32 {
+    let at = self.bandPass(x, 0., width);
+    self.link(at, pitch);
+    at
+  }
+
+  /// [`highPass`](SoundGraph.highPass) at a moving pitch: `pitch` is a `wavering` or a `curve` block.
+  pub fn highPassMoving(self: &uni, x: u32, pitch: u32) u32 {
+    let at = self.highPass(x, 0.);
+    self.link(at, pitch);
+    at
+  }
+
+  /// A level that wanders between `lo` and `hi`, `speed` new points a second, joined smoothly.
+  pub fn wavering(self: &uni, lo: f32, hi: f32, speed: f32) u32 {
+    self.add(NODE_WAVERING, lo, hi, speed, 0., 0.)
+  }
+
+  /// A value over time, read only as a pitch: `values[i]` Hz at `times[i]` seconds from the strike's start,
+  /// joined as ConeScript's `curve` joins them (a smooth line that never goes past a point's value), holding
+  /// the first value before and the last after. Times must rise.
+  pub fn curve(self: &uni, times: &Array[f32], values: &Array[f32]) u32 {
+    let at = self.add(NODE_CURVE, 0., 0., 0., 0., 0.);
+    let first = u32.from(points.len() / 3usize);
+    let n = if times.len < values.len { times.len } else { values.len };
+    var i = 0usize;
+    while i < n {
+      // the slope: flat at the ends and where the value turns, else Fritsch and Butland's weighted mean
+      var slope = 0.f;
+      if i > 0usize && i + 1usize < n {
+        let h0 = times[i] - times[i - 1usize];
+        let h1 = times[i + 1usize] - times[i];
+        let d0 = (values[i] - values[i - 1usize]) / h0;
+        let d1 = (values[i + 1usize] - values[i]) / h1;
+        if d0 * d1 > 0. {
+          let w0 = 2. * h1 + h0;
+          let w1 = h1 + 2. * h0;
+          slope = (w0 + w1) / (w0 / d0 + w1 / d1);
+        }
+      }
+      points.push(times[i]);
+      points.push(values[i]);
+      points.push(slope);
+      i = i + 1usize;
+    }
+    var node = *nodes[usize.from(at)];
+    node.first = first;
+    node.rate = f32.from(u32.from(n));
+    nodes.set(usize.from(at), node);
+    at
+  }
+
+  /// A tone. With `rings` it is heard only as an input of [`struck`](SoundGraph.struck): its pitch drawn
+  /// between `lo` and `hi` Hz once a strike, falling by 60 dB in `rings` seconds. With `lasts` (and `rings` 0)
+  /// it is held for that long, and is a strike by itself.
+  pub fn tone(self: &uni, lo: f32, hi: f32, rings: f32, loudness: f32, lasts: f32 = 0.) u32 {
+    let t = self.cut(rings, SOUND_MAX_SECONDS, "tone(rings:), in seconds,");
+    let h = self.cut(lasts, SOUND_MAX_SECONDS, "tone(lasts:), in seconds,");
+    let at = self.add(NODE_TONE, lo, hi, 0., t, loudness);
+    self.setExtra(at, 0., h);
+    at
+  }
+
+  /// [`tone`](SoundGraph.tone) at a moving pitch: `pitch` is a `wavering` or a `curve` block.
+  pub fn toneMoving(self: &uni, pitch: u32, rings: f32, loudness: f32, lasts: f32 = 0.) u32 {
+    let at = self.tone(0., 0., rings, loudness, lasts);
+    self.link(at, pitch);
+    at
+  }
+
+  /// White noise for `dur` seconds through each of `tones`, summed.
+  pub fn struck(self: &uni, dur: f32, tones: &Array[u32]) u32 {
+    let t = self.cut(dur, SOUND_MAX_SECONDS, "struck(for:), in seconds,");
+    let at = self.add(NODE_STRUCK, 0., 0., 0., t, 0.);
+    var i = 0usize;
+    while i < tones.len { self.link(at, tones[i]); i = i + 1usize; }
+    at
+  }
+
+  /// Fresh strikes of `x` at random moments, `perSecond` of them a second, each as loud as a number drawn
+  /// between `lo` and `hi`: many small, few loud.
+  pub fn atRandom(self: &uni, x: u32, perSecond: f32, lo: f32, hi: f32) u32 {
+    let r = self.cut(perSecond, SOUND_MAX_PER_SECOND, "atRandom(perSecond:)");
+    let at = self.add(NODE_RANDOM, lo, hi, r, 0., 0.);
+    self.link(at, x);
+    at
+  }
+
+  /// A plain number.
+  pub fn level(self: &uni, value: f32) u32 { self.add(NODE_LEVEL, value, value, 0., 0., 0.) }
+
+  /// `a + b`, sample by sample.
+  pub fn sum(self: &uni, a: u32, b: u32) u32 {
+    let at = self.add(NODE_SUM, 0., 0., 0., 0., 0.);
+    self.link(at, a);
+    self.link(at, b);
+    at
+  }
+
+  /// `a * b`, sample by sample.
+  pub fn product(self: &uni, a: u32, b: u32) u32 {
+    let at = self.add(NODE_PRODUCT, 0., 0., 0., 0., 0.);
+    self.link(at, a);
+    self.link(at, b);
+    at
+  }
+}
+
+fn nodeAt(graph: &SoundGraph, i: usize) SoundNode { *graph.nodes[i] }
+
+fn isFilter(kind: u32) bool { kind == NODE_LOW || kind == NODE_BAND || kind == NODE_HIGH }
+
+// The place among a block's inputs of its moving pitch, or 16 when it has none
+fn pitchInput(n: SoundNode) usize {
+  if isFilter(n.kind) && n.count > 1u32 { return 1usize; }
+  if n.kind == NODE_TONE && n.count > 0u32 { return 0usize; }
+  16usize
+}
+
+// How many of a block's inputs are waves read to make its own (atRandom and struck make their own)
+fn waveInputs(n: SoundNode) usize {
+  if isFilter(n.kind) { return 1usize; }
+  if n.kind == NODE_SUM || n.kind == NODE_PRODUCT { return 2usize; }
+  0usize
+}

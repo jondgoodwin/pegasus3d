@@ -1,0 +1,544 @@
+// ======== Making the wave ========
+//
+// A whole buffer is made for one block at a time. A steady block's buffer is a circle of 20 s: what runs off
+// its end belongs at its start, so there is no join. Buffers are lent from a pool and given back when their
+// last reader is done.
+
+/// How many takes a struck sound has: 0 to 3.
+pub const SOUND_TAKES: u32 = 4u32;
+
+// How far a take's tones and its whole level stray from take 0, within 3% and 10%
+const TAKE_PITCH: f32 = 0.025;
+const TAKE_LEVEL: f32 = 0.08;
+
+/// A wave made from a graph: mono, [`SOUND_RATE`] samples a second.
+pub struct BakedSound {
+  /// The samples, within -1 to 1; a steady sound's last runs on into its first.
+  pub samples: List[f32];
+  /// 1, or the peak the wave was divided by to bring it within -1 to 1.
+  pub scaledBy: f32;
+  /// The most bytes of sample buffers held while it was made.
+  pub peakBytes: usize;
+}
+
+// Every buffer of one bake: those lent to a block, by the block's place, and those given back
+struct Pool {
+  held: List[List[f32]];       // one a block, empty while it has none
+  spare: List[List[f32]];
+  bytes: usize;                // of every buffer made
+
+  fn make(blocks: usize) Pool {
+    var held = List[List[f32]].withCapacity(blocks);
+    var i = 0usize;
+    while i < blocks { held.push(List[f32]()); i = i + 1usize; }
+    Pool(held, List[List[f32]](), 0usize)
+  }
+
+  // A buffer of 'n' zeros, a spare one when one is large enough
+  fn lend(self: &uni, n: usize) List[f32] {
+    var at = 0usize;
+    var found = false;
+    var i = 0usize;
+    while i < spare.len() && !found {
+      if spare[i].capacity() >= n { at = i; found = true; }
+      i = i + 1usize;
+    }
+    var b = List[f32]();
+    if found {
+      spare.swap(at, spare.len() - 1usize);
+      match spare.pop() { case let Some(s) { b = s; } case None {} }
+      b.clear();
+    } else {
+      b = List[f32].withCapacity(n);
+      bytes = bytes + n * 4usize;
+    }
+    var j = 0usize;
+    while j < n { b.push(0.); j = j + 1usize; }
+    b
+  }
+
+  fn take(self: &uni, i: usize) List[f32] {
+    held.push(List[f32]());
+    held.swap(i, held.len() - 1usize);
+    var b = List[f32]();
+    match held.pop() { case let Some(s) { b = s; } case None {} }
+    b
+  }
+
+  fn put(self: &uni, i: usize, b: List[f32]) { held.set(i, b); }
+
+  fn giveBack(self: &uni, i: usize) {
+    let b = self.take(i);
+    if b.capacity() > 0usize { spare.push(b); }
+  }
+}
+
+// Where a strike's seeds and drawn pitches come from
+struct Strike {
+  take: u32;                   // 0 to 3
+  number: u32;                 // which strike of atRandom; 0 outside it
+  fixedPitch: bool;            // a struck result: every take draws the same pitches, then strays a little
+}
+
+// A seed for block 'at' in take 'take', 'number' apart from its others
+fn seedOf(at: usize, take: u32, number: u32) u32 {
+  var h = u32.from(at) * 2654435761u32 + take * 2246822507u32 + number * 3266489909u32 + 374761393u32;
+  h = (h ^ (h >> 16u32)) * 2146121005u32;
+  h = (h ^ (h >> 13u32)) * 3266489909u32;
+  h ^ (h >> 16u32)
+}
+
+// The take's small stray of a pitch, by the block it belongs to; 1 for take 0 and inside atRandom
+fn strayOf(at: usize, how: Strike) f32 {
+  if !how.fixedPitch || how.take == 0u32 { return 1.; }
+  var stray = Rng.seeded(seedOf(at, how.take, 101u32));
+  1. + TAKE_PITCH * stray.signed()
+}
+
+// -------- noise, wavering and curves --------
+
+fn noiseBlock(kind: u32, seed: u32, out: &uni Array[f32]) {
+  let n = out.len;
+  var i = 0usize;
+  if kind == NODE_WHITE {
+    var rng = Rng.seeded(seed);
+    while i < n { out[i] = rng.signed(); i = i + 1usize; }
+    return;
+  }
+  // soft and deep first run over the last half second of their own white noise
+  var ahead = Rng.seeded(seed);
+  while i < n - WARM { ahead.nextU32(); i = i + 1usize; }
+  i = 0usize;
+  if kind == NODE_SOFT {
+    var pink = PinkNoise.seeded(seed);
+    pink.rng = ahead;
+    while i < WARM { pink.next(); i = i + 1usize; }
+    pink.rng = Rng.seeded(seed);
+    i = 0usize;
+    while i < n { out[i] = pink.next(); i = i + 1usize; }
+  } else {
+    var brown = BrownNoise.seeded(seed);
+    brown.rng = ahead;
+    while i < WARM { brown.next(); i = i + 1usize; }
+    brown.rng = Rng.seeded(seed);
+    i = 0usize;
+    while i < n { out[i] = brown.next(); i = i + 1usize; }
+  }
+}
+
+// Point 'k' of the wavering seeded 'seed'
+fn wavePoint(seed: u32, k: usize, lo: f32, hi: f32) f32 {
+  var rng = Rng.seeded(seedOf(k, 0u32, seed));
+  rng.range(lo, hi)
+}
+
+// A whole number of points round the loop, at least 4
+fn pointsOf(speed: f32) usize {
+  let p = speed * LOOP_SECONDS;
+  if p >= f32.from(u32.from(SOUND_LOOP_SAMPLES)) { return SOUND_LOOP_SAMPLES; }
+  let n = usize.from(p + 0.5);
+  if n < 4usize { 4usize } else { n }
+}
+
+// A wavering at sample 's' of the loop: 'count' random points round it, joined smoothly, the last to the first
+fn waveringAt(n: SoundNode, seed: u32, count: usize, s: usize) f32 {
+  let t = f64.from(s % SOUND_LOOP_SAMPLES) * f64.from(count) / f64.from(SOUND_LOOP_SAMPLES);
+  var j = usize.from(t);
+  if j >= count { j = count - 1usize; }
+  let u = f32.from(t - f64.from(j));
+  let a = wavePoint(seed, j, n.lo, n.hi);
+  let b = wavePoint(seed, if j + 1usize == count { 0usize } else { j + 1usize }, n.lo, n.hi);
+  a + (b - a) * (u * u * (3. - 2. * u))
+}
+
+fn waveringBlock(n: SoundNode, seed: u32, out: &uni Array[f32]) {
+  let count = pointsOf(n.rate);
+  var i = 0usize;
+  while i < out.len {
+    out[i] = waveringAt(n, seed, count, i);
+    i = i + 1usize;
+  }
+}
+
+// A curve at 't' seconds: Hermite between its points, held before the first and after the last
+fn curveValueAt(graph: &SoundGraph, n: SoundNode, t: f32) f32 {
+  var p = usize.from(n.first) * 3usize;
+  let last = p + (usize.from(n.rate) - 1usize) * 3usize;
+  if t <= *graph.points[p] { return *graph.points[p + 1usize]; }
+  if t >= *graph.points[last] { return *graph.points[last + 1usize]; }
+  while p + 3usize < last && *graph.points[p + 3usize] <= t { p = p + 3usize; }
+  let t0 = *graph.points[p];
+  let h = *graph.points[p + 3usize] - t0;
+  let u = (t - t0) / h;
+  let u2 = u * u;
+  let u3 = u2 * u;
+  *graph.points[p + 1usize] * (2. * u3 - 3. * u2 + 1.) + *graph.points[p + 2usize] * h * (u3 - 2. * u2 + u)
+    + *graph.points[p + 4usize] * (3. * u2 - 2. * u3) + *graph.points[p + 5usize] * h * (u3 - u2)
+}
+
+// The moving pitch block 'at' reads over 'len' samples: its value every SOUND_PITCH_STEP samples, and one past
+fn pitchTrack(graph: &SoundGraph, at: usize, pool: &uni Pool, how: Strike, len: usize) List[f32] {
+  let n = nodeAt(graph, at);
+  let count = len / SOUND_PITCH_STEP + 2usize;
+  var track = pool.lend(count);
+  let seed = seedOf(at, how.take, how.number);
+  let points = if n.kind == NODE_WAVERING { pointsOf(n.rate) } else { 0usize };
+  let stray = strayOf(at, how);
+  var k = 0usize;
+  while k < count {
+    let s = k * SOUND_PITCH_STEP;
+    let v = if n.kind == NODE_WAVERING { waveringAt(n, seed, points, s) }
+            else { curveValueAt(graph, n, f32.from(u32.from(s)) / f32.from(SOUND_RATE)) };
+    track.set(k, v * stray);
+    k = k + 1usize;
+  }
+  track
+}
+
+// -------- filters --------
+
+// A filter over 'x'. Round a loop it first runs over the input's last half second, so that it starts as it
+// ends; a strike starts from silence. Beyond the input's end the input is silent. 'track' is empty for a
+// pitch that stays.
+fn filterBlock(n: SoundNode, x: &Array[f32], loops: bool, track: &Array[f32], out: &uni Array[f32]) {
+  var shape = FILTER_LOWPASS;
+  if n.kind == NODE_HIGH { shape = FILTER_HIGHPASS; }
+  if n.kind == NODE_BAND { shape = FILTER_BANDPASS; }
+  let rate = f32.from(SOUND_RATE);
+  let moving = track.len > 0usize;
+  let first = if moving { track[0usize] } else { n.lo };
+  var q = 0.7071f32;
+  if n.kind == NODE_BAND { q = if n.width > 0. { first / n.width } else { 0.7 }; }
+  var f = Biquad.design(shape, first, q, 0., rate);
+  let len = out.len;
+  var i = 0usize;
+  var warm = if loops { len - WARM } else { len };
+  while warm < len || i < len {
+    var w = warm;
+    if warm >= len { w = i; }
+    if moving && w % SOUND_PITCH_STEP == 0usize {
+      let freq = track[w / SOUND_PITCH_STEP];
+      if n.kind == NODE_BAND && n.width > 0. { q = freq / n.width; }
+      f.retune(Biquad.design(shape, freq, q, 0., rate));
+    }
+    var v = 0.f;
+    if w < x.len { v = x[w]; }
+    let y = f.process(v);
+    if warm < len { warm = warm + 1usize; }
+    else { out[i] = y; i = i + 1usize; }
+  }
+}
+
+// -------- strikes --------
+
+// Tone block 'which', the 'k'th of its strike, added into 'out': a held one as an oscillator, a ringing one as
+// the strike's noise (white for 'burst' samples from 'noiseSeed') through its band pass
+fn toneInto(graph: &SoundGraph, which: usize, k: u32, pool: &uni Pool, how: Strike, noiseSeed: u32, burst: usize,
+    out: &uni Array[f32]) {
+  let tone = nodeAt(graph, which);
+  let rate = f32.from(SOUND_RATE);
+  // drawn evenly in pitch, once a strike
+  var draw = Rng.seeded(if how.fixedPitch { seedOf(which, 0u32, k + 1u32) }
+                        else { seedOf(which, how.take, how.number * 16u32 + k) });
+  var freq = tone.lo;
+  if tone.hi > tone.lo { freq = tone.lo * (tone.hi / tone.lo).pow(draw.unit()); }
+  freq = freq * strayOf(which, how);
+  // twice the ring is -120 dB: beyond it there is nothing to add (and a filter's state would go denormal)
+  var end = if tone.held > 0. { samplesFor(tone.held) } else { burst + 2usize * samplesFor(tone.time) };
+  if end > out.len { end = out.len; }
+  var track = List[f32]();
+  let moving = tone.count > 0u32;
+  if moving {
+    track = pitchTrack(graph, usize.from(tone.inputs[0usize]), pool, how, end);
+    freq = *track[0usize];
+  }
+  let ring = tone.time;
+  var band = Biquad.design(FILTER_BANDPASS, freq, TAU * 0.5 * freq * ring / 6.91, 0., rate);
+  var noise = Rng.seeded(noiseSeed);
+  let gain = STRIKE_GAIN * tone.loud;
+  let ease = 240.f;                          // 5 ms
+  var phase = 0.f;
+  var i = 0usize;
+  while i < end {
+    if moving {
+      let p = i / SOUND_PITCH_STEP;
+      let part = i % SOUND_PITCH_STEP;
+      let a = *track[p];
+      freq = a + (*track[p + 1usize] - a) * f32.from(u32.from(part)) / f32.from(u32.from(SOUND_PITCH_STEP));
+      if part == 0usize && tone.held <= 0. {
+        band.retune(Biquad.design(FILTER_BANDPASS, freq, TAU * 0.5 * freq * ring / 6.91, 0., rate));
+      }
+    }
+    if tone.held > 0. {
+      var env = f32.from(u32.from(i)) / ease;
+      let left = f32.from(u32.from(end - 1usize - i)) / ease;
+      if left < env { env = left; }
+      if env > 1. { env = 1.; }
+      out[i] = out[i] + tone.loud * env * phase.sin();
+      // by adding up phase, so that a moving pitch never clicks
+      phase = phase + TAU * freq / rate;
+      if phase > TAU { phase = phase - TAU; }
+    } else {
+      var x = 0.f;
+      if i < burst { x = noise.signed(); }
+      out[i] = out[i] + gain * band.process(x);
+    }
+    i = i + 1usize;
+  }
+  if moving { pool.spare.push(track); }
+}
+
+// Each of the strike's tones, summed into 'out' (zeros)
+fn struckBlock(graph: &SoundGraph, at: usize, pool: &uni Pool, how: Strike, out: &uni Array[f32]) {
+  let node = nodeAt(graph, at);
+  let burst = samplesFor(node.time);
+  let noiseSeed = seedOf(at, how.take, how.number);
+  var k = 0usize;
+  while k < usize.from(node.count) {
+    toneInto(graph, usize.from(node.inputs[k]), u32.from(k), pool, how, noiseSeed, burst, out);
+    k = k + 1usize;
+  }
+}
+
+/// Add `strike`, `gain` times as loud, into the loop `ring` from the sample `start`; what runs past the loop's
+/// end goes on from its beginning. `strike` is no longer than `ring`, and `start` is within it.
+pub fn addAround(ring: &uni Array[f32], strike: &Array[f32], start: usize, gain: f32) {
+  let n = ring.len;
+  var at = start;
+  var i = 0usize;
+  while i < strike.len {
+    ring[at] = ring[at] + gain * strike[i];
+    at = at + 1usize;
+    if at == n { at = 0usize; }
+    i = i + 1usize;
+  }
+}
+
+// -------- sums and products, four samples at a time --------
+
+fn addFrom(out: &uni Array[f32], x: &Array[f32]) {
+  let n = if x.len < out.len { x.len } else { out.len };
+  var i = 0usize;
+  while i + 4usize <= n {
+    let a = Vector[f32, 4]() <- out[i], out[i + 1usize], out[i + 2usize], out[i + 3usize];
+    let b = Vector[f32, 4]() <- x[i], x[i + 1usize], x[i + 2usize], x[i + 3usize];
+    let c = a + b;
+    out[i] = c[0usize]; out[i + 1usize] = c[1usize]; out[i + 2usize] = c[2usize]; out[i + 3usize] = c[3usize];
+    i = i + 4usize;
+  }
+  while i < n { out[i] = out[i] + x[i]; i = i + 1usize; }
+}
+
+fn timesBy(out: &uni Array[f32], x: &Array[f32]) {
+  let n = if x.len < out.len { x.len } else { out.len };
+  var i = 0usize;
+  while i + 4usize <= n {
+    let a = Vector[f32, 4]() <- out[i], out[i + 1usize], out[i + 2usize], out[i + 3usize];
+    let b = Vector[f32, 4]() <- x[i], x[i + 1usize], x[i + 2usize], x[i + 3usize];
+    let c = a * b;
+    out[i] = c[0usize]; out[i + 1usize] = c[1usize]; out[i + 2usize] = c[2usize]; out[i + 3usize] = c[3usize];
+    i = i + 4usize;
+  }
+  while i < n { out[i] = out[i] * x[i]; i = i + 1usize; }
+  // a shorter strike is silent beyond its end
+  while i < out.len { out[i] = 0.; i = i + 1usize; }
+}
+
+// -------- the graph --------
+
+// The value of a constant block
+fn flatValue(graph: &SoundGraph, i: usize) f32 {
+  let n = nodeAt(graph, i);
+  if n.kind == NODE_LEVEL { return n.lo; }
+  let a = flatValue(graph, usize.from(n.inputs[0usize]));
+  let b = flatValue(graph, usize.from(n.inputs[1usize]));
+  if n.kind == NODE_SUM { a + b } else { a * b }
+}
+
+// Make block 'i' into 'out', which holds zeros and is as long as the block's wave. Its inputs' buffers are in
+// the pool; atRandom is made by `randomBlock` instead.
+fn makeBlock(graph: &SoundGraph, forms: &List[u32], i: usize, pool: &uni Pool, how: Strike, out: &uni Array[f32]) {
+  let n = nodeAt(graph, i);
+  let kind = n.kind;
+  if *forms[i] == FORM_FLAT {
+    let v = flatValue(graph, i);
+    var k = 0usize;
+    while k < out.len { out[k] = v; k = k + 1usize; }
+  } else if kind == NODE_WHITE || kind == NODE_SOFT || kind == NODE_DEEP {
+    noiseBlock(kind, seedOf(i, how.take, how.number), out);
+  } else if isFilter(kind) {
+    let x = usize.from(n.inputs[0usize]);
+    var track = List[f32]();
+    if n.count > 1u32 { track = pitchTrack(graph, usize.from(n.inputs[1usize]), pool, how, out.len); }
+    filterBlock(n, pool.held[x].view(), *forms[i] == FORM_STEADY, track.view(), out);
+    if n.count > 1u32 { pool.spare.push(track); }
+  } else if kind == NODE_WAVERING {
+    waveringBlock(n, seedOf(i, how.take, how.number), out);
+  } else if kind == NODE_STRUCK {
+    struckBlock(graph, i, pool, how, out);
+  } else if kind == NODE_TONE {
+    toneInto(graph, i, 0u32, pool, how, 0u32, 0usize, out);
+  } else {
+    if kind == NODE_PRODUCT {
+      var k = 0usize;
+      while k < out.len { out[k] = 1.; k = k + 1usize; }
+    }
+    var j = 0usize;
+    while j < 2usize {
+      let x = usize.from(n.inputs[j]);
+      if *forms[x] == FORM_FLAT {
+        let v = flatValue(graph, x);
+        var k = 0usize;
+        if kind == NODE_SUM {
+          while k < out.len { out[k] = out[k] + v; k = k + 1usize; }
+        } else {
+          while k < out.len { out[k] = out[k] * v; k = k + 1usize; }
+        }
+      } else if kind == NODE_SUM {
+        addFrom(out, pool.held[x].view());
+      } else {
+        timesBy(out, pool.held[x].view());
+      }
+      j = j + 1usize;
+    }
+  }
+}
+
+// The strikes of atRandom block 'i', the loop's moments drawn first, each strike made afresh
+fn randomBlock(graph: &SoundGraph, forms: &List[u32], lens: &List[usize], i: usize, pool: &uni Pool, take: u32,
+    ring: &uni Array[f32]) {
+  let node = nodeAt(graph, i);
+  let top = usize.from(node.inputs[0usize]);
+  let need = needed(graph, forms, top);
+  var draw = Rng.seeded(seedOf(i, take, 0u32));
+  let count = strikesOf(node.rate);
+  var moments = List[usize].withCapacity(count);
+  var k = 0usize;
+  while k < count {
+    moments.push(usize.from(draw.nextU32() % u32.from(ring.len)));
+    k = k + 1usize;
+  }
+  // the strike's own buffers, made once and refilled for each
+  var own = Pool.make(graph.nodes.len());
+  k = 0usize;
+  while k < count {
+    var j = 0usize;
+    while j <= top {
+      if *need[j] {
+        var b = own.take(j);
+        if b.capacity() == 0usize { b = own.lend(*lens[j]); }
+        var z = 0usize;
+        while z < b.len() { b.set(z, 0.); z = z + 1usize; }
+        makeBlock(graph, forms, j, &uni own, Strike(take, u32.from(k) + 1u32, false), b.viewUni());
+        own.put(j, b);
+      }
+      j = j + 1usize;
+    }
+    let u = draw.unit();
+    addAround(ring, own.held[top].view(), *moments[k], node.lo + (node.hi - node.lo) * u * u * u);
+    k = k + 1usize;
+  }
+  pool.bytes = pool.bytes + own.bytes;
+}
+
+// The wave of the last block, before any scaling
+fn render(graph: &SoundGraph, take: u32) BakedSound {
+  let forms = formsOf(graph);
+  let lens = lengthsOf(graph, &forms);
+  let top = graph.nodes.len() - 1usize;
+  let need = needed(graph, &forms, top);
+  let struckResult = *forms[top] == FORM_STRUCK;
+
+  // how many blocks have still to read each block's wave
+  var readers = List[u32].withCapacity(graph.nodes.len());
+  var i = 0usize;
+  while i <= top { readers.push(0u32); i = i + 1usize; }
+  i = 0usize;
+  while i <= top {
+    let n = nodeAt(graph, i);
+    if *need[i] {
+      var k = 0usize;
+      while k < waveInputs(n) {
+        let x = usize.from(n.inputs[k]);
+        if *need[x] { readers.set(x, *readers[x] + 1u32); }
+        k = k + 1usize;
+      }
+    }
+    i = i + 1usize;
+  }
+
+  var pool = Pool.make(graph.nodes.len());
+  i = 0usize;
+  while i <= top {
+    if *need[i] {
+      let n = nodeAt(graph, i);
+      var out = pool.lend(*lens[i]);
+      if n.kind == NODE_RANDOM {
+        randomBlock(graph, &forms, &lens, i, &uni pool, take, out.viewUni());
+      } else {
+        makeBlock(graph, &forms, i, &uni pool, Strike(take, 0u32, struckResult), out.viewUni());
+      }
+      pool.put(i, out);
+      var k = 0usize;
+      while k < waveInputs(n) {
+        let x = usize.from(n.inputs[k]);
+        if *need[x] {
+          readers.set(x, *readers[x] - 1u32);
+          if *readers[x] == 0u32 { pool.giveBack(x); }
+        }
+        k = k + 1usize;
+      }
+    }
+    i = i + 1usize;
+  }
+  let wave = pool.take(top);
+  BakedSound(wave, 1., pool.bytes)
+}
+
+fn levelOf(x: &Array[f32]) f32 {
+  var s = 0.0f64;
+  var i = 0usize;
+  while i < x.len { s = s + f64.from(x[i]) * f64.from(x[i]); i = i + 1usize; }
+  if x.len == 0usize { return 0.; }
+  f32.from((s / f64.from(x.len)).sqrt())
+}
+
+/// The wave of `graph`: 20 s that loop, or one strike. `take` (0 to 3) picks among slightly different strikes of
+/// a struck sound, and other noise for a steady one. The same graph and take give the same samples on one
+/// machine. A graph [`problemOf`] refuses gives no samples.
+pub fn bakeSound(graph: &SoundGraph, take: u32) BakedSound {
+  if problemOf(graph).len() > 0usize { return BakedSound(List[f32](), 1., 0usize); }
+  let t = take % SOUND_TAKES;
+  // a later take of a strike is held to take 0's level: noise alone would make it far louder or softer
+  var reference = 0.f;
+  var peakBytes = 0usize;
+  if t > 0u32 && isStruck(graph) {
+    let first = render(graph, 0u32);
+    reference = levelOf(first.samples.view());
+    peakBytes = first.peakBytes;
+  }
+  var wave = render(graph, t);
+  if wave.peakBytes < peakBytes { wave.peakBytes = peakBytes; }
+  var gain = 1.f;
+  let own = levelOf(wave.samples.view());
+  if reference > 0. && own > 0. {
+    var stray = Rng.seeded(seedOf(graph.nodes.len(), t, 7u32));
+    gain = reference * (1. + TAKE_LEVEL * stray.signed()) / own;
+  }
+  var peak = 0.f;
+  var i = 0usize;
+  while i < wave.samples.len() {
+    let a = libc.fabsf(*wave.samples[i]) * gain;
+    if a > peak { peak = a; }
+    i = i + 1usize;
+  }
+  if peak > 1. {
+    gain = gain / peak;
+    wave.scaledBy = peak;
+  }
+  if gain != 1. {
+    i = 0usize;
+    while i < wave.samples.len() { wave.samples.set(i, *wave.samples[i] * gain); i = i + 1usize; }
+  }
+  wave
+}
