@@ -1,9 +1,11 @@
 # Covers: pegasus/src/chrome.cone, pegasus/src/menuscreens.cone, pegasus/src/menuicons.cone, pegasus/src/overlay.cone, pegasus/src/surface.cone, pegasus/src/theme.cone, pegasus/src/drive.cone, pegasus/src/playeractor.cone
-# Covers: pegasus/tools/drive-lib.ps1, pegasus/tools/drive/back.drive, pegasus/tools/drive/menu*.drive, pegasus/tools/drive/portal.drive, pegasus/tools/fixtures/first.ddd, pegasus/tools/fixtures/portal*.ddd
-# W427, W584: the menu and the portal by the mouse and the keys, in real windows (pegasus.exe): Back, the portal page, the menu's shortcuts.
+# Covers: pegasus/tools/drive-lib.ps1, pegasus/tools/drive/back.drive, pegasus/tools/drive/menu*.drive, pegasus/tools/drive/portal.drive, pegasus/tools/fixtures/first.ddd, pegasus/tools/fixtures/portal*.ddd, pegasus/tools/fixtures/places-menu.ddd, pegasus/tools/fixtures/places-far.ddd
+# W427, W584: the menu and the portal by the mouse and the keys, in real windows (pegasus.exe): Back, the portal page, the menu's
+# shortcuts, and the page of places (by the mouse, and in a headset with none, PEGASUS_XR_SIM, by the beam and the trigger).
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\drive-menu-test.ps1 [-Mutants]
 # -Mutants adds the runs broken on purpose (menu-shortcut-dead: Ctrl+L ignored; menu-sky-unread: the menu is told no time;
-# menu-done-stays: Done building leaves the person building), each of which must fail its check. A merge does not run them:
+# menu-done-stays: Done building leaves the person building; place-pick-dead: picking a place does nothing), each of which must
+# fail its check. A merge does not run them:
 # whoever changes this test runs it once with -Mutants and puts the log in their report.
 param([switch]$Mutants)
 $out = Join-Path (Split-Path -Parent $PSScriptRoot) 'build\drive-menu'
@@ -25,13 +27,17 @@ $windows = @(
   @{ Name = 'menu-time'; World = 'worlds\island-sky.ddd'; Script = "$here\drive\menu-time.drive" }
   # W680: Build this world and Done building, by the mouse: the mode goes to building and back
   @{ Name = 'menu-build'; World = $first; Script = "$here\drive\menu-build.drive" }
+  # the page of places: three titled arrivals, the middle one imported
+  @{ Name = 'menu-places'; World = 'tools\fixtures\places-menu.ddd'; Script = "$here\drive\menu-places.drive" }
 )
+$places = 'tools\fixtures\places-menu.ddd'
 # the modes the input map's lines named, in order, each once until it changes
 function Modes($log) { ((Lines $log '^input: (using|building):') | ForEach-Object { $_ -replace '^input: (\w+):.*', '$1' } | Get-Unique) -join ',' }
 if ($Mutants) {
   $windows += @{ Name = 'menu-build-mutant'; World = $first; Script = "$here\drive\menu-build.drive"; Broken = $true; Env = @{ PEGASUS_MUTANT = 'menu-done-stays' } }
   $windows += @{ Name = 'menu-mutant'; World = $first; Script = $menu; Person = @('bookmark worlds/filler1.ddd'); Broken = $true; Env = @{ PEGASUS_MUTANT = 'menu-shortcut-dead' } }
   $windows += @{ Name = 'menu-time-mutant'; World = 'worlds\island-sky.ddd'; Script = "$here\drive\menu-time.drive"; Broken = $true; Env = @{ PEGASUS_MUTANT = 'menu-sky-unread' } }
+  $windows += @{ Name = 'menu-places-mutant'; World = $places; Script = "$here\drive\menu-places.drive"; Broken = $true; Env = @{ PEGASUS_MUTANT = 'place-pick-dead' } }
 }
 $r = Run-Script $windows
 
@@ -48,7 +54,6 @@ Check 'portal: a doorway opened to portalb' ((Lines $l 'a doorway opens to tools
 Check 'portal: the person stepped into it and went through' ((Lines $l 'through the doorway').Count -ge 1)
 
 $l = $r['menu'].Log
-Check 'menu: no made-up list of places was shown' ((Lines $l 'browser: menu Waypoints').Count -eq 0)
 Check 'menu: as the person the click on the world strip and Ctrl+H each opened Travel' ((Lines $l 'browser: menu Travel').Count -ge 2)
 Check 'menu: Ctrl+L opened the portal' ((Lines $l 'browser: portal opened').Count -ge 1)
 Check 'menu: Ctrl+D bookmarked the world' ((Lines $l 'browser: bookmarked').Count -eq 1)
@@ -59,6 +64,51 @@ Check "menu-time: the menu had the world's own time from its sky (12:00)" ((Line
 Check 'menu-time: a click on When opened the When screen' ((Lines $l 'browser: menu When').Count -ge 1)
 Check 'menu-time: the name switched to the person''s screen and back' (((Lines $l 'browser: menu (You|Here)') -join ',') -match 'menu You.*menu Here')
 Check 'menu-time: Tab in the open menu switched to the person, and with it shut did nothing' (((Lines $l 'browser: menu (You|Here)') -join ',') -eq 'browser: menu You,browser: menu Here,browser: menu You' -and (Lines $l '^shell: menu open').Count -eq 1 -and (Lines $l '^input: building:').Count -eq 0)
+
+# a pick of the second place: it was listed in the author's order, the menu shut as the fade began, and the person is there
+function Get-LineNumber($log, $pattern) { (Select-String -Path $log -Pattern $pattern | Select-Object -First 1).LineNumber }
+function Test-Pick($log, $how) {
+  $listed = "lists 3 places: 'The lodge' \(arrivals.lodge\) 'The pier' \(arrivals.places-far.pier\) 'The tower' \(arrivals.tower\)"
+  $opened = Get-LineNumber $log 'browser: menu Waypoints'
+  $there = Get-LineNumber $log "the person arrives at 'arrivals.places-far.pier' \(60"
+  $jumped = Get-LineNumber $log '^player: jumped'   # (anchored: a drive script's own "never held" line must not count)
+  $shut = @(Select-String -Path $log -Pattern '^shell: menu shut' | Where-Object { $_.LineNumber -gt $opened -and (-not $jumped -or $_.LineNumber -lt $jumped) })
+  Check "${how}: the page of places opened, and the world's three were listed in the author's order" ($opened -and (Lines $log $listed).Count -ge 1)
+  Check "${how}: picking the second put the person there" ($there -and $jumped -and $opened -lt $there)
+  Check "${how}: and the menu shut as the view faded" ($shut.Count -ge 1)
+}
+Test-Pick $r['menu-places'].Log 'places, by the mouse'
+
+# the same in a headset with none: the beam on the top bar's middle and on the second place, and the trigger (the menu shuts)
+function Invoke-Headset($name, $mutant) {
+  $script = Join-Path $out "$name.xrsim"
+  Set-Content $script @('wait 2500', 'menu', 'wait 800', 'aim menu Travel', 'wait 300', 'pull', 'wait 800', "shot $out\$name.bmp", 'wait 300',
+    'aim menu The pier', 'wait 300', 'pull', 'wait 1500', 'expect closed')   # (the file's end quits; a 'done' line would not)
+  $log = Join-Path $out "$name.log"
+  $env:PEGASUS_XR_SIM = $script
+  if ($mutant) { $env:PEGASUS_MUTANT = $mutant }
+  $person = Join-Path $out "$name-person.txt"
+  Remove-Item $person -ErrorAction SilentlyContinue
+  $env:PEGASUS_BROWSER_FILE = $person
+  try {
+    $p = Start-Process -NoNewWindow -PassThru $exe -ArgumentList @('--no-audio', '--world', $places) -WorkingDirectory $pg -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+    if (-not $p.WaitForExit(120000)) { Write-Host "TIMEOUT: $name"; Stop-Process -Id $p.Id -Force }
+  } finally {
+    Remove-Item Env:PEGASUS_XR_SIM, Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
+    $env:PEGASUS_BROWSER_FILE = $testPerson
+  }
+  $log
+}
+$h = Invoke-Headset 'places-xr' ''
+Check 'places, in the headset: the script ran to its end with the menu closed' ((Lines $h 'xrsim: done').Count -eq 1 -and (Lines $h 'xrsim: FAILED').Count -eq 0)
+Test-Pick $h 'places, in the headset'
+if ($Mutants) {
+  $l = $r['menu-places-mutant'].Log
+  Check 'places, by the mouse: with place-pick-dead the page opens, the row is pressed and nobody jumps' ((Lines $l 'browser: menu Waypoints').Count -ge 1 -and (Lines $l '^player: jumped').Count -eq 0 -and (Lines $l '^drive: FAILED: the log never held: player: jumped').Count -eq 1)
+  $l = Invoke-Headset 'places-xr-mutant' 'place-pick-dead'
+  # the one failure must be the script's last line: the page opened, the beam found the second place, and the menu stayed open
+  Check 'places, in the headset: with place-pick-dead nobody jumps and the menu stays' ((Lines $l 'browser: menu Waypoints').Count -ge 1 -and (Lines $l '^player: jumped').Count -eq 0 -and (Lines $l '^xrsim: FAIL closed').Count -eq 1 -and (Lines $l '^xrsim: FAILED \(1\)').Count -eq 1)
+}
 
 $m = Modes $r['menu-build'].Log
 Check "menu-build: Build this world turned building on and Done building turned it off ($m)" ($m -eq 'using,building,using')
