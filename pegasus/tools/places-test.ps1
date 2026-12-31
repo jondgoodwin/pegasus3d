@@ -1,10 +1,10 @@
-# Covers: pegasus/src/playeractor.cone, pegasus/src/pegasus.cone, pegasus/src/renderactor.cone, pegasuscore/src/loaderactor.cone, pegasuscore/src/simactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/messages.cone, pegasus/tools/fixtures/places.ddd, pegasus/tools/fixtures/places-far.ddd, pegasus/tools/fixtures/places-door.ddd
+# Covers: pegasus/src/playeractor.cone, pegasus/src/pegasus.cone, pegasus/src/renderactor.cone, pegasuscore/src/loaderactor.cone, pegasuscore/src/simactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/messages.cone, pegasus/tools/fixtures/places.ddd, pegasus/tools/fixtures/places-far.ddd, pegasus/tools/fixtures/places-door.ddd, pegasus/tools/fixtures/places-grab.ddd, pegasuscore/src/simhold.cone
 # Named places: an address "x.ddd#arrivals.name" opens at that arrival; a name the world has not lands at the first
 # one, with a line in the log; a jump moves the person there and back with no second load; a portal leads to the arrival
 # it names; a jump closes a doorway that is open or being prepared. In a window, an address with "#name" typed on the portal's
 # page while a doorway is being prepared closes it and jumps, the view dark in the middle; one typed in the menu's address
-# field jumps too.
-# Usage: places-test.ps1 [-Mutant place-ignored | door-stays-open | no-fade]   (with a mutant the test must FAIL)
+# field jumps too. In a headset with none (PEGASUS_XR_SIM), a thing held in the grip is let go before the person jumps.
+# Usage: places-test.ps1 [-Mutant place-ignored | door-stays-open | no-fade | keeps-held]   (with a mutant the test must FAIL)
 # Build first: pegasus (release).
 param([string]$Mutant = "")
 $out = Join-Path (Split-Path -Parent $PSScriptRoot) "build\run-places$Mutant"
@@ -35,6 +35,15 @@ Check "an unknown name is told, and the person stays at the first" ([bool]($u -m
 
 $d = Invoke-Places "portal" "tools/fixtures/places-door.ddd" $null @("--no-proximity", "--cross-at", "60")
 Check "a portal led to the arrival it names" ([bool]($d -match "the person arrives at 'arrivals.places-far.pier' \(60"))
+
+# a thing held when the person jumps: the grip takes the block at the lodge and keeps it, and the jump comes six seconds later
+Set-Content "$out\grip.drive" @('wait 2000', 'aim at 0 120 350', 'grip down', 'wait 9000')
+$env:PEGASUS_XR_SIM = "$out\grip.drive"
+$g = Invoke-Places "grip" "tools/fixtures/places-grab.ddd" ",,,,,arrivals.pier"
+Remove-Item Env:PEGASUS_XR_SIM
+$letGo = ($g | Select-String "sim: let go of .*block" | Select-Object -First 1).LineNumber
+$jumped = ($g | Select-String "the person arrives at 'arrivals.pier'" | Select-Object -First 1).LineNumber
+Check "what the hand held was let go, and then the person jumped" ($letGo -and $jumped -and $letGo -lt $jumped)
 
 # a doorway opened to another world (which is made late, so it is still being prepared) closes before a jump
 $testPerson = $env:PEGASUS_BROWSER_FILE
