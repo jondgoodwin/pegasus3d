@@ -46,7 +46,7 @@ Each row is a per-structure decision `[design choice]`. Parts are Sim's and mesh
 | Account, privileges, avatars owned (open: the identity service) | The identity service on a server; Player at this machine | A world gets only what Player hands over |
 | Which avatar is inhabited, and its camera | Player decides; the avatar and its camera are parts, Sim's | Player tells Render, Audio and the client Sim; Sim confirms |
 | The Loader's catalog: content key to what was built, who holds it, how many parts use it (open) | The Loader | Messages from Sim and Render |
-| Content on disk: worlds, assets, the bake cache (open) | The Loader, the only writer | The Loader's messages |
+| Content on disk: worlds, assets, the bake cache (open) | The Loader, the only writer of these (Render writes its own pipeline files beside them, W733) | The Loader's messages |
 | Large immutable inputs: the island's heightfield, fonts, a world's embedded data | Nobody | By reference |
 | Sound: mixer state, decoded samples, listener | Audio | Samples moved in from the Loader; the listener's pose is open ([Audio](../actors/audio.md)) |
 | A world's image files and the texture sets made from them (W552) | The Loader's `SetMaker`, off the Loader's loop: the PNG is decoded there (bounded: 4096 pixels a side, 16 MB, header read first) its mip chains are built there (W554), and the set is moved to Render once per key and cut-off | `TextureSetContent` moved in a message; Render uploads it once, drops the texels and frees the textures with its world (W630) |
