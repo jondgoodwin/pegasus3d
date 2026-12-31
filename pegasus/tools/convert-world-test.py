@@ -299,6 +299,21 @@ def test_waypoint_left_alone():
     check('waypoint: and says so too', str(notes), str(["left alone: 'folder arrivals' holds something other than waypoints"]))
 
 
+def test_waypoint_folder_with_imports():
+    old = ('world w {\n  folder arrivals {\n    arrival lodge, at: (0, 0, 5);\n    import "east";\n'
+           '    import far: "maps/far.ddd";\n    arrival tower, at: (9, 0, 5);\n  }\n}\n')
+    want = ('world w {\n  waypoint lodge, at: (0, 0, 5);\n  import "east";\n  import far: "maps/far.ddd";\n'
+            '  waypoint tower, at: (9, 0, 5);\n}\n')
+    new, notes = conv(old)
+    check("waypoint: a folder's imports move out with its waypoints, in order", new, want)
+    check('waypoint: imports, nothing to tell', str(notes), '[]')
+    check('waypoint: imports, a second run changes nothing', conv(new)[0], want)
+    clash = 'world w {\n  part east: sphere(radius: 1);\n  folder arrivals { import "maps/east.ddd"; }\n}\n'
+    new, notes = conv(clash)
+    check('waypoint: an import named for its file that clashes leaves the file alone', new, clash)
+    check('waypoint: and names it', str(notes), str(["left alone: a waypoint's name is also the name of something else in the world: east"]))
+
+
 def test_waypoints_alone():
     old = 'world w {\n  template t {\n    part a: sphere(radius: 1);\n  }\n  folder arrivals { arrival start, at: (0, 0, 3); }\n}\n'
     want = 'world w {\n  template t {\n    part a: sphere(radius: 1);\n  }\n  waypoint start, at: (0, 0, 3);\n}\n'
@@ -328,7 +343,7 @@ def test_folder_argument():
 
 
 for t in (test_waypoint_folder_on_one_line, test_waypoint_folder_with_comment, test_waypoint_from_the_old_form, test_waypoint_left_alone,
-          test_folder_argument, test_waypoints_alone, test_whole_world, test_rule_0, test_rule_4_box_arithmetic, test_rule_4_card_converts, test_rule_4_expressions, test_rule_4_rotation, test_rule_9_nested_and_leftovers,
+          test_folder_argument, test_waypoint_folder_with_imports, test_waypoints_alone, test_whole_world, test_rule_0, test_rule_4_box_arithmetic, test_rule_4_card_converts, test_rule_4_expressions, test_rule_4_rotation, test_rule_9_nested_and_leftovers,
           test_rule_8_shape_at, test_rule_7_zone, test_rule_5_solid,
           test_guide2_field, test_guide2_derive, test_guide2_pbr, test_guide2_on, test_guide2_keys, test_guide2_transition, test_guide2_offset,
           test_guide2_sim, test_idempotent_over_all_worlds):

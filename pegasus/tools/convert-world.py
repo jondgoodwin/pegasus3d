@@ -21,8 +21,9 @@ only a mistake world's deliberate mistake (backward range, a unit bound, an uncl
 and `difference(a, b)` take one list of shapes: `union([a, b])`, `union([a, b], crease: 1)`. Run again over a converted file and nothing changes
 (every rule leaves alone what is already in the new form; tested over every tracked .ddd by convert-world-test.py).
 11 (W716) `arrival NAME` becomes `waypoint NAME`, the label `arrival:` of a `portal(...)` becomes `waypoint:`, and
-`folder arrivals { ... }` goes, its lines standing where it stood. A file where a waypoint's name would equal the name of
-something else directly in the world, or whose folder holds anything but waypoints, is left alone and listed.
+`folder arrivals { ... }` goes, its lines (`import` lines among them, in order) standing where it stood. A file where a
+waypoint's or such an import's name would equal the name of something else directly in the world, or whose folder holds
+anything but waypoints and imports, is left alone and listed.
 
 How it works: a file is read as the old lexer reads it (a thing is a logical line: its physical lines, joined while a bracket is
 open or a line ends in ','; things nest by indentation) into Things whose text is kept as tokens, so what a rule does not touch
@@ -1434,6 +1435,19 @@ def statements(toks, sig, first, last):
     return out
 
 
+def brought_name(toks, sig, k):
+    """The name the statement beginning at sig[k] gives what it writes: the word after its first, or for an unnamed
+    `import "PATH"` the file's name without its ending, as the parser names it."""
+    if k + 1 >= len(sig):
+        return None
+    t = toks[sig[k + 1]]
+    if toks[sig[k]].text == 'import' and t.kind == 'str':
+        stem = re.split(r'[/\\]', re.split(r'[?#]', t.text[1:-1])[0])[-1]
+        dot = stem.rfind('.')
+        return stem[:dot] if dot > 0 else stem
+    return t.text if t.kind == 'name' else None
+
+
 def arrivals_folders(toks):
     """The `folder arrivals {` that stand directly in the world (or at the top of an imported file): (sig index of
     'folder', of its '}'), and the names of everything else that stands there."""
@@ -1450,8 +1464,8 @@ def arrivals_folders(toks):
             depth += 1
         elif t.kind == 'op' and t.text in ')]}':
             depth -= 1
-        elif t.kind == 'name' and depth == home and starts_statement(toks, sig, k) and k + 1 < len(sig) \
-                and toks[sig[k + 1]].kind == 'name':
+        elif t.kind == 'name' and depth == home and starts_statement(toks, sig, k) \
+                and brought_name(toks, sig, k) is not None:
             if t.text == 'folder' and toks[sig[k + 1]].text == 'arrivals' and k + 2 < len(sig) and toks[sig[k + 2]].text == '{':
                 end = closing_brace(toks, sig, k + 2)
                 if end is None:
@@ -1459,7 +1473,7 @@ def arrivals_folders(toks):
                 folders.append((k, end))
                 k = end + 1
                 continue
-            others.append(toks[sig[k + 1]].text)
+            others.append(brought_name(toks, sig, k))
         k += 1
     return sig, folders, others
 
@@ -1488,7 +1502,7 @@ def without_folder(toks, sig, first, last):
     open_brace = sig[first + 2]
     close_brace = sig[last]
     for start, end in statements(toks, sig, first + 3, last):
-        if toks[sig[start]].text not in PLACE_WORDS or any(toks[sig[j]].text in ('{', '}') for j in range(start, end + 1)):
+        if toks[sig[start]].text not in PLACE_WORDS + ('import',) or any(toks[sig[j]].text in ('{', '}') for j in range(start, end + 1)):
             raise LeftAlone("'folder arrivals' holds something other than waypoints")
     before = text_of(toks[:sig[first]])
     inner = text_of(toks[open_brace + 1:close_brace])
@@ -1542,8 +1556,8 @@ def waypoints(text):
     if folders:
         names = []
         for first, last in folders:
-            names += [toks[sig[a + 1]].text for a, b in statements(toks, sig, first + 3, last) if a < b]
-        clash = sorted(set(names) & set(others))
+            names += [brought_name(toks, sig, a) for a, b in statements(toks, sig, first + 3, last) if a < b]
+        clash = sorted((set(names) & set(others)) - {None})
         if clash:
             raise LeftAlone("a waypoint's name is also the name of something else in the world: %s" % ', '.join(clash))
     rename_words(toks)
