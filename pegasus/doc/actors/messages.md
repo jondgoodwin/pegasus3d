@@ -68,7 +68,8 @@ The rows listed under Design choices are decided; the others are proposed, and a
 | Player → Render | inhabiting avatar X, camera Y, mode (eyes, chase, spectate) | event | |
 | Player → Render | the browser interface's snapshot (open: [Player](player.md)) | latest value | |
 | Player → Render | mouse look on the desktop, which Render reads as the head pose | latest value | |
-| Render → Player, client Sim | frame time; head and hands as drawn (whether Audio reads it is open: [Audio](audio.md)) | latest value | |
+| Render → Player, client Sim, Audio | frame time; head and hands as drawn; the scene it shows (`zone`) and how brightly (`shown`: 1 as it is, 0 dark or the crossing space), which Audio follows ([Audio](audio.md)) | latest value | |
+| Player → Audio | the scene of zone N is left (`zoneGone`): its sounds go | event | |
 | Player → Audio | inhabiting X (the listener's avatar) | event | |
 | Player → Audio | who may hear the microphone (open: [Player](player.md), the microphone) | event | |
 | Audio → Player | the microphone, for whoever Player allows (open: [Player](player.md), the microphone; and [Audio](audio.md) and [Network](network.md), for how it reaches people in a scene) | bulk (stream) | |
