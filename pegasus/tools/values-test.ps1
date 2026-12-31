@@ -21,7 +21,7 @@ function Run-World($name, $text) {
 $template = @'
 world hello {
   folder materials {
-    part stone: MATERIAL(color: srgb(140, 140, 135), roughness: 0.7);
+    material stone: MATERIAL(color: srgb(140, 140, 135), roughness: 0.7);
   }
   part block: box(width: 2, height: 1, depth: 2), material: materials.stone;
   waypoint start, at: (0, 0, 6), facing: (0, 0, -1);
