@@ -71,6 +71,13 @@ try {
     "noimport.ddd:2:3: there is no file `"nothere`" to import: it would be $full/nothere.ddd",
     'worldlint: noimport.ddd: 1 mistake, 0 parts not built, 0 flicker')
 
+  # a portal's arrival that fits two places of the far world is told; one that fits one place is not, nor are two imports
+  # that each have a 'pier' while no written name asks for it
+  Check 'a doubtful arrival name, at the portal that writes it' @('doubt/door.ddd') 0 @(
+    "doubt/door.ddd:4:5: the name 'pier' fits both arrivals.east.pier and arrivals.west.pier: a visitor arrives at the first",
+    'worldlint: doubt/door.ddd: clean (1 doubtful name)')
+  Check 'the same two piers with no written name' @('doubt/far.ddd') 0 @('worldlint: doubt/far.ddd: clean')
+
   # boxes.ddd says each case's size. Told: the pairs that differ, largest first. Not told: one look (oneLook, alike), 5 mm apart,
   # back to back, touching at an edge, 2 cm2.
   $slope = Flick 'boxes.ddd:37:3' 'slopeRed / slopeBlue, both sloped' 5000 '80.8, 0.8, 0.4'

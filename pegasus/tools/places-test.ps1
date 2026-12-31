@@ -1,4 +1,4 @@
-# Covers: pegasus/src/playeractor.cone, pegasus/src/pegasus.cone, pegasus/src/renderactor.cone, pegasuscore/src/loaderactor.cone, pegasuscore/src/simactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/messages.cone, pegasus/tools/fixtures/places.ddd, pegasus/tools/fixtures/places-far.ddd, pegasus/tools/fixtures/places-door.ddd, pegasus/tools/fixtures/places-grab.ddd, pegasuscore/src/simhold.cone
+# Covers: pegasus/src/playeractor.cone, pegasus/src/pegasus.cone, pegasus/src/renderactor.cone, pegasuscore/src/loaderactor.cone, pegasuscore/src/simactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/messages.cone, pegasus/tools/fixtures/places.ddd, pegasus/tools/fixtures/places-far.ddd, pegasus/tools/fixtures/places-door.ddd, pegasus/tools/fixtures/places-grab.ddd, pegasus/tools/fixtures/places-twin.ddd, pegasus/tools/fixtures/places-twin-far.ddd, pegasuscore/src/simhold.cone
 # Named places: an address "x.ddd#arrivals.name" opens at that arrival; a name the world has not lands at the first
 # one, with a line in the log; a jump moves the person there and back with no second load; a portal leads to the arrival
 # it names; a jump closes a doorway that is open or being prepared. In a window, an address with "#name" typed on the portal's
@@ -32,6 +32,10 @@ Check "with the world read once" (@($a -match "loader: world .*places.ddd: \d+ p
 
 $u = Invoke-Places "unknown" "tools/fixtures/places.ddd#arrivals.nowhere" $null
 Check "an unknown name is told, and the person stays at the first" ([bool]($u -match "no arrival named 'arrivals.nowhere': the person is at the first one"))
+
+$t = Invoke-Places "twin" "tools/fixtures/places-twin.ddd#arrivals.pier" $null
+Check "a short name that fits two places is told when someone arrives, at the first" ([bool]($t -match "the name 'arrivals.pier' fits both arrivals.places-far.pier and arrivals.places-twin-far.pier") -and [bool]($t -match "the person arrives at 'arrivals.places-far.pier' \(60"))
+Check "a name that fits one place is told nothing" (@($a -match "fits both").Count -eq 0)
 
 $d = Invoke-Places "portal" "tools/fixtures/places-door.ddd" $null @("--no-proximity", "--cross-at", "60")
 Check "a portal led to the arrival it names" ([bool]($d -match "the person arrives at 'arrivals.places-far.pier' \(60"))

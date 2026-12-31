@@ -82,8 +82,9 @@ desktop places the same card in the window (`menuDeskSheet`).
   world can't name one yet). As the person it shows their picture (`personPicturePath()`) when it can be read, else the first
   letter of their name (`nameInitial`) on a colour the name chooses (`nameColour`). **Where:** the world strip (the world's
   picture in a circle over its tile, the compass sign, its name and address) opens **Travel** as the person, and as the
-  character the list of this world's places (headed "Waypoints", `PLACES_HEADING`; picking one goes there; `placesstandin.cone`
-  stands in for the list and the jump). A long name takes two lines and the address gives way. Beside it **Reload**
+  character the list of this world's places (headed "Waypoints", `PLACES_HEADING`: Player's `places()`, in the author's
+  order; picking one calls `jumpTo`, and the menu shuts as the view fades; a world with a server lists none and says a
+  jump isn't built yet). A long name takes two lines and the address gives way. Beside it **Reload**
   (every world; the menu shuts, and the person stays where they stand, except in a shared world, where the server places a
   person who joins at the arrival). **When:** the time and under it the date; the world's own time where its sky keeps one (the
   starfield's hour, which Render reads), else the clock on the wall. A world's time has no date, so "in this world" stands under
