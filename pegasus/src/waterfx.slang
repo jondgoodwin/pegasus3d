@@ -221,7 +221,9 @@ float4 brook(VertexOutput input, float t, float3 body, float cover, float3 L, fl
     float3 g = float3(0.0, 0.0, 0.0);                                 // the slope the two sizes of ripple give
     float3 fine = float3(0.0, 0.0, 0.0);                              // and the small ripples' share of it, for the glint
     if (bigFade > 0.0) g = bigFade * rippleSlope(input.world, along, speed * BIG_PACE, t, BIG_CELLS, BIG_HEIGHT, BIG_ROUND);
-    if (smallFade > 0.0) fine = smallFade * rippleSlope(input.world + 11.0, along, speed * SMALL_PACE, t, SMALL_CELLS, SMALL_HEIGHT, SMALL_ROUND);
+    if (smallFade > 0.0) {
+        fine = smallFade * rippleSlope(input.world + 11.0, along, speed * SMALL_PACE, t, SMALL_CELLS, SMALL_HEIGHT, SMALL_ROUND);
+    }
     g = (g + fine) * rough;
     fine *= rough;
     float3 n = normalize(n0 - (g - n0 * dot(g, n0)));
@@ -253,7 +255,8 @@ float4 brook(VertexOutput input, float t, float3 body, float cover, float3 L, fl
     }
 
     // The sun's glint off the ripples, broader and fainter far off
-    float3 tilt = g + (GLINT_BREAK - 1.0) * fine;                     // the small ripples tilted further, so the sun's patch breaks into sparks
+    // the small ripples tilted further, so the sun's patch breaks into sparks
+    float3 tilt = g + (GLINT_BREAK - 1.0) * fine;
     float3 steeper = normalize(n0 - (tilt - n0 * dot(tilt, n0)));
     float glint = pow(saturate(dot(steeper, normalize(L + V))), lerp(1800.0, 120.0, far)) * lerp(1.2, 0.5, far);
     color += frame.lightColor.rgb * (glint * (1.0 - foam) * step(0.0, L.y) / RENDER_PI);
