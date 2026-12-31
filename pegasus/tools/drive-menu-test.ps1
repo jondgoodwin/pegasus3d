@@ -71,7 +71,7 @@ function Test-Pick($log, $how) {
   $listed = "lists 3 places: 'The lodge' \(arrivals.lodge\) 'The pier' \(arrivals.places-far.pier\) 'The tower' \(arrivals.tower\)"
   $opened = Get-LineNumber $log 'browser: menu Waypoints'
   $there = Get-LineNumber $log "the person arrives at 'arrivals.places-far.pier' \(60"
-  $jumped = Get-LineNumber $log 'player: jumped'
+  $jumped = Get-LineNumber $log '^player: jumped'   # (anchored: a drive script's own "never held" line must not count)
   $shut = @(Select-String -Path $log -Pattern '^shell: menu shut' | Where-Object { $_.LineNumber -gt $opened -and (-not $jumped -or $_.LineNumber -lt $jumped) })
   Check "${how}: the page of places opened, and the world's three were listed in the author's order" ($opened -and (Lines $log $listed).Count -ge 1)
   Check "${how}: picking the second put the person there" ($there -and $jumped -and $opened -lt $there)
@@ -83,7 +83,7 @@ Test-Pick $r['menu-places'].Log 'places, by the mouse'
 function Invoke-Headset($name, $mutant) {
   $script = Join-Path $out "$name.xrsim"
   Set-Content $script @('wait 2500', 'menu', 'wait 800', 'aim menu Travel', 'wait 300', 'pull', 'wait 800', "shot $out\$name.bmp", 'wait 300',
-    'aim menu The pier', 'wait 300', 'pull', 'wait 1500', 'expect closed', 'done')
+    'aim menu The pier', 'wait 300', 'pull', 'wait 1500', 'expect closed')   # (the file's end quits; a 'done' line would not)
   $log = Join-Path $out "$name.log"
   $env:PEGASUS_XR_SIM = $script
   if ($mutant) { $env:PEGASUS_MUTANT = $mutant }
@@ -104,9 +104,9 @@ Check 'places, in the headset: the script ran to its end with the menu closed' (
 Test-Pick $h 'places, in the headset'
 if ($Mutants) {
   $l = $r['menu-places-mutant'].Log
-  Check 'places, by the mouse: with place-pick-dead nobody jumps' ((Lines $l 'browser: menu Waypoints').Count -ge 1 -and (Lines $l 'player: jumped').Count -eq 0)
+  Check 'places, by the mouse: with place-pick-dead nobody jumps' ((Lines $l 'browser: menu Waypoints').Count -ge 1 -and (Lines $l '^player: jumped').Count -eq 0)
   $l = Invoke-Headset 'places-xr-mutant' 'place-pick-dead'
-  Check 'places, in the headset: with place-pick-dead nobody jumps and the menu stays' ((Lines $l 'player: jumped').Count -eq 0 -and (Lines $l 'xrsim: FAILED').Count -ge 1)
+  Check 'places, in the headset: with place-pick-dead nobody jumps and the menu stays' ((Lines $l '^player: jumped').Count -eq 0 -and (Lines $l 'xrsim: FAILED').Count -ge 1)
 }
 
 $m = Modes $r['menu-build'].Log
