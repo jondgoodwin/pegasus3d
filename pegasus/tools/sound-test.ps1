@@ -1,7 +1,9 @@
-# Covers: pegasuscore/src/worldimage.cone, pegasuscore/src/simrules.cone, pegasuscore/src/simactor.cone, pegasus/tools/fixtures/sound.ddd
+# Covers: pegasuscore/src/worldimage.cone, pegasuscore/src/simrules.cone, pegasuscore/src/simactor.cone, pegasuscore/src/soundmaker.cone, pegasuscore/src/soundfile.cone, pegasus/tools/fixtures/sound.ddd, pegasus/tools/fixtures/sound-past.ddd, pegasus/tools/fixtures/sound-refused.ddd
 # Sound 1: `sound` lines (fixtures\sound.ddd). One run of the scripted walk on one machine, then a server: a visitor who stands,
 # one who walks into the porch and puts the burner out, and one who joins after. It judges by the log: a sound whose loudness a
-# formula gives says each change. The test makes its own WAV files, beside a copy of the world. Headless. Build first
+# formula gives says each change. Then a world of wrong lines (sound-refused.ddd), and a walk past a burner on the right
+# (sound-past.ddd) whose mix is written to a file. The test makes its own WAV files, beside a copy of each world. Headless,
+# nothing on the speakers. Build first
 # (pegasus\build.ps1 and pegasusserver\build.ps1).
 #   pwsh tools\sound-test.ps1 [-Keep]      (-Keep leaves the world, its WAV files and the logs, and says where)
 param([switch]$Keep)
@@ -33,6 +35,44 @@ function New-Wav($path, $hz, $seconds) {
 }
 New-Wav (Join-Path $tmp 'burner.wav') 220 1
 New-Wav (Join-Path $tmp 'wind.wav') 440 1
+
+# A mono 16-bit WAV of `seconds` of a roar (noise with the high end taken off), the same every time
+function New-Noise($path, $seconds) {
+  New-Wav $path 0 $seconds
+  $b = [IO.File]::ReadAllBytes($path)
+  $r = New-Object Random 7
+  $v = 0.0
+  for ($i = 44; $i + 1 -lt $b.Length; $i += 2) {
+    $v = 0.85 * $v + 0.15 * ($r.NextDouble() * 2 - 1)
+    $s = [BitConverter]::GetBytes([int16][Math]::Max(-30000, [Math]::Min(30000, 40000 * $v)))
+    $b[$i] = $s[0]; $b[$i + 1] = $s[1]
+  }
+  [IO.File]::WriteAllBytes($path, $b)
+}
+# The root mean square of each ear of a stereo WAV (16-bit or float), as left and right
+function Get-Ears($path) {
+  if (-not (Test-Path -LiteralPath $path)) { return 0.0, 0.0 }
+  $b = [IO.File]::ReadAllBytes($path)
+  $pos = 12; $bits = 16
+  while ($pos + 8 -le $b.Length) {
+    $id = [Text.Encoding]::ASCII.GetString($b, $pos, 4)
+    $size = [BitConverter]::ToInt32($b, $pos + 4)
+    if ($id -eq 'fmt ') { $bits = [BitConverter]::ToInt16($b, $pos + 22) }
+    if ($id -eq 'data') { break }
+    $pos += 8 + $size + ($size % 2)
+  }
+  $wide = [int]($bits / 8)
+  $sum = 0.0, 0.0; $n = 0
+  for ($i = $pos + 8; $i + 2 * $wide -le $b.Length; $i += 2 * $wide) {
+    foreach ($c in 0, 1) {
+      $v = if ($bits -eq 32) { [BitConverter]::ToSingle($b, $i + $c * $wide) } else { [BitConverter]::ToInt16($b, $i + $c * $wide) / 32768.0 }
+      $sum[$c] += $v * $v
+    }
+    $n++
+  }
+  if (-not $n) { return 0.0, 0.0 }
+  [Math]::Sqrt($sum[0] / $n), [Math]::Sqrt($sum[1] / $n)
+}
 
 $failed = 0
 $procs = @()
@@ -90,6 +130,36 @@ try {
   $t = Get-Said $stand.out 'sound' 'shade.tinted'
   Check "the server's tint leaves the sound alone ($($t -join ', '))" ($t.Count -ge 1 -and -not @($t | Where-Object { $_ -ne 0.8 -and $_ -ne 1 }).Count)
   Check 'the server fetches no WAV' (-not (Select-String -Path $server.out -Pattern 'loader: sound|\.wav' -Quiet))
+  Check 'a player does fetch them' ([bool](Select-String -Path $run.out -Pattern 'loader: sound burner\.wav' -Quiet) -and [bool](Select-String -Path $run.out -Pattern 'loader: sound wind\.wav' -Quiet))
+
+  # what is told, one line each, and the rest of the world runs
+  $refused = Join-Path $tmp 'sound-refused.ddd'
+  Copy-Item -LiteralPath (Join-Path $here 'fixtures\sound-refused.ddd') -Destination $refused
+  Set-Content -LiteralPath (Join-Path $tmp 'notwav.wav') -Value 'this is a text, not a recording'
+  New-Wav (Join-Path $tmp 'long.wav') 220 61
+  $bad = Start-P $exe 'refused' @('--world', "`"$refused`"", '--steps', '300', '--no-audio')
+  Check 'the world with wrong lines ran and ended' ($bad.proc.WaitForExit(120000) -and $bad.proc.ExitCode -eq 0)
+  $told = @{
+    'a missing file' = 'soundFile: nothere\.wav: the file could not be fetched'
+    'a file that is not a WAV' = 'soundFile: notwav\.wav: not a WAV file'
+    'a file over 60 s' = 'soundFile: long\.wav: it is over 60 s long'
+    'a name a picture may not reach' = 'ftp://host/a\.wav.{0,3}is refused: only http:'
+    'part x: soundFile(...)' = "use 'sound'"
+  }
+  foreach ($k in $told.Keys) { Check "told: $k" ([bool](Select-String -Path $bad.out -Pattern $told[$k] -Quiet)) }
+  Check 'a sound with no heardTo: is loaded' ([bool](Select-String -Path $bad.out -Pattern 'loader: sound wind\.wav' -Quiet))
+  Check 'and nothing is told of its heardTo:' (-not (Select-String -Path $bad.out -Pattern 'heardTo' -Quiet))
+
+  # a whole run's mix as a file: the walk goes past a burner that stands to the right
+  $past = Join-Path $tmp 'sound-past.ddd'
+  Copy-Item -LiteralPath (Join-Path $here 'fixtures\sound-past.ddd') -Destination $past
+  New-Noise (Join-Path $tmp 'burner.wav') 2
+  $env:PEGASUS_AUDIO_WAV = Join-Path $tmp 'sound-past.wav'
+  $heard = Start-P $exe 'past' @('--world', "`"$past`"", '--steps', '300')
+  Check 'the walk past the burner ran and ended' ($heard.proc.WaitForExit(120000) -and $heard.proc.ExitCode -eq 0)
+  Remove-Item Env:PEGASUS_AUDIO_WAV
+  $left, $right = Get-Ears (Join-Path $tmp 'sound-past.wav')
+  Check ("the mix is louder in the right ear (rms left {0:N4}, right {1:N4})" -f $left, $right) ($right -gt 1.2 * $left -and $right -gt 0.005)
 }
 finally {
   foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
