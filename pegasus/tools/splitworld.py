@@ -27,7 +27,7 @@ def content_hash(data):
 
 
 # the words that declare a thing with a name: the old form's `part`, `template` (W637) and the new form's kinds (Guide 1)
-PART_KINDS = ("part", "template", "folder", "material", "light", "arrival")
+PART_KINDS = ("part", "template", "folder", "material", "light", "waypoint", "arrival")
 
 
 def part_name(stripped):

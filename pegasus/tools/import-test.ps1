@@ -75,7 +75,7 @@ function Colours($bmp) {
 
 $floor = '  part floor: box(width: 40, height: 0.1, depth: 40), at: (0, -0.1, 0), material: matte(color(0.4, 0.5, 0.4));'
 $sun = '  light sun: sunLight(direction: (0.2, 0.6, 0.75), color: color(1, 0.95, 0.88), lux: 70000 lux, castsShadow: true);'
-$arrive = "  folder arrivals {`n    arrival start, at: (0, 0, 6), facing: (0, 0, -1);`n  }"
+$arrive = "  waypoint start, at: (0, 0, 6), facing: (0, 0, -1);"
 
 # ---- acceptance 6: the lodge, cut into a main file and four pieces, two of them in a subfolder
 $lodge = (Resolve-Path (Join-Path $here '..\worlds\lodge.ddd')).Path

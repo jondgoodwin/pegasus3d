@@ -50,7 +50,7 @@ if ($Scenario -eq "solid") {
   if (-not $env:SOLID_Y) { $env:SOLID_Y = "0.5" }
   # the island's land (a world with none has no solid physics: its body walks the plane it started on) and its beach arrival, the part 1.5 m ahead of it
   $blocker = if ($Tag -eq "free") { "" } else { "  part blocker: box(width: 1.5, height: 3, depth: 0.6), material: materials.stone, at: (-22, $(if ($Tag -eq 'sphere') { [double]$env:SOLID_Y + 0.5 } else { $env:SOLID_Y }), 497.5)$(if ($stand) { ", $stand" });`n" }
-  $worldText = "world solidwalk {`n  folder materials { material stone: physical(color: srgb(150, 140, 130), roughness: 0.8); }`n  part land: islandLand();`n  part sea: islandSea(), solid: false;`n  folder arrivals { arrival start, at: (-22, 0, 499), facing: (0, 0, -1); }`n$blocker}`n"
+  $worldText = "world solidwalk {`n  folder materials { material stone: physical(color: srgb(150, 140, 130), roughness: 0.8); }`n  part land: islandLand();`n  part sea: islandSea(), solid: false;`n  waypoint start, at: (-22, 0, 499), facing: (0, 0, -1);`n$blocker}`n"
   $World = "$out\solid.ddd"
   [IO.File]::WriteAllText($World, $worldText)
   $port = Get-Random -Minimum 47200 -Maximum 48900

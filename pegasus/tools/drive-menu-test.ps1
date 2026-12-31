@@ -68,9 +68,9 @@ Check 'menu-time: Tab in the open menu switched to the person, and with it shut 
 # a pick of the second place: it was listed in the author's order, the menu shut as the fade began, and the person is there
 function Get-LineNumber($log, $pattern) { (Select-String -Path $log -Pattern $pattern | Select-Object -First 1).LineNumber }
 function Test-Pick($log, $how) {
-  $listed = "lists 3 places: 'The lodge' \(arrivals.lodge\) 'The pier' \(arrivals.places-far.pier\) 'The tower' \(arrivals.tower\)"
+  $listed = "lists 3 places: 'The lodge' \(lodge\) 'The pier' \(places-far.pier\) 'The tower' \(tower\)"
   $opened = Get-LineNumber $log 'browser: menu Waypoints'
-  $there = Get-LineNumber $log "the person arrives at 'arrivals.places-far.pier' \(60"
+  $there = Get-LineNumber $log "the person arrives at 'places-far.pier' \(60"
   $jumped = Get-LineNumber $log 'player: jumped'
   $shut = @(Select-String -Path $log -Pattern '^shell: menu shut' | Where-Object { $_.LineNumber -gt $opened -and (-not $jumped -or $_.LineNumber -lt $jumped) })
   Check "${how}: the page of places opened, and the world's three were listed in the author's order" ($opened -and (Lines $log $listed).Count -ge 1)

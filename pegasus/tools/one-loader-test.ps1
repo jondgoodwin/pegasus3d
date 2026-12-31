@@ -76,7 +76,7 @@ function Visit($serverArgs, $world, $run) {
 # ---- the world
 $floor = '  part floor: box(width: 40, height: 0.1, depth: 40), at: (0, -0.1, 0), material: matte(color(0.4, 0.5, 0.4));'
 $sun = '  light sun: sunLight(direction: (0.2, 0.6, 0.75), color: color(1, 0.95, 0.88), lux: 70000 lux, castsShadow: true);'
-$arrive = "  folder arrivals {`n    arrival start, at: (0, 0, 6), facing: (0, 0, -1);`n  }"
+$arrive = "  waypoint start, at: (0, 0, 6), facing: (0, 0, -1);"
 $grey = 'material: matte(color(0.7, 0.6, 0.5))'
 $fileAddress = "file:///$($root.Replace('\', '/'))/main/pieces/post.ddd"
 Save 'main\main.ddd' "world w {`n  worldState(file: `"main.state.ddd`");`n$floor`n$sun`n  import `"pieces/post`";`n  import `"../shelf/lamp/lamp`";`n  part light1: lamp(), at: (2, 0, 0);`n$arrive`n}"

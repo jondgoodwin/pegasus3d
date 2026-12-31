@@ -82,7 +82,7 @@ world lightFormula {
     light shared: pointLight(intensity: approach(if occupied(porch, by: visitors) { 40 candela } else { 0 candela }), reach: 8 m), at: (0, 1.8, 0);
     light back: pointLight(intensity: approach($target), reach: 8 m), at: (0, 2, 0);
   }
-  folder arrivals { arrival start, at: (0, 0, 5), facing: (0, 0, -1); }
+  waypoint start, at: (0, 0, 5), facing: (0, 0, -1);
 }
 "@
   $r = Invoke-World 'fade' $fade
@@ -100,7 +100,7 @@ world lightFormula {
   zone porch: sphere(radius: 1.6 m), at: (-1.2, 1, 3.6);
   $($suns[$way][0])
   light sun: sunLight(direction: (-0.4, 0.8, 0.45), lux: $($suns[$way][1]));
-  folder arrivals { arrival start, at: (0, 0, 5), facing: (0, 0, -1); }
+  waypoint start, at: (0, 0, 5), facing: (0, 0, -1);
 }
 "@
     $sunRuns[$way] = (Invoke-World "sun-$way" $sunFile).out
@@ -136,7 +136,7 @@ world lightFormula {
 world s {
   zone porch: sphere(radius: 1.6 m), at: (50, 1, 1);
   light sun: sunLight(direction: (-0.4, 0.8, 0.45), lux: if occupied(porch, by: visitors) { 20000 lux } else { $lux lux }, castsShadow: true);
-  folder arrivals { arrival start, at: (0, 0, 5), facing: (0, 0, -1); }
+  waypoint start, at: (0, 0, 5), facing: (0, 0, -1);
 }
 "@
     $r = Invoke-World "sun$lux" $sunFile
@@ -155,7 +155,7 @@ world r {
     light lit: pointLight(intensity: if evening { 10 candela } else { 0 candela }, reach: 8 m), at: (0, 1, 0);
     light far: pointLight(intensity: 10 candela, reach: if evening { 8 m } else { 2 m }), at: (0, 1.2, 0);
   }
-  folder arrivals { arrival start, at: (0, 0, 5), facing: (0, 0, -1); }
+  waypoint start, at: (0, 0, 5), facing: (0, 0, -1);
 }
 '@
   $r = Invoke-World 'reach' $reach
@@ -166,7 +166,7 @@ world d {
   zone porch: sphere(radius: 1.6 m), at: (-1.2, 1, 3.6);
   light sun: sunLight(direction: (-0.4, 0.8, 0.45), lux: if occupied(porch, by: visitors) { 20000 lux } else { 5000 lux });
   part sky: skyDome(sun: sun, aerosol: 0.15, ground: 0.3), at: around(camera, rotation: world);
-  folder arrivals { arrival start, at: (0, 0, 5), facing: (0, 0, -1); }
+  waypoint start, at: (0, 0, 5), facing: (0, 0, -1);
 }
 '@
   $r = Invoke-World 'dome' $dome

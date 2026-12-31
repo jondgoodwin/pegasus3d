@@ -46,7 +46,7 @@ function Wait-Text($file, $pattern, $secs) {
 function Free-Udp { $u = New-Object System.Net.Sockets.UdpClient 0; $p = $u.Client.LocalEndPoint.Port; $u.Close(); $p }
 function Write-World($name, $body) {
   $path = Join-Path $dir "$name.ddd"
-  [IO.File]::WriteAllText($path, "world $name {`n  material stone: plain(srgb(150, 140, 130));`n$body  folder arrivals { arrival start, at: (-22, 0, 499), facing: (0, 0, -1); }`n}`n")
+  [IO.File]::WriteAllText($path, "world $name {`n  material stone: plain(srgb(150, 140, 130));`n$body  waypoint start, at: (-22, 0, 499), facing: (0, 0, -1);`n}`n")
   $path
 }
 $island = "  part land: islandLand();`n  part sea: islandSea(), solid: false;`n"

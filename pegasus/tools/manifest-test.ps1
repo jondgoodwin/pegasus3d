@@ -229,7 +229,7 @@ try {
   foreach ($case in $cases.Keys) {
     $source = Join-Path $tmp "early-$case.ddd"
     $text = @('world early {', '  material stone: plain(srgb(150, 140, 130));', "  part before: $box, at: (0, 1, 495);") + $cases[$case] +
-      @("  part after: $box, at: (4, 1, 495);") + $padding + @('  folder arrivals { arrival start, at: (0, 0, 499), facing: (0, 0, -1); }', '}')
+      @("  part after: $box, at: (4, 1, 495);") + $padding + @('  waypoint start, at: (0, 0, 499), facing: (0, 0, -1);', '}')
     Set-Content -Path $source -Encoding ascii -Value $text
     python (Join-Path $here 'splitworld.py') $source (Join-Path $earlyServed $case) early | Out-Null
   }

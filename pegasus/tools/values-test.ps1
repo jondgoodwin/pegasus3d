@@ -19,12 +19,13 @@ function Run-World($name, $text) {
   [pscustomobject]@{ out = $out; code = $LASTEXITCODE }
 }
 $template = @'
-part hello
-  part materials
-    part stone: MATERIAL(color: srgb(140, 140, 135), roughness: 0.7)
-  part block: box(width: 2, height: 1, depth: 2), material: materials.stone
-  part arrivals
-    part start, at: (0, 0, 6), facing: (0, 0, -1)
+world hello {
+  folder materials {
+    part stone: MATERIAL(color: srgb(140, 140, 135), roughness: 0.7);
+  }
+  part block: box(width: 2, height: 1, depth: 2), material: materials.stone;
+  waypoint start, at: (0, 0, 6), facing: (0, 0, -1);
+}
 '@
 $old = Run-World 'physical' $template.Replace('MATERIAL', 'physical')
 $new = Run-World 'pbr' $template.Replace('MATERIAL', 'pbr')
@@ -38,14 +39,15 @@ Check 'pbr(...) gives the same counts as physical(...)' ((Counts $old.out) -eq (
 Check 'pbr(...) gives the same meshhash lines (the same content keys) as physical(...)' ((Hashes $old.out) -eq (Hashes $new.out) -and (Hashes $new.out) -ne '')
 
 $loop = @'
-part hello
-  part materials
-    part stone: plain(srgb(140, 140, 135))
-  part block: box(width: 2, height: 1, depth: 2), material: materials.stone
-  calc a: number = b + 1
-  calc b: number = a + 1
-  part arrivals
-    part start, at: (0, 0, 6), facing: (0, 0, -1)
+world hello {
+  folder materials {
+    material stone: matte(srgb(140, 140, 135));
+  }
+  part block: box(width: 2, height: 1, depth: 2), material: materials.stone;
+  calc a: number = b + 1;
+  calc b: number = a + 1;
+  waypoint start, at: (0, 0, 6), facing: (0, 0, -1);
+}
 '@
 $bad = Run-World 'loop' $loop
 Write-Output ($bad.out -split "`r?`n" | Where-Object { $_ -match 'loop|loader: world' } | Select-Object -First 4)
