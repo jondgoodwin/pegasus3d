@@ -164,6 +164,7 @@ Each scene is simulated by its own Sim. How a Sim spreads its work over cores is
 - **The wire**: reliable messages and latest-wins numbered streams over `netmsg` (`browser\src\netcodec.cone`, `netlink.cone`); a replay log catches a late joiner up (`browser\src\replaylog.cone`). The server publishes a snapshot every other step.
 - **The studio's world actor** (`guidebrowser\src\world.cone`, branch `incubator-archwalk17`): runs animators, publishes changed part states without being awaited, and the loop interpolates one step behind. The keep: the world's work is off the loop's thread. `[differs: it publishes changes, not a whole snapshot; it has two triggers, created and clicked, and no handler code, so no budget is needed yet; the studio has no network play.]`
 - **The step today**: in the island, input, then physics, then the world's turn, then publish (`simactor.cone`). The studio steps animators in the world actor.
+- **Pegasus, real steps (31 Dec; `walker.cone` `RoomWalk`, `RoomAsk`, `eyeOver`, `eyePoint`; `walkcheck.cone` `checkRoomSteps`).** Sim asks the body for the part of `MoveIntent.room` it has not yet taken, at most `ROOM_STEP_MAX` a step (the server cuts a larger one). `Walker.step` moves by the stick's wish and that step, and what the feet cannot follow where the way is clear at the eyes becomes the lean, at most `LEAN_MAX`. The snapshot carries `lean` and `roomTaken`. Areas, `occupied`, hearing and reach go by feet plus lean. Wire version 16.
 
 ## Open
 

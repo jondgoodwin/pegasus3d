@@ -71,6 +71,7 @@ Player is one actor: its work is a sequence of handoffs down one stack (who they
 - The island's identity is a name string (`--name`) and a play token that authorises a firewall rule (`browser\server\request\`, `browser\src\requestplay.cone`); the token is not an identity the simulation sees. `[differs: no account, no guest, no per-world id.]`
 - The studio (`guidebrowser\src`, branch `incubator-archwalk17` of `C:\src\pegasus3d-wt-incarch17`) tests input in a hand-written cascade in `fn event` (`guidebrowser.cone`): web focus, edit focus, palette, keyboard, desktop, chips, pages, then parts. The keep: the browser's own interface and the focused page win before the world. `[differs: a cascade of tests, not bindings; the palette acts by direct state changes; the file xr.cone duplicates the island's stick and trigger constants.]`
 - The studio's visitor is a free-flying eye with no avatar, name or identity.
+- **Pegasus, the headset's real steps (31 Dec; `playeractor.cone`; `tools\room-steps-test.ps1`, mutants `room-not-sent` and `room-not-walked`).** Every `MoveIntent` Player writes, from input or the script, carries the last ray's `walked` (as `room`) and `headUp` (as `roomUp`), so the stick and the steps move one person in any mixture. `PEGASUS_XR_SIM`'s `realstep X Z MS` walks a simulated wearer: Player moves a head offset that it sends Render (`simHead`), and reads the steps back from the ray, as a headset's. The way back to a world (`standing`) goes to the eyes' place, so includes the lean.
 
 ## Open
 

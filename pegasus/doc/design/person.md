@@ -74,6 +74,15 @@ An AI is not a Player: Player acts for the human at this machine. Where an AI ch
 - **Camera.** The island's camera is the View's `ViewRig` (`browser/src/being.cone`), first or third person, following
   the View's predicted body. In the headset the head pose is placed on the avatar's feet and the person's own avatar is
   not drawn. `[differs: the camera is a part of the avatar]`
+- **The person has one place, their eyes, and both the stick and real steps move it (31 Dec; Pegasus).** A real step
+  is asked of the body as the stick's wish is (`MoveIntent.room`), with the same walls, floors and step heights. The
+  whole step counts as taken, so at a wall the eyes stop and the difference between the room and the world is worked out
+  again there. Where the feet cannot follow but the way is clear at the eyes' height (over a table), the eyes lean out
+  from the feet, at most `LEAN_MAX` (0.5 m); an open edge holds the feet while they lean and lets them follow past it.
+  The eye drawn is feet, plus lean, plus the steps not yet walked, so the newest head pose still shows in the same frame.
+  Where the person is, for areas and what reaches them, is feet plus lean (`eyePoint`). A recentring, tracking lost and
+  found, an arrival or a stick turn moves nobody. Others still see the person at their feet. `[design choice, not Jon's:
+  LEAN_MAX, the edge rule]`
 - **Inhabiting.** `Cast.possess` and `swap` move the person to another being; Tab does it in single player only, and a
   connected client's being is fixed at join (`browser/src/simactor.cone`, `browser/src/being.cone`). `[differs:
   takeover, spectating and riding are one change of what is inhabited]`
