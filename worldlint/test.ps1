@@ -37,6 +37,16 @@ try {
   }
 
   Check 'clean, with a piece in a subfolder and an item with its picture' @('clean/clean.ddd') 0 @('worldlint: clean/clean.ddd: clean')
+  # --obj writes the triangles and tells each part's mesh counts; without it (every other case) no count is told
+  $obj = Join-Path ([IO.Path]::GetTempPath()) "worldlint-test-$PID.obj"
+  $box = 'triangles 12, points 8, open edges 0, edges with 3+ faces 0, crossing edges 0'
+  Check '--obj: the mesh counts' @('--obj', $obj, 'clean/clean.ddd') 0 @("stats: floor: $box", "stats: postOne.shaft: $box",
+    "stats: lampOne.stand: $box", 'worldlint: clean/clean.ddd: clean')
+  $lines = @(Get-Content $obj -ErrorAction SilentlyContinue)
+  $groups = @($lines -like 'g *').Count; $faces = @($lines -like 'f *').Count
+  if ($groups -eq 3 -and $faces -eq 36) { Write-Host 'ok   --obj: the file has each part and its triangles' }
+  else { $fail++; Write-Host "FAIL --obj: the file has $groups parts and $faces triangles, expected 3 and 36" }
+  Remove-Item $obj -ErrorAction SilentlyContinue
   Check 'mistakes in the main file, an imported file and the state file' @('mistakes/main.ddd') 1 @(
     "wing.ddd:2:91: expected ',' or ')' in the call, not 'roughness'",
     "mistakes/main.ddd:5:62: nothing named 'noSuchMaterial' is in reach here",
@@ -45,6 +55,15 @@ try {
   Check 'a part that cannot be built' @('unbuilt.ddd') 1 @(
     "unbuilt.ddd:4:3: part 'flat' left out: bevel: the width must be above 0",
     'worldlint: unbuilt.ddd: 0 mistakes, 1 part not built, 0 flicker')
+  Check 'flowing refused, on a named material and on a shape with no length' @('flowing.ddd') 1 @(
+    "flowing.ddd:2:3: material 'fall': flowing: a fall and mist have their own motion; it goes with water(kind: pool)",
+    "flowing.ddd:3:3: material 'stopped': flowing: speed: must not be 0; a speed below 0 runs the other way",
+    "flowing.ddd:7:3: part 'onBox' left out: flowing: this shape has no length of its own: a swept shape flows (loftAlong, sweepMesh, lathe), a box or a ball does not",
+    'worldlint: flowing.ddd: 2 mistakes, 1 part not built, 0 flicker')
+  Check 'a shape with a smoothing angle of its own' @('smooth.ddd') 0 @('worldlint: smooth.ddd: clean')
+  Check 'a smoothing angle out of range' @('smoothover.ddd') 1 @(
+    "smoothover.ddd:3:3: part 'drum' left out: smoothShaded: under must be an angle from 0 to 180 deg",
+    'worldlint: smoothover.ddd: 0 mistakes, 1 part not built, 0 flicker')
   Check 'a missing picture' @('nopicture.ddd') 1 @(
     'nopicture.ddd:2:3: imageFile: nothing.png: the file could not be fetched',
     'worldlint: nopicture.ddd: 0 mistakes, 1 part not built, 0 flicker')

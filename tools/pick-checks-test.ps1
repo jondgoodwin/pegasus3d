@@ -107,6 +107,9 @@ Check 'its fake relay' @('accountservice/tools/fake-smtp.py') 'Tests=door-mail-t
 Check 'guide browser source' @('guidebrowser/src/g.cone') 'Tests=checkhashes.py Build=guide'
 Check 'a guide shim' @('guidebrowser/shim/deskshim.c') 'Tests=checkhashes.py Build=guide'
 Check 'island browser source' @('browser/src/b.cone') 'Checks=browser Build=browser'
+Add-File 'pegasus/worlds/figure.ddd' "// a part to import`ntemplate figure { }"
+Add-File 'pegasus/worlds/figure-look.ddd' 'world figureLook { import "figure"; }'
+Check 'a template beside the worlds: the worlds that import it, not itself' @('pegasus/worlds/figure.ddd') 'installed Worlds=figure-look'
 Check 'a library: its tests, and every program that uses it, through another library too (never the island browser)' @('base/src/b.cone') 'Tests=checkhashes.py Libs=base,core,mid Checks=pegasus,server Build=guide,pegasus,server'
 Check 'a library used by one program' @('auth/src/a.cone') "Tests=$acct Libs=auth Build=accountservice"
 Check 'a library used through a third: the tests of the one at the end' @('deep/src/d.cone') 'Libs=over'

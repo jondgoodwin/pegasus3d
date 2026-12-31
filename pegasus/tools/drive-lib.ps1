@@ -70,6 +70,7 @@ function Run-Script($windows) {
     $r = $done[$w.Name]
     if ($r.Broken) { continue }
     Check "$($r.Name) ran to its end" ((Test-Path $r.Log) -and (Select-String -Path $r.Log -Pattern 'drive: done' -Quiet) -and $r.Proc.ExitCode -eq 0)
+    Check "$($r.Name): the window's Vulkan run had the validation layer on" ([bool](Select-String -Path $r.Log -Pattern 'render: Vulkan validation layer on' -Quiet))
     Check "$($r.Name): the window's Vulkan run printed no validation error" (-not (Select-String -Path "$($r.Log).err" -Pattern 'Vulkan error' -Quiet))
   }
   $done

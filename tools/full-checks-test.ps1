@@ -60,6 +60,7 @@ if sys.argv[1] == 'build':
   Write-File "$tree\somelib\test.ps1" 'exit 0'
   Write-File "$tree\pegasus\tools\conformance.py" 'print("stub conformance")'
   Write-File "$tree\pegasus\worlds\one.ddd" 'world one { }'
+  Write-File "$tree\pegasus\worlds\figure.ddd" 'template figure { }'
   Write-Script 'pegasus\tools\good-test.ps1'
   Write-Script 'pegasus\tools\bad-test.ps1' 'exit 1'
   Write-Script 'pegasus\tools\byhand-test.ps1' 'exit 1' '# By hand: it asks a person'
@@ -70,6 +71,7 @@ if sys.argv[1] == 'build':
   Remove-Item "$tree\pegasus\tools\bad-test.ps1"
   Invoke-Full
   Check 'all good: PASS, exit 0, as many ran as were planned' ($code -eq 0 -and $said[-1] -eq 'merge-checks: PASS' -and ($said -match '^checks planned: (\d+), ran: \1, not run: 0$'))
+  Check 'a template file among the worlds is neither opened nor linted' (-not ($said -match '^(open|lint)-figure '))
   Check 'a script marked By hand is left out, with its reason' (($said -match '^by hand, left out: pegasus\\tools\\byhand-test\.ps1: it asks a person$') -and -not ($ranScripts -match '^byhand-test '))
   Check 'a script that fails once and passes alone is shown, not failed' (($said -match '^PASSED ALONE flaky-test: failed in .*, passed in ') -and @($ranScripts -match '^flaky-test ').Count -eq 2)
   Check 'the scripts get a LOCALAPPDATA of the run''s own' ($ranScripts.Count -and @($ranScripts -match [regex]::Escape("$tree\build\merge-checks\appdata")).Count -eq $ranScripts.Count)

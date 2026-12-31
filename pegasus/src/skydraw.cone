@@ -51,6 +51,7 @@ pub struct SkyDraw {
   toSun: Vec3;                // the sun the light and exposure are made from, and its lux above the air
   lux: f32;
   stars: bool;                // the stars show (a world's needs a `starfield`)
+  starTurn: Quat;             // the turn of a world's starfield (W714), which the stars' look-up is turned by
   made: bool;                 // the GPU side of the drawing is made
   fresh: bool;                // the record or the tables are newer than the packed numbers
   mesh: MeshHandle;
@@ -61,6 +62,7 @@ pub struct SkyDraw {
   world: bool;                // the world's parts are drawn with the sky: a world's sky, or PEGASUS_SKY_WORLD with the hook (W570: the pictures need the ground and the cottage)
   air: Option[SkyTables];     // Cone's tables and the light's sample pass, made at the first sky
   samples: SkySamples;        // the light's directions of the sky the tables hold, per lux of the sun (zeros before the first tables)
+  stamp: u32;                 // how many times `samples` has arrived (W714)
   madeFor: SkyRec;            // the record, the sun and the height the tables were last made for, if `ready`
   madeSun: Vec3;
   height: f32;                // metres above the ground the tables are seen from
@@ -76,19 +78,20 @@ pub struct SkyDraw {
     }
     let w = libc.getenv("PEGASUS_SKY_WORLD");
     let rec = islandSkyRec(hour);
-    SkyDraw(set, set, rec, rec.sunDir, SKY_SUN_LUX, true, false, true, MeshHandle.none(), MaterialHandle.none(), List[f32](),
+    SkyDraw(set, set, rec, rec.sunDir, SKY_SUN_LUX, true, Quat.identity(), false, true, MeshHandle.none(), MaterialHandle.none(), List[f32](),
       Light.directional(Vec3(0., 0. - 1., 0.), Color(0., 0., 0., 1.), Color(0., 0., 0., 1.)), 1., (w as usize) != 0usize,
-      None[SkyTables], noSkySamples(), rec, rec.sunDir, SKY_GROUND_HEIGHT, false)
+      None[SkyTables], noSkySamples(), 0u32, rec, rec.sunDir, SKY_GROUND_HEIGHT, false)
   }
 
   // The sky's light and exposure for its sun (or its moon)
   pub fn lit(self: &) SkyLight { lightForSun(&rec, toSun, lux, samples.mean) }
 
-  // The light of that sun (and moon) on a cloud layer `height` metres up (skylight.cone)
-  pub fn cloudIrradiance(self: &, height: f32) Vec3 { cloudIrradianceAt(&rec, toSun, lux, height) }
+  // The light of that sun (and moon) on a cloud layer `height` metres up (skylight.cone). W714: it follows in the sky's steps,
+  // from the sun the tables were last made for
+  pub fn cloudIrradiance(self: &, height: f32) Vec3 { cloudIrradianceAt(&rec, if ready { madeSun } else { toSun }, lux, height) }
 
   // A world's sky, drawn with the world's parts from now (not under the hook)
-  pub fn fromWorld(self: &uni, rec: SkyRec, toSun: Vec3, lux: f32, stars: bool) {
+  pub fn fromWorld(self: &uni, rec: SkyRec, toSun: Vec3, lux: f32, stars: bool, starTurn: Quat) {
     if hooked { return; }
     set = true;
     world = true;
@@ -96,6 +99,7 @@ pub struct SkyDraw {
     self.toSun = toSun;
     self.lux = lux;
     self.stars = stars;
+    self.starTurn = starTurn;
     fresh = true;
   }
 
@@ -103,13 +107,55 @@ pub struct SkyDraw {
   pub fn leaveWorld(self: &uni, g: &uni Gfx) {
     if hooked || !set { return; }
     set = false;
+    ready = false;
     g.renderer.drawSky = true;
   }
 
+  // Another world is the one looked at (W714): its first sky is made and waited for, since the last world's samples don't serve it
+  pub fn newWorld(self: &uni) {
+    if hooked { return; }
+    ready = false;
+  }
+
+  // Before a shot's frame (W714): off screen no frame ends before it, so samples asked for are never answered. With some
+  // asked for, the next `prepare` makes the sky anew and waits for it, as for a first sky: true then
+  pub fn settle(self: &uni) bool {
+    match &uni air {
+      case let &uni Some(tables) {
+        if !tables.asked { return false; }
+        ready = false;
+        return true;
+      }
+      case is None[SkyTables] {}
+    }
+    false
+  }
+
+  // Takes the light's samples asked for earlier, if the GPU has made them. `stamp` counts each arrival, so what is made from
+  // them is set again (W714). It never waits
+  pub fn collect(self: &uni, g: &uni Gfx) {
+    match &uni air {
+      case let &uni Some(tables) {
+        if mutantIs("sky-stale") { return; }      // the mutant of daylightcheck.cone: the late samples are never taken
+        match tables.answer(g) {
+          case let Some(got) {
+            samples = got;
+            stamp = stamp + 1u32;
+            fresh = true;
+          }
+          case is None[SkySamples] {}
+        }
+      }
+      case is None[SkyTables] {}
+    }
+  }
+
   // The tables and the light's samples for the sky as it stands: made at the first call, and again only when the air or the sun
-  // changed enough to see (`skyStale`). Call it before the light is taken from the sky (`lit`)
+  // changed enough to see (`skyStale`). Only a world's first sky is waited for: after it the samples are asked for and
+  // `collect` takes them some frames later, one asked at a time. Call it before the light is taken from the sky (`lit`)
   pub fn prepare(self: &uni, g: &uni Gfx) {
     if !set { return; }
+    self.collect(g);
     if ready && !skyStale(&madeFor, madeSun, &rec, toSun) { return; }
     if air is None[SkyTables] {
       let tables = SkyTables.create(&uni g.device);
@@ -119,7 +165,13 @@ pub struct SkyDraw {
     match &uni air {
       case let &uni Some(tables) {
         if !tables.isValid() { return; }
-        samples = tables.remake(g, &rec, toSun);
+        if !ready || mutantIs("sky-waits") {      // the mutant of daylightcheck.cone: every frame's tables are waited for
+          samples = tables.remake(g, &rec, toSun);
+          stamp = stamp + 1u32;
+        } else {
+          if tables.asked { return; }
+          tables.ask(g, &rec, toSun);
+        }
         madeFor = rec;
         madeSun = toSun;
         height = SKY_GROUND_HEIGHT;
@@ -131,8 +183,9 @@ pub struct SkyDraw {
   }
 
   // The frame's sky: the GPU side made at the first call; render's own sky pass off; the exposure set (and the image passes' own
-  // exposure off, so the picture reads at the sky's exposure); the plane added to the draw list. `eyeHeight` is the viewer's, metres
-  pub fn draw(self: &uni, g: &uni Gfx, relit: bool, eyeHeight: f32) {
+  // exposure off, so the picture reads at the sky's exposure); the plane added to the draw list. `eyeHeight` is the viewer's, metres;
+  // `stops` open that exposure, as a camera's `exposure` says
+  pub fn draw(self: &uni, g: &uni Gfx, relit: bool, eyeHeight: f32, stops: f32) {
     if !set { return; }
     self.prepare(g);
     if !ready { return; }
@@ -170,6 +223,7 @@ pub struct SkyDraw {
     if fresh {
       packed = packSky(&rec);
       if !stars { packed.set(23usize, 0.); }        // (the pack's `night`, which only the stars read)
+      if !mutantIs("stars-still") { turnStars(&uni packed, starTurn); }       // (the mutant of daylightcheck.cone)
       pushAir(&uni packed, &rec, toSun, lux, height);
       let sunLit = self.lit();
       exposure = sunLit.exposure;
@@ -190,7 +244,7 @@ pub struct SkyDraw {
       settings.exposure.enabled = false;
       g.fx.configure(&settings);
     }
-    g.renderer.exposure = exposure;
+    g.renderer.exposure = exposure * libc.powf(2., if mutantIs("camera-stops-ignored") { 0. } else { stops });    // (the mutant of daylightcheck.cone)
     // Lent from a list of this function's own, swapped out and back (as the guide browser's rig does)
     var params = List[f32]();
     params <-> packed;
@@ -198,6 +252,22 @@ pub struct SkyDraw {
     params <-> packed;
     g.list.add(mesh, material, Mat4.identity());
   }
+}
+
+// W714: the stars turned by `q`, the turn of the starfield's part. The shader finds a star by turning the direction it looks in
+// about the pole (the pack's floats 24 to 27: the axis and the angle), so it is given that turn after `q` is taken back. With
+// no turn they are left as they are
+fn turnStars(packed: &uni List[f32], q: Quat) {
+  if unturned(q) { return; }
+  let axis = Vec3(*packed[24usize], *packed[25usize], *packed[26usize]);
+  var m = Quat.angleAxis(*packed[27usize], axis) * q.conjugate();
+  if m.w < 0. { m = Quat(0. - m.x, 0. - m.y, 0. - m.z, 0. - m.w); }
+  let v = Vec3(m.x, m.y, m.z);
+  let s = v.length();
+  var turned = axis;
+  if s > 0.000001 { turned = v * (1. / s); }
+  packed.set(24usize, turned.x); packed.set(25usize, turned.y); packed.set(26usize, turned.z);
+  packed.set(27usize, 2. * atan2(s, m.w));
 }
 
 // The atmosphere's `AtmosphereParams` after the sky's numbers, for the shader (32 floats). `atmosphereSkyRadiance` reads of it only the

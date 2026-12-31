@@ -59,6 +59,7 @@ if (-not (Get-Command openssl -ErrorAction SilentlyContinue)) {
   $git = Get-Command git -ErrorAction SilentlyContinue
   if ($git) { $gu = Join-Path (Split-Path (Split-Path $git.Source)) 'usr\bin'; if (Test-Path "$gu\openssl.exe") { $env:PATH = "$env:PATH;$gu" } }
 }
+$env:PEGASUS_VALIDATE = '1'   # every run this starts draws under Vulkan's validation layer (--checks counts its messages)
 $congo = "$snap\tools\congo\congo.py"
 $pegExe = "$tree\pegasus\build\release\pegasus.exe"
 $srvExe = "$tree\pegasusserver\build\release\pegasusserver.exe"

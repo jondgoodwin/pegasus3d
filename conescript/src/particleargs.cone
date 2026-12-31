@@ -1,0 +1,276 @@
+// W696: the three settings of `particles(...)` that are not one plain value: `from:` (a point when left out, `disc(radius:)` or
+// `sphere(radius:)`), and `size:` and `color:`, each a value or a curve over a particle's age, written inline or named. Each
+// becomes a list of numbers that partbuild's `toolParticles` reads: `from` (shape, radius), `size` (time, length) pairs and
+// `color` (time, srgb, red, green, blue, opacity) groups, the time in seconds of a particle's age.
+
+// The most points a size curve and a color curve keep: the drawing (vfx) has a start and an end size, and four color keys
+const PARTICLE_SIZE_KEYS: usize = 2usize;
+const PARTICLE_COLOR_KEYS: usize = 4usize;
+
+// How many numbers a color takes, in a curve's values and here without the time: srgb (1) or linear (0), red, green, blue, opacity
+const COLOR_NUMBERS: usize = 5usize;
+
+// Is the expression a call of `color(...)` or `srgb(...)`?
+fn isColorCall(e: &Expr) bool {
+  match e {
+    case let Call(k) { k.callee.len() == 1usize && (*k.callee[0] == N_COLOR || *k.callee[0] == N_SRGB) }
+    else { false }
+  }
+}
+
+// The five numbers of a `color(...)` or `srgb(...)` call whose numbers are all written out: srgb, red, green, blue, opacity
+fn colorNumbers(c: &Checker, e: &Expr) Option[Array[f64, 5]] {
+  match e {
+    case let Call(k) {
+      if !isColorCall(e) || k.args.len() < 3usize || k.args.len() > 4usize { return None; }
+      var out = Array[f64, 5]() <- fill 0.0f64;
+      out[0usize] = if *k.callee[0] == N_SRGB { 1. } else { 0. };
+      out[4usize] = 1.;
+      var i = 0usize;
+      while i < k.args.len() {
+        var at = i;
+        if k.args[i].label != N_NONE {
+          let label = c.names.text(k.args[i].label);
+          if label == "r" { at = 0usize; } else if label == "g" { at = 1usize; } else if label == "b" { at = 2usize; }
+          else if label == "opacity" { at = 3usize; } else { return None; }
+        }
+        match &k.args[i].value {
+          case let Number(n) {
+            if n.unit != N_NONE { return None; }
+            out[at + 1usize] = n.value;
+          }
+          else { return None; }
+        }
+        i = i + 1usize;
+      }
+      Some[Array[f64, 5]](out)
+    }
+    else { None }
+  }
+}
+
+// Why particles refuse `repeat: forever`
+const PARTICLES_REPEAT = "particles read a curve over a particle's life, so it doesn't repeat";
+
+// Is this argument of a curve its `repeat:`?
+fn repeatLabel(c: &Checker, a: &Arg) bool {
+  a.label != N_NONE && c.names.text(a.label) == "repeat"
+}
+
+// Is the expression a `curve(time: value, ...)` written where it is used?
+fn isInlineCurve(c: &Checker, e: &Expr) bool {
+  match e {
+    case let Call(k) {
+      if k.callee.len() != 1usize || *k.callee[0] != N_CURVE || k.args.len() == 0usize { return false; }
+      match &k.args[0usize].value {
+        case let Call(point) { point.callee.len() == 1usize && c.names.text(*point.callee[0]) == N_CURVE_POINT }
+        else { false }
+      }
+    }
+    else { false }
+  }
+}
+
+// Tells the author, without leaving out the part, that a curve is cut to the points the drawing has
+fn tellCut(c: &uni Checker, at: Spot, what: &str) {
+  c.later.push(Problem(at, String.from(what)));
+}
+
+fn refuseParticle(c: &uni Checker, at: Spot, what: &str) Option[Val] {
+  c.problems.push(Problem(at, String.from(what)));
+  None
+}
+
+// `from:`: `disc(radius:)` is (1, radius), `sphere(radius:)` is (2, radius). The numbers are vfx's shapes
+fn particleFrom(c: &uni Checker, e: &Expr, scope: usize) Option[Val] {
+  match e {
+    case let Call(k) {
+      if k.callee.len() == 1usize && k.args.len() == 1usize {
+        let callee = c.names.text(*k.callee[0]);
+        var shape = 0.;
+        if callee == "disc" { shape = 1.; } else if callee == "sphere" { shape = 2.; }
+        let named = k.args[0usize].label == N_NONE || c.names.text(k.args[0usize].label) == "radius";
+        if shape > 0. && named {
+          match c.value(&k.args[0usize].value, Ty.Length, scope) {
+            case let Some(radius) {
+              var items = List[Val]();
+              items.push(Val.Num(shape));
+              items.push(radius);
+              return Some[Val](Val.Items(items));
+            }
+            case is None { return None; }
+          }
+        }
+      }
+    }
+    else {}
+  }
+  refuseParticle(c, e.spot(), "'from:' is disc(radius: ...) or sphere(radius: ...), or left out for a point")
+}
+
+// A time of an inline curve's point, later than the one before it
+fn particleTime(c: &uni Checker, point: &Expr, label: u32, last: &uni f64) Option[f64] {
+  match curveTime(c, point, label) {
+    case let Some(t) {
+      if !(t > *last) {
+        _ = refuseParticle(c, point.spot(), "a curve's points are written in rising time, each later than the one before");
+        return None;
+      }
+      *last = t;
+      Some[f64](t)
+    }
+    case is None { None }
+  }
+}
+
+// `size:`: (time, length) pairs, one for a value that does not change
+fn particleSize(c: &uni Checker, label: u32, e: &Expr, scope: usize) Option[Val] {
+  var items = List[Val]();
+  var points = 0usize;
+  if isInlineCurve(c, e) {
+    match e {
+      case let Call(k) {
+        var last = -1.;
+        var i = 0usize;
+        while i < k.args.len() {
+          if repeatLabel(c, &k.args[i]) { return refuseParticle(c, k.args[i].value.spot(), PARTICLES_REPEAT); }
+          match &k.args[i].value {
+            case let Call(point) {
+              if point.args.len() != 2usize { return refuseParticle(c, point.at, "each point is written `time: value`"); }
+              var time = 0.;
+              match particleTime(c, &point.args[0usize].value, label, &uni last) { case let Some(t) { time = t; } case is None { return None; } }
+              match c.value(&point.args[1usize].value, Ty.Length, scope) {
+                case let Some(v) { items.push(Val.Num(time)); items.push(v); }
+                case is None { return None; }
+              }
+              points = points + 1usize;
+            }
+            else { return refuseParticle(c, k.args[i].value.spot(), "each point is written `time: value`, such as 0.3 s: 10 cm"); }
+          }
+          i = i + 1usize;
+        }
+      }
+      else {}
+    }
+  } else {
+    var named = None[usize];
+    match e {
+      case let Path(p) { if p.names.len() == 1usize { named = curveSeen(c, *p.names[0], p.at, scope); } }
+      else {}
+    }
+    match named {
+      case let Some(at) {
+        if !c.curves[at].live { return None; }              // told where the curve is written
+        if c.curves[at].kind != Ty.Length { return refuseParticle(c, e.spot(), "'size:' is a length, or a curve of lengths"); }
+        if c.curves[at].repeats { return refuseParticle(c, e.spot(), PARTICLES_REPEAT); }
+        var i = 0usize;
+        while i < c.curves[at].times.len() {
+          items.push(Val.Num(*c.curves[at].times[i]));
+          items.push(Val.Num(*c.curves[at].values[i]));
+          points = points + 1usize;
+          i = i + 1usize;
+        }
+      }
+      case is None {
+        match c.value(e, Ty.Length, scope) {
+          case let Some(v) { items.push(Val.Num(0.)); items.push(v); points = 1usize; }
+          case is None { return None; }
+        }
+      }
+    }
+  }
+  if points > PARTICLE_SIZE_KEYS {
+    tellCut(c, e.spot(), "particles have a size at birth and at the end: of this curve's points the first and the last are used");
+    while items.len() > 2usize * PARTICLE_SIZE_KEYS { _ = items.remove(2usize); }      // the first pair and the last
+  }
+  Some[Val](Val.Items(items))
+}
+
+// `color:`: (time, srgb, red, green, blue, opacity) groups, one for a color that does not change
+fn particleColor(c: &uni Checker, label: u32, e: &Expr, scope: usize) Option[Val] {
+  let words = "'color:' is color(...) or srgb(...) with its numbers written out, or a curve of them";
+  var numbers = List[f64]();                                // (time, srgb, r, g, b, opacity) a point
+  if isInlineCurve(c, e) {
+    match e {
+      case let Call(k) {
+        var last = -1.;
+        var i = 0usize;
+        while i < k.args.len() {
+          if repeatLabel(c, &k.args[i]) { return refuseParticle(c, k.args[i].value.spot(), PARTICLES_REPEAT); }
+          match &k.args[i].value {
+            case let Call(point) {
+              if point.args.len() != 2usize { return refuseParticle(c, point.at, "each point is written `time: value`"); }
+              var time = 0.;
+              match particleTime(c, &point.args[0usize].value, label, &uni last) { case let Some(t) { time = t; } case is None { return None; } }
+              match colorNumbers(c, &point.args[1usize].value) {
+                case let Some(five) {
+                  numbers.push(time);
+                  var j = 0usize;
+                  while j < COLOR_NUMBERS { numbers.push(five[j]); j = j + 1usize; }
+                }
+                case is None { return refuseParticle(c, point.args[1usize].value.spot(), words); }
+              }
+            }
+            else { return refuseParticle(c, k.args[i].value.spot(), "each point is written `time: value`, such as 0.3 s: orange"); }
+          }
+          i = i + 1usize;
+        }
+      }
+      else {}
+    }
+  } else {
+    var named = None[usize];
+    match e {
+      case let Path(p) { if p.names.len() == 1usize { named = curveSeen(c, *p.names[0], p.at, scope); } }
+      else {}
+    }
+    match named {
+      case let Some(at) {
+        if !c.curves[at].live { return None; }              // told where the curve is written
+        if c.curves[at].kind != Ty.Color { return refuseParticle(c, e.spot(), words); }
+        var i = 0usize;
+        while i < c.curves[at].times.len() {
+          numbers.push(*c.curves[at].times[i]);
+          var j = 0usize;
+          while j < COLOR_NUMBERS { numbers.push(*c.curves[at].values[i * COLOR_NUMBERS + j]); j = j + 1usize; }
+          i = i + 1usize;
+        }
+      }
+      case is None {
+        match colorNumbers(c, e) {
+          case let Some(five) {
+            numbers.push(0.);
+            var j = 0usize;
+            while j < COLOR_NUMBERS { numbers.push(five[j]); j = j + 1usize; }
+          }
+          case is None { return refuseParticle(c, e.spot(), words); }
+        }
+      }
+    }
+  }
+  let group = COLOR_NUMBERS + 1usize;
+  let points = numbers.len() / group;
+  var items = List[Val]();
+  var i = 0usize;
+  while i < points {
+    if points <= PARTICLE_COLOR_KEYS || i + 1usize < PARTICLE_COLOR_KEYS || i + 1usize == points {
+      var j = 0usize;
+      while j < group { items.push(Val.Num(*numbers[i * group + j])); j = j + 1usize; }
+    }
+    i = i + 1usize;
+  }
+  if points > PARTICLE_COLOR_KEYS {
+    tellCut(c, e.spot(), "particles have four color keys: of this curve's points the first three and the last are used");
+  }
+  Some[Val](Val.Items(items))
+}
+
+// The value of the setting `name` of `particles` when it is `from`, `size` or `color`; None where the setting is not one of
+// them, so that it is read as any other
+fn particleArg(c: &uni Checker, name: u32, e: &Expr, scope: usize) Option[Option[Val]] {
+  let word = c.names.text(name);
+  if word == "from" { return Some[Option[Val]](particleFrom(c, e, scope)); }
+  if word == "size" { return Some[Option[Val]](particleSize(c, name, e, scope)); }
+  if word == "color" { return Some[Option[Val]](particleColor(c, name, e, scope)); }
+  None
+}

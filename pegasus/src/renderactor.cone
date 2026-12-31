@@ -23,6 +23,34 @@
 pub const UPLOAD_BUDGET_BYTES = 4194304usize;  // a frame's uploads (the island's 4 MB)
 const FRAME_STRIDE = 9usize;                   // W182: a zone's counts in `frameOver`
 
+// The island's grass into the frame the scene was drawn into (W447)
+fn drawGrass(g: &uni Gfx, encoder: &uni CommandEncoder) {
+  var env = groundcover.CoverEnvironment(g.light);
+  env.exposure = g.renderer.exposure;
+  env.time = g.renderer.time;
+  env.windX = 0.9;
+  env.windZ = 0.44;
+  env.windSpeed = 5.;
+  env.gust = 0.3;
+  env.farBlend = 0.7;
+  match &uni g.cover {
+    case var &uni Some(c) { c.render(&uni g.device, encoder, &g.post.hdr, &g.fx.depth, &g.fx.sceneCamera, &env); }
+    else {}
+  }
+}
+
+// W696: what smoke is lit by, in the frame's units (the old browser's `smokeLight`): the sky's ambient and the share of the
+// sun (or moon) that falls on a surface turned to the sky, by the exposure
+fn smokeLight(g: &Gfx) f32 {
+  let up = 0. - g.light.direction.y;
+  let share = if up > 0. { up } else { 0. };
+  let sun = g.light.color;
+  let sky = g.light.ambient;
+  g.renderer.exposure * (luminance(sky) + luminance(sun) * share * 0.3183)
+}
+
+fn luminance(c: Color) f32 { c.red * 0.2126 + c.green * 0.7152 + c.blue * 0.0722 }
+
 // W447: the clock the renderer's water and drift read. `sea-frozen` is the mutant (the clock never reaches the shader: the sea stands still;
 // the island-sea check, two shots one second apart, must fail)
 // A material 'key' leaves the GPU (nothing if it is not resident). A function of the fields it uses, so that the arrivals can be drained meanwhile
@@ -164,6 +192,7 @@ struct Gfx {
   light: Light;
   cover: Option[groundcover.CoverRenderer];   // W447: the island's grass, once the land's grids are here (islandcover.cone); ends before the device
   coverTried: bool;
+  particles: ParticleFx;            // W696: the `particles` parts' drawing (particlefx.cone); it ends before the device
   device: Device;
   adapter: Adapter;
   surface: Surface;
@@ -174,6 +203,9 @@ struct Gfx {
   mapChainsBuilt: u64;              // W554: mip chains built on the render thread by a set's upload; always 0 (the mutant 'mips-on-frame' counts)
   setUploads: u64;                  // W630: textures uploaded for texture sets, and how many of them the renderer has taken away
   setRemoved: u64;
+  skyFrom: List[f32];               // W714: what render's sky was last set from (`skyMoved`), since setting it makes the reflections'
+  skyToward: Vec3;                  // environment again: the sun and the moon it was set for
+  moonToward: Vec3;
 }
 
 // One lamp as Render sets it, standing where its part stands this frame (the world's frame): the guide browser's LampInfo
@@ -231,6 +263,62 @@ struct Resident {
   extra: bool;                      // a tile of a key sent in tiles, after its first: the key is counted once
 }
 
+// What Render keeps of a mesh that bends (W708): its joints at rest and the box that holds it however they are turned
+struct BodyKept {
+  key: ContentKey;
+  rest: List[Vec3];
+  reach: BoxShape;
+}
+alias BodiesKept = List[BodyKept];
+
+// What Render keeps of the mesh `key` that bends; the joints' places at rest are taken out of `body`
+fn keptBody(key: ContentKey, body: &uni MeshSkin) BodyKept {
+  var rest = List[Vec3]();
+  rest <-> body.rest;
+  BodyKept(key, rest, BoxShape((body.reach.max - body.reach.min) * 0.5, (body.reach.max + body.reach.min) * 0.5))
+}
+
+// render culls a skinned copy by its mesh's bounds in the pose it was modelled in: two points at the corners of `box`, in no
+// triangle, make those bounds hold it. The mutant `body-corners-left` adds none: the check (bodyblendcheck.cone) must fail
+fn widenSkinnedBounds(mesh: &uni Mesh, skin: &uni Skin, box: Aabb3) {
+  if mutantIs("body-corners-left") { return; }
+  var corner = 0usize;
+  while corner < 2usize {
+    mesh.positions.push(if corner == 0usize { box.min } else { box.max });
+    if mesh.normals.len() > 0usize { mesh.normals.push(Vec3(0., 1., 0.)); }
+    if mesh.uvs.len() > 0usize { mesh.uvs.push(Vec2(0., 0.)); }
+    if mesh.colors.len() > 0usize { mesh.colors.push(Color(1., 1., 1., 1.)); }
+    if mesh.tangents.len() > 0usize { mesh.tangents.push(Vec4(1., 0., 0., 1.)); }
+    skin.push(0u32, 0u32, 0u32, 0u32, 1., 0., 0., 0.);
+    corner = corner + 1usize;
+  }
+}
+
+// Puts onto `out` a skinning matrix for each joint of the part `p`, the k-th of the newer snapshot, between where the older
+// snapshot had that joint and where the newer has it: the place along a line and the turn by slerp, as a part's own place.
+// The mutant `body-blend-newest` takes the newer snapshot's joints: the check (bodyblendcheck.cone) must fail
+fn jointMatrices(newer: &Snapshot, older: &Option[Published], k: usize, p: &PartState, alpha: f32, rest: &List[Vec3], out: &uni List[Mat4]) {
+  let t = if mutantIs("body-blend-newest") { 1.f } else { alpha };
+  var j = 0usize;
+  while j < rest.len() {
+    let now = &newer.joints[usize.from(p.firstJoint) + j];
+    var at = now.at;
+    var turn = now.turn;
+    match older {
+      case let &Some(a) {
+        if t < 1. && k < a.parts.len() && a.parts[k].id == p.id && a.parts[k].jointCount == p.jointCount {
+          let was = &a.joints[usize.from(a.parts[k].firstJoint) + j];
+          at = was.at.lerp(now.at, t);
+          turn = was.turn.slerp(now.turn, t);
+        }
+      }
+      case is None {}
+    }
+    out.push(boneMatrix(at, turn, *rest[j]));
+    j = j + 1usize;
+  }
+}
+
 // A zone's Loader, which Render sends its wants to (`askTo`)
 struct ZoneLoader {
   zone: u32;
@@ -274,6 +362,9 @@ pub struct Chosen {
   pub usable: bool = false;         // a press on it does something (PartState): the headset's line ends in a dot on it
   pub atCamera: bool = false;       // placed around the eye (the sky's parts): never picked, so the line passes it
   pub usableWithin: f32 = 0.;       // how near one must be for the dot (PartState); 0 any distance
+  pub boneFirst: u32 = 0u32;        // a body that bends: where its matrices start in Render's bones, and how many
+  pub boneCount: u32 = 0u32;        // they are (0 for a mesh drawn as it is)
+  pub inScene: bool = false;        // W721: drawn as a scene item of render's (sceneparts.cone): its mesh's bounds say where it is
 }
 alias MaterialArrivals = List[MaterialContent];
 alias SetArrivals = List[TextureSetContent];
@@ -306,6 +397,7 @@ pub struct RenderCore {
   newer: Option[Published];
   arrivals: Arrivals;               // moved by the Loader, not yet uploaded
   residents: Residents;
+  emitters: EmitterParts;           // W696: the newer snapshot's `particles` parts, as `sceneLook` read them (particlefx.cone)
   materialArrivals: MaterialArrivals;
   materials: MaterialResidents;
   setArrivals: SetArrivals;         // texture sets moved by the Loader, not yet taken under the budget
@@ -380,13 +472,17 @@ pub struct RenderCore {
   pub overBudgetFrames: u64;        // frames that uploaded more than UPLOAD_BUDGET_BYTES (a single item larger than it is taken alone)
   traceUploads: bool;               // PEGASUS_TRACE_UPLOADS is set: each frame that uploads prints its bytes
   frameOver: List[u64];             // W182, each zone's frame-time histogram, FRAME_STRIDE counts a zone: frames, then the frames that came over 8.3, 11.1, 13.9 and 16.7 ms after the one before, then the same four counted only up to every part drawn
-  drawTimes: bool;                  // W563: PEGASUS_DRAW_TIMES is set (with PEGASUS_DRAW_EVERY_FRAME): each off-screen frame's draw is timed and the frame waits for the GPU; printStats gives the means
-  drawCpuUs: List[u64];             // W563: microseconds to record the frame and submit it, one entry a frame
-  drawAllUs: List[u64];             // W563: microseconds from the start of the frame's recording until the GPU is idle again
-  drawCalls: u32;                   // W563: the renderer's draws, instances drawn, triangles and draw-list items in the last timed frame
+  drawTimes: bool;                  // W563: PEGASUS_DRAW_TIMES is set: each frame's draw is timed (off screen with PEGASUS_DRAW_EVERY_FRAME, or the window's) and the frame waits for the GPU; printStats gives the means
+  drawCpuUs: List[u64];             // W563: the processor's microseconds for the frame, from the draw list's clearing to the submit; one entry a frame after every part is drawn
+  drawChooseUs: List[u64];          // W721: of those, the microseconds `chooseDrawnAt` took
+  drawAllUs: List[u64];             // W563: microseconds from the same start until the GPU is idle again
+  drawBegun: u64;                   // W714: when the frame's `drawWith` began, so that the light and the sky set again are timed too
+  drawWholeUs: List[u64];           // W714: microseconds from there until the GPU is idle again
+  drawCalls: u32;                   // W563: the renderer's draws, instances drawn, triangles and things kept (the draw list's and the scene's) in the last timed frame
   drawInstances: u32;
   drawTriangles: u64;
   drawItems: usize;
+  drawInView: u32;                  // W721: the draw list's items and the scene items the main view's frustum let through
   nearDrawnNs: u64;                 // W182, arrival: when every part within NEAR_METRES of the eye as the first snapshot had it was drawn (0: not yet)
   nearEye: Vec3;                    // that eye
   nearSet: bool;
@@ -426,12 +522,18 @@ pub struct RenderCore {
   shadowBox: ShadowBox;             // W666: round the parts `chooseDrawnAt` chose last that take or cast a shadow (shadowreach.cone)
   shadowReach: f32;                 // W666: how far the sun's shadows reach now (0: not yet followed)
   shadowTune: String;               // W666: PEGASUS_SHADOW_TUNE, a measuring hook for the shadows' settings ("": none)
+  bodies: BodiesKept;               // W708: the meshes that bend
+  bones: List[Mat4];                // W708: the matrices of the bodies `chooseDrawnAt` chose last, refilled each frame
+  sceneParts: SceneParts;           // W721: the drawn parts' scene items in render, by part id (sceneparts.cone)
+  residentIndex: ResidentIndex;     // W721: `residents` and `materials` by key, filled before every part is looked up in them
   shotUnwritten: bool = false;      // a shot's picture could not be written: the run fails
   worldHour: f32 = -1.;             // W680: the hour of the day the drawn world's sky keeps, for the menu (under 0: none)
   saidHour: f32 = -1.;              // ... and the last one a menu was told, so it is printed once
+  mannequin: Option[Mannequin] = None[Mannequin];   // W703: --mannequin: the figure drawn in the first world (mannequin.cone)
+  shotSeconds: f64 = 0.0;           // W696: a shot run's clock of the world, in seconds (`clockFromStep`, `shoot`)
 
   pub fn make(looks: StateReader[LookIntent], drawnOut: StateWriter[DrawnFrame], stalePose: bool) RenderCore {
-    RenderCore(None[Gfx], looks, drawnOut, None[Published], None[Published], Arrivals(), Residents(), MaterialArrivals(),
+    RenderCore(None[Gfx], looks, drawnOut, None[Published], None[Published], Arrivals(), Residents(), EmitterParts(), MaterialArrivals(),
       MaterialResidents(), SetArrivals(), List[u32](), HeldSets(), List[u32](), 0u64, List[ContentKey](), List[ContentKey](), mutantIs("material-stale"), mutantIs("material-no-show"), 0u64,
       NO_PART, NO_PART, stalePose, 1., 0usize, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
       0u64, 0u64, 0u64, 0u64, 0usize, None[HeadsetFrame], None[StateWriter[HandRay]], 0., Vec3(0., 0., 0.), 0u64, 0u64, XrHands.make(), false, false, XrWatch.make(xrIdleLimit()), ShotView.none(),
@@ -440,12 +542,13 @@ pub struct RenderCore {
       0u32, None[Published], 0u32, false, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false,
       TerrainContent.empty(), false, MaterialArrivals(), List[TextureHandle](), MaterialArrivals(), None[IslandPipelines],
       0u64, 0usize, 0usize, 0u64, (libc.getenv("PEGASUS_TRACE_UPLOADS") as usize) != 0usize,
-      List[u64](), (libc.getenv("PEGASUS_DRAW_TIMES") as usize) != 0usize, List[u64](), List[u64](), 0u32, 0u32, 0u64, 0usize,
+      List[u64](), (libc.getenv("PEGASUS_DRAW_TIMES") as usize) != 0usize, List[u64](), List[u64](), List[u64](), 0u64, List[u64](), 0u32, 0u32, 0u64, 0usize, 0u32,
       0u64, Vec3(0., 0., 0.), false, CardArt.empty(),
       ReferenceSpec.none(), MeshHandle.none(), MaterialHandle.none(), false, 0u64, PartPicks(), LevelWants(), ZoneLoaders(), 0.,
       ChromeArt.empty(), StripArt.empty(), 0u64, KitProof.make(false, 1.), String(), OverlayArt.make(1.), XrPanels.make(0u32), false, Marker.none(), false, Inspector.none(), PanelProof.make(false),
       ViewSurfaces.make(1u32), ViewProof.make(0u32), 0u32, CapProof.make(false), SkyDraw.make(), FogTimer.make(), airFromEnv(),
-      WorldFogs(), false, ShadowBox.none(), 0., envText("PEGASUS_SHADOW_TUNE"))
+      WorldFogs(), false, ShadowBox.none(), 0., envText("PEGASUS_SHADOW_TUNE"), BodiesKept(), List[Mat4](),
+      SceneParts.make(), ResidentIndex.make())
   }
 
   // A snapshot from zone 'z': drawn if the person is in that zone; else the newest of them waits for the person to cross into it
@@ -473,6 +576,8 @@ pub struct RenderCore {
   pub fn crossInto(self: &uni, z: u32) {
     zone = z;
     space = false;
+    sky.newWorld();
+    loggedExposure = List[f32]();   // the next world's arrival says its light
     older = None[Published];
     newer = None[Published];
     if pendingZone == z {
@@ -535,6 +640,7 @@ pub struct RenderCore {
   pub fn sceneLook(self: &uni) WorldLook {
     var look = WorldLook(false, false, Vec3(0., 1., 0.), Color(1., 1., 1., 1.), 0., false, WorldLamps(), false, 0., 0., 2., 0., WorldSky.none());
     var cameraTaken = false;
+    emitters.clear();
     let snap = newer;
     match &snap {
       case let Some(s) {
@@ -551,10 +657,10 @@ pub struct RenderCore {
             let place = self.blendedPlace(k, p);
             let kind = lookKindOf(&l);
             if kind == LOOK_SUN && l.cone == 1. {
-              look.sky.moon(&l);            // W572: a skyDome's moon lights the sky, not the ground itself
+              look.sky.moon(&l, turnedDir(&place, l.dir));      // W572: a skyDome's moon lights the sky, not the ground itself
             } else if kind == LOOK_SUN {
               look.hasSun = true;
-              look.toSun = l.dir;
+              look.toSun = turnedDir(&place, l.dir);
               look.sunColor = Color(l.color.x, l.color.y, l.color.z, 1.);
               look.lux = l.amount;
               look.shadows = l.shadows && l.amount > 0.;      // W671: a sun at 0 casts none
@@ -574,7 +680,9 @@ pub struct RenderCore {
             } else if kind == LOOK_SKY && l.cone != 1. {
               look.hasSky = true;
             } else if kind == LOOK_SKY || kind == LOOK_CLOUDS || kind == LOOK_FOG || kind == LOOK_STARS {
-              look.sky.take(&l, place * Vec3(0., 0., 0.));
+              look.sky.take(&l, &place);
+            } else if kind == LOOK_PARTICLES {      // W696: emitting or not, and when it last began and stopped (messages.cone)
+              emitters.push(EmitterPart(p.id, u64.from(u32.from(l.cone)), place, l.exposure > 0.5, l.amount, l.reach));
             } else if kind == LOOK_CAMERA {
               if !cameraTaken || p.id == camera {
                 cameraTaken = true;
@@ -728,6 +836,13 @@ pub struct RenderCore {
 
   // A material: one the browser's own shader draws (the island's land and sea) waits for the land's grids, which it reads
   pub fn takeMaterial(self: &uni, c: MaterialContent) {
+    if let Some(rec) = c.particles {      // W696: the fixed record of a `particles` part is kept; there is nothing to upload
+      match &uni gfx {
+        case var &uni Some(g) { g.particles.take(c.key, rec); }
+        else {}
+      }
+      return;
+    }
     if c.shader != SHADER_PLAIN && !haveLand { shadedWaiting.push(c); return; }
     if c.shader != SHADER_PLAIN { shadedQueue.push(c); return; }
     materialArrivals.push(c);
@@ -909,15 +1024,16 @@ pub struct RenderCore {
   // (its mesh resident with nothing in it, a refused material grey). A part whose material is changing draws with the one before
   pub fn wholeDrawable(self: &uni) bool {
     if tilesAwaited > 0usize { return false; }
+    self.residentIndex.fill(&residents, &materials);
     let snap = newer;
     match &snap {
       case let Some(s) {
         if !s.wholeWorldRead { return false; }
         each p in &s.parts {
           if p.key == NO_CONTENT { continue; }
-          if !self.meshResident(self.drawKeyOf(p)) { return false; }
+          if residentIndex.firstMesh(self.drawKey(p, true)) == NO_RESIDENT { return false; }
           // a part with a pick waits (for a shot) for the level picked, not only for the nearest resident one
-          if p.levels.keys.len() > 0usize && hasPick(&picks, zone, p.id) && !self.meshResident(levelKey(p.key, &p.levels, pickedLevel(&picks, zone, p.id))) { return false; }
+          if p.levels.keys.len() > 0usize && hasPick(&picks, zone, p.id) && residentIndex.firstMesh(levelKey(p.key, &p.levels, pickedLevel(&picks, zone, p.id))) == NO_RESIDENT { return false; }
           if self.materialToDraw(p) is None[MaterialResident] { return false; }
         }
         true
@@ -957,11 +1073,18 @@ pub struct RenderCore {
   // The mesh key Render draws for part 'p' (W190 d): its own key when it has no levels; else the resident level nearest the level
   // last picked for it (`pickLevels`; the finest before any pick), a tie going to the finer, so that until a level lands the nearest
   // one resident is drawn (the coarsest, which the Loader builds at load). NO_CONTENT: none of its levels is resident
-  pub fn drawKeyOf(self: &, p: &PartState) ContentKey {
+  pub fn drawKeyOf(self: &, p: &PartState) ContentKey { self.drawKey(p, false) }
+
+  // drawKeyOf, looking each level up in `residentIndex` (filled by the caller) when `indexed`, else in `residents`
+  fn drawKey(self: &, p: &PartState, indexed: bool) ContentKey {
     if p.levels.keys.len() == 0usize { return p.key; }
     var have = List[bool]();
     var k = 0usize;
-    while k < levelCount(&p.levels) { have.push(self.meshResident(levelKey(p.key, &p.levels, k))); k = k + 1usize; }
+    while k < levelCount(&p.levels) {
+      let key = levelKey(p.key, &p.levels, k);
+      have.push(if indexed { residentIndex.firstMesh(key) != NO_RESIDENT } else { self.meshResident(key) });
+      k = k + 1usize;
+    }
     drawKeyFor(p.key, &p.levels, &have, pickedLevel(&picks, zone, p.id))
   }
 
@@ -1141,6 +1264,10 @@ pub struct RenderCore {
       } else {
         i = i + 1usize;
       }
+    }
+    i = 0usize;
+    while i < bodies.len() {
+      if bodies[i].key == key { _ = bodies.remove(i); } else { i = i + 1usize; }
     }
   }
 
@@ -1429,13 +1556,25 @@ pub struct RenderCore {
           var mesh = Mesh.cube(1.);
           mesh <-> c.mesh;
           if mesh.normals.len() != mesh.positions.len() { mesh.computeFlatNormals(); }
-          let m = g.renderer.addMesh(&uni g.device, &mesh);
-          residents.push(residentOf(c.key, m, &mesh, c.tile == TILE_NEAR));
+          if c.body.rest.len() > 0usize {
+            // the resident's box stays the one at rest (what a beam and a level's pick read)
+            var kept = residentOf(c.key, MeshHandle.none(), &mesh, false);
+            var skin = Skin();
+            skin <-> c.body.skin;
+            widenSkinnedBounds(&uni mesh, &uni skin, c.body.reach);
+            kept.mesh = g.renderer.addSkinnedMesh(&uni g.device, &mesh, &skin);
+            residents.push(kept);
+          } else {
+            let m = g.renderer.addMesh(&uni g.device, &mesh);
+            residents.push(residentOf(c.key, m, &mesh, c.tile == TILE_NEAR));
+          }
+          if c.body.rest.len() > 0usize { bodies.push(keptBody(c.key, &uni c.body)); }
         }
         else {
           var r = noResident(c.key);
           r.extra = c.tile == TILE_NEAR;
           residents.push(r);
+          if c.body.rest.len() > 0usize { bodies.push(keptBody(c.key, &uni c.body)); }
         }
       }
     }
@@ -1471,6 +1610,35 @@ pub struct RenderCore {
     }
   }
 
+  // W696: the world's clock at this frame, in seconds, what `particles` are timed by: the newest snapshot's step on the
+  // world's clock, blended with the one before as places are. A shot run's is its step's, so that pictures repeat; a
+  // visitor's shot adds how far the server's clock is ahead of its own steps
+  fn worldSeconds(self: &) f64 {
+    if stepTimed {
+      var ahead = 0.0;
+      match &newer {
+        case let Some(b) { if b.clockStep > 0u64 { ahead = f64.from(b.clockStep) - f64.from(b.step); } }
+        case is None[Published] {}
+      }
+      return shotSeconds + ahead * f64.from(STEP_NS) * 0.000000001;
+    }
+    var steps = 0.0;
+    match &newer {
+      case let Some(b) {
+        steps = f64.from(if b.clockStep > 0u64 { b.clockStep } else { b.step });
+        match &older {
+          case let Some(a) {
+            let before = f64.from(if a.clockStep > 0u64 { a.clockStep } else { a.step });
+            steps = before + (steps - before) * f64.from(blendAlpha);
+          }
+          case is None[Published] {}
+        }
+      }
+      case is None[Published] {}
+    }
+    steps * f64.from(STEP_NS) * 0.000000001
+  }
+
   // Where the k-th part of the newer snapshot is drawn: between where the older snapshot had it and where the newer has
   // it, by the same blend as the person (a part a rule glides or turns moves smoothly between steps): its place along
   // a line, its turn by slerp (blend.cone)
@@ -1493,19 +1661,20 @@ pub struct RenderCore {
   }
 
   // The material to draw part 'p' with: its own once resident, else the one the part was last drawn with, while that is
-  // resident; none when the part has had no material yet (it is not shown until its first is resident)
+  // resident; none when the part has had no material yet (it is not shown until its first is resident). Looked up in
+  // `residentIndex`, which the caller fills
   fn materialToDraw(self: &uni, p: &PartState) Option[MaterialResident] {
     let id = usize.from(p.id);
     while shownMaterial.len() <= id { shownMaterial.push(0u64); }
     var want = p.material;
     if mutantStaleMaterial && *shownMaterial[id] != 0u64 { want = *shownMaterial[id]; }      // the mutant: never changes
-    each m in &materials {
-      if m.key == want { shownMaterial.set(id, want); return Some[MaterialResident](*m); }
-    }
+    var at = residentIndex.materialAt(want);
+    if at != NO_RESIDENT { shownMaterial.set(id, want); return Some[MaterialResident](*materials[at]); }
     if mutantNoShow { return None[MaterialResident]; }                                        // the mutant: waits, drawing nothing
     let last = *shownMaterial[id];
     if last != 0u64 {
-      each m in &materials { if m.key == last { return Some[MaterialResident](*m); } }
+      at = residentIndex.materialAt(last);
+      if at != NO_RESIDENT { return Some[MaterialResident](*materials[at]); }
     }
     None[MaterialResident]
   }
@@ -1523,8 +1692,11 @@ pub struct RenderCore {
     var box = ShadowBox.none();
     let stayed = mutantIs("around-stays");      // the around check's mutant: a part placed around the camera is drawn where the world has it
     shadowBox = ShadowBox.none();
+    bones.clear();
     let landIgnored = mutantIs("reach-land-ignored");      // shadowcheck.cone's mutant: the land does not keep the full reach
+    let firstOnly = mutantIs("index-first-only");      // scenecheck.cone's mutant: only a key's first resident mesh is drawn
     if space { return out; }       // the crossing space holds no part of any world
+    self.residentIndex.fill(&residents, &materials);
     let snap = newer;
     match &snap {
       case let Some(s) {
@@ -1535,15 +1707,34 @@ pub struct RenderCore {
           if placedAtCamera(&p.look) && !stayed { place.m[12] = eye.x; place.m[13] = eye.y; place.m[14] = eye.z; }
           match self.materialToDraw(p) {
             case let Some(mat) {
-              let drawKey = self.drawKeyOf(p);      // (p.key for a part with no levels)
-              each r in &residents {
-                if r.key == drawKey {
-                  out.push(Chosen(p.id, drawKey, mat.key, r.mesh, mat.material, place, p.usable, placedAtCamera(&p.look), p.usableWithin));
-                  if !placedAtCamera(&p.look) {      // W666: the sky's own parts, the land and the sea are no measure of the reach
-                    if mat.shader == SHADER_TERRAIN { box.land = !landIgnored; }      // (land keeps the full reach)
-                    else if mat.shader != SHADER_WATER { box.add(&r.bounds, &place); }
+              let drawKey = self.drawKey(p, true);      // (p.key for a part with no levels)
+              var at = residentIndex.firstMesh(drawKey);
+              while at != NO_RESIDENT {
+                let r = &residents[at];
+                var drawn = Chosen(p.id, drawKey, mat.key, r.mesh, mat.material, place, p.usable, placedAtCamera(&p.look), p.usableWithin);
+                // (the island's land and sea are flat meshes their vertex shader lifts: render cannot tell where they are drawn)
+                drawn.inScene = mat.shader == SHADER_PLAIN;
+                // a body that bends: its matrices, and the box it stays in while it does, for the shadows' reach
+                var held = r.bounds;
+                var b = 0usize;
+                while b < bodies.len() {
+                  if bodies[b].key == drawKey {
+                    held = bodies[b].reach;
+                    if usize.from(p.jointCount) == bodies[b].rest.len() {
+                      drawn.boneFirst = u32.from(bones.len());
+                      drawn.boneCount = p.jointCount;
+                      jointMatrices(&**s, &older, k, p, blendAlpha, &bodies[b].rest, &uni bones);
+                    }
+                    break;
                   }
+                  b = b + 1usize;
                 }
+                out.push(drawn);
+                if !placedAtCamera(&p.look) {      // W666: the sky's own parts, the land and the sea are no measure of the reach
+                  if mat.shader == SHADER_TERRAIN { box.land = !landIgnored; }      // (land keeps the full reach)
+                  else if mat.shader != SHADER_WATER { box.add(&held, &place); }
+                }
+                at = if firstOnly { NO_RESIDENT } else { residentIndex.nextMesh(at) };
               }
             }
             case is None[MaterialResident] {}
@@ -1586,6 +1777,7 @@ pub struct RenderCore {
     var total = 0usize;
     var nearTotal = 0usize;
     var nearDrawn = 0usize;
+    self.residentIndex.fill(&residents, &materials);
     let snap = newer;
     match &snap {
       case let Some(s) {
@@ -1606,7 +1798,7 @@ pub struct RenderCore {
           let isNear = nearSet && dx * dx + dy * dy + dz * dz <= NEAR_METRES * NEAR_METRES;
           if isNear { nearTotal = nearTotal + 1usize; }
           match self.materialToDraw(p) {
-            case is Some { if self.meshResident(self.drawKeyOf(p)) { drawn = drawn + 1usize; if isNear { nearDrawn = nearDrawn + 1usize; } } }
+            case is Some { if residentIndex.firstMesh(self.drawKey(p, true)) != NO_RESIDENT { drawn = drawn + 1usize; if isNear { nearDrawn = nearDrawn + 1usize; } } }
             case is None[MaterialResident] {}
           }
         }
@@ -1738,24 +1930,16 @@ pub struct RenderCore {
       else {}
     }
     self.fogTime.begin(&uni g.device, encoder);
-    if !grass {
+    if !grass && !g.particles.any() {
       g.fx.render(&uni g.device, encoder, &uni g.renderer, &uni g.post, camera, &g.light, &g.list, target);
       self.fogTime.end(encoder);
       return;
     }
     g.fx.renderScene(&uni g.device, encoder, &uni g.renderer, &uni g.post, camera, &g.light, &g.list);
-    var env = groundcover.CoverEnvironment(g.light);
-    env.exposure = g.renderer.exposure;
-    env.time = g.renderer.time;
-    env.windX = 0.9;
-    env.windZ = 0.44;
-    env.windSpeed = 5.;
-    env.gust = 0.3;
-    env.farBlend = 0.7;
-    match &uni g.cover {
-      case var &uni Some(c) { c.render(&uni g.device, encoder, &g.post.hdr, &g.fx.depth, &g.fx.sceneCamera, &env); }
-      else {}
-    }
+    if grass { drawGrass(g, encoder); }
+    // W696: the particles, over the scene and the grass, before the passes that resolve the picture
+    let light = smokeLight(g);
+    g.particles.draw(&uni g.device, encoder, &g.post.hdr, &g.fx.depth, &g.fx.sceneCamera, light);
     g.fx.renderFinish(&uni g.device, encoder, &uni g.renderer, &uni g.post, &g.list, target);
     self.fogTime.end(encoder);
   }
@@ -1780,6 +1964,20 @@ pub struct RenderCore {
     }
     made <-> stripArt.gpu;
     stripArt.compose(encoder, target, &uni g.device);
+  }
+
+  // How far along the ray from `from` it first meets one of the parts chosen (MARK_FAR: none), whether a camera sees it or not
+  pub fn rayToChosen(self: &, chosen: &List[Chosen], from: Vec3, along: Vec3) f32 {
+    var t = MARK_FAR;
+    each c in chosen {
+      each r in &residents {
+        if r.key == c.meshKey {
+          let h = rayPlaced(from, along, &c.place, &r.bounds, false);
+          if h >= 0. && h < t { t = h; }
+        }
+      }
+    }
+    t
   }
 
   // W444: Player's orders to the marker (marker.cone), carried out against this frame's parts, and the strokes into the draw list
@@ -1813,15 +2011,7 @@ pub struct RenderCore {
       else if m.cmd == MK_ADD {
         var at = m.from + m.along * MARK_TIP;
         if m.cast {
-          var t = MARK_FAR;
-          each c in chosen {
-            each r in &residents {
-              if r.key == c.meshKey {
-                let h = rayPlaced(m.from, m.along, &c.place, &r.bounds, false);
-                if h >= 0. && h < t { t = h; }
-              }
-            }
-          }
+          let t = self.rayToChosen(chosen, m.from, m.along);
           at = m.from + m.along * (if t < MARK_FAR { t - 0.01 } else { t });
         }
         marker.add(at, m.hand, zone);
@@ -1831,32 +2021,49 @@ pub struct RenderCore {
     marker.draw(&uni g.list, &uni g.renderer, &uni g.device, zone);
   }
 
+  // W721: the parts chosen put where render draws them from: a scene item each where render can cull it, the draw list the rest
+  pub fn keepWorld(self: &uni, g: &uni Gfx, chosen: &List[Chosen]) {
+    self.sceneParts.keep(&uni g.renderer, &uni g.list, chosen, &bones);
+  }
+
   // W528: 'camera' made the proof's eye number 'eyeAt' (0 left, 1 right) of a picture 'w' by 'h': 32 mm each side of the viewer, the axes
   // parallel, the frustum off-axis as a headset's eye is (angles from the vertical field of 60 degrees and the picture's shape)
   fn stereoCamera(self: &, camera: &uni Camera, eyeAt: u32, w: u32, h: u32) {
-    let d = viewProof.look - viewProof.eye;
-    let n = libc.sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
-    let forward = Vec3(d.x / n, d.y / n, d.z / n);
-    let right = forward.cross(Vec3(0., 1., 0.)).normalize();
     let side = if eyeAt == 0u32 { 0. - STEREO_HALF_IPD } else { STEREO_HALF_IPD };
-    let from = viewProof.eye + right * side;
-    camera.lookAt(from, from + forward, Vec3(0., 1., 0.));
+    if viewProof.wanted() {
+      let d = viewProof.look - viewProof.eye;
+      let n = libc.sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+      let forward = Vec3(d.x / n, d.y / n, d.z / n);
+      let right = forward.cross(Vec3(0., 1., 0.)).normalize();
+      let from = viewProof.eye + right * side;
+      camera.lookAt(from, from + forward, Vec3(0., 1., 0.));
+    } else {      // W703: no proof room: the two eyes either side of where the shot's camera already is
+      camera.origin = camera.origin + camera.orientation * Vec3(side, 0., 0.);
+    }
     let up = tan(radians(30.));
     let across = up * f32.from(w) / f32.from(h);
     camera.setFovAngles(0. - across.atan(), across.atan(), up.atan(), 0. - up.atan());
   }
 
   fn drawWith(self: &uni, g: &uni Gfx, eye: Vec3, look: LookIntent, shot: &str) {
+    if drawTimes { drawBegun = u64.from(Instant.now().nanos()); }
     // the world's light and camera, as the snapshot's parts say: set on the GPU side when they changed
     let scene = self.sceneLook();
+    g.particles.frame(&self.emitters, self.worldSeconds());      // W696: before the world is drawn
+    if g.particles.any() { g.renderer.keepDepth = true; }       // vfx tests them against the scene's depth
     worldHour = scene.sky.hourOfDay();
-    let lights = lightNumbers(&scene);
+    var lights = lightNumbers(&scene);
+    sky.collect(g);      // W714: the sky's light samples asked for some frames ago set everything that is made from them again
+    if shot.len() > 0usize && sky.settle() { appliedLights = List[f32](); }      // W714: a shot waits for its own sky
+    lights.push(f32.from(sky.stamp));
     var relit = false;      // W565: the world's light or camera was set again this frame (the sky hook sets its own exposure after)
     if !sameNumbers(&lights, &appliedLights) {
       applyWorldSky(g, &scene.sky, scene.hasSun, scene.toSun, scene.lux, &uni sky);      // W572: the world's sky and clouds, before the light that follows them
       fogs = copyFogs(&scene.sky.fogs);
       sky.prepare(g);      // W669: a written sky's tables, which its light, reflections and fog are taken from
-      applyLights(g, &scene, &uni loggedExposure, &sky); appliedLights = lights; relit = true;
+      applyLights(g, &scene, &uni loggedExposure, &sky); relit = true;
+      lights.set(lights.len() - 1usize, f32.from(sky.stamp));      // (a world's first samples arrived just above)
+      appliedLights = lights;
       // a day's exposure reset forgets the camera's compensation too: set it again (a night is set every frame, as before)
       if !scene.hasSun || dayness(scene.lux) >= 1. || sky.set { appliedCamera = List[f32](); }
     }
@@ -1876,20 +2083,23 @@ pub struct RenderCore {
     } else {
       camera.lookAt(eye, eye + ahead, Vec3(0., 1., 0.));
     }
+    let framed = u64.from(Instant.now().nanos());
     g.list.clear();
     let drawnFrom = if shot.len() > 0usize && self.view.set { self.view.eye } else { eye };
     let chosen = self.chooseDrawnAt(drawnFrom);
+    let chooseNs = u64.from(Instant.now().nanos()) - framed;
     self.applyShadowReach(g, drawnFrom);
     if sky.set {
       // W565's hook: the sky alone, no part of the world (W570: with PEGASUS_SKY_WORLD, the world's parts too)
-      sky.draw(g, relit, if (shot.len() > 0usize || drawTimes) && self.view.set { self.view.eye.y } else { eye.y });
+      sky.draw(g, relit, if (shot.len() > 0usize || drawTimes) && self.view.set { self.view.eye.y } else { eye.y }, scene.exposure);
     }
-    if !sky.set || sky.world {
-      each c in &chosen {
-        if !c.mesh.isNone() { g.list.add(c.mesh, c.material, c.place); }
-      }
-    }
+    // W721: what render can cull as scene items, the rest into the list; a hook's sky alone takes every part's item out
+    if !sky.set || sky.world { self.keepWorld(g, &chosen); }
+    else { self.keepWorld(g, &List[Chosen]()); }
     viewProof.frame(g, &uni views);      // W528: the proof's room, mirror and screen (--panel-proof view...): in the list for the world and the view surfaces' pictures
+    if zone == 0u32 {                    // W703: the mannequin walks in the world it was opened with, not in one travelled to
+      match &uni mannequin { case var &uni Some(m) { m.frame(&uni g.list, u64.from(Instant.now().nanos())); } else {} }
+    }
     cardArt.draw(&uni g.list, &uni g.renderer, &uni g.device, zone);
     self.drawMarker(g, &chosen, eye, ahead);
     chromeArt.draw(&uni g.list, &uni g.renderer, &uni g.device);     // (W262: after the world, as a plane near the eye: no draw flag skips depth yet)
@@ -1918,11 +2128,15 @@ pub struct RenderCore {
     var h = g.height;
     match &uni g.swapchain {
       case var &uni Some(sc) {
+        let asked = u64.from(Instant.now().nanos());
         let target = sc.getCurrentTexture(&uni g.device);
         if !target.ok() { return; }
+        let waited = u64.from(Instant.now().nanos()) - asked;      // W714: the wait for the screen is not the frame's work
+        if drawTimes { drawBegun = drawBegun + waited; }
         w = target.texture.width;
         h = target.texture.height;
         let scBgra = sc.format == TEXTURE_FORMAT_BGRA8_UNORM || sc.format == TEXTURE_FORMAT_BGRA8_UNORM_SRGB;
+        let begun = u64.from(Instant.now().nanos());
         var encoder = g.device.createCommandEncoder();
         self.drawWorld(g, &camera, &uni encoder, &target.texture);
         // W333 (--drive): the frame about to be presented is also read back, from the swapchain's own image
@@ -1930,6 +2144,7 @@ pub struct RenderCore {
         var readback = g.device.createBuffer(if reading { u64.from(w) * u64.from(h) * 4u64 } else { 4u64 }, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
         if reading { encoder.copyTextureToBuffer(&target.texture, &readback); }
         _ = g.device.queue.submit(encoder.finish());
+        if drawTimes { self.timeDraw(g, framed + waited, chooseNs); }      // W714: the window's frames too
         if reading {
           g.device.waitIdle();
           let picture = Image.fromTexels(readback.mappedBytes(), i32.from(w), i32.from(h), scBgra);
@@ -1959,17 +2174,7 @@ pub struct RenderCore {
           self.drawWorld(g, &camera, &uni encoder, color);
           _ = g.device.queue.submit(encoder.finish());
           g.device.endFrame();
-          if drawTimes {       // W563: the draw's own cost: recording and submitting, then the wait for the GPU to finish it
-            let recorded = u64.from(Instant.now().nanos()) - begun;
-            g.device.waitIdle();
-            let all = u64.from(Instant.now().nanos()) - begun;
-            drawCpuUs.push(recorded / 1000u64);
-            drawAllUs.push(all / 1000u64);
-            drawCalls = g.renderer.drawCalls;
-            drawInstances = g.renderer.instancesDrawn;
-            drawTriangles = g.renderer.triangles;
-            drawItems = g.list.len();
-          }
+          if drawTimes { self.timeDraw(g, framed, chooseNs); }
           let took = u64.from(Instant.now().nanos()) - begun;
           if took > 8333333u64 { mark(" slow draw ends (us)\n", took / 1000u64); }
         }
@@ -2018,7 +2223,7 @@ pub struct RenderCore {
               let picture = Image.fromTexels(readback.mappedBytes(), i32.from(w), i32.from(h), false);
               let written = savePicture(&picture, file.view());
               if !written { shotUnwritten = true; }
-              print <- "render: "; print <- u64.from(g.list.len()); print <- " parts drawn to "; printStr(file.view());
+              print <- "render: "; print <- u64.from(g.list.len()) + u64.from(g.renderer.vis.stats.drawn); print <- " parts drawn to "; printStr(file.view());
               if written { print <- "\n"; } else { print <- " (NOT written)\n"; }
               eyeAt = eyeAt + 1u32;
             }
@@ -2221,6 +2426,7 @@ pub struct RenderCore {
   // sees the same steps of time run to run)
   pub fn clockFromStep(self: &uni, step: u64) {
     stepTimed = true;
+    shotSeconds = f64.from(step) * f64.from(STEP_NS) * 0.000000001;
     var held: Option[Gfx] = None;
     held <-> gfx;
     match &uni held {
@@ -2241,6 +2447,7 @@ pub struct RenderCore {
       else {}
     }
     held <-> gfx;
+    shotSeconds = f64.from(shotStep) * f64.from(STEP_NS) * 0.000000001;
     mark(" shot: prepare begins\n", 0u64);
     let plan = self.prepare();
     shotGapNs = longestGapNs;       // up to this frame: the shot's own read-back, after it, is not a frame a person sees
@@ -2261,30 +2468,58 @@ pub struct RenderCore {
     print <- " (first "; printF(first); print <- " cd), camera "; print <- l.hasCamera; print <- " exposure "; printF(l.exposure); print <- "\n";
   }
 
-  // W563: the timed draws (PEGASUS_DRAW_TIMES): the first 30 frames left out (uploads and the first builds), then mean, median, 95th
-  // percentile and worst of each of the two times, and the renderer's draw count of the last frame
+  // W563, W714: the times of one drawn frame, the window's or off screen, once every part is drawn (W721): the processor's part
+  // since `framed` (choosing, recording, submitting), then the wait for the GPU to finish it, and the whole frame since `drawWith` began
+  fn timeDraw(self: &uni, g: &uni Gfx, framed: u64, chooseNs: u64) {
+    if allDrawnNs == 0u64 { return; }
+    let recorded = u64.from(Instant.now().nanos()) - framed;
+    g.device.waitIdle();
+    let now = u64.from(Instant.now().nanos());
+    drawChooseUs.push(chooseNs / 1000u64);
+    drawCpuUs.push(recorded / 1000u64);
+    drawAllUs.push((now - framed) / 1000u64);
+    drawWholeUs.push((now - drawBegun) / 1000u64);
+    drawCalls = g.renderer.drawCalls;
+    drawInstances = g.renderer.instancesDrawn;
+    drawTriangles = g.renderer.triangles;
+    drawItems = g.list.len() + g.renderer.vis.count();
+    drawInView = u32.from(g.list.len()) + g.renderer.vis.stats.drawn;
+  }
+
+  // W563: the timed draws (PEGASUS_DRAW_TIMES), taken only of frames after every part is drawn (W721): the first 5 of them left out
+  // (the first builds), and nothing said with under 10; then the median of choosing what is drawn, the mean, median, 95th percentile
+  // and worst of each of the two times, and the renderer's draw counts of the last frame
   fn printDrawTimes(self: &) {
-    if !drawTimes || drawAllUs.len() < 40usize { return; }
-    let n = drawAllUs.len() - 30usize;
+    if !drawTimes || drawAllUs.len() < 10usize { return; }
+    let n = drawAllUs.len() - 5usize;
+    var choose = List[u64]();
     var cpu = List[u64]();
     var all = List[u64]();
+    var whole = List[u64]();
     var cpuSum = 0u64;
     var allSum = 0u64;
-    var i = 30usize;
+    var i = 5usize;
     while i < drawAllUs.len() {
+      choose.push(drawChooseUs[i]);
       cpu.push(drawCpuUs[i]);
       all.push(drawAllUs[i]);
+      whole.push(drawWholeUs[i]);
       cpuSum = cpuSum + drawCpuUs[i];
       allSum = allSum + drawAllUs[i];
       i = i + 1usize;
     }
+    choose.sort();
     cpu.sort();
     all.sort();
-    print <- "render: draw times over "; print <- u64.from(n); print <- " frames (us): record+submit mean "; print <- cpuSum / u64.from(n);
+    whole.sort();
+    print <- "render: whole frames with the world's light set, to GPU idle (us): median "; print <- whole[n / 2usize];
+    print <- " p95 "; print <- whole[n * 95usize / 100usize]; print <- " max "; print <- whole[n - 1usize]; print <- "\n";
+    print <- "render: draw times over "; print <- u64.from(n); print <- " frames after every part is drawn (us): choose median "; print <- choose[n / 2usize];
+    print <- "; processor mean "; print <- cpuSum / u64.from(n);
     print <- " median "; print <- cpu[n / 2usize]; print <- " p95 "; print <- cpu[n * 95usize / 100usize]; print <- " max "; print <- cpu[n - 1usize];
     print <- "; to GPU idle mean "; print <- allSum / u64.from(n); print <- " median "; print <- all[n / 2usize]; print <- " p95 "; print <- all[n * 95usize / 100usize];
     print <- " max "; print <- all[n - 1usize]; print <- "; last frame: "; print <- drawCalls; print <- " draw calls, ";
-    print <- drawInstances; print <- " instances, "; print <- drawTriangles; print <- " triangles, "; print <- u64.from(drawItems); print <- " items\n";
+    print <- drawInstances; print <- " instances, "; print <- drawTriangles; print <- " triangles, "; print <- u64.from(drawItems); print <- " items, "; print <- drawInView; print <- " in view\n";
   }
 
   pub fn printStats(self: &) {
@@ -2424,6 +2659,7 @@ fn lightNumbers(l: &WorldLook) List[f32] {
   var n = List[f32]();
   n.push(if l.hasSun { 1. } else { 0. }); n.push(if l.hasSky { 1. } else { 0. });
   l.sky.numbers(&uni n);
+  n.push(l.exposure);      // the camera's stops are in the exposure `applyLights` sets
   n.push(l.toSun.x); n.push(l.toSun.y); n.push(l.toSun.z);
   n.push(l.sunColor.red); n.push(l.sunColor.green); n.push(l.sunColor.blue); n.push(l.lux); n.push(if l.shadows { 1. } else { 0. });
   each lamp in &l.lamps {
@@ -2462,11 +2698,37 @@ fn fxSettings(g: &Gfx) FxSettings {
   settings
 }
 
-// The day's exposure: the camera for a sunny day and the metered exposure back on. Every world's arrival sets the exposure
-// state whole, so a night world's fixed exposure and switched-off auto-exposure never carry into the next world
-fn setDayExposure(g: &uni Gfx, logged: &uni List[f32], lux: f32, k: f32) {
-  g.renderer.exposure = exposureFromEv100(15.);
+// The settings `applyLights` configures the passes with: the depth of field a world's camera part set stays, since render makes
+// its textures again when it is switched off and on, which a sun that moves would do every frame (W714)
+fn lightSettings(g: &Gfx, l: &WorldLook) FxSettings {
   var settings = fxSettings(g);
+  if l.hasCamera && l.aperture > 0. { settings.dof = g.fx.settings.dof; }
+  settings
+}
+
+// W714: whether render's sky is to be set again: what it is written from (`from`: which kind of sky, then the numbers that
+// are not directions) changed, or the sun or the moon moved more than a step since it was last set. Setting it makes the
+// reflections' environment again, which is too much to do every frame for a sun that moves every frame
+fn skyMoved(g: &uni Gfx, from: List[f32], sun: Vec3, moon: Vec3) bool {
+  if sameNumbers(&from, &g.skyFrom) && (sun - g.skyToward).length() <= SKY_SUN_STEP && (moon - g.moonToward).length() <= SKY_SUN_STEP {
+    return false;
+  }
+  g.skyFrom = from;
+  g.skyToward = sun;
+  g.moonToward = moon;
+  true
+}
+
+// Whether the image passes meter the picture: only a day without a written sky does. A sky's exposure and a night's are set, by
+// `applyLights`, the camera's stops included. `applyLights` and `applyCamera` both ask here, so they can't disagree
+fn metered(l: &WorldLook, sky: bool) bool { !sky && !(l.hasSun && dayness(l.lux) < 1.) }
+
+// The day's exposure: the camera for a sunny day, metered unless a sky is set. Every world's arrival sets the exposure state
+// whole, so a night world's fixed exposure and switched-off auto-exposure never carry into the next world
+fn setDayExposure(g: &uni Gfx, l: &WorldLook, logged: &uni List[f32], lux: f32, k: f32, meter: bool) {
+  g.renderer.exposure = exposureFromEv100(15.);
+  var settings = lightSettings(g, l);
+  settings.exposure.enabled = meter;
   g.fx.configure(&settings);
   logExposure(logged, lux, k, g.renderer.exposure, settings.exposure.enabled);
 }
@@ -2485,6 +2747,7 @@ fn logExposure(logged: &uni List[f32], lux: f32, k: f32, exposure: f32, auto: bo
 // shadows, the sky from that sun (when the root part carries one), and the world's lamps (the earlier ones gone). A world
 // without a sun keeps the sun and sky Render started with.
 fn applyLights(g: &uni Gfx, l: &WorldLook, logged: &uni List[f32], sky: &SkyDraw) {
+  let meter = metered(l, sky.set);
   if l.hasSun && sky.set {
     // W570 (Sky 5): a sky is set (a world's `skyDome`, or the check-time hook): the light is the sky's own for its sun and moon
     // (skylight.cone), not SKY_NITS, dayness and nightStops: the sun while its light is the greater and the moon after, the sky's ambient,
@@ -2492,24 +2755,41 @@ fn applyLights(g: &uni Gfx, l: &WorldLook, logged: &uni List[f32], sky: &SkyDraw
     let lit = sky.lit();
     let lux = lumaOf(lit.color);
     g.renderer.setShadows(&uni g.device, &ShadowSettings(enabled: l.shadows));
-    // W669: what a surface reflects, and the fog's colour, from the written sky itself
-    if l.hasSky || l.sky.dome { g.renderer.setSky(&uni g.device, &writtenSky(sky, lit.ground, lux)); }
+    // W669: what a surface reflects, and the fog's colour, from the written sky itself. W714: again only when its samples
+    // arrived, the sun's lux above the air changed or the moon moved a step: the sun's own steps are the samples'
+    if l.hasSky || l.sky.dome {
+      var from = List[f32]();
+      from.push(1.); from.push(f32.from(sky.stamp)); from.push(sky.lux);
+      if skyMoved(g, from, Vec3(0., 0., 0.), sky.rec.moonDir) {
+        g.renderer.setSky(&uni g.device, &writtenSky(sky, lit.ground, lux));
+      }
+    }
     var colour = Color(lit.color.x, lit.color.y, lit.color.z, 1.);
     // W572: a colour written for the sun of a skyDome replaces the sky's tint, at the same strength (the sun's own light only)
     if l.sky.dome && !l.sky.sunTinted && lit.bySun {
       colour = Color(l.sunColor.red * lux, l.sunColor.green * lux, l.sunColor.blue * lux, 1.);
     }
     g.light = Light.directional(Vec3(0., 0., 0.) - lit.toLight, colour, Color(lit.ambient.x, lit.ambient.y, lit.ambient.z, 1.));
-    g.renderer.exposure = lit.exposure;
-    var settings = fxSettings(g);
-    settings.exposure.enabled = false;
+    g.renderer.exposure = lit.exposure * libc.powf(2., l.exposure);      // the camera's stops open it, as they do a night's
+    var settings = lightSettings(g, l);
+    settings.exposure.enabled = meter;
     g.fx.configure(&settings);
-    logExposure(logged, lux, if lit.bySun { 1. } else { 0. }, g.renderer.exposure, false);
+    // a sun that moves changes the light every frame: a line when the sun or the moon takes over, or by a stop
+    let bySun: f32 = if lit.bySun { 1. } else { 0. };
+    let exposure = g.renderer.exposure;
+    if logged.len() != 4usize || *logged[1usize] != bySun || exposure > 2. * *logged[2usize] || *logged[2usize] > 2. * exposure {
+      logExposure(logged, lux, bySun, exposure, false);
+    }
   } else if l.hasSun {
     let lux = l.lux;
     let sky = f32.from(SKY_NITS);
     g.renderer.setShadows(&uni g.device, &ShadowSettings(enabled: l.shadows));
-    if l.hasSky { g.renderer.setSky(&uni g.device, &clearDaySky(l.toSun.normalize(), lux)); }
+    if l.hasSky {
+      var from = List[f32]();
+      from.push(2.); from.push(lux);
+      let toSun = l.toSun.normalize();
+      if skyMoved(g, from, toSun, Vec3(0., 0., 0.)) { g.renderer.setSky(&uni g.device, &clearDaySky(toSun, lux)); }
+    }
     let k = dayness(lux);
     let night = (1. - k) * 2.;
     let moon = lux * (1. + (1. - k) * 4.);
@@ -2518,16 +2798,16 @@ fn applyLights(g: &uni Gfx, l: &WorldLook, logged: &uni List[f32], sky: &SkyDraw
     if k < 1. {
       // A night: the exposure is set, not metered, and the same in the window and the headset
       g.renderer.exposure = exposureFromEv100(15. - nightStops(lux) - l.exposure);
-      var settings = fxSettings(g);
-      settings.exposure.enabled = false;
+      var settings = lightSettings(g, l);
+      settings.exposure.enabled = meter;
       g.fx.configure(&settings);
       logExposure(logged, l.lux, k, g.renderer.exposure, false);
     } else {
-      setDayExposure(g, logged, l.lux, k);
+      setDayExposure(g, l, logged, l.lux, k, meter);
     }
   } else {
     // No sun: the day's exposure, so a night world before this one leaves nothing behind
-    setDayExposure(g, logged, 0., 1.);
+    setDayExposure(g, l, logged, 0., 1., meter);
   }
   g.renderer.lights.clear();
   each lamp in &l.lamps {
@@ -2545,12 +2825,13 @@ fn applyLights(g: &uni Gfx, l: &WorldLook, logged: &uni List[f32], sky: &SkyDraw
 
 // The camera part's settings set as the guide browser sets them when its Stand arrives: the exposure opened by the camera's
 // stops and the depth of field of its aperture. A world without a camera part keeps the image passes as they were.
-fn applyCamera(g: &uni Gfx, l: &WorldLook, scripted: bool) {
+fn applyCamera(g: &uni Gfx, l: &WorldLook, sky: bool) {
   if l.hasCamera {
     var settings = fxSettings(g);
     settings.exposure.compensationEv = l.exposure;
-    // W570: with a sky record the exposure is the sky's own (applyLights), not metered: the camera keeps its depth of field only
-    if scripted { settings.exposure.enabled = false; }
+    // These settings are fresh, with metering on. Under a sky or at night the exposure, the camera's stops included, was already
+    // set by `applyLights` and nothing meters: the camera then adds its depth of field only
+    if !metered(l, sky) { settings.exposure.enabled = false; }
     if l.aperture > 0. {
       settings.dof = DofSettings.high();
       settings.dof.aperture = l.aperture;
@@ -2593,10 +2874,46 @@ fn mapImage(m: &MapImage) Image {
   Image(m.width, m.height, m.channels, m.pixels.clone())
 }
 
+// What a record says beyond colour, roughness and metal, laid on a PBR material: light layers, two sides, clear coat,
+// reflections, glow, light under the surface (`subsurface`, render's `scattering`) and the grain (`anisotropic`, render's
+// `brushed`). Both of a part's PBR paths use it, with a texture set and without
+fn lookExtras(base: PbrMaterial, look: &MaterialRec) PbrMaterial {
+  var pbr = base;
+  pbr.lightLayers = look.lightLayers;
+  pbr.twoSided = look.surface.twoSided;
+  pbr.clearcoat = look.coat;
+  pbr.clearcoatRoughness = look.coatRoughness;
+  if look.reflects > 0. { pbr = pbr.reflective(look.reflects); }
+  if look.glow.red + look.glow.green + look.glow.blue > 0. { pbr = pbr.glowing(look.glow, 1.); }
+  if look.surface.subsurface > 0. { pbr = pbr.scattering(look.surface.subsurface, look.surface.scatter, 1.); }
+  if look.surface.anisotropy != 0. { pbr = pbr.brushed(look.surface.anisotropy, look.surface.anisotropyTurn); }
+  // W725: a pictured material that wrote `translucent` shows its picture's alpha times `covers` (render multiplies the base
+  // colour's alpha by the picture's). `covers: 1` blends too, by the picture alone
+  if seeThroughPicture(look) { pbr = pbr.translucent(look.covers); }
+  pbr
+}
+
+// Whether the material is see-through by its picture: it names a texture set and wrote `translucent`. The mutant
+// 'picture-opaque' says no
+fn seeThroughPicture(look: &MaterialRec) bool { look.translucent && look.surface.setKey != 0u64 && !mutantIs("picture-opaque") }
+
+// While such a material's picture is on its way its alpha is not known, so it covers no more than this: it is not a solid shell
+// at `covers: 1`, and it can still be seen if the picture never comes
+const WAITING_COVERS: f32 = 0.5;
+
+fn waitingCovers(look: &MaterialRec) f32 { if look.covers < WAITING_COVERS { look.covers } else { WAITING_COVERS } }
+
+// The PBR material of a part that has no texture set yet, or names none
+fn lookPbr(look: &MaterialRec) PbrMaterial {
+  var pbr = lookExtras(PbrMaterial.standard(look.color, look.metal, look.roughness), look);
+  if seeThroughPicture(look) { pbr = pbr.translucent(waitingCovers(look)); }
+  pbr
+}
+
 // The PBR material of a part whose record names the texture set `s` (W548): the colour map as the base colour (a cut-out when the
 // record says so, keeping its coverage down the mips), the normal map, and the ORM map as roughness, metal and occlusion, as the
 // island makes a physical look (`definePhysical`). `cutoff` is the alpha cut-out, `backlit` the transmission, `specular` the
-// specular scale where it is set. The record's `twoSided` is applied (W552: `PbrMaterial.twoSided`, also by `uploadLook` when there is no set yet).
+// specular scale where it is set. What else the record says (`twoSided`, W552, and the rest) is `lookExtras`, as with no set.
 // A map the set lacks is left out and render's default stands. The mutant 'surface-drop-maps' leaves all three out
 fn surfacePbr(g: &uni Gfx, look: &MaterialRec, s: &HeldSet) PbrMaterial {
   var pbr = PbrMaterial.standard(look.color, look.metal, look.roughness);
@@ -2605,8 +2922,8 @@ fn surfacePbr(g: &uni Gfx, look: &MaterialRec, s: &HeldSet) PbrMaterial {
     pbr.alphaMode = ALPHA_MASK;
     pbr.alphaCutoff = surface.cutoff;
   }
-  pbr.lightLayers = look.lightLayers;
-  pbr.twoSided = surface.twoSided;
+  pbr = lookExtras(pbr, look);
+  if mutantIs("surface-drop-extras") { pbr.clearcoat = 0.; }
   pbr.transmission = surface.backlit;
   if surface.specular >= 0. { pbr.specularScale = surface.specular; }
   if mutantIs("surface-drop-maps") { return pbr; }
@@ -2636,25 +2953,20 @@ fn uploadLook(g: &uni Gfx, look: &MaterialRec) MaterialHandle {
     let c1: f32 = if fall { w.height } else { w.impact.y };
     let c2: f32 = if fall { 0. } else { w.impact.z };
     return g.renderer.addCustomMaterial(&uni g.device, g.water,
-      &[look.color.red, look.color.green, look.color.blue, kindCode, look.covers, w.speed, timeScale, 0., c0, c1, c2, 0.],
+      &[look.color.red, look.color.green, look.color.blue, kindCode, look.covers, w.speed, timeScale, w.flow, c0, c1, c2, 0.],
       none.view());
   }
   // A material that names a texture set, once the set has landed, is drawn PBR with the set's maps; until then it is drawn as below
-  // (W552: a two-sided material is drawn PBR, as only a PBR material can be two-sided)
-  if look.physical || look.surface.twoSided {
-    var pbr = PbrMaterial.standard(look.color, look.metal, look.roughness);
-    pbr.lightLayers = look.lightLayers;
-    pbr.twoSided = look.surface.twoSided;
-    pbr.clearcoat = look.coat;
-    pbr.clearcoatRoughness = look.coatRoughness;
-    if look.reflects > 0. { pbr = pbr.reflective(look.reflects); }
-    if look.glow.red + look.glow.green + look.glow.blue > 0. { pbr = pbr.glowing(look.glow, 1.); }
+  // (W552: a two-sided material is drawn PBR, as only a PBR material can be two-sided; so is one with `subsurface` or `anisotropic`)
+  if look.physical || look.surface.twoSided || look.surface.subsurface > 0. || look.surface.anisotropy != 0. {
+    let pbr = lookPbr(look);
     return g.renderer.addPbrMaterial(&uni g.device, &pbr);
   }
   var plain = Material.plain(look.color);
   plain.lightLayers = look.lightLayers;
   if look.glow.red + look.glow.green + look.glow.blue > 0. { plain = plain.glowing(look.glow, 1.); }
-  if look.covers < 1. { plain = plain.translucent(look.covers); }
+  if seeThroughPicture(look) { plain = plain.translucent(waitingCovers(look)); }
+  else if look.covers < 1. { plain = plain.translucent(look.covers); }
   g.renderer.addMaterial(&uni g.device, &plain)
 }
 
@@ -2692,9 +3004,12 @@ fn uploadShaded(g: &uni Gfx, pipes: &uni Option[IslandPipelines], land: &Terrain
 }
 
 // The GPU for a window ('window': its SDL handle as a number, since a raw
-// pointer is not Sendable), or off screen at 'w' x 'h' when 'window' is 0
+// pointer is not Sendable), or off screen at 'w' x 'h' when 'window' is 0.
+// Vulkan's validation layer (a developer's checker that slows every call) is asked for only when PEGASUS_VALIDATE is set,
+// as the tests set it (tools\testenv.ps1, tools\merge-checks.ps1)
 fn makeGfx(window: usize, w: u32, h: u32) Option[Gfx] {
-  var instance = if window != 0usize { gpuwindow.createWindowed("pegasus", true) } else { Instance.create("pegasus") };
+  let validate = envText("PEGASUS_VALIDATE").len() > 0usize;
+  var instance = if window != 0usize { gpuwindow.createWindowed("pegasus", validate) } else { Instance.createHeadless("pegasus", validate) };
   if !instance.isValid() { print <- "render: no Vulkan 1.3 instance\n"; return None[Gfx]; }
   var surface = Surface.none();
   if window != 0usize { surface = gpuwindow.createSurface(&instance, window as *u8 as *sdl.Window); }
@@ -2728,8 +3043,8 @@ fn makeGfx(window: usize, w: u32, h: u32) Option[Gfx] {
   let fx = makeFx(&uni renderer, &uni post, &uni device);
   let light = worldLook(&uni renderer, &uni device);
   let target = standInTarget(&uni device, 2u32, 2u32, TEXTURE_FORMAT_RGBA8_UNORM);
-  Some[Gfx](Gfx(DrawList(), renderer, post, None[FxaaPass], fx, swapchain, color, depth, w, h, false, target, Headset.none(), light, None[groundcover.CoverRenderer], false, device, adapter,
-    surface, instance, PipelineHandle.none(), false, cloudHook(), 0u64, 0u64, 0u64))
+  Some[Gfx](Gfx(DrawList(), renderer, post, None[FxaaPass], fx, swapchain, color, depth, w, h, false, target, Headset.none(), light, None[groundcover.CoverRenderer], false, ParticleFx.none(), device, adapter,
+    surface, instance, PipelineHandle.none(), false, cloudHook(), 0u64, 0u64, 0u64, List[f32](), Vec3(0., 0., 0.), Vec3(0., 0., 0.)))
 }
 
 // The eye's format with a depth texture: what the XR target is until an eye's images are swapped into it
@@ -2789,7 +3104,8 @@ fn makeGfxXr(window: usize, w: u32, h: u32) Option[Gfx] {
     else { print <- "pegasus: the eyes' edges are not smoothed\n"; }
   }
   var made = Gfx(DrawList(), renderer, post, eyeFxaa, fx, None[SwapChain], None[Texture], None[Texture], w, h, true, target, Headset.none(), light, None[groundcover.CoverRenderer], false,
-    Device.none(), Adapter.none(), Surface.none(), Instance.none(), PipelineHandle.none(), false, cloudHook(), 0u64, 0u64, 0u64);
+    ParticleFx.none(), Device.none(), Adapter.none(), Surface.none(), Instance.none(), PipelineHandle.none(), false, cloudHook(), 0u64, 0u64, 0u64,
+    List[f32](), Vec3(0., 0., 0.), Vec3(0., 0., 0.));
   made.headset <-> headset;
   made.device <-> gpu.device;
   made.adapter <-> gpu.adapter;
@@ -2816,7 +3132,7 @@ actor Render {
 
   fn init(self: &new, window: usize, w: u32, h: u32, gpu: bool, looks: StateReader[LookIntent],
       drawnOut: StateWriter[DrawnFrame], shot: String, exactKeys: usize, stopped: Sender[bool], finished: Sender[i32],
-      stallMs: u64, stalePose: bool, shotAfter: u64, xr: bool, rays: StateWriter[HandRay], view: ShotView, reference: ReferenceSpec, kitProof: bool, panelProof: u32, inspectSpec: InspectSpec, inspectIn: StateReader[InspectInput]) {
+      stallMs: u64, stalePose: bool, shotAfter: u64, xr: bool, rays: StateWriter[HandRay], view: ShotView, reference: ReferenceSpec, kitProof: bool, panelProof: u32, inspectSpec: InspectSpec, inspectIn: StateReader[InspectInput], mannequin: bool) {
     var core = RenderCore.make(looks, drawnOut, stalePose);
     core.xrPanels = XrPanels.make(if panelProof == 7u32 || panelProof == 8u32 || panelProof == 9u32 || (panelProof >= 10u32 && panelProof < 20u32) { 0u32 } else { panelProof });
     core.viewProof = ViewProof.make(panelProof);       // W528: 11 view, 12 view-mirror, 13 view-screen, 14 view-stereo
@@ -2840,7 +3156,15 @@ actor Render {
       core.xrHands.state = logged;
       core.rays = Some[StateWriter[HandRay]](rays);
       failed = !core.isXr();
-    } else if gpu { core.gfx = makeGfx(window, w, h); }
+    } else if gpu {
+      core.gfx = makeGfx(window, w, h);
+      // said here, not in makeGfx: the checks make a GPU in the middle of their own line
+      match &core.gfx { case let Some(g) { print <- "render: Vulkan validation layer "; print <- if g.instance.validation { "on\n" } else { "off\n" }; } else {} }
+    }
+    if mannequin {            // W703: its body is made now, before any frame is drawn
+      match &uni core.gfx { case var &uni Some(g) { core.mannequin = Some[Mannequin](Mannequin.make(g)); } else {} }
+      core.viewProof.noRoom();       // (with view-stereo, the two eyes look at the figure, not at the proof's room)
+    }
     let after = if shotAfter > 10u64 { shotAfter } else { 10u64 };
     let headless = window == 0usize;
     *self = Self(core, false, headless, shot, exactKeys, stopped, finished, stallMs, after, failed, 0usize, Instant.now(), 0u32, false, false);

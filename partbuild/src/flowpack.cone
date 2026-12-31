@@ -1,0 +1,184 @@
+// W714: a shape under flowing water (`flowing(speed:)`) is packed for the water's shader, much as the island browser packed its
+// brook (browser/src/brook.slang): the normal stream holds the unit direction of flow, the way the shape was swept, smoothed over
+// the vertices that share a place (its y also tells how steeply the water falls); uv x is the metres across from the middle of
+// the section, with a sign, and uv y half the section's width. A closed section has no middle or edges, so both are 0 there.
+// The shader takes the surface's own normal from the world position. A shape has a length when every piece has the "along" and
+// "around" vertex channels sculpt writes on what it sweeps, lofts, lathes or extrudes; a box, a ball or a cylinder has none
+
+// Appends the pieces' triangles to `whole`, packed for flowing water. False, with `whole` left as it was, when a piece has no
+// length of its own
+fn flowMesh(pieces: &List[PolyMesh], whole: &uni Mesh) bool {
+  var i = 0usize;
+  while i < pieces.len() {
+    if pieces[i].findFloatChannel(mesh.VertexDomain, "along") == mesh.NoIndex
+      || pieces[i].findFloatChannel(mesh.VertexDomain, "around") == mesh.NoIndex { return false; }
+    i = i + 1usize;
+  }
+  // every piece's direction at each of its vertices, then smoothed over the places all pieces share
+  var dirs = List[Vec3]();               // the pieces' vertices one after another
+  var places = Dict[u64, usize]();       // a place's key -> its sum
+  var sums = List[Vec3]();
+  i = 0usize;
+  while i < pieces.len() {
+    let own = flowDirections(&pieces[i]);
+    var v = 0usize;
+    while v < own.len() {
+      let d = *own[v];
+      dirs.push(d);
+      let key = placeKey(*pieces[i].positions[v]);
+      match places.getCopy(&key) {
+        case let Some(g) { sums.set(g, *sums[g] + d); }
+        case is None[usize] { places.insert(key, sums.len()); sums.push(d); }
+      }
+      v = v + 1usize;
+    }
+    i = i + 1usize;
+  }
+  i = 0usize;
+  while i < pieces.len() {
+    let section = flowSection(&pieces[i]);
+    var made = pieces[i].triangulate(false);
+    made.uvs.clear();
+    // the triangles' vertices come one a corner, face by face: the same walk gives each its vertex of the piece
+    var k = 0usize;
+    var f = 0usize;
+    while f < pieces[i].faceCount() {
+      let hs = pieces[i].faceHalfedges(u32.from(f));
+      var c = 0usize;
+      while c < hs.len() {
+        let v = usize.from(pieces[i].toVertex(*hs[c]));
+        var d = Vec3(0., 0., 1.);
+        match places.getCopy(&placeKey(*pieces[i].positions[v])) {
+          case let Some(g) { if (*sums[g]).length() > 0.000001 { d = (*sums[g]).normalize(); } }
+          case is None[usize] {}
+        }
+        made.normals.set(k, d);
+        made.uvs.push(*section[v]);
+        k = k + 1usize;
+        c = c + 1usize;
+      }
+      f = f + 1usize;
+    }
+    whole.append(&made);
+    i = i + 1usize;
+  }
+  true
+}
+
+// The direction of flow at each vertex: the way "along" grows. A triangle with an edge of one ring (two corners of equal
+// "along") gives those two its gradient, which lies square to the ring's edge, so two pieces that meet in a ring get the same
+// direction there; a vertex no such triangle reaches takes the gradient of the triangles it is in
+fn flowDirections(piece: &PolyMesh) List[Vec3] {
+  let alongCh = piece.findFloatChannel(mesh.VertexDomain, "along");
+  let n = piece.vertexCount();
+  // round a closed path the last ring is joined to the first, whose "along" is 0 again: then no vertex reaches 1
+  var most: f32 = 0.;
+  var v = 0usize;
+  while v < n {
+    let a = piece.float(alongCh, u32.from(v));
+    if a > most { most = a; }
+    v = v + 1usize;
+  }
+  let round = most < 0.999;
+  var ring = List[Vec3]();
+  var rest = List[Vec3]();
+  v = 0usize;
+  while v < n { ring.push(Vec3(0., 0., 0.)); rest.push(Vec3(0., 0., 0.)); v = v + 1usize; }
+  var f = 0usize;
+  while f < piece.faceCount() {
+    let hs = piece.faceHalfedges(u32.from(f));
+    var tris = List[u32]();
+    piece.cutFace(u32.from(f), &uni tris);
+    var t = 0usize;
+    while t + 2usize < tris.len() {
+      let ia = usize.from(piece.toVertex(*hs[usize.from(*tris[t])]));
+      let ib = usize.from(piece.toVertex(*hs[usize.from(*tris[t + 1usize])]));
+      let ic = usize.from(piece.toVertex(*hs[usize.from(*tris[t + 2usize])]));
+      t = t + 3usize;
+      let a = piece.float(alongCh, u32.from(ia));
+      let b = piece.float(alongCh, u32.from(ib));
+      let c = piece.float(alongCh, u32.from(ic));
+      var va = a; var vb = b; var vc = c;
+      var low = a; var high = a;
+      if b < low { low = b; } if b > high { high = b; }
+      if c < low { low = c; } if c > high { high = c; }
+      if round && high - low > 0.5 {      // across the seam of a closed path
+        if va < 0.5 { va = va + 1.; }
+        if vb < 0.5 { vb = vb + 1.; }
+        if vc < 0.5 { vc = vc + 1.; }
+      }
+      let p = *piece.positions[ia];
+      let e1 = *piece.positions[ib] - p;
+      let e2 = *piece.positions[ic] - p;
+      let face = e1.cross(e2);
+      let area = face.dot(face);
+      if area <= 0. { continue; }
+      let grad = e2.cross(face) * (vb - va) + face.cross(e1) * (vc - va);
+      if grad.length() <= 0.000001 * area { continue; }      // a cap: "along" is one value over it
+      let d = grad.normalize();
+      if a == b { ring.set(ia, *ring[ia] + d); ring.set(ib, *ring[ib] + d); }
+      else if b == c { ring.set(ib, *ring[ib] + d); ring.set(ic, *ring[ic] + d); }
+      else if a == c { ring.set(ia, *ring[ia] + d); ring.set(ic, *ring[ic] + d); }
+      else {
+        rest.set(ia, *rest[ia] + d); rest.set(ib, *rest[ib] + d); rest.set(ic, *rest[ic] + d);
+      }
+    }
+    f = f + 1usize;
+  }
+  var out = List[Vec3]();
+  v = 0usize;
+  while v < n {
+    var d = *ring[v];
+    if d.length() <= 0.000001 { d = *rest[v]; }
+    out.push(if d.length() > 0.000001 { d.normalize() } else { Vec3(0., 0., 0.) });
+    v = v + 1usize;
+  }
+  out
+}
+
+// Where each vertex stands across its section: x the metres from the middle, with a sign, y half the section's width. A
+// section's width is the length of its ring's edges; a closed one has no middle or edges (0, 0)
+fn flowSection(piece: &PolyMesh) List[Vec2] {
+  let alongCh = piece.findFloatChannel(mesh.VertexDomain, "along");
+  let aroundCh = piece.findFloatChannel(mesh.VertexDomain, "around");
+  let n = piece.vertexCount();
+  var widths = Dict[u32, usize]();      // a ring, by its "along" -> its width's place
+  var width = List[f32]();
+  var e = 0usize;
+  while e < piece.edgeCount() {
+    let h = piece.edgeHalfedge(u32.from(e), 0u32);
+    let a = piece.fromVertex(h);
+    let b = piece.toVertex(h);
+    let at = piece.float(alongCh, a);
+    if at == piece.float(alongCh, b) {
+      let span = (*piece.positions[usize.from(a)]).distance(*piece.positions[usize.from(b)]);
+      match widths.getCopy(&at.bits()) {
+        case let Some(k) { width.set(k, *width[k] + span); }
+        case is None[usize] { widths.insert(at.bits(), width.len()); width.push(span); }
+      }
+    }
+    e = e + 1usize;
+  }
+  var most: f32 = 0.;
+  var v = 0usize;
+  while v < n {
+    let a = piece.float(aroundCh, u32.from(v));
+    if a > most { most = a; }
+    v = v + 1usize;
+  }
+  let open = most >= 0.999;      // an open profile's last point is at 1; a closed one's comes short of it
+  var out = List[Vec2]();
+  v = 0usize;
+  while v < n {
+    var held = Vec2(0., 0.);
+    if open {
+      match widths.getCopy(&piece.float(alongCh, u32.from(v)).bits()) {
+        case let Some(k) { held = Vec2((piece.float(aroundCh, u32.from(v)) - 0.5) * *width[k], *width[k] * 0.5); }
+        case is None[usize] {}
+      }
+    }
+    out.push(held);
+    v = v + 1usize;
+  }
+  out
+}
