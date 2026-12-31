@@ -42,7 +42,7 @@ try {
   $typedPath = Join-Path $out 'typed-path.drive'
   Set-Content $typedPath @('wait-log arrival: all parts drawn', 'wait 300', 'key esc', 'wait-log shell: menu open', 'wait 400', 'key ctrl-l', 'wait 500',
     "type $typed", 'wait 300', 'shot typed-path.bmp', 'key enter', 'wait-log player: the person inhabits zone 1', 'wait 2000',
-    'key esc', 'wait 800', 'click 680 130', 'wait 600', 'click 352 198', 'wait 6000', 'shot typed-back.bmp')
+    'key esc', 'wait 800', 'click 428 130', 'wait 600', 'click 680 130', 'wait 600', 'click 352 198', 'wait 6000', 'shot typed-back.bmp')
   # a typed path that is not there says what a missing local world says
   $typedMissing = Join-Path $out 'typed-missing.drive'
   Set-Content $typedMissing @('wait-log arrival: all parts drawn', 'wait 300', 'key esc', 'wait-log shell: menu open', 'wait 400', 'key ctrl-l', 'wait 500',

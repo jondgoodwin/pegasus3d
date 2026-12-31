@@ -104,21 +104,22 @@ try {
 
   # --- 1: the menu
   # (a) the left hand 4 cm from the beam to the world strip (Travel): the pull does the option, the menu is not shut
-  $l = Run-Case 'menu' @('menu', 'wait 800', 'expect menu', 'lefthand near 4', 'aim menu Travel', 'pull', 'wait 1500', 'expect menu')
+  # (Travel is the person's: as the character the world strip lists this world's places)
+  $l = Run-Case 'menu' @('menu', 'wait 800', 'expect menu', 'aim menu You', 'pull', 'wait 800', 'lefthand near 4', 'aim menu Travel', 'pull', 'wait 1500', 'expect menu')
   Check '1a the left hand 4 cm off the beam: the pull does the option (Travel opens)' ((Ran $l) -and (Has $l 'browser: menu Travel'))
   # (b) a left-trigger pull on an option does that option
-  $l = Run-Case 'left' @('menu', 'wait 800', 'expect menu', 'aim menu Travel', 'pull left', 'wait 1500', 'expect menu')
+  $l = Run-Case 'left' @('menu', 'wait 800', 'expect menu', 'aim menu You', 'pull', 'wait 800', 'aim menu Travel', 'pull left', 'wait 1500', 'expect menu')
   Check '1b a left-trigger pull on an option does it' ((Ran $l) -and (Has $l 'browser: menu Travel'))
   # (c) marker on, then Menu: the menu opens and the marker is off; then a pull reaches the world, no stroke
   $l = Run-Case 'markx' @('marker toggle', 'expect marker on', 'menu', 'wait 800', 'expect menu', 'expect marker off', 'menu', 'wait 800', 'expect closed',
     'aim at 0 350 0', 'pull', 'wait 800', 'expect marker off')
   Check '1c marker on, then Menu: the menu opens, the marker is off, a pull afterwards draws nothing' ((Ran $l) -and ((Count $l 'marker: stroke') -eq 0))
   # (d) Pamela's garden pulled without scrolling
-  $l = Run-Case 'pamela' @('menu', 'wait 800', 'aim menu Travel', 'pull', 'wait 800', 'aim menu Showcase', 'pull', 'wait 800', 'aim menu Pamela', 'pull', 'wait 6000',
+  $l = Run-Case 'pamela' @('menu', 'wait 800', 'aim menu You', 'pull', 'wait 800', 'aim menu Travel', 'pull', 'wait 800', 'aim menu Showcase', 'pull', 'wait 800', 'aim menu Pamela', 'pull', 'wait 6000',
     'aim at 0 120 -150', 'pull', 'wait 6000')
   Check '1d Pamela''s garden is pulled in Showcase without scrolling, its doorway opens, and a pull on that goes in' ((Ran $l) -and (Has $l 'a doorway opens to .*pamela\.ddd') -and (Has $l 'player: crossing to .*pamela\.ddd') -and (Has $l 'player: the person inhabits zone 1'))
   # (e) Travel's star keeps the world as a favourite and leaves the menu open
-  $l = Run-Case 'mark' @('menu', 'wait 800', 'expect menu', 'aim menu Travel', 'pull', 'wait 800', 'aim menu Favorite this world', 'pull', 'wait 800', 'expect menu')
+  $l = Run-Case 'mark' @('menu', 'wait 800', 'expect menu', 'aim menu You', 'pull', 'wait 800', 'aim menu Travel', 'pull', 'wait 800', 'aim menu Favorite this world', 'pull', 'wait 800', 'expect menu')
   Check '1e the star keeps the world and leaves the menu open' ((Ran $l) -and (Has $l 'browser: bookmarked'))
 
   # (f) a right pull whose line passes through the left grip is a pull like any other: the card behind it is pressed, and no menu opens
@@ -140,13 +141,13 @@ try {
 
   # --- 4: the menu's Reload in a shared world (W635): the person crosses in, walks, pulls Reload, and is joined again
   # (the card's crossing is what joins the server: a world opened with --world runs by itself)
-  $l = Run-Case 'reload' @('aim at 28 112 -100', 'pull', 'wait 6000', 'stick up 700', 'wait 2500', 'menu', 'wait 800', 'expect menu', 'aim menu You', 'pull', 'wait 800', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500')
+  $l = Run-Case 'reload' @('aim at 28 112 -100', 'pull', 'wait 6000', 'stick up 700', 'wait 2500', 'menu', 'wait 800', 'expect menu', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500')
   # Where they stand is not asserted: the server places a joined person at the arrival, and a client cannot ask for another place
   Check '4 Reload in a shared world shuts the menu (expect closed) and joins the server again' ((Ran $l) -and ((Count $l 'sim: joined as person') -ge 2))
 
   # --- 5: the menu's Reload in a local world (W635) keeps where the person stands. (Not their facing: the sim cannot turn them)
   Copy-Item (Join-Path $dir 'pamela.ddd') (Join-Path $dir 'reload.ddd')
-  $l = Run-Case 'keep' @('stick up 1500', 'wait 2500', 'say before', 'menu', 'wait 800', 'expect menu', 'aim menu You', 'pull', 'wait 800', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500') 'reload.ddd'
+  $l = Run-Case 'keep' @('stick up 1500', 'wait 2500', 'say before', 'menu', 'wait 800', 'expect menu', 'aim menu Reload', 'pull', 'wait 7000', 'expect closed', 'wait 2500') 'reload.ddd'
   $kept = $false
   $lines = @(Get-Content $l)
   $said = [Array]::IndexOf($lines, 'xrsim: before')
