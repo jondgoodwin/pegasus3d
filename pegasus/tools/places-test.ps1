@@ -61,13 +61,30 @@ Set-Content "$out\fade.drive" @(
   'wait-log player: jumped', 'shot middle.bmp', 'wait 4500', 'shot after.bmp',
   'key esc', 'wait 800', 'key ctrl-l', 'wait 500', "type $fixtures/places.ddd#arrivals.pier", 'wait 300', 'key enter',
   'wait 8000')
-$windowEnv = @{ PEGASUS_DOOR_SLOW = '8000'; PEGASUS_JUMP_FADE_MS = '3000' }
+# (20 s: the second address is typed, at some 80 ms a key, while the far world is still not started)
+$windowEnv = @{ PEGASUS_DOOR_SLOW = '20000'; PEGASUS_JUMP_FADE_MS = '3000' }
 if ($Mutant) { $windowEnv.PEGASUS_MUTANT = $Mutant }
-$r = Run-Script @(@{ Name = 'fade'; World = "$fixtures/places.ddd#arrivals.pier"; Script = "$out\fade.drive"; Env = $windowEnv })
+# a second window: the far world is loaded and the doorway stands open when the address is typed
+Set-Content "$out\open.drive" @(
+  'wait-log arrival: all parts drawn', 'wait 500', 'key ctrl-l', 'wait-log browser: portal opened', 'wait 400',
+  "type $fixtures/portalb.ddd", 'wait 300', 'key enter', 'wait-log player: zone 1 lists', 'wait 2000',
+  'key ctrl-l', 'wait 500', "type $fixtures/places.ddd#arrivals.pier", 'wait 300', 'key enter',
+  'wait-log player: jumped', 'wait 1000')
+$openEnv = @{}
+if ($Mutant) { $openEnv.PEGASUS_MUTANT = $Mutant }
+$r = Run-Script @(
+  @{ Name = 'fade'; World = "$fixtures/places.ddd#arrivals.pier"; Script = "$out\fade.drive"; Env = $windowEnv }
+  @{ Name = 'open'; World = "$fixtures/places.ddd"; Script = "$out\open.drive"; Env = $openEnv })
+function Get-LineNumber($log, $pattern) { (Select-String -Path $log -Pattern $pattern | Select-Object -First 1).LineNumber }
 $l = $r['fade'].Log
-$closed = (Select-String -Path $l -Pattern "the doorway closes: the person jumps" | Select-Object -First 1).LineNumber
-$jumped = (Select-String -Path $l -Pattern "player: jumped" | Select-Object -First 1).LineNumber
-Check "a typed address with a place closed the doorway being prepared, and then jumped" ($closed -and $jumped -and $closed -lt $jumped -and (Lines $l "the person arrives at 'arrivals.lodge'").Count -ge 1)
+$closed = Get-LineNumber $l "the doorway closes: the person jumps"
+$jumped = Get-LineNumber $l "player: jumped"
+Check "a typed address with a place closed the doorway being prepared, and then jumped" ($closed -and $jumped -and $closed -lt $jumped -and (Lines $l 'player: zone 1 started').Count -eq 0 -and (Lines $l "the person arrives at 'arrivals.lodge'").Count -ge 1)
+$o = $r['open'].Log
+$ready = Get-LineNumber $o "player: zone 1 lists"
+$closed = Get-LineNumber $o "the doorway closes: the person jumps"
+$jumped = Get-LineNumber $o "player: jumped"
+Check "one closed an open doorway whose world was loaded, and then jumped" ($ready -and $closed -and $jumped -and $ready -lt $closed -and $closed -lt $jumped)
 Check "one typed in the menu's address field jumped too, with the world read once" ((Lines $l 'player: jumped').Count -eq 2 -and (Lines $l "the person arrives at 'arrivals.places-far.pier'").Count -ge 2 -and (Lines $l 'loader: world .*places\.ddd: \d+ parts').Count -eq 1)
 
 # the mean brightness of a picture, 0 to 255 (-1: there is none), from every eighth pixel each way
