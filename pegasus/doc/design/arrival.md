@@ -28,7 +28,7 @@ Inherits: [The frame and its deadlines](frame-and-deadlines.md) (nothing delays 
 
 ### What opens at the start
 
-The browser opens the world named by `--world`. With `--home` it opens the person's home instead: the address their file names, else the island that ships with the program, decided in the one place the Home button asks (`Chrome.homeAddr`), once, before the first world is opened (`--world` wins if both are given). With neither it starts on the built-in scene. A home that cannot be opened is not replaced by another world: the browser says so (a toast; a headset has no toast, so there only the log says it). `[design choice]`
+The browser opens the world named by `--world`. With `--home` it opens the person's home instead: the address their file names, else the `[Home]` of the list of worlds (`worlds\directory.txt`), else the first world in the list, decided in the one place the Home button asks (`Chrome.homeAddr`), once, before the first world is opened (`--world` wins if both are given). A list's `[Home]` that is a file not there (looked for once, when the list is read) is passed over for the first world in the list that is a web address or a file that is there, and the log says so; with no list there is no home, and `--home` starts as with no world named. With neither it starts on the built-in scene. A home the person set that cannot be opened is not replaced by another world: the browser says so (a toast; a headset has no toast, so there only the log says it). `[design choice]`
 
 ### What crosses the wire
 
