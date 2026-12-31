@@ -151,8 +151,6 @@ static const float FOAM_FROM = 0.05, FOAM_FULL = 0.32;
 static const float FOAM_CELLS = 9.0, FOAM_FINE_CELLS = 23.0, FOAM_STREAK = 0.05;
 // How much further the small ripples are tilted for the sun's glint than for everything else
 static const float GLINT_BREAK = 5.0;
-// How much lighter and darker the water's own colour is as a ripple faces the sun or turns from it
-static const float RIPPLE_SHADE = 2.5;
 
 // One copy's place in the water and its share: it lives for `round` seconds, starts somewhere new at its next and fades to
 // nothing where it does, so only the other (half a round apart) shows there (Vlachos, "Water Flow in Portal 2", SIGGRAPH 2010)
@@ -234,9 +232,7 @@ float4 brook(VertexOutput input, float t, float3 body, float cover, float3 L, fl
     float3 sky = specularCube.SampleLevel(environmentSampler, normalize(R), lerp(0.6, 2.5, far)).rgb * frame.viewport.w;
 
     // Deeper in the middle: darker and less see-through there, clear at the edges, which fade and do not cut
-    float3 deep = body * lightOn * lerp(1.0, 0.75, mid);
-    deep *= 1.0 + clamp(RIPPLE_SHADE * (dot(n, L) - dot(n0, L)), -0.4, 0.8);   // faint light and shade, so ripples show from above too
-    float cloudy = saturate(cover * lerp(0.75, 1.3, mid));
+    float3 deep = body * lightOn * lerp(1.0, 0.75, mid);    float cloudy = saturate(cover * lerp(0.75, 1.3, mid));
     float alpha = cloudy + F * (1.0 - cloudy);
     float3 color = deep * cloudy * (1.0 - F) + sky * F;
 
