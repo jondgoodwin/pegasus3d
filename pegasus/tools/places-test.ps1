@@ -1,18 +1,16 @@
-# Covers: pegasus/src/playeractor.cone, pegasus/src/pegasus.cone, pegasuscore/src/simactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/messages.cone, pegasus/tools/fixtures/places.ddd, pegasus/tools/fixtures/places-far.ddd, pegasus/tools/fixtures/places-door.ddd
+# Covers: pegasus/src/playeractor.cone, pegasus/src/pegasus.cone, pegasus/src/renderactor.cone, pegasuscore/src/loaderactor.cone, pegasuscore/src/simactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/messages.cone, pegasus/tools/fixtures/places.ddd, pegasus/tools/fixtures/places-far.ddd, pegasus/tools/fixtures/places-door.ddd
 # Named places: an address "x.ddd#arrivals.name" opens at that arrival; a name the world has not lands at the first
 # one, with a line in the log; a jump moves the person there and back with no second load; a portal leads to the arrival
-# it names; a jump closes a doorway that is open or being prepared.
-# Usage: places-test.ps1 [-Mutant place-ignored]   (with a mutant the test must FAIL)     Build first: pegasus (release).
+# it names; a jump closes a doorway that is open or being prepared. In a window, an address with "#name" typed in the menu
+# while a doorway is being prepared closes it and jumps, and the view is dark in the middle of the jump.
+# Usage: places-test.ps1 [-Mutant place-ignored | door-stays-open | no-fade]   (with a mutant the test must FAIL)
+# Build first: pegasus (release).
 param([string]$Mutant = "")
-$pg = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'testenv.ps1')
-$exe = Join-Path $pg "build\release\pegasus.exe"
-$env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "places-test-cache-$PID"
-$out = Join-Path $pg "build\run-places$Mutant"
+$out = Join-Path (Split-Path -Parent $PSScriptRoot) "build\run-places$Mutant"
 New-Item -ItemType Directory -Force $out | Out-Null
 Remove-Item "$out\*" -Recurse -Force -ErrorAction SilentlyContinue
-$fail = 0
-function Check($what, $ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:fail++ } }
+. (Join-Path $PSScriptRoot 'drive-lib.ps1')   # $pg, $exe, $fail, Check, Run-Script; it dot-sources testenv.ps1
+$env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "places-test-cache-$PID"
 
 function Invoke-Places($name, $address, $jumps, $more = @()) {
   if ($jumps) { $env:PEGASUS_JUMP = $jumps }
@@ -49,6 +47,36 @@ $closed = ($w | Select-String "the doorway closes: the person jumps" | Select-Ob
 $jumped = ($w | Select-String "player: jumped" | Select-Object -First 1).LineNumber
 Check "a doorway was open" ([bool]($w -match "a doorway opens to tools/fixtures/portalb.ddd"))
 Check "it closed, and then the person jumped" ($closed -and $jumped -and $closed -lt $jumped)
+
+# in a window, as a person does it: a doorway chosen in the menu's address field, then, while it is being prepared, this
+# world's address with a place typed there. The fade is made long, so the middle picture is taken while it is dark
+$fixtures = (Join-Path $PSScriptRoot 'fixtures') -replace '\\', '/'
+Set-Content "$out\fade.drive" @(
+  'wait-log arrival: all parts drawn', 'wait 500', 'key esc', 'wait-log shell: menu open', 'wait 400', 'key ctrl-l', 'wait 500',
+  "type $fixtures/portalb.ddd", 'wait 300', 'key enter', 'wait-log a doorway opens to', 'wait 500', 'shot before.bmp',
+  'key esc', 'wait 800', 'key ctrl-l', 'wait 500', "type $fixtures/places.ddd#arrivals.lodge", 'wait 300', 'key enter',
+  'wait-log player: jumped', 'shot middle.bmp', 'wait 4500', 'shot after.bmp')
+$windowEnv = @{ PEGASUS_DOOR_SLOW = '8000'; PEGASUS_JUMP_FADE_MS = '3000' }
+if ($Mutant) { $windowEnv.PEGASUS_MUTANT = $Mutant }
+$r = Run-Script @(@{ Name = 'fade'; World = "$fixtures/places.ddd"; Script = "$out\fade.drive"; Env = $windowEnv })
+$l = $r['fade'].Log
+$closed = (Select-String -Path $l -Pattern "the doorway closes: the person jumps" | Select-Object -First 1).LineNumber
+$jumped = (Select-String -Path $l -Pattern "player: jumped" | Select-Object -First 1).LineNumber
+Check "a typed address with a place closed the doorway being prepared, and then jumped" ($closed -and $jumped -and $closed -lt $jumped -and (Lines $l "the person arrives at 'arrivals.lodge'").Count -ge 1)
+
+# the mean brightness of a picture, 0 to 255 (-1: there is none), from every eighth pixel each way
+Add-Type -AssemblyName System.Drawing
+function Get-Brightness($path) {
+  if (-not (Test-Path $path)) { return -1 }
+  $b = [Drawing.Bitmap]::new($path)
+  $sum = 0.0; $n = 0
+  for ($y = 4; $y -lt $b.Height; $y += 8) { for ($x = 4; $x -lt $b.Width; $x += 8) { $c = $b.GetPixel($x, $y); $sum += ($c.R + $c.G + $c.B) / 3; $n++ } }
+  $b.Dispose()
+  $sum / $n
+}
+$bright = foreach ($shot in 'before', 'middle', 'after') { Get-Brightness "$out\fade\$shot.bmp" }
+Write-Host ("     brightness before, middle, after the jump: {0:N1} {1:N1} {2:N1}" -f $bright[0], $bright[1], $bright[2])
+Check "the view is dark in the middle of the jump and bright again after it" ($bright[0] -gt 40 -and $bright[1] -ge 0 -and $bright[1] -lt $bright[0] / 4 -and $bright[2] -gt $bright[0] / 2)
 
 Write-Host "$fail failure(s)"
 exit $fail
