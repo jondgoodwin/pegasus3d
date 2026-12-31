@@ -87,6 +87,26 @@ $w2 = Start-Once 'a window with the file' -window
 Say 'window with the file' $w2
 Check 'a window with the file does not' ((Fine $w2) -and $w2.startingMs -lt 0 -and $w2.line -match 'read [1-9]\d* bytes;')
 
+# Written once the world is wholly drawn, not only at the end: the file is there while Pegasus still runs, and a killed Pegasus
+# leaves it whole
+$env:PEGASUS_MESH_CACHE = Join-Path $tmp 'killed-cache'
+$stay = Join-Path $tmp 'stay.drive'
+Set-Content $stay @('wait-log arrival: all parts drawn', 'wait 50000')
+$out = Join-Path $tmp 'killed.out'
+$p = Start-Process $exe -ArgumentList @('--world', "`"$world`"", '--no-audio', '--drive', "`"$stay`"", '--drive-log', "`"$out`"", '--drive-dir', "`"$tmp`"") `
+  -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+$end = (Get-Date).AddSeconds(40)
+$there = $false
+while (-not $there -and (Get-Date) -lt $end -and -not $p.HasExited) {
+  Start-Sleep -Milliseconds 100
+  $there = @(Get-ChildItem $env:PEGASUS_MESH_CACHE -Filter 'pipelines-*.bin' -ErrorAction SilentlyContinue).Count -eq 1
+}
+$running = -not $p.HasExited
+if ($running) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
+Check 'the file is written while Pegasus still runs' ($there -and $running)
+$k = Start-Once 'after a killed program'
+Check 'and after that Pegasus is killed, the next start uses it' ((Fine $k) -and $k.line -match 'read [1-9]\d* bytes;')
+
 Write-Output "$($ran - $failed) of $ran checks passed"
 if ($failed -eq 0) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue } else { Write-Output "runs kept in $tmp" }
 exit $(if ($failed -eq 0 -and $ran -gt 0) { 0 } else { 1 })
