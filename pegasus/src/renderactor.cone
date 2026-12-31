@@ -203,6 +203,9 @@ struct Gfx {
   mapChainsBuilt: u64;              // W554: mip chains built on the render thread by a set's upload; always 0 (the mutant 'mips-on-frame' counts)
   setUploads: u64;                  // W630: textures uploaded for texture sets, and how many of them the renderer has taken away
   setRemoved: u64;
+  skyFrom: List[f32];               // W714: what render's sky was last set from (`skyMoved`), since setting it makes the reflections'
+  skyToward: Vec3;                  // environment again: the sun and the moon it was set for
+  moonToward: Vec3;
 }
 
 // One lamp as Render sets it, standing where its part stands this frame (the world's frame): the guide browser's LampInfo
@@ -469,10 +472,12 @@ pub struct RenderCore {
   pub overBudgetFrames: u64;        // frames that uploaded more than UPLOAD_BUDGET_BYTES (a single item larger than it is taken alone)
   traceUploads: bool;               // PEGASUS_TRACE_UPLOADS is set: each frame that uploads prints its bytes
   frameOver: List[u64];             // W182, each zone's frame-time histogram, FRAME_STRIDE counts a zone: frames, then the frames that came over 8.3, 11.1, 13.9 and 16.7 ms after the one before, then the same four counted only up to every part drawn
-  drawTimes: bool;                  // W563: PEGASUS_DRAW_TIMES is set (with PEGASUS_DRAW_EVERY_FRAME): each off-screen frame's draw is timed and the frame waits for the GPU; printStats gives the means
+  drawTimes: bool;                  // W563: PEGASUS_DRAW_TIMES is set: each frame's draw is timed (off screen with PEGASUS_DRAW_EVERY_FRAME, or the window's) and the frame waits for the GPU; printStats gives the means
   drawCpuUs: List[u64];             // W563: the processor's microseconds for the frame, from the draw list's clearing to the submit; one entry a frame after every part is drawn
   drawChooseUs: List[u64];          // W721: of those, the microseconds `chooseDrawnAt` took
   drawAllUs: List[u64];             // W563: microseconds from the same start until the GPU is idle again
+  drawBegun: u64;                   // W714: when the frame's `drawWith` began, so that the light and the sky set again are timed too
+  drawWholeUs: List[u64];           // W714: microseconds from there until the GPU is idle again
   drawCalls: u32;                   // W563: the renderer's draws, instances drawn, triangles and things kept (the draw list's and the scene's) in the last timed frame
   drawInstances: u32;
   drawTriangles: u64;
@@ -562,7 +567,7 @@ pub struct RenderCore {
       0u32, None[Published], 0u32, false, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false,
       TerrainContent.empty(), false, MaterialArrivals(), List[TextureHandle](), MaterialArrivals(), None[IslandPipelines],
       0u64, 0usize, 0usize, 0u64, (libc.getenv("PEGASUS_TRACE_UPLOADS") as usize) != 0usize,
-      List[u64](), (libc.getenv("PEGASUS_DRAW_TIMES") as usize) != 0usize, List[u64](), List[u64](), List[u64](), 0u32, 0u32, 0u64, 0usize, 0u32,
+      List[u64](), (libc.getenv("PEGASUS_DRAW_TIMES") as usize) != 0usize, List[u64](), List[u64](), List[u64](), 0u64, List[u64](), 0u32, 0u32, 0u64, 0usize, 0u32,
       0u64, Vec3(0., 0., 0.), false, CardArt.empty(),
       ReferenceSpec.none(), MeshHandle.none(), MaterialHandle.none(), false, 0u64, PartPicks(), LevelWants(), ZoneLoaders(), 0.,
       ChromeArt.empty(), StripArt.empty(), 0u64, KitProof.make(false, 1.), String(), OverlayArt.make(1.), XrPanels.make(0u32), false, Marker.none(), false, Inspector.none(), PanelProof.make(false),
@@ -596,6 +601,8 @@ pub struct RenderCore {
   pub fn crossInto(self: &uni, z: u32) {
     zone = z;
     space = false;
+    sky.newWorld();
+    loggedExposure = List[f32]();   // the next world's arrival says its light
     older = None[Published];
     newer = None[Published];
     if pendingZone == z {
@@ -675,10 +682,10 @@ pub struct RenderCore {
             let place = self.blendedPlace(k, p);
             let kind = lookKindOf(&l);
             if kind == LOOK_SUN && l.cone == 1. {
-              look.sky.moon(&l);            // W572: a skyDome's moon lights the sky, not the ground itself
+              look.sky.moon(&l, turnedDir(&place, l.dir));      // W572: a skyDome's moon lights the sky, not the ground itself
             } else if kind == LOOK_SUN {
               look.hasSun = true;
-              look.toSun = l.dir;
+              look.toSun = turnedDir(&place, l.dir);
               look.sunColor = Color(l.color.x, l.color.y, l.color.z, 1.);
               look.lux = l.amount;
               look.shadows = l.shadows && l.amount > 0.;      // W671: a sun at 0 casts none
@@ -698,7 +705,7 @@ pub struct RenderCore {
             } else if kind == LOOK_SKY && l.cone != 1. {
               look.hasSky = true;
             } else if kind == LOOK_SKY || kind == LOOK_CLOUDS || kind == LOOK_FOG || kind == LOOK_STARS {
-              look.sky.take(&l, place * Vec3(0., 0., 0.));
+              look.sky.take(&l, &place);
             } else if kind == LOOK_PARTICLES {      // W696: emitting or not, and when it last began and stopped (messages.cone)
               emitters.push(EmitterPart(p.id, u64.from(u32.from(l.cone)), place, l.exposure > 0.5, l.amount, l.reach));
             } else if kind == LOOK_CAMERA {
@@ -2070,18 +2077,24 @@ pub struct RenderCore {
   }
 
   fn drawWith(self: &uni, g: &uni Gfx, eye: Vec3, look: LookIntent, shot: &str) {
+    if drawTimes { drawBegun = u64.from(Instant.now().nanos()); }
     // the world's light and camera, as the snapshot's parts say: set on the GPU side when they changed
     let scene = self.sceneLook();
     g.particles.frame(&self.emitters, self.worldSeconds());      // W696: before the world is drawn
     if g.particles.any() { g.renderer.keepDepth = true; }       // vfx tests them against the scene's depth
     worldHour = scene.sky.hourOfDay();
-    let lights = lightNumbers(&scene);
+    var lights = lightNumbers(&scene);
+    sky.collect(g);      // W714: the sky's light samples asked for some frames ago set everything that is made from them again
+    if shot.len() > 0usize && sky.settle() { appliedLights = List[f32](); }      // W714: a shot waits for its own sky
+    lights.push(f32.from(sky.stamp));
     var relit = false;      // W565: the world's light or camera was set again this frame (the sky hook sets its own exposure after)
     if !sameNumbers(&lights, &appliedLights) {
       applyWorldSky(g, &scene.sky, scene.hasSun, scene.toSun, scene.lux, &uni sky);      // W572: the world's sky and clouds, before the light that follows them
       fogs = copyFogs(&scene.sky.fogs);
       sky.prepare(g);      // W669: a written sky's tables, which its light, reflections and fog are taken from
-      applyLights(g, &scene, &uni loggedExposure, &sky); appliedLights = lights; relit = true;
+      applyLights(g, &scene, &uni loggedExposure, &sky); relit = true;
+      lights.set(lights.len() - 1usize, f32.from(sky.stamp));      // (a world's first samples arrived just above)
+      appliedLights = lights;
       // a day's exposure reset forgets the camera's compensation too: set it again (a night is set every frame, as before)
       if !scene.hasSun || dayness(scene.lux) >= 1. || sky.set { appliedCamera = List[f32](); }
     }
@@ -2157,11 +2170,15 @@ pub struct RenderCore {
     var h = g.height;
     match &uni g.swapchain {
       case var &uni Some(sc) {
+        let asked = u64.from(Instant.now().nanos());
         let target = sc.getCurrentTexture(&uni g.device);
         if !target.ok() { return; }
+        let waited = u64.from(Instant.now().nanos()) - asked;      // W714: the wait for the screen is not the frame's work
+        if drawTimes { drawBegun = drawBegun + waited; }
         w = target.texture.width;
         h = target.texture.height;
         let scBgra = sc.format == TEXTURE_FORMAT_BGRA8_UNORM || sc.format == TEXTURE_FORMAT_BGRA8_UNORM_SRGB;
+        let begun = u64.from(Instant.now().nanos());
         var encoder = g.device.createCommandEncoder();
         self.drawWorld(g, &camera, &uni encoder, &target.texture);
         // W333 (--drive): the frame about to be presented is also read back, from the swapchain's own image
@@ -2169,6 +2186,7 @@ pub struct RenderCore {
         var readback = g.device.createBuffer(if reading { u64.from(w) * u64.from(h) * 4u64 } else { 4u64 }, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
         if reading { encoder.copyTextureToBuffer(&target.texture, &readback); }
         _ = g.device.queue.submit(encoder.finish());
+        if drawTimes { self.timeDraw(g, framed + waited, chooseNs); }      // W714: the window's frames too
         if reading {
           g.device.waitIdle();
           let picture = Image.fromTexels(readback.mappedBytes(), i32.from(w), i32.from(h), scBgra);
@@ -2198,19 +2216,7 @@ pub struct RenderCore {
           self.drawWorld(g, &camera, &uni encoder, color);
           _ = g.device.queue.submit(encoder.finish());
           g.device.endFrame();
-          if drawTimes && allDrawnNs != 0u64 {   // W563: the frame's cost: the processor's part (choosing, recording, submitting), then the wait for the GPU to finish it
-            let recorded = u64.from(Instant.now().nanos()) - framed;
-            g.device.waitIdle();
-            let all = u64.from(Instant.now().nanos()) - framed;
-            drawChooseUs.push(chooseNs / 1000u64);
-            drawCpuUs.push(recorded / 1000u64);
-            drawAllUs.push(all / 1000u64);
-            drawCalls = g.renderer.drawCalls;
-            drawInstances = g.renderer.instancesDrawn;
-            drawTriangles = g.renderer.triangles;
-            drawItems = g.list.len() + g.renderer.vis.count();
-            drawInView = u32.from(g.list.len()) + g.renderer.vis.stats.drawn;
-          }
+          if drawTimes { self.timeDraw(g, framed, chooseNs); }
           let took = u64.from(Instant.now().nanos()) - begun;
           if took > 8333333u64 { mark(" slow draw ends (us)\n", took / 1000u64); }
         }
@@ -2504,6 +2510,24 @@ pub struct RenderCore {
     print <- " (first "; printF(first); print <- " cd), camera "; print <- l.hasCamera; print <- " exposure "; printF(l.exposure); print <- "\n";
   }
 
+  // W563, W714: the times of one drawn frame, the window's or off screen, once every part is drawn (W721): the processor's part
+  // since `framed` (choosing, recording, submitting), then the wait for the GPU to finish it, and the whole frame since `drawWith` began
+  fn timeDraw(self: &uni, g: &uni Gfx, framed: u64, chooseNs: u64) {
+    if allDrawnNs == 0u64 { return; }
+    let recorded = u64.from(Instant.now().nanos()) - framed;
+    g.device.waitIdle();
+    let now = u64.from(Instant.now().nanos());
+    drawChooseUs.push(chooseNs / 1000u64);
+    drawCpuUs.push(recorded / 1000u64);
+    drawAllUs.push((now - framed) / 1000u64);
+    drawWholeUs.push((now - drawBegun) / 1000u64);
+    drawCalls = g.renderer.drawCalls;
+    drawInstances = g.renderer.instancesDrawn;
+    drawTriangles = g.renderer.triangles;
+    drawItems = g.list.len() + g.renderer.vis.count();
+    drawInView = u32.from(g.list.len()) + g.renderer.vis.stats.drawn;
+  }
+
   // W563: the timed draws (PEGASUS_DRAW_TIMES), taken only of frames after every part is drawn (W721): the first 5 of them left out
   // (the first builds), and nothing said with under 10; then the median of choosing what is drawn, the mean, median, 95th percentile
   // and worst of each of the two times, and the renderer's draw counts of the last frame
@@ -2513,6 +2537,7 @@ pub struct RenderCore {
     var choose = List[u64]();
     var cpu = List[u64]();
     var all = List[u64]();
+    var whole = List[u64]();
     var cpuSum = 0u64;
     var allSum = 0u64;
     var i = 5usize;
@@ -2520,6 +2545,7 @@ pub struct RenderCore {
       choose.push(drawChooseUs[i]);
       cpu.push(drawCpuUs[i]);
       all.push(drawAllUs[i]);
+      whole.push(drawWholeUs[i]);
       cpuSum = cpuSum + drawCpuUs[i];
       allSum = allSum + drawAllUs[i];
       i = i + 1usize;
@@ -2527,6 +2553,9 @@ pub struct RenderCore {
     choose.sort();
     cpu.sort();
     all.sort();
+    whole.sort();
+    print <- "render: whole frames with the world's light set, to GPU idle (us): median "; print <- whole[n / 2usize];
+    print <- " p95 "; print <- whole[n * 95usize / 100usize]; print <- " max "; print <- whole[n - 1usize]; print <- "\n";
     print <- "render: draw times over "; print <- u64.from(n); print <- " frames after every part is drawn (us): choose median "; print <- choose[n / 2usize];
     print <- "; processor mean "; print <- cpuSum / u64.from(n);
     print <- " median "; print <- cpu[n / 2usize]; print <- " p95 "; print <- cpu[n * 95usize / 100usize]; print <- " max "; print <- cpu[n - 1usize];
@@ -2711,11 +2740,32 @@ fn fxSettings(g: &Gfx) FxSettings {
   settings
 }
 
+// The settings `applyLights` configures the passes with: the depth of field a world's camera part set stays, since render makes
+// its textures again when it is switched off and on, which a sun that moves would do every frame (W714)
+fn lightSettings(g: &Gfx, l: &WorldLook) FxSettings {
+  var settings = fxSettings(g);
+  if l.hasCamera && l.aperture > 0. { settings.dof = g.fx.settings.dof; }
+  settings
+}
+
+// W714: whether render's sky is to be set again: what it is written from (`from`: which kind of sky, then the numbers that
+// are not directions) changed, or the sun or the moon moved more than a step since it was last set. Setting it makes the
+// reflections' environment again, which is too much to do every frame for a sun that moves every frame
+fn skyMoved(g: &uni Gfx, from: List[f32], sun: Vec3, moon: Vec3) bool {
+  if sameNumbers(&from, &g.skyFrom) && (sun - g.skyToward).length() <= SKY_SUN_STEP && (moon - g.moonToward).length() <= SKY_SUN_STEP {
+    return false;
+  }
+  g.skyFrom = from;
+  g.skyToward = sun;
+  g.moonToward = moon;
+  true
+}
+
 // The day's exposure: the camera for a sunny day and the metered exposure back on. Every world's arrival sets the exposure
 // state whole, so a night world's fixed exposure and switched-off auto-exposure never carry into the next world
-fn setDayExposure(g: &uni Gfx, logged: &uni List[f32], lux: f32, k: f32) {
+fn setDayExposure(g: &uni Gfx, l: &WorldLook, logged: &uni List[f32], lux: f32, k: f32) {
   g.renderer.exposure = exposureFromEv100(15.);
-  var settings = fxSettings(g);
+  var settings = lightSettings(g, l);
   g.fx.configure(&settings);
   logExposure(logged, lux, k, g.renderer.exposure, settings.exposure.enabled);
 }
@@ -2741,8 +2791,15 @@ fn applyLights(g: &uni Gfx, l: &WorldLook, logged: &uni List[f32], sky: &SkyDraw
     let lit = sky.lit();
     let lux = lumaOf(lit.color);
     g.renderer.setShadows(&uni g.device, &ShadowSettings(enabled: l.shadows));
-    // W669: what a surface reflects, and the fog's colour, from the written sky itself
-    if l.hasSky || l.sky.dome { g.renderer.setSky(&uni g.device, &writtenSky(sky, lit.ground, lux)); }
+    // W669: what a surface reflects, and the fog's colour, from the written sky itself. W714: again only when its samples
+    // arrived, the sun's lux above the air changed or the moon moved a step: the sun's own steps are the samples'
+    if l.hasSky || l.sky.dome {
+      var from = List[f32]();
+      from.push(1.); from.push(f32.from(sky.stamp)); from.push(sky.lux);
+      if skyMoved(g, from, Vec3(0., 0., 0.), sky.rec.moonDir) {
+        g.renderer.setSky(&uni g.device, &writtenSky(sky, lit.ground, lux));
+      }
+    }
     var colour = Color(lit.color.x, lit.color.y, lit.color.z, 1.);
     // W572: a colour written for the sun of a skyDome replaces the sky's tint, at the same strength (the sun's own light only)
     if l.sky.dome && !l.sky.sunTinted && lit.bySun {
@@ -2750,15 +2807,25 @@ fn applyLights(g: &uni Gfx, l: &WorldLook, logged: &uni List[f32], sky: &SkyDraw
     }
     g.light = Light.directional(Vec3(0., 0., 0.) - lit.toLight, colour, Color(lit.ambient.x, lit.ambient.y, lit.ambient.z, 1.));
     g.renderer.exposure = lit.exposure * libc.powf(2., l.exposure);      // the camera's stops open it, as they do a night's
-    var settings = fxSettings(g);
+    var settings = lightSettings(g, l);
     settings.exposure.enabled = false;
     g.fx.configure(&settings);
-    logExposure(logged, lux, if lit.bySun { 1. } else { 0. }, g.renderer.exposure, false);
+    // a sun that moves changes the light every frame: a line when the sun or the moon takes over, or by a stop
+    let bySun: f32 = if lit.bySun { 1. } else { 0. };
+    let exposure = g.renderer.exposure;
+    if logged.len() != 4usize || *logged[1usize] != bySun || exposure > 2. * *logged[2usize] || *logged[2usize] > 2. * exposure {
+      logExposure(logged, lux, bySun, exposure, false);
+    }
   } else if l.hasSun {
     let lux = l.lux;
     let sky = f32.from(SKY_NITS);
     g.renderer.setShadows(&uni g.device, &ShadowSettings(enabled: l.shadows));
-    if l.hasSky { g.renderer.setSky(&uni g.device, &clearDaySky(l.toSun.normalize(), lux)); }
+    if l.hasSky {
+      var from = List[f32]();
+      from.push(2.); from.push(lux);
+      let toSun = l.toSun.normalize();
+      if skyMoved(g, from, toSun, Vec3(0., 0., 0.)) { g.renderer.setSky(&uni g.device, &clearDaySky(toSun, lux)); }
+    }
     let k = dayness(lux);
     let night = (1. - k) * 2.;
     let moon = lux * (1. + (1. - k) * 4.);
@@ -2767,16 +2834,16 @@ fn applyLights(g: &uni Gfx, l: &WorldLook, logged: &uni List[f32], sky: &SkyDraw
     if k < 1. {
       // A night: the exposure is set, not metered, and the same in the window and the headset
       g.renderer.exposure = exposureFromEv100(15. - nightStops(lux) - l.exposure);
-      var settings = fxSettings(g);
+      var settings = lightSettings(g, l);
       settings.exposure.enabled = false;
       g.fx.configure(&settings);
       logExposure(logged, l.lux, k, g.renderer.exposure, false);
     } else {
-      setDayExposure(g, logged, l.lux, k);
+      setDayExposure(g, l, logged, l.lux, k);
     }
   } else {
     // No sun: the day's exposure, so a night world before this one leaves nothing behind
-    setDayExposure(g, logged, 0., 1.);
+    setDayExposure(g, l, logged, 0., 1.);
   }
   g.renderer.lights.clear();
   each lamp in &l.lamps {
@@ -2921,7 +2988,7 @@ fn uploadLook(g: &uni Gfx, look: &MaterialRec) MaterialHandle {
     let c1: f32 = if fall { w.height } else { w.impact.y };
     let c2: f32 = if fall { 0. } else { w.impact.z };
     return g.renderer.addCustomMaterial(&uni g.device, g.water,
-      &[look.color.red, look.color.green, look.color.blue, kindCode, look.covers, w.speed, timeScale, 0., c0, c1, c2, 0.],
+      &[look.color.red, look.color.green, look.color.blue, kindCode, look.covers, w.speed, timeScale, w.flow, c0, c1, c2, 0.],
       none.view());
   }
   // A material that names a texture set, once the set has landed, is drawn PBR with the set's maps; until then it is drawn as below
@@ -3012,7 +3079,7 @@ fn makeGfx(window: usize, w: u32, h: u32) Option[Gfx] {
   let light = worldLook(&uni renderer, &uni device);
   let target = standInTarget(&uni device, 2u32, 2u32, TEXTURE_FORMAT_RGBA8_UNORM);
   Some[Gfx](Gfx(DrawList(), renderer, post, None[FxaaPass], fx, swapchain, color, depth, w, h, false, target, Headset.none(), light, None[groundcover.CoverRenderer], false, ParticleFx.none(), device, adapter,
-    surface, instance, PipelineHandle.none(), false, cloudHook(), 0u64, 0u64, 0u64))
+    surface, instance, PipelineHandle.none(), false, cloudHook(), 0u64, 0u64, 0u64, List[f32](), Vec3(0., 0., 0.), Vec3(0., 0., 0.)))
 }
 
 // The eye's format with a depth texture: what the XR target is until an eye's images are swapped into it
@@ -3072,7 +3139,8 @@ fn makeGfxXr(window: usize, w: u32, h: u32) Option[Gfx] {
     else { print <- "pegasus: the eyes' edges are not smoothed\n"; }
   }
   var made = Gfx(DrawList(), renderer, post, eyeFxaa, fx, None[SwapChain], None[Texture], None[Texture], w, h, true, target, Headset.none(), light, None[groundcover.CoverRenderer], false,
-    ParticleFx.none(), Device.none(), Adapter.none(), Surface.none(), Instance.none(), PipelineHandle.none(), false, cloudHook(), 0u64, 0u64, 0u64);
+    ParticleFx.none(), Device.none(), Adapter.none(), Surface.none(), Instance.none(), PipelineHandle.none(), false, cloudHook(), 0u64, 0u64, 0u64,
+    List[f32](), Vec3(0., 0., 0.), Vec3(0., 0., 0.));
   made.headset <-> headset;
   made.device <-> gpu.device;
   made.adapter <-> gpu.adapter;
