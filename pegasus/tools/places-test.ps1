@@ -1,8 +1,9 @@
 # Covers: pegasus/src/playeractor.cone, pegasus/src/pegasus.cone, pegasus/src/renderactor.cone, pegasuscore/src/loaderactor.cone, pegasuscore/src/simactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/messages.cone, pegasus/tools/fixtures/places.ddd, pegasus/tools/fixtures/places-far.ddd, pegasus/tools/fixtures/places-door.ddd
 # Named places: an address "x.ddd#arrivals.name" opens at that arrival; a name the world has not lands at the first
 # one, with a line in the log; a jump moves the person there and back with no second load; a portal leads to the arrival
-# it names; a jump closes a doorway that is open or being prepared. In a window, an address with "#name" typed in the menu
-# while a doorway is being prepared closes it and jumps, and the view is dark in the middle of the jump.
+# it names; a jump closes a doorway that is open or being prepared. In a window, an address with "#name" typed on the portal's
+# page while a doorway is being prepared closes it and jumps, the view dark in the middle; one typed in the menu's address
+# field jumps too.
 # Usage: places-test.ps1 [-Mutant place-ignored | door-stays-open | no-fade]   (with a mutant the test must FAIL)
 # Build first: pegasus (release).
 param([string]$Mutant = "")
@@ -49,14 +50,17 @@ $jumped = ($w | Select-String "player: jumped" | Select-Object -First 1).LineNum
 Check "a doorway was open" ([bool]($w -match "a doorway opens to tools/fixtures/portalb.ddd"))
 Check "it closed, and then the person jumped" ($closed -and $jumped -and $closed -lt $jumped)
 
-# in a window, as a person does it: a doorway chosen in the menu's address field, then, while it is being prepared, this
-# world's address with a place typed there. The fade is made long, so the middle picture is taken while it is dark
+# in a window, as a person does it: a doorway chosen on the portal's page (Ctrl+L), then, while it is being prepared, this
+# world's address with a place typed there; then another such address typed in the menu's own address field. The fade is
+# made long, so the middle picture is taken while it is dark
 $fixtures = (Join-Path $PSScriptRoot 'fixtures') -replace '\\', '/'
 Set-Content "$out\fade.drive" @(
-  'wait-log arrival: all parts drawn', 'wait 500', 'key esc', 'wait-log shell: menu open', 'wait 400', 'key ctrl-l', 'wait 500',
+  'wait-log arrival: all parts drawn', 'wait 500', 'key ctrl-l', 'wait-log browser: portal opened', 'wait 400',
   "type $fixtures/portalb.ddd", 'wait 300', 'key enter', 'wait-log a doorway opens to', 'wait 500', 'shot before.bmp',
-  'key esc', 'wait 800', 'key ctrl-l', 'wait 500', "type $fixtures/places.ddd#arrivals.lodge", 'wait 300', 'key enter',
-  'wait-log player: jumped', 'shot middle.bmp', 'wait 4500', 'shot after.bmp')
+  'key ctrl-l', 'wait 500', "type $fixtures/places.ddd#arrivals.lodge", 'wait 300', 'key enter',
+  'wait-log player: jumped', 'shot middle.bmp', 'wait 4500', 'shot after.bmp',
+  'key esc', 'wait 800', 'key ctrl-l', 'wait 500', "type $fixtures/places.ddd#arrivals.pier", 'wait 300', 'key enter',
+  'wait 8000')
 $windowEnv = @{ PEGASUS_DOOR_SLOW = '8000'; PEGASUS_JUMP_FADE_MS = '3000' }
 if ($Mutant) { $windowEnv.PEGASUS_MUTANT = $Mutant }
 $r = Run-Script @(@{ Name = 'fade'; World = "$fixtures/places.ddd"; Script = "$out\fade.drive"; Env = $windowEnv })
@@ -64,6 +68,7 @@ $l = $r['fade'].Log
 $closed = (Select-String -Path $l -Pattern "the doorway closes: the person jumps" | Select-Object -First 1).LineNumber
 $jumped = (Select-String -Path $l -Pattern "player: jumped" | Select-Object -First 1).LineNumber
 Check "a typed address with a place closed the doorway being prepared, and then jumped" ($closed -and $jumped -and $closed -lt $jumped -and (Lines $l "the person arrives at 'arrivals.lodge'").Count -ge 1)
+Check "one typed in the menu's address field jumped too, with the world read once" ((Lines $l 'player: jumped').Count -eq 2 -and (Lines $l "the person arrives at 'arrivals.places-far.pier'").Count -ge 1 -and (Lines $l 'loader: world .*places\.ddd: \d+ parts').Count -eq 1)
 
 # the mean brightness of a picture, 0 to 255 (-1: there is none), from every eighth pixel each way
 Add-Type -AssemblyName System.Drawing
