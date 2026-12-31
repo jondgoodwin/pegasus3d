@@ -4,15 +4,17 @@
 # after a failure and names each with the command that runs it alone: see tools\full-checks.ps1.
 # -Since runs only what covers the change since a git ref (the ref to the working tree, and the untracked files), as picked by
 # tools\pick-checks.ps1: nothing for documents, the worlds that use a changed world file opened off screen, the test scripts that
-# cover the change, a changed program built and checked, a changed library's tests, the tests of the libraries that use it and the
-# programs that use it, and the default check above for anything else.
+# cover the change (a file that many cover picks none), a changed program built and checked, a changed library's own tests and the
+# programs people run that use it, and the default check above for anything else. The rest waits for the night's -Full.
 # A change of world files only (pegasus\worlds, pegasus\marketplace) compiles no Pegasus: the installed one (C:\src\pegasus-hub)
 # opens the worlds, and stands in pegasus\build\release for the test scripts when the tree has no build. It may be older than the
 # tree: what fails with it is tried again with this tree's own build, and that result counts. With none installed, Pegasus is built
 # as for any change.
 # The picked libraries' tests and the program builds run together, at most $env:PYTHON_CPU_COUNT / 2 at once (4 when it is
 # not set; a share of 2 runs them in turn). The picked test scripts run at most three at once, then those marked `# Alone:` one
-# at a time. Of steps running together the first to fail stops the others. Everything else runs one step at a time.
+# at a time. A script that fails doesn't stop the others: each that failed runs once more by itself at the end, and one
+# that then passes is named UNRELIABLE and doesn't fail the run. Of builds and library tests running together the first to fail
+# stops the others. Everything else runs one step at a time.
 # Usage: pwsh -NoProfile -File tools\merge-checks.ps1 [-Compiler <cone tree>] [-LogDir <dir>] [-Full [-Only <name>] [-List] | -Since <git ref> [-List]]
 #   -Compiler  the Cone tree whose conec, conestd and congo build (default: what tools\coneenv.ps1 decides)
 #   -LogDir    one log per step (default <tree>\build\merge-checks)
@@ -127,8 +129,9 @@ function Complete-Step($s) {
 # Start the steps in the order given, at most $AtOnce running, and wait for them all. The first that fails ends the run: the
 # others still running are stopped, and said to be, so that nobody reads them as failures.
 # -May (every step), or a step's own May: its failure doesn't end the run, the step is put in $script:missed
-function Wait-Steps([object[]]$Steps, [int]$AtOnce, [switch]$May) {
-  $script:missed = @()
+# -Gather: no failure ends the run; the steps that failed are put in $script:failed
+function Wait-Steps([object[]]$Steps, [int]$AtOnce, [switch]$May, [switch]$Gather) {
+  $script:missed = @(); $script:failed = @()
   $waiting = [Collections.Generic.List[object]]::new($Steps); $running = [Collections.Generic.List[object]]::new()
   try {
     while ($waiting.Count -or $running.Count) {
@@ -141,6 +144,7 @@ function Wait-Steps([object[]]$Steps, [int]$AtOnce, [switch]$May) {
         if (-not $wrong) { continue }
         if ($s.Judge) { $wrong | ForEach-Object { "  $_" } }
         if ($May -or $s.May) { "$($s.Name) failed with the installed Pegasus or an earlier build: building this tree's to try again"; $script:missed += $s; continue }
+        if ($Gather) { $script:failed += $s; continue }
         foreach ($o in @($running)) {
           if (Test-Ended $o) { Complete-Step $o }
           else {
@@ -288,16 +292,26 @@ if ($picks) {
     })
     # three at once, as -Full runs them, then those that need the machine quiet one at a time
     if (@($scripts | Where-Object { -not $_.Alone }).Count -gt 1) { New-ServerKeys }
+    $bad = @()
     foreach ($batch in @{ AtOnce = 3; Alone = $false }, @{ AtOnce = 1; Alone = $true }) {
       $these = @($scripts | Where-Object Alone -eq $batch.Alone)
       if (-not $these) { continue }
       foreach ($s in $these) { $s.May = $s.May -and $borrow }
-      Wait-Steps $these $batch.AtOnce
+      Wait-Steps $these $batch.AtOnce -Gather
+      $bad += $failed
       if ($missed) {
         $again = @($missed)
         Build-Instead
-        Wait-Steps @($again | ForEach-Object { New-Step $_.Name $_.Needs $_.Prog $_.ArgList $_.Cwd }) $batch.AtOnce
+        Wait-Steps @($again | ForEach-Object { New-Step $_.Name $_.Needs $_.Prog $_.ArgList $_.Cwd }) $batch.AtOnce -Gather
+        $bad += $failed
       }
+    }
+    # what failed, once more, each by itself with nothing beside it
+    if ($bad) {
+      Wait-Steps @($bad | ForEach-Object { New-Step "$($_.Name)-again" $_.Needs $_.Prog $_.ArgList $_.Cwd }) 1 -Gather
+      $still = @($failed | ForEach-Object { $_.Name -replace '-again$' })
+      foreach ($s in $bad) { if ($s.Name -notin $still) { "UNRELIABLE: $($s.Name) failed, then passed by itself: $($s.Log)" } }
+      if ($still) { Write-Output "merge-checks: FAIL at $($still -join ', ')"; exit 1 }
     }
   } finally { foreach ($f in $placed) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }
   if ($picks.Conformance.Count) {

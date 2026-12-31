@@ -110,9 +110,14 @@ Check 'island browser source' @('browser/src/b.cone') 'Checks=browser Build=brow
 Add-File 'pegasus/worlds/figure.ddd' "// a part to import`ntemplate figure { }"
 Add-File 'pegasus/worlds/figure-look.ddd' 'world figureLook { import "figure"; }'
 Check 'a template beside the worlds: the worlds that import it, not itself' @('pegasus/worlds/figure.ddd') 'installed Worlds=figure-look'
-Check 'a library: its tests, and every program that uses it, through another library too (never the island browser)' @('base/src/b.cone') 'Tests=checkhashes.py Libs=base,core,mid Checks=pegasus,server Build=guide,pegasus,server'
+Check 'a library: its own tests, and the programs people run that use it, through another library too (never the guide or island browser)' @('base/src/b.cone') 'Libs=base Checks=pegasus,server Build=pegasus,server'
 Check 'a library used by one program' @('auth/src/a.cone') "Tests=$acct Libs=auth Build=accountservice"
-Check 'a library used through a third: the tests of the one at the end' @('deep/src/d.cone') 'Libs=over'
+Check 'a library used through a third: the tests of the one at the end wait for the full run' @('deep/src/d.cone') ''
+foreach ($n in 1..4) { Add-File "pegasus/tools/wide$n-test.ps1" "# Covers: pegasus/src/hub.cone$(if ($n -lt 4) { ', pegasus/src/narrow.cone' })`n& pegasus.exe" }
+Check 'a file four scripts cover picks none of them' @('pegasus/src/hub.cone') 'Checks=pegasus Build=pegasus'
+Check 'one that three cover picks them, beside it too' @('pegasus/src/hub.cone', 'pegasus/src/narrow.cone') 'Tests=wide1-test.ps1,wide2-test.ps1,wide3-test.ps1 Checks=pegasus Build=pegasus'
+Check 'a changed script runs, though the file it covers picks none' @('pegasus/src/hub.cone', 'pegasus/tools/wide4-test.ps1') 'Tests=wide4-test.ps1,window-away-check.ps1 Checks=pegasus Build=pegasus'
+Remove-Item "$tree/pegasus/tools/wide*-test.ps1"
 Check 'a library test or test.ps1: its tests only' @('base/tests/t.cone', 'core/test.ps1') 'Libs=base,core'
 Check 'a library nothing uses, with no tests' @('lone/congo.toml') ''
 Check 'leftovers pick nothing' @('mutant-w1.ps1', 'build-w2.ps1', 'src/x.cpp', 'pegasus3d.vcxproj', '.gitignore', 'tools/release/release.ps1', 'browser/shots/a.png', 'base/examples/e.cone', 'guidebrowser/tools/x.py') ''
