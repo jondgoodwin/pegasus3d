@@ -1,0 +1,121 @@
+// W733: the GPU's compiled pipelines, kept between runs, so that Pegasus starts without compiling them again. Render owns its
+// device's bytes: it gives the device what an earlier run kept before the first pipeline is made, and writes what the device
+// holds once the first world is wholly drawn, and again at the end if pipelines were made since. The file is in the mesh
+// cache's folder (`cacheFolder`: PEGASUS_MESH_CACHE, =off), one for each GPU and driver. A missing, cut short, damaged or
+// foreign file is the same as none. Each write makes a new file that takes the old one's place (`fs.writeAtomic`), so a killed
+// program leaves the old one whole; of two programs open at once, the last to write wins.
+// The file counts in the cache's size limit with everything else there (`MeshCache.evict`): reading it counts as using it, and
+// each Loader holds this run's own (`holdNamed`).
+// PEGASUS_MUTANT=pipelines-unkept never gives the device the file, and =pipelines-untouched does not count a read as a use
+// (pipeline-cache-test.ps1 must fail either).
+
+// The frame gpu puts around the driver's data (16 bytes), then the driver's header: its size and version (8), the vendor, the
+// device and the driver's cache UUID. Those last 24 bytes name the file, so another GPU or driver has its own
+const PIPELINE_NAME_AT = 24usize;
+const PIPELINE_NAME_END = 48usize;
+
+// What the writing thread is given
+struct PipelineWrite {
+  folder: String;
+  path: String;
+  bytes: List[u8];
+}
+
+fn writePipelines(job: PipelineWrite) bool {
+  let folder = Path.from(job.folder.view());
+  match fs.makeDirAll(&folder) { else {} }
+  let path = Path.from(job.path.view());
+  var done = false;
+  match fs.writeAtomic(&path, job.bytes.view()) { case is Ok { done = true; } else {} }
+  if !done { print <- "render: pipeline cache: could not write "; printStr(job.path.view()); print <- "\n"; }
+  done
+}
+
+// One device's kept pipelines
+pub struct PipelineFile {
+  path: String;                     // empty: no file (no cache folder, or the driver gives no bytes)
+  name: String;                     // its name in that folder
+  read: usize;                      // the bytes found in the file
+  used: bool;                       // the device took them
+  held: usize;                      // the bytes of pipelines the file holds, as far as this run knows: more means new ones
+  writer: Option[thread.Thread[bool]];  // the write going on off the draw loop
+  began: Instant;                   // when the first pipelines started to be made ...
+  ms: u64;                          // ... and how long they took
+
+  // No file: a Gfx with no device, and the start of `open`
+  fn none() PipelineFile { PipelineFile(String(), String(), 0usize, false, 0usize, None[thread.Thread[bool]], Instant.now(), 0u64) }
+
+  // Before the first pipeline: the device is given what the file holds
+  fn open(device: &uni Device) PipelineFile {
+    var kept = PipelineFile.none();
+    let folder = cacheFolder();
+    if folder.len() == 0usize { return kept; }
+    let empty = device.pipelineCacheData();
+    if empty.len() < PIPELINE_NAME_END { return kept; }
+    var name = String.withCapacity(62usize);   // "pipelines-", 48 digits, ".bin"
+    name.append(PIPELINE_PREFIX);
+    var i = PIPELINE_NAME_AT;
+    while i < PIPELINE_NAME_END {
+      let b = *empty[i];
+      let hi = b >> 4u8;
+      let lo = b & 15u8;
+      name.appendByte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) });
+      name.appendByte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) });
+      i = i + 1usize;
+    }
+    name.append(PIPELINE_EXTENSION);
+    kept.path = String.from(Path.from(folder.view()).join(name.view()).view());
+    kept.name <-> name;
+    let path = Path.from(kept.path.view());
+    match fs.readFile(&path) {
+      case let Ok(bytes) {
+        kept.read = bytes.len();
+        if !mutantIs("pipelines-untouched") {       // the file's time is what eviction goes by, as a mesh entry's
+          let now = time.Timestamp.now();
+          match fs.utime(&path, now, now) { else {} }
+        }
+        if !mutantIs("pipelines-unkept") && device.setPipelineCacheData(bytes.view()) {
+          kept.used = true;
+          kept.held = bytes.len();
+        }
+      }
+      else {}
+    }
+    kept
+  }
+
+  // The first pipelines are about to be made
+  fn begin(self: &uni) { began = Instant.now(); }
+
+  // ... and are made
+  fn made(self: &uni) { ms = u64.from((Instant.now() - began).micros()) / 1000u64; }
+
+  // The one line of a start
+  fn say(self: &) {
+    print <- "render: pipeline cache: ";
+    if path.len() == 0usize { print <- "off"; }
+    else {
+      print <- "read "; print <- u64.from(read); print <- " bytes";
+      if read > 0usize && !used { print <- " (not used)"; }
+    }
+    print <- "; the first pipelines took "; print <- ms; print <- " ms\n";
+  }
+
+  // Writes what the device holds, if pipelines were made that the file has not got. `later` writes off the calling thread; a
+  // call without it also waits for such a write, so the program does not end half way through one
+  fn save(self: &uni, device: &uni Device, later: bool) {
+    var going = None[thread.Thread[bool]];
+    going <-> writer;
+    match going {
+      case var Some(t) { _ = t.join(); }
+      case is None[thread.Thread[bool]] {}
+    }
+    if path.len() == 0usize { return; }
+    let bytes = device.pipelineCacheData();
+    if bytes.len() <= held { return; }
+    held = bytes.len();
+    let job = PipelineWrite(cacheFolder(), path.clone(), bytes);
+    if later { writer = Some[thread.Thread[bool]](thread.start(job, &writePipelines)); }
+    else { _ = writePipelines(job); }
+  }
+}
