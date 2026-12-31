@@ -1,5 +1,5 @@
 # Covers: pegasus/src/chrome.cone, pegasus/src/menuscreens.cone, webfetch/src/webfetch.cone, pegasuscore/src/worldfetch.cone, pegasus/src/theme.cone, pegasus/src/drive.cone, pegasus/src/playeractor.cone
-# Covers: pegasus/tools/drive-lib.ps1, pegasus/tools/drive/showcase.drive, pegasus/tools/drive/home.drive, pegasus/tools/fixtures/first.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
+# Covers: pegasus/tools/drive-lib.ps1, pegasus/tools/drive/showcase.drive, pegasus/tools/drive/home.drive, pegasus/tools/fixtures/first.ddd, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1, pegasus/tools/fixtures/address-list.txt
 # W628: the menu's cards open their worlds wherever Pegasus was started (pegasus.exe), and a full path typed in the address field opens that world.
 # The start folder is empty (no worlds in it); the web world is served by worldserve.py over https with a throwaway certificate.
 # Run from the pegasus folder:  pwsh -NoProfile -File tools\drive-address-test.ps1
@@ -8,6 +8,8 @@
 $out = Join-Path (Split-Path -Parent $PSScriptRoot) 'build\drive-address'
 . (Join-Path $PSScriptRoot 'testenv.ps1')
 . (Join-Path $PSScriptRoot 'drive-lib.ps1')
+# its own list of worlds, so that the cards go to the small island whatever the real list says
+$env:PEGASUS_DIRECTORY = Join-Path $PSScriptRoot 'fixtures\address-list.txt'
 
 $showcase = "$here\drive\showcase.drive"
 $homeScript = "$here\drive\home.drive"   # ($home is PowerShell's own)

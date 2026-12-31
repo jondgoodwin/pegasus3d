@@ -38,6 +38,16 @@ try {
   Write-File "$dir\listed\pegasus\worlds\directory.txt" "Gone | $($dir.Replace('\', '/'))/listed/elsewhere/gone.ddd | not there"
   $script:said = @(Test-Directory "$dir\listed\pegasus")
   Check 'and tells of one that is not' ($said.Count -eq 1 -and $said[0] -like 'directory.txt: no world *gone.ddd')
+  $far = "$($dir.Replace('\', '/'))/listed/elsewhere/far.ddd"
+  Write-File "$dir\listed\pegasus\worlds\directory.txt" "[Home] $far`nFar | $far | there"
+  $script:said = @(Test-Directory "$dir\listed\pegasus")
+  Check 'the list takes a [Home] that is there' ($said.Count -eq 0)
+  Write-File "$dir\listed\pegasus\worlds\directory.txt" "[Home] $($far.Replace('far.ddd', 'gone.ddd'))`nFar | $far | there"
+  $script:said = @(Test-Directory "$dir\listed\pegasus")
+  Check 'and tells of a [Home] that is not' ($said.Count -eq 1 -and $said[0] -like 'directory.txt: no world *gone.ddd')
+  Write-File "$dir\listed\pegasus\worlds\directory.txt" "[Home] $far`n[Home] $far`nFar | $far | there"
+  $script:said = @(Test-Directory "$dir\listed\pegasus")
+  Check 'and of a second [Home] line' ($said.Count -eq 1 -and $said[0] -like 'directory.txt: a second `[Home`] line*')
 
   git init -q --bare -b master $origin
   git clone -q $origin $tree 2>$null
