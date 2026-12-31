@@ -4,7 +4,9 @@
 usage: convert-world.py FILE.ddd ...          rewrite each file in place; print what was left unconverted, one line each
        convert-world.py --stdout FILE.ddd     print the converted text instead
        convert-world.py --all                 every .ddd world of the repository (git ls-files), in place
+       convert-world.py --folder DIR          every .ddd under DIR, tracked by git or not, leaving out .git, in place
        convert-world.py --check FILE.ddd ...  change nothing; exit 1 if a file would change
+       --waypoints with any of these          run rule 11 alone: nothing else in a file changes
        --guide2 with any of these             also run the Guide 2 rules (RULES_GUIDE2), which no world has had yet
 
 The language's written form keeps changing while Jon goes through it. A change to the form is made HERE (a new rule, or an
@@ -18,6 +20,9 @@ join/union/let/var/move/turn, or a part's own that rule 4 could not put in `at:`
 only a mistake world's deliberate mistake (backward range, a unit bound, an unclosed fixture) keeps the old `box(x: ..)`. 10 `union(a, b)`
 and `difference(a, b)` take one list of shapes: `union([a, b])`, `union([a, b], crease: 1)`. Run again over a converted file and nothing changes
 (every rule leaves alone what is already in the new form; tested over every tracked .ddd by convert-world-test.py).
+11 (W716) `arrival NAME` becomes `waypoint NAME`, the label `arrival:` of a `portal(...)` becomes `waypoint:`, and
+`folder arrivals { ... }` goes, its lines standing where it stood. A file where a waypoint's name would equal the name of
+something else directly in the world, or whose folder holds anything but waypoints, is left alone and listed.
 
 How it works: a file is read as the old lexer reads it (a thing is a logical line: its physical lines, joined while a bracket is
 open or a line ends in ','; things nest by indentation) into Things whose text is kept as tokens, so what a rule does not touch
@@ -36,7 +41,7 @@ LIGHT_FALLBACK = {'sunLight', 'pointLight', 'spotLight'}
 MATERIAL_FALLBACK = {'physical', 'pbr', 'plain', 'matte', 'water', 'reflective', 'translucent', 'clearCoat', 'glowing'}
 NOT_SOLID_MATERIALS = ('glow', 'water', 'pondWater', 'sea', 'sky')      # rule 0: the materials of what is not solid
 NOT_SOLID_SHAPES = ('islandSea', 'water')                                # rule 0: and the shapes of it
-KIND_WORDS = {'world', 'part', 'folder', 'material', 'light', 'arrival', 'player'}   # the words a thing that holds others may begin with
+KIND_WORDS = {'world', 'part', 'folder', 'material', 'light', 'arrival', 'waypoint', 'player'}   # the words a thing that holds others may begin with
 FRAME_SETTINGS = {'rotation', 'scale', 'facing', 'turn', 'size'}         # rule 4: settings that turn or scale a part's own frame
 
 
@@ -1378,10 +1383,192 @@ def render(doc):
     return '\n'.join(out) + '\n'
 
 
-def convert(text, name='', state=None, guide2=False):
+# ---- rule 11 (W716): `waypoint` for `arrival`, and no `arrivals` folder. It works on the whole file's tokens, not on Things:
+# the folder is often written on one line.
+
+PLACE_WORDS = ('arrival', 'waypoint')
+
+
+class LeftAlone(Exception):
+    """The file cannot be converted without changing what it says."""
+
+
+def significant(toks):
+    return [i for i, t in enumerate(toks) if not is_blank(t)]
+
+
+def closing_brace(toks, sig, k):
+    """The index in sig of the '}' closing the '{' at sig[k], or None."""
+    depth = 0
+    for j in range(k, len(sig)):
+        t = toks[sig[j]]
+        if t.kind == 'op' and t.text == '{':
+            depth += 1
+        elif t.kind == 'op' and t.text == '}':
+            depth -= 1
+            if depth == 0:
+                return j
+    return None
+
+
+def starts_statement(toks, sig, k):
+    return k == 0 or toks[sig[k - 1]].text in ('{', '}', ';')
+
+
+def statements(toks, sig, first, last):
+    """The sig indices (start, end) of each statement among sig[first:last]: it ends at its ';', or at the '}' of its block."""
+    out = []
+    depth = 0
+    start = first
+    for j in range(first, last):
+        t = toks[sig[j]]
+        if t.kind == 'op' and t.text in '([{':
+            depth += 1
+        elif t.kind == 'op' and t.text in ')]}':
+            depth -= 1
+        if depth == 0 and t.text in (';', '}'):
+            out.append((start, j))
+            start = j + 1
+    if start < last:
+        out.append((start, last - 1))
+    return out
+
+
+def arrivals_folders(toks):
+    """The `folder arrivals {` that stand directly in the world (or at the top of an imported file): (sig index of
+    'folder', of its '}'), and the names of everything else that stands there."""
+    sig = significant(toks)
+    has_world = bool(sig) and toks[sig[0]].text == 'world'
+    home = 1 if has_world else 0
+    folders = []
+    others = []
+    depth = 0
+    k = 0
+    while k < len(sig):
+        t = toks[sig[k]]
+        if t.kind == 'op' and t.text in '([{':
+            depth += 1
+        elif t.kind == 'op' and t.text in ')]}':
+            depth -= 1
+        elif t.kind == 'name' and depth == home and starts_statement(toks, sig, k) and k + 1 < len(sig) \
+                and toks[sig[k + 1]].kind == 'name':
+            if t.text == 'folder' and toks[sig[k + 1]].text == 'arrivals' and k + 2 < len(sig) and toks[sig[k + 2]].text == '{':
+                end = closing_brace(toks, sig, k + 2)
+                if end is None:
+                    raise LeftAlone("'folder arrivals' is never closed")
+                folders.append((k, end))
+                k = end + 1
+                continue
+            others.append(toks[sig[k + 1]].text)
+        k += 1
+    return sig, folders, others
+
+
+def rename_words(toks):
+    """`arrival NAME` at the start of a statement, and the label `arrival:` of a portal(...)."""
+    sig = significant(toks)
+    calls = []                      # for each bracket open, the name before it
+    for k, i in enumerate(sig):
+        t = toks[i]
+        after = toks[sig[k + 1]] if k + 1 < len(sig) else None
+        if t.kind == 'op' and t.text in '([{':
+            calls.append(toks[sig[k - 1]].text if t.text == '(' and k else '')
+        elif t.kind == 'op' and t.text in ')]}':
+            if calls:
+                calls.pop()
+        elif t.kind == 'name' and t.text == 'arrival' and after is not None:
+            if after.kind == 'name' and starts_statement(toks, sig, k):
+                toks[i] = Tok('name', 'waypoint')
+            elif after.text == ':' and calls and calls[-1] == 'portal' and toks[sig[k - 1]].text == ',':
+                toks[i] = Tok('name', 'waypoint')
+
+
+def without_folder(toks, sig, first, last):
+    """The file's text with the folder from sig[first] to its '}' at sig[last] gone, its lines where it stood."""
+    open_brace = sig[first + 2]
+    close_brace = sig[last]
+    for start, end in statements(toks, sig, first + 3, last):
+        if toks[sig[start]].text not in PLACE_WORDS or any(toks[sig[j]].text in ('{', '}') for j in range(start, end + 1)):
+            raise LeftAlone("'folder arrivals' holds something other than waypoints")
+    before = text_of(toks[:sig[first]])
+    inner = text_of(toks[open_brace + 1:close_brace])
+    after = text_of(toks[close_brace + 1:])
+    line = before[before.rfind('\n') + 1:]
+    if line.strip():                                        # something stands before it on its line
+        return before + inner.strip() + after
+    indent = line
+    before = before[:len(before) - len(indent)]
+    body = inner.split('\n')
+    comment = ''
+    if body[0].lstrip().startswith('//'):                   # the folder's own line's comment
+        comment = body.pop(0).strip()
+    head = body.pop(0).strip() if body else ''              # code on the folder's own line
+    tail, _, rest = after.partition('\n')
+    out = [indent + comment] if comment else []
+
+    def one_a_line(text):
+        parts = tokenize(text)
+        s = significant(parts)
+        if not s:
+            return [indent + text.strip()] if text.strip() else []
+        lines = []
+        done = 0
+        for start, end in statements(parts, s, 0, len(s)):
+            stop = s[end] + 1
+            j = stop
+            while j < len(parts) and parts[j].kind in ('ws', 'comment'):
+                j += 1
+            lines.append(indent + text_of(parts[done:j]).strip())
+            done = j
+        return lines
+
+    if head:
+        out += one_a_line(head)
+    if body and not body[-1].strip():
+        body.pop()
+    depths = [len(x) - len(x.lstrip(' ')) for x in body if x.strip()]
+    extra = max(0, min(depths) - len(indent)) if depths else 0
+    out += [x[extra:] if x[:extra].strip() == '' else x for x in body]
+    if tail.strip():
+        out.append(indent + tail.strip())
+    text = ''.join(x + '\n' for x in out)
+    return before + text + rest
+
+
+def waypoints(text):
+    """Rule 11. Raises LeftAlone."""
+    toks = tokenize(text)
+    sig, folders, others = arrivals_folders(toks)
+    if folders:
+        names = []
+        for first, last in folders:
+            names += [toks[sig[a + 1]].text for a, b in statements(toks, sig, first + 3, last) if a < b]
+        clash = sorted(set(names) & set(others))
+        if clash:
+            raise LeftAlone("a waypoint's name is also the name of something else in the world: %s" % ', '.join(clash))
+    rename_words(toks)
+    text = text_of(toks)
+    while True:
+        toks = tokenize(text)
+        sig, folders, _ = arrivals_folders(toks)
+        if not folders:
+            return text
+        text = without_folder(toks, sig, *folders[0])
+
+
+def convert(text, name='', state=None, guide2=False, only_waypoints=False):
     """The text of a world in the new form, and the notes (what was left unconverted). guide2 runs RULES_GUIDE2 after."""
     state = name.endswith('.state.ddd') if state is None else state
     notes = []
+    original = text
+    try:
+        text = waypoints(text)       # first, for a file in the new form: the older rules would add a ';' after a folder on one line
+    except LeftAlone as why:
+        return original, ['left alone: %s' % why]
+    if only_waypoints:
+        if re.search(r'(?m)^[ \t]*part arrivals\b', text):
+            return original, ['left alone: in the old indented form: run without --waypoints']
+        return text, notes
     for rules in (RULES, RULES_GUIDE2) if guide2 else (RULES,):
         doc = Doc(text, name, state)
         doc.link()
@@ -1389,6 +1576,10 @@ def convert(text, name='', state=None, guide2=False):
             rule(doc)
         text = render(doc)
         notes += doc.notes
+    try:
+        text = waypoints(text)       # again, for a file the rules above have just brought to the new form
+    except LeftAlone as why:
+        return original, ['left alone: %s' % why]
     return text, notes
 
 
@@ -1397,34 +1588,55 @@ def worlds(root):
     return [root / f for f in out if f]
 
 
+def under(folder):
+    """Every .ddd under the folder, tracked by git or not, leaving out .git."""
+    return sorted(p for p in Path(folder).rglob('*.ddd') if '.git' not in p.relative_to(folder).parts and p.is_file())
+
+
 def main(argv):
     args = argv[1:]
     to_stdout = '--stdout' in args
     check = '--check' in args
     guide2 = '--guide2' in args
-    args = [a for a in args if a not in ('--stdout', '--check', '--guide2')]
+    only_waypoints = '--waypoints' in args
+    args = [a for a in args if a not in ('--stdout', '--check', '--guide2', '--waypoints')]
+    if '--folder' in args:
+        k = args.index('--folder')
+        if k + 1 >= len(args) or not Path(args[k + 1]).is_dir():
+            print('--folder needs a folder', file=sys.stderr)
+            return 2
+        args[k:k + 2] = [str(p) for p in under(args[k + 1])]
+        print('%d world file(s) found' % len(args))
+        if not args:
+            return 0
     if '--all' in args:
         args = [str(p) for p in worlds(REPO)] + [a for a in args if a != '--all']
     if not args:
         print(__doc__)
         return 2
     changed = 0
+    left = []
     for f in args:
         path = Path(f)
-        old = path.read_text(encoding='utf-8')
-        new, notes = convert(old, path.name, guide2=guide2)
+        data = path.read_bytes().decode('utf-8')
+        end = '\r\n' if '\r\n' in data else '\n'              # a file keeps its line endings
+        old = data.replace('\r\n', '\n')
+        new, notes = convert(old, path.name, guide2=guide2, only_waypoints=only_waypoints)
         for n in notes:
-            print(n, file=sys.stderr)
+            print('%s: %s' % (f, n), file=sys.stderr)
+        if any(n.startswith('left alone:') for n in notes):
+            left.append(f)
         if to_stdout:
             sys.stdout.write(new)
         elif new != old:
             changed += 1
             if not check:
-                path.write_text(new, encoding='utf-8', newline='\n')
-    if check and changed:
-        print('%d file(s) would change' % changed)
-        return 1
-    return 0
+                path.write_bytes(new.replace('\n', end).encode('utf-8'))
+    if not to_stdout:
+        print('%d file(s) %s, %d left alone' % (changed, 'would change' if check else 'changed', len(left)))
+        for f in left:
+            print('left alone: %s' % f)
+    return 1 if left or (check and changed) else 0
 
 
 if __name__ == '__main__':
