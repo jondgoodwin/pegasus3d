@@ -243,7 +243,7 @@ Proposed: three kinds of entry, each keyed by content, each disposable and rebui
 2. Built content (meshes, collision, textures) by content key: the big one, since generation is where arrival time goes.
 3. Native code per target, with an import relocation list patched at load. Recommended: build it only if measured worth it; one engine deliberately does not cache its baseline tier, because recompiling is about as fast as loading.
 
-It lives in the user's profile, checksummed, least recently used evicted. The Loader is its only writer, and the catalog is its in-memory index. Recommended: this.
+It lives in the user's profile, checksummed, least recently used evicted. The Loader is the only writer of these entries, and the catalog is its in-memory index (Render writes its own pipeline files into the same folder, W733). Recommended: this.
 
 ### Errors, recovery and reload
 
