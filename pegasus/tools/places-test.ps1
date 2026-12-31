@@ -14,10 +14,10 @@ Remove-Item "$out\*" -Recurse -Force -ErrorAction SilentlyContinue
 . (Join-Path $PSScriptRoot 'drive-lib.ps1')   # $pg, $exe, $fail, Check, Run-Script
 $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "places-test-cache-$PID"
 
-function Invoke-Places($name, $address, $jumps, $more = @()) {
+function Invoke-Places($name, $address, $jumps, $more = @(), $run = @("--steps", "900")) {
   if ($jumps) { $env:PEGASUS_JUMP = $jumps }
   if ($Mutant) { $env:PEGASUS_MUTANT = $Mutant }
-  $p = Start-Process -FilePath $exe -ArgumentList (@("--no-audio", "--world", $address, "--steps", "900") + $more) -WorkingDirectory $pg -RedirectStandardOutput "$out\$name.log" -RedirectStandardError "$out\$name.err" -PassThru -WindowStyle Hidden
+  $p = Start-Process -FilePath $exe -ArgumentList (@("--no-audio", "--world", $address) + $run + $more) -WorkingDirectory $pg -RedirectStandardOutput "$out\$name.log" -RedirectStandardError "$out\$name.err" -PassThru -WindowStyle Hidden
   if (-not $p.WaitForExit(120000)) { Write-Host "TIMEOUT: pid $($p.Id)"; Stop-Process -Id $p.Id -Force }
   Remove-Item Env:PEGASUS_JUMP, Env:PEGASUS_MUTANT -ErrorAction SilentlyContinue
   @(Get-Content "$out\$name.log")
@@ -37,9 +37,10 @@ $d = Invoke-Places "portal" "tools/fixtures/places-door.ddd" $null @("--no-proxi
 Check "a portal led to the arrival it names" ([bool]($d -match "the person arrives at 'arrivals.places-far.pier' \(60"))
 
 # a thing held when the person jumps: the grip takes the block at the lodge and keeps it, and the jump comes six seconds later
+# (the script's end quits the program; a headless run has no rays, so this one opens an away window)
 Set-Content "$out\grip.drive" @('wait 2000', 'aim at 0 120 350', 'grip down', 'wait 9000')
 $env:PEGASUS_XR_SIM = "$out\grip.drive"
-$g = Invoke-Places "grip" "tools/fixtures/places-grab.ddd" ",,,,,arrivals.pier"
+$g = Invoke-Places "grip" "tools/fixtures/places-grab.ddd" ",,,,,arrivals.pier" @() @()
 Remove-Item Env:PEGASUS_XR_SIM
 $letGo = ($g | Select-String "sim: let go of .*block" | Select-Object -First 1).LineNumber
 $jumped = ($g | Select-String "the person arrives at 'arrivals.pier'" | Select-Object -First 1).LineNumber
