@@ -138,7 +138,8 @@ try {
   Set-Content -LiteralPath (Join-Path $tmp 'notwav.wav') -Value 'this is a text, not a recording'
   New-Wav (Join-Path $tmp 'long.wav') 220 61
   $bad = Start-P $exe 'refused' @('--world', "`"$refused`"", '--steps', '300', '--no-audio')
-  Check 'the world with wrong lines ran and ended' ($bad.proc.WaitForExit(120000) -and $bad.proc.ExitCode -eq 0)
+  # (a headless run whose world left a part out exits 1 (W236b), so it is judged by what it printed)
+  Check 'the world with wrong lines ran to its end' ($bad.proc.WaitForExit(120000) -and [bool](Select-String -Path $bad.out -Pattern 'check snapshots unchanged after publishing: 0 changed: ok' -Quiet))
   $told = @{
     'a missing file' = 'soundFile: nothere\.wav: the file could not be fetched'
     'a file that is not a WAV' = 'soundFile: notwav\.wav: not a WAV file'
