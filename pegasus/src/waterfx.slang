@@ -143,10 +143,16 @@ float4 noiseAndGradient(float3 p) {
 // The speed in m/s under which the water is nearly smooth, and the one at which it is as rough as it gets
 static const float SMOOTH_SPEED = 0.1, ROUGH_SPEED = 1.1;
 // The two sizes of ripple: noise cells a metre, the height in metres, how fast it runs against the water, how long one copy lives (s)
-static const float BIG_CELLS = 2.3, BIG_HEIGHT = 0.017, BIG_PACE = 1.0, BIG_ROUND = 1.9;
-static const float SMALL_CELLS = 6.5, SMALL_HEIGHT = 0.0055, SMALL_PACE = 1.55, SMALL_ROUND = 1.15;
+static const float BIG_CELLS = 2.3, BIG_HEIGHT = 0.026, BIG_PACE = 1.0, BIG_ROUND = 1.9;
+static const float SMALL_CELLS = 6.5, SMALL_HEIGHT = 0.009, SMALL_PACE = 1.55, SMALL_ROUND = 1.15;
 // The steepness (the sine of the slope) at which foam begins and at which it covers
-static const float FOAM_FROM = 0.05, FOAM_FULL = 0.45;
+static const float FOAM_FROM = 0.05, FOAM_FULL = 0.32;
+// The foam's two sizes of lace, noise cells a metre, and the metres between the samples that draw it out along the flow
+static const float FOAM_CELLS = 9.0, FOAM_FINE_CELLS = 23.0, FOAM_STREAK = 0.05;
+// How much further the small ripples are tilted for the sun's glint than for everything else
+static const float GLINT_BREAK = 5.0;
+// How much lighter and darker the water's own colour is as a ripple faces the sun or turns from it
+static const float RIPPLE_SHADE = 2.5;
 
 // One copy's place in the water and its share: it lives for `round` seconds, starts somewhere new at its next and fades to
 // nothing where it does, so only the other (half a round apart) shows there (Vlachos, "Water Flow in Portal 2", SIGGRAPH 2010)
@@ -177,19 +183,23 @@ float3 rippleSlope(float3 world, float3 along, float speed, float t, float cells
     return sum * (cells * height / sqrt(weights));   // two copies averaged would flatten the ripples where both are half there
 }
 
-// Foam as lace, 0 to 1: the soft ridges of two sizes of noise, carried with the water
+// Foam as lace, 0 to 1: the soft ridges of two sizes of noise, carried with the water and drawn out into streaks along the
+// flow (the mean of samples a little apart along it)
 float foamAt(float3 world, float3 along, float speed, float t) {
     float sum = 0.0;
     float weights = 0.0;
     for (int k = 0; k < 2; k++) {
         float share;
         float3 q = carried(world, along, speed, t, BIG_ROUND, k, share);
-        float a = 1.0 - abs(2.0 * noiseAndGradient(q * 5.0).x - 1.0);
-        float b = 1.0 - abs(2.0 * noiseAndGradient(q * 13.0 + 7.0).x - 1.0);
-        sum += share * (a * 0.6 + b * 0.4 - 0.6);
+        float coarse = 0.0;                                           // only the coarse lace is drawn out: the fine would double
+        for (int j = 0; j < 3; j++) {
+            coarse += (1.0 - abs(2.0 * noiseAndGradient((q + along * (FOAM_STREAK * float(j))) * FOAM_CELLS).x - 1.0)) / 3.0;
+        }
+        float fine = 1.0 - abs(2.0 * noiseAndGradient(q * FOAM_FINE_CELLS + 7.0).x - 1.0);
+        sum += share * (coarse * 0.65 + fine * 0.35 - 0.7);
         weights += share * share;
     }
-    return saturate(0.6 + sum / sqrt(weights));
+    return saturate(0.7 + 1.3 * sum / sqrt(weights));   // the contrast the samples' mean took away
 }
 
 // The water of a brook at one point. `across` is metres from the middle and `half` half the width (0 for a closed section),
@@ -208,23 +218,25 @@ float4 brook(VertexOutput input, float t, float3 body, float cover, float3 L, fl
     float rough = lerp(0.12, 1.0, smoothstep(SMOOTH_SPEED, ROUGH_SPEED, abs(params.b.w)));
     float bigFade = 1.0 - smoothstep(0.35 / BIG_CELLS, 0.9 / BIG_CELLS, pixel);
     float smallFade = 1.0 - smoothstep(0.2 / SMALL_CELLS, 0.6 / SMALL_CELLS, pixel);
-    float3 g = float3(0.0, 0.0, 0.0);
-    if (bigFade > 0.0) g += bigFade * rippleSlope(input.world, along, speed * BIG_PACE, t, BIG_CELLS, BIG_HEIGHT, BIG_ROUND);
-    if (smallFade > 0.0) g += smallFade * rippleSlope(input.world + 11.0, along, speed * SMALL_PACE, t, SMALL_CELLS, SMALL_HEIGHT, SMALL_ROUND);
-    g *= rough;
+    float3 g = float3(0.0, 0.0, 0.0), fine = float3(0.0, 0.0, 0.0);
+    if (bigFade > 0.0) g = bigFade * rippleSlope(input.world, along, speed * BIG_PACE, t, BIG_CELLS, BIG_HEIGHT, BIG_ROUND);
+    if (smallFade > 0.0) fine = smallFade * rippleSlope(input.world + 11.0, along, speed * SMALL_PACE, t, SMALL_CELLS, SMALL_HEIGHT, SMALL_ROUND);
+    g = (g + fine) * rough;
+    fine *= rough;
     float3 n = normalize(n0 - (g - n0 * dot(g, n0)));
 
     // The sky's own colour, from the environment made of it (the lower half of a reflection is mirrored: the banks are not there)
     float nv = saturate(dot(n, V));
-    float F = min(0.02 + 0.98 * pow(1.0 - nv, 5.0), 0.7);
+    float F = min(0.03 + 0.97 * pow(1.0 - nv, 4.0), 0.7);             // Schlick's, a little raised: the sky shows from a walker's height
     F = lerp(F, max(F, 0.3), far);                                    // far water is in effect rough and reflects more
     float3 R = reflect(-V, n);
     R.y = abs(R.y) + 0.03;
     float3 sky = specularCube.SampleLevel(environmentSampler, normalize(R), lerp(0.6, 2.5, far)).rgb * frame.viewport.w;
 
     // Deeper in the middle: darker and less see-through there, clear at the edges, which fade and do not cut
-    float3 deep = body * lightOn * lerp(1.0, 0.55, mid);
-    float cloudy = saturate(cover * lerp(0.45, 1.4, mid));
+    float3 deep = body * lightOn * lerp(1.0, 0.75, mid);
+    deep *= 1.0 + clamp(RIPPLE_SHADE * (dot(n, L) - dot(n0, L)), -0.4, 0.8);   // faint light and shade, so ripples show from above too
+    float cloudy = saturate(cover * lerp(0.75, 1.3, mid));
     float alpha = cloudy + F * (1.0 - cloudy);
     float3 color = deep * cloudy * (1.0 - F) + sky * F;
 
@@ -233,18 +245,20 @@ float4 brook(VertexOutput input, float t, float3 body, float cover, float3 L, fl
     float foam = 0.0;
     if (amount > 0.0) {
         float lace = lerp(foamAt(input.world, along, speed, t), 0.6, far);
-        foam = smoothstep(0.92 - 0.6 * amount, 1.08 - 0.45 * amount, lace) * saturate(amount * 4.0);
+        foam = smoothstep(0.95 - 0.55 * amount, 1.3 - 0.45 * amount, lace) * saturate(amount * 4.0);
         float3 white = float3(0.9, 0.93, 0.93) * (frame.ambient.rgb + frame.lightColor.rgb * (max(L.y, 0.0) / RENDER_PI));
-        float covers = foam * (0.55 + 0.4 * amount);
+        float covers = foam * (0.45 + 0.35 * amount);                 // part see-through: the water shows in it
         color = lerp(color, white, covers);
         alpha = lerp(alpha, 1.0, covers);
     }
 
     // The sun's glint off the ripples, broader and fainter far off
-    float glint = pow(saturate(dot(n, normalize(L + V))), lerp(600.0, 90.0, far)) * lerp(5.0, 0.8, far);
+    float3 tilt = g + (GLINT_BREAK - 1.0) * fine;                     // the small ripples tilted further, so the sun's patch breaks into sparks
+    float3 steeper = normalize(n0 - (tilt - n0 * dot(tilt, n0)));
+    float glint = pow(saturate(dot(steeper, normalize(L + V))), lerp(1800.0, 120.0, far)) * lerp(1.2, 0.5, far);
     color += frame.lightColor.rgb * (glint * (1.0 - foam) * step(0.0, L.y) / RENDER_PI);
 
-    float edge = half > 0.0 ? 1.0 - smoothstep(0.65, 1.0, a) : 1.0;
+    float edge = half > 0.0 ? 1.0 - smoothstep(0.8, 1.0, a) : 1.0;
     return float4(color * edge * frame.exposure.x, alpha * edge);
 }
 
