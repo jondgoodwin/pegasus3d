@@ -63,7 +63,7 @@ world hopstore {
     calc hop: length = hopShape(since(hoppedAt));
     on clicked() { hoppedAt = now(); mark = if clicks == 0 { now() } else { never }; clicks = clicks + 1; }
   }
-  folder arrivals { arrival start, at: (0, 0, 2.5), facing: (0, 0, -1); }
+  waypoint start, at: (0, 0, 2.5), facing: (0, 0, -1);
 }
 '@)
   $udp = Free-Udp

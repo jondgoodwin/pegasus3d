@@ -9,7 +9,7 @@ HERE = pathlib.Path(__file__).resolve().parent.parent / 'worlds'
 # (pamela.ddd is in the form of Guide 1: `light`, `material` and `arrival` words, each line ending `;` or `{`)
 SUN = '  light sun: sunLight(direction: (0.4, 1, 0.3), color: color(1, 0.96, 0.9), lux: 40000 lux, castsShadow: true);'
 MOON = '  light sun: sunLight(direction: (0.35, 0.55, 0.25), color: color(0.55, 0.65, 1), lux: 0.6 lux, castsShadow: true);   // the moon: low, cool, dim'
-START = 'arrival start, at: (-8, 0, 3.3), facing: (0, 0, -1);'
+START = 'waypoint start, at: (-8, 0, 3.3), facing: (0, 0, -1);'
 # What gives off light at night: the material line, the colour it glows and how strongly (nits). By day they stay plain.
 GLOWS = [
     ('glow', 'srgb(255, 200, 112)', 120),

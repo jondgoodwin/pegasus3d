@@ -15,7 +15,7 @@ world one {
   part floor: box(width: 10, height: 0.1, depth: 10), at: (0, -0.1, 0), material: physical(color: $Colour, roughness: 0.9);
   light sun: sunLight(direction: (-0.4, 0.8, 0.45), color: color(1, 0.95, 0.88), lux: 70000 lux, castsShadow: true);
   $More
-  folder arrivals { arrival start, at: (0, 0, 4), facing: (0, 0, -1); }
+  waypoint start, at: (0, 0, 4), facing: (0, 0, -1);
 }
 "@
 }

@@ -123,7 +123,7 @@ try {
   # (the door 3 m along the script's walk, so the crossing is over early and later presses land in the chess world)
   $a = (Get-Content (Join-Path $fixtures 'portala.ddd') -Raw) -replace 'to: portalb\b', 'to: chessg' -replace '(?m)^world portala\b', 'world chessa' -replace 'at: \(16, 0, 5\.6\)', 'at: (3, 0, 5.6)'
   Set-Content -Path (Join-Path $dir 'chessa.ddd') -Value $a -NoNewline
-  $door = "  part door: box(width: 1.2, height: 2.2, depth: 0.2), material: materials.frame, at: (0, 0, 8.4) {`n    portal(self, to: chessa, arrival: start, arrive: instant, mouth: 0.9 m, near: 2 m);`n  }`n"
+  $door = "  part door: box(width: 1.2, height: 2.2, depth: 0.2), material: materials.frame, at: (0, 0, 8.4) {`n    portal(self, to: chessa, waypoint: start, arrive: instant, mouth: 0.9 m, near: 2 m);`n  }`n"
   $g = (Get-Content (Join-Path $worlds 'chess.ddd') -Raw) -replace '(?m)^world chess\b', 'world chessg' -replace 'worldState\(file: "chess\.state\.ddd"\)', "worldState(server: `"localhost:$udp`")"
   $g = $g -replace '(?m)^  light sun:', ($door + '  light sun:')
   # (the test's eye is high above the arrival, so a scripted press reaches every piece and square: from 3.2 m the front pieces hide some)

@@ -138,7 +138,7 @@ try {
   function Sign($folder, $name, $picture, $x) {
     "  folder finishes$name { material face: [pbr(color: color(1, 1, 1), roughness: 1), textured(by: imageFile(`"$picture`"), size: 1 m)]; }`n  part ${name}: uvBox(box(width: 0.9, height: 1.2, depth: 0.1)), material: finishes$name.face, at: ($x, 0, -0.5);"
   }
-  $mainText = "world imp {`n  part floor: box(width: 40, height: 0.1, depth: 40), at: (0, -0.1, 0), material: matte(color(0.4, 0.5, 0.4));`n  light sun: sunLight(direction: (0.2, 0.6, 0.75), color: color(1, 0.95, 0.88), lux: 70000 lux, castsShadow: true);`n  import `"furniture`";`n  import `"lamps`";`n$(Sign '' 'flag' 'flag.png' 2)`n  part card: box(width: 0.42, height: 0.3, depth: 0.024), material: matte(color(0.8, 0.8, 0.8)), at: (-0.7, 1.6, 2.5) {`n    portal(self, to: `"other.ddd`", as: card, title: `"Home`", preview: `"card.png`");`n  }`n  folder arrivals {`n    arrival start, at: (0, 0, 6), facing: (0, 0, -1);`n  }`n}"
+  $mainText = "world imp {`n  part floor: box(width: 40, height: 0.1, depth: 40), at: (0, -0.1, 0), material: matte(color(0.4, 0.5, 0.4));`n  light sun: sunLight(direction: (0.2, 0.6, 0.75), color: color(1, 0.95, 0.88), lux: 70000 lux, castsShadow: true);`n  import `"furniture`";`n  import `"lamps`";`n$(Sign '' 'flag' 'flag.png' 2)`n  part card: box(width: 0.42, height: 0.3, depth: 0.024), material: matte(color(0.8, 0.8, 0.8)), at: (-0.7, 1.6, 2.5) {`n    portal(self, to: `"other.ddd`", as: card, title: `"Home`", preview: `"card.png`");`n  }`n  waypoint start, at: (0, 0, 6), facing: (0, 0, -1);`n}"
   $table = "  import `"../parts/leg`";`n$(Box 'table' -2 '0.7, 0.2, 0.2')"
   $leg = "$(Box 'leg' -1 '0.2, 0.2, 0.7')`n$(Sign '' 'plank' 'wood.png' -3)"
   $lamp = Box 'lamp' 0.3 '0.9, 0.8, 0.2'

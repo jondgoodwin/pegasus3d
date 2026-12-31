@@ -21,7 +21,7 @@ world steps {
     on created() { self.greet(); }
     on entered(porch, by: v) { self.welcome(); }
   }
-  folder arrivals { arrival start, at: (0, 0, 5), facing: (0, 0, -1); }
+  waypoint start, at: (0, 0, 5), facing: (0, 0, -1);
 }
 '@
 $out = Join-Path $tmp 'out.log'

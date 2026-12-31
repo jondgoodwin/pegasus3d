@@ -95,7 +95,7 @@ $more = @('  part m1: particles(rate: 6000/s, lasts: 1 s, size: 5 cm, color: col
   '  part m3: particles(rate: 5000/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -15);',
   '  part m4: particles(rate: 5000/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -20);',
   '  part m5: particles(rate: 10/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -25);') -join "`n"
-$many = New-World 'many' ($day -replace 'folder arrivals', "$more`n  folder arrivals")
+$many = New-World 'many' ($day -replace 'waypoint start', "$more`n  waypoint start")
 $r = Invoke-Shot 'many' $many 120 $view
 $d = Get-Drawn $r.log
 Check 'over 5,000 alive for one emitter is told' ([bool](Select-String -LiteralPath $r.log, "$($r.log).err" -Pattern 'rate times lasts is over 5,000 alive' -Quiet))

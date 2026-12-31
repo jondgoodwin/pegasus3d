@@ -131,7 +131,7 @@ Between worlds and between scenes, crossing is meant to be seamless and rapid: a
 ### Proposals
 
 - **What the entering sequence checks and hands over.** The steps are settled under Design choices. Whether the sequence checks an origin rule, and whether it hands over a separate identity for each world, wait on safety and identity ([Strangers' worlds](strangers-worlds.md), [The person](person.md)). What a person may carry from one world to another (the manual: only what the world grants and the destination accepts) waits with them.
-- **Arrivals.** The manual's portals page says a far world publishes the places at which strangers may enter it, its arrivals, and a portal names one, so a world decides where strangers may enter it. Recommended: as the page says.
+- **Arrivals** (written `waypoint` in a world, W716). The manual's portals page says a far world publishes the places at which strangers may enter it, its arrivals, and a portal names one, so a world decides where strangers may enter it. Recommended: as the page says.
 - **What a person sees through a portal.** Proposed: what the person sees through a portal into another world is drawn from that world's snapshot, and the person is not in it.
 
 - **The promise of seamless crossing.** The manual's glossary uses "zoning" for a loading screen. The manual promises crossing between scenes without a pause by preparing the scene beyond a portal; whether that holds when each scene is closed with its own Sim is open. Recommended: crossing stays seamless by preparing the next scene before the person reaches it, on the person's ask or by the world's declared neighbours; "region" stays reserved.

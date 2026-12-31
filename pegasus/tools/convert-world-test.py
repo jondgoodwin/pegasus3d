@@ -45,10 +45,8 @@ NEW = '''world town {
     material fire: [matte(srgb(255, 200, 100)), glowing(color: srgb(255, 200, 100), strength: 5 nits)];
   }
   light sun: sunLight(direction: (0, 1, 0));
-  folder arrivals {
-    arrival start, at: (-8, 0, 3.3),
-      facing: (0, 0, -1);
-  }
+  waypoint start, at: (-8, 0, 3.3),
+    facing: (0, 0, -1);
   part house, at: (2, 0, 3), material: materials.red {
     part wall: box(width: 2, height: 2, depth: 1), material: materials.red;
   }
@@ -266,7 +264,86 @@ def test_rule_5_solid():
     check('rule 5: the other solid line stays', 'solid(self, hull)' in new, True)
 
 
-for t in (test_whole_world, test_rule_0, test_rule_4_box_arithmetic, test_rule_4_card_converts, test_rule_4_expressions, test_rule_4_rotation, test_rule_9_nested_and_leftovers,
+def test_waypoint_folder_on_one_line():
+    old = 'world w {\n  folder arrivals { arrival start, at: (0, 0, 3), facing: (0, 0, -1); }\n}\n'
+    check('waypoint: a folder on one line', conv(old)[0], 'world w {\n  waypoint start, at: (0, 0, 3), facing: (0, 0, -1);\n}\n')
+
+
+def test_waypoint_folder_with_comment():
+    old = ('world w {\n  folder arrivals {  // where visitors stand\n    arrival start, at: (0, 0, 3),\n'
+           '      facing: (0, 0, -1);  // the arrival\n    // an arrival: by the pier\n'
+           '    arrival pier, at: (9, 0, 3), facing: (0, 0, -1), title: "The arrival";\n  }\n'
+           '  part d: box(width: 1, height: 2, depth: 1) {\n    portal(self, to: far, arrival: pier);  // arrival: kept\n  }\n}\n')
+    want = ('world w {\n  // where visitors stand\n  waypoint start, at: (0, 0, 3),\n    facing: (0, 0, -1);  // the arrival\n'
+            '  // an arrival: by the pier\n  waypoint pier, at: (9, 0, 3), facing: (0, 0, -1), title: "The arrival";\n'
+            '  part d: box(width: 1, height: 2, depth: 1) {\n    portal(self, to: far, waypoint: pier);  // arrival: kept\n  }\n}\n')
+    new, notes = conv(old)
+    check("waypoint: a folder with a comment, two waypoints, a portal's label, comments and texts left as they were", new, want)
+    check('waypoint: nothing to tell', str(notes), '[]')
+    check('waypoint: a second run changes nothing', conv(new)[0], want)
+
+
+def test_waypoint_from_the_old_form():
+    old = 'part w\n  part arrivals\n    part start, at: (0, 0, 3), facing: (0, 0, -1)\n'
+    check('waypoint: the indented form', conv(old)[0], 'world w {\n  waypoint start, at: (0, 0, 3), facing: (0, 0, -1);\n}\n')
+
+
+def test_waypoint_left_alone():
+    clash = 'world w {\n  part pier: sphere(radius: 1);\n  folder arrivals { arrival pier, at: (0, 0, 3); }\n}\n'
+    new, notes = conv(clash)
+    check('waypoint: a clash of names leaves the file alone', new, clash)
+    check('waypoint: and says so', str(notes), str(["left alone: a waypoint's name is also the name of something else in the world: pier"]))
+    other = 'world w {\n  folder arrivals {\n    arrival a, at: (0, 0, 3);\n    part b: sphere(radius: 1);\n  }\n}\n'
+    new, notes = conv(other)
+    check('waypoint: a folder holding something else leaves the file alone', new, other)
+    check('waypoint: and says so too', str(notes), str(["left alone: 'folder arrivals' holds something other than waypoints"]))
+
+
+def test_waypoint_folder_with_imports():
+    old = ('world w {\n  folder arrivals {\n    arrival lodge, at: (0, 0, 5);\n    import "east";\n'
+           '    import far: "maps/far.ddd";\n    arrival tower, at: (9, 0, 5);\n  }\n}\n')
+    want = ('world w {\n  waypoint lodge, at: (0, 0, 5);\n  import "east";\n  import far: "maps/far.ddd";\n'
+            '  waypoint tower, at: (9, 0, 5);\n}\n')
+    new, notes = conv(old)
+    check("waypoint: a folder's imports move out with its waypoints, in order", new, want)
+    check('waypoint: imports, nothing to tell', str(notes), '[]')
+    check('waypoint: imports, a second run changes nothing', conv(new)[0], want)
+    clash = 'world w {\n  part east: sphere(radius: 1);\n  folder arrivals { import "maps/east.ddd"; }\n}\n'
+    new, notes = conv(clash)
+    check('waypoint: an import named for its file that clashes leaves the file alone', new, clash)
+    check('waypoint: and names it', str(notes), str(["left alone: a waypoint's name is also the name of something else in the world: east"]))
+
+
+def test_waypoints_alone():
+    old = 'world w {\n  template t {\n    part a: sphere(radius: 1);\n  }\n  folder arrivals { arrival start, at: (0, 0, 3); }\n}\n'
+    want = 'world w {\n  template t {\n    part a: sphere(radius: 1);\n  }\n  waypoint start, at: (0, 0, 3);\n}\n'
+    check('--waypoints changes nothing but the waypoints', cw.convert(old, 'test.ddd', only_waypoints=True)[0], want)
+
+
+def test_folder_argument():
+    import contextlib
+    import io
+    import tempfile
+    old = 'world w {\r\n  folder arrivals { arrival start, at: (0, 0, 3); }\r\n}\r\n'
+    want = 'world w {\r\n  waypoint start, at: (0, 0, 3);\r\n}\r\n'
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        for sub in ('a/deep', '.git'):
+            (root / sub).mkdir(parents=True)
+            (root / sub / 'x.ddd').write_bytes(old.encode())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cw.main(['convert-world.py', '--folder', d])
+        check('--folder converts what is under it, keeping line endings', (root / 'a/deep/x.ddd').read_bytes().decode(), want)
+        check('--folder leaves .git out', (root / '.git/x.ddd').read_bytes().decode(), old)
+        check('--folder says what it did', '%d %s' % (code, out.getvalue()), '0 1 world file(s) found\n1 file(s) changed, 0 left alone\n')
+        with contextlib.redirect_stdout(io.StringIO()) as again:
+            cw.main(['convert-world.py', '--folder', d])
+        check('--folder run again changes nothing', again.getvalue().split('\n')[1], '0 file(s) changed, 0 left alone')
+
+
+for t in (test_waypoint_folder_on_one_line, test_waypoint_folder_with_comment, test_waypoint_from_the_old_form, test_waypoint_left_alone,
+          test_folder_argument, test_waypoint_folder_with_imports, test_waypoints_alone, test_whole_world, test_rule_0, test_rule_4_box_arithmetic, test_rule_4_card_converts, test_rule_4_expressions, test_rule_4_rotation, test_rule_9_nested_and_leftovers,
           test_rule_8_shape_at, test_rule_7_zone, test_rule_5_solid,
           test_guide2_field, test_guide2_derive, test_guide2_pbr, test_guide2_on, test_guide2_keys, test_guide2_transition, test_guide2_offset,
           test_guide2_sim, test_idempotent_over_all_worlds):
