@@ -4,6 +4,7 @@
 //   - the pass ran: outside the panels, pixels on the box's edges differ between smoothed and not;
 //   - the panels' pixels (where they change the picture) are the same with smoothing on and off: they are drawn after the pass;
 //   - the GPU's validation layer says nothing and no GPU call fails while the pass is made and run.
+// A second check (`checkEyeSavings`, further down) is of the eyes' coarser edges and of the shadows drawn once for both.
 
 const EYE_CHECK_SIZE: u32 = 512u32;
 const EYE_CHECK_CHANGED = 8;         // of 255: a pixel has changed
@@ -42,13 +43,15 @@ fn eyeCheckPicture(g: &uni Gfx, setting: &str, proof: u32) List[u8] {
   var frame = 0u32;
   while frame < 3u32 {
     var warm = g.device.createCommandEncoder();
-    drawEyePicture(g, &uni panels, &uni warm, &camera, false, Vec3(0., 0., 0.), Quat.identity());
+    beginEyeFrame(g);
+    drawEyePicture(g, &uni panels, &uni warm, &camera, 0usize, false, Vec3(0., 0., 0.), Quat.identity());
     _ = g.device.queue.submit(warm.finish());
     g.device.endFrame();
     frame = frame + 1u32;
   }
   var encoder = g.device.createCommandEncoder();
-  drawEyePicture(g, &uni panels, &uni encoder, &camera, false, Vec3(0., 0., 0.), Quat.identity());
+  beginEyeFrame(g);
+  drawEyePicture(g, &uni panels, &uni encoder, &camera, 0usize, false, Vec3(0., 0., 0.), Quat.identity());
   var readback = g.device.createBuffer(u64.from(EYE_CHECK_SIZE) * u64.from(EYE_CHECK_SIZE) * 4u64, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
   encoder.copyTextureToBuffer(&g.target.texture, &readback);
   _ = g.device.queue.submit(encoder.finish());
@@ -109,6 +112,125 @@ fn checkEyeSmoothing() bool {
   match makeGfx(0usize, EYE_CHECK_SIZE, EYE_CHECK_SIZE) {
     case var Some(g) { ok = checkEyeSmoothingPictures(&uni g); }
     case is None[Gfx] { print <- "; no GPU: the eye was not checked"; }
+  }
+  if ok { print <- ": ok\n"; } else { print <- ": FAILED\n"; }
+  ok
+}
+
+// The eyes' two savings (eyesmooth.cone), off screen, on a device asked for attachment shading rates. A lit ball and a box
+// over a floor, in the sun:
+//   - a shading rate changes the eye's picture, and the renderer draws the next picture at full rate again;
+//   - a frame's second eye reads the shadows its first drew (the box moved between them leaves its shadow behind);
+//   - a frame whose first eye drew nothing: the second draws its own shadows, as the box now stands;
+//   - the GPU's validation layer says nothing and no GPU call fails.
+
+// The scene, the box at 'boxX' across
+fn eyeSavingScene(g: &uni Gfx, boxX: f32) {
+  let look = MaterialRec(Color(0.5, 0.5, 0.5, 1.), false, 0.3, 0., 1., 0., 0.05, 0., Color(0., 0., 0., 1.), noWater(), noSurface(), noTexture(), LIGHT_LAYER_DEFAULT);
+  let material = uploadLook(g, &look);
+  var box = Mesh.cube(1.);
+  let cube = g.renderer.addMesh(&uni g.device, &box);
+  var sphere = Mesh.sphere(1., 32);
+  let ball = g.renderer.addMesh(&uni g.device, &sphere);
+  g.list.clear();
+  g.list.add(cube, material, Mat4.fromTrs(Vec3(0., -1.6, -5.), Quat.identity(), Vec3(20., 0.2, 20.)));
+  g.list.add(cube, material, Mat4.fromTrs(Vec3(boxX, 0.2, -5.), Quat.identity(), Vec3(1.2, 0.3, 1.2)));
+  g.list.add(ball, material, Mat4.fromTrs(Vec3(1.8, 0.3, -3.5), Quat.identity(), Vec3(0.7, 0.7, 0.7)));
+}
+
+// The picture eye 'eye' draws, or with 'plain' the renderer's own with nothing of the eyes' set
+fn eyeSavingPicture(g: &uni Gfx, plain: bool, eye: usize) List[u8] {
+  var camera = eyeCheckCamera();
+  camera.lookAt(Vec3(0., 1.5, 0.), Vec3(0., -0.5, -5.), Vec3(0., 1., 0.));
+  var panels = XrPanels.make(0u32);
+  var encoder = g.device.createCommandEncoder();
+  if plain {
+    g.renderer.render(&uni g.device, &uni encoder, &g.post.hdr, &g.target.depth, &camera, &g.light, &g.list);
+    g.post.apply(&uni encoder, &g.target.texture);
+  } else {
+    drawEyePicture(g, &uni panels, &uni encoder, &camera, eye, false, Vec3(0., 0., 0.), Quat.identity());
+  }
+  var readback = g.device.createBuffer(u64.from(EYE_CHECK_SIZE) * u64.from(EYE_CHECK_SIZE) * 4u64, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
+  encoder.copyTextureToBuffer(&g.target.texture, &readback);
+  _ = g.device.queue.submit(encoder.finish());
+  g.device.waitIdle();
+  g.device.endFrame();
+  let bytes = readback.mappedBytes();
+  var picture = List[u8].withCapacity(usize.from(EYE_CHECK_SIZE * EYE_CHECK_SIZE * 4u32));
+  var i = 0usize;
+  while i < usize.from(EYE_CHECK_SIZE * EYE_CHECK_SIZE * 4u32) { picture.push(bytes[i]); i = i + 1usize; }
+  picture
+}
+
+// How many pixels of two pictures differ by more than 'margin'
+fn eyeSavingCount(a: &List[u8], b: &List[u8], margin: i32) i32 {
+  var n = 0;
+  var at = 0usize;
+  while at < usize.from(EYE_CHECK_SIZE * EYE_CHECK_SIZE * 4u32) {
+    if eyeCheckDiff(a, b, at) > margin { n = n + 1; }
+    at = at + 4usize;
+  }
+  n
+}
+
+fn checkEyeSavingPictures(g: &uni Gfx) bool {
+  let before = validationMessages() + failures();
+  var post = Post.create(&uni g.device, TEXTURE_FORMAT_BGRA8_UNORM_SRGB, EYE_CHECK_SIZE, EYE_CHECK_SIZE);
+  var target = standInTarget(&uni g.device, EYE_CHECK_SIZE, EYE_CHECK_SIZE, TEXTURE_FORMAT_BGRA8_UNORM_SRGB);
+  g.post <-> post;
+  g.target <-> target;
+  var ok = true;
+
+  // the coarser edges
+  g.shadowsShared = false;
+  eyeSavingScene(g, -1.);
+  _ = eyeSavingPicture(g, true, 0usize);
+  let full = eyeSavingPicture(g, true, 0usize);
+  g.fovea = Foveation.make(FoveationLevel.High);
+  let eyes = benchFrame(EYE_CHECK_SIZE, EYE_CHECK_SIZE);
+  if g.fovea.prepare(&uni g.device, &eyes, EYE_CHECK_SIZE, EYE_CHECK_SIZE) {
+    beginEyeFrame(g);
+    let coarse = eyeSavingPicture(g, false, 0usize);
+    let next = eyeSavingPicture(g, true, 0usize);
+    let coarsened = eyeSavingCount(&coarse, &full, 0);
+    let left = eyeSavingCount(&next, &full, 0);
+    print <- ": pixels the rate changes "; print <- coarsened; print <- ", changed in the picture after "; print <- left;
+    ok = coarsened > 500 && left == 0;
+  } else { print <- ": no attachment shading rates here: the rate was not checked"; }
+  g.fovea = Foveation.make(FoveationLevel.Off);
+
+  // the shadows drawn once: the box's shadow moves with the box unless the maps are read again
+  eyeSavingScene(g, 1.);
+  let moved = eyeSavingPicture(g, false, 1usize);          // the box at the new place, its own shadows
+  g.shadowsShared = true;
+  g.eyeShadowsBuilt = false;          // (as a headset starts, before its first frame's eyes)
+  eyeSavingScene(g, -1.);
+  beginEyeFrame(g);
+  _ = eyeSavingPicture(g, false, 0usize);
+  eyeSavingScene(g, 1.);
+  let second = eyeSavingPicture(g, false, 1usize);         // the same frame's second eye reads the first's
+  eyeSavingScene(g, -1.);
+  beginEyeFrame(g);
+  _ = eyeSavingPicture(g, false, 0usize);
+  eyeSavingScene(g, 1.);
+  beginEyeFrame(g);
+  let alone = eyeSavingPicture(g, false, 1usize);          // the next frame, its first eye not drawn: its own
+  let read = eyeSavingCount(&second, &moved, 40);
+  let stale = eyeSavingCount(&alone, &moved, 40);
+  print <- ", pixels of shadow left behind by the second eye "; print <- read; print <- ", by an eye drawn alone "; print <- stale;
+  ok = ok && read > 500 && stale < read / 4;
+
+  let complaints = validationMessages() + failures() - before;
+  print <- ", GPU complaints "; print <- complaints;
+  ok && complaints == 0u32
+}
+
+fn checkEyeSavings() bool {
+  var ok = true;
+  print <- "check eye savings: coarser edges for the eye's pass alone, and shadows drawn once for the frame's eyes";
+  match makeGfxRated(0usize, EYE_CHECK_SIZE, EYE_CHECK_SIZE, true) {
+    case var Some(g) { ok = checkEyeSavingPictures(&uni g); }
+    case is None[Gfx] { print <- "; no GPU: not checked"; }
   }
   if ok { print <- ": ok\n"; } else { print <- ": FAILED\n"; }
   ok
