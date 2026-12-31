@@ -196,7 +196,7 @@ function Invoke-WallEye($tag, $mutant) {
 }
 $soft = Invoke-WallEye 'car-wall' ''
 $hard = Invoke-WallEye 'car-wallhard' 'hard-smoke'
-$a = Join-Path $OutDir 'car-wall-eye-0.bmp'; $b = Join-Path $OutDir 'car-wallhard-eye-0.bmp'
+$a = Join-Path $OutDir 'car-wall-0.bmp'; $b = Join-Path $OutDir 'car-wallhard-0.bmp'     # (the left eye: PEGASUS_EYE_SHOT's PREFIX-K.bmp)
 $apart = if ((Test-Path -LiteralPath $a) -and (Test-Path -LiteralPath $b)) { Get-Difference $a $b 370 300 680 650 } else { 0 }
 Check "PEGASUS_MUTANT=hard-smoke is caught: the eye's smoke at the wall differs from the soft one ($apart)" ($soft.exit -eq 0 -and $hard.exit -eq 0 -and $apart -gt 0.5)
 
