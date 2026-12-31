@@ -381,6 +381,15 @@ pub struct FramePlan {
   pub earlyLook: LookIntent;        // the mutant's stale read (PEGASUS_MUTANT=stale-pose)
   pub earlySeq: u64;
   pub zone: u32;                    // whose snapshot 'feet' is from (NO_DRAWN_ZONE: none yet)
+  pub lean: Vec3 = Vec3(0., 0., 0.);        // the eyes out from the feet, blended as they are
+  pub roomTaken: Vec3 = Vec3(0., 0., 0.);   // the headset's real steps the feet and the lean already hold, blended too
+}
+
+// How far to move what was read round the head this frame, level: the head's own offset from the room's origin gives way
+// to where the eyes are over the feet (eyeOver). Nothing before a world is there to walk in
+fn roomShift(plan: &FramePlan, head: &HeadRead) Vec3 {
+  if plan.zone == NO_DRAWN_ZONE { return Vec3(0., 0., 0.); }
+  eyeOver(plan.lean, head.hand.walked, plan.roomTaken) - levelPart(head.offset)
 }
 
 // The head as read (readHeadPose): where the eye is from the person's feet, and which way it looks. In the headset the eyes
@@ -534,6 +543,9 @@ pub struct RenderCore {
   saidHour: f32 = -1.;              // ... and the last one a menu was told, so it is printed once
   mannequin: Option[Mannequin] = None[Mannequin];   // W703: --mannequin: the figure drawn in the first world (mannequin.cone)
   shotSeconds: f64 = 0.0;           // W696: a shot run's clock of the world, in seconds (`clockFromStep`, `shoot`)
+  room: RoomWalk = RoomWalk(Vec3(0., 0., 0.), Vec3(0., 0., 0.), false);   // the headset wearer's real steps, counted as the head is read
+  simHeadAt: Vec3 = Vec3(0., 0., 0.);   // PEGASUS_XR_SIM `realstep`: where the script's wearer is in the room
+  simHeadOn: bool = false;
 
   pub fn make(looks: StateReader[LookIntent], drawnOut: StateWriter[DrawnFrame], stalePose: bool) RenderCore {
     RenderCore(None[Gfx], looks, drawnOut, None[Published], None[Published], Arrivals(), Residents(), EmitterParts(), MaterialArrivals(),
@@ -1345,8 +1357,14 @@ pub struct RenderCore {
     var seq = looks.seq();
     if stalePose { head.look = plan.earlyLook; seq = plan.earlySeq; }
     let look = head.look;
-    let eye = plan.feet + head.offset;
-    xrBase = plan.feet + Vec3(0., xrStand, 0.) + xrHands.shift;
+    // The eye is over the feet by the lean and the steps not yet walked, not by the head's own place in the room; the
+    // headset's space and the hands move with it (roomShift)
+    let shift = roomShift(plan, &head);
+    let eye = plan.feet + head.offset + shift;
+    xrBase = plan.feet + Vec3(0., xrStand, 0.) + xrHands.shift + shift;
+    head.hand.from = head.hand.from + shift;
+    head.hand.left = head.hand.left + shift;
+    head.hand.rightFrom = head.hand.rightFrom + shift;
     self.noteArrival(eye);
     self.noteCrossing(plan.nowNs);
     self.pickForPose(eye, false);        // W190 d: the levels this pose wants (a world with no levels does nothing here)
@@ -1357,7 +1375,7 @@ pub struct RenderCore {
       case let Some(g) { if g.xr { inHeadset = true; xrHands.log(&g.headset, frame, xrBase); } }
       else {}
     }
-    if head.hand.pulls != xrPulls || head.hand.valid || inHeadset {     // (in the headset every frame: the sticks walk)
+    if head.hand.pulls != xrPulls || head.hand.valid || inHeadset || simHeadOn {     // (in the headset every frame: the sticks walk)
       xrPulls = head.hand.pulls;
       match &uni rays {
         case var &uni Some(w) { var ray = head.hand; ray.atNs = plan.nowNs; ray.from = ray.from + plan.feet; ray.left = ray.left + plan.feet; ray.zone = plan.zone; ray.line = xrHands.pointingLine(); ray.rightFrom = ray.rightFrom + plan.feet; w.put(&ray); }
@@ -1444,9 +1462,18 @@ pub struct RenderCore {
           head.hand.leftValid = counted.leftValid;
           head.hand.left = counted.left;
           head.hand.pulls = counted.pulls;
-        }
+          room.see(head.offset);                  // (turns are about the head, so they leave this where it was)
+          head.hand.walked = room.walked;
+          head.hand.headUp = xrStand + mid.y;
+        } else { room.lost(); }
       }
       case is None[HeadsetFrame] {}
+    }
+    if simHeadOn {
+      let h = levelPart(xrHands.shift + xrHands.turned() * simHeadAt);
+      head.offset = head.offset + h;
+      room.see(h);
+      head.hand.walked = room.walked;
     }
     head
   }
@@ -1591,6 +1618,8 @@ pub struct RenderCore {
         plan.step = b.step;
         plan.zone = zone;
         plan.feet = b.person.feet;
+        plan.lean = b.lean;
+        plan.roomTaken = b.roomTaken;
         if snapshotSum(&**b) != b.sum { sumMismatches = sumMismatches + 1u64; }
         match &older {
           case let Some(a) {
@@ -1600,6 +1629,8 @@ pub struct RenderCore {
               if target <= a.atNs { alpha = 0.; }
               else if target < b.atNs { alpha = f32.from(target - a.atNs) / f32.from(b.atNs - a.atNs); }
               plan.feet = a.person.feet + (b.person.feet - a.person.feet) * alpha;
+              plan.lean = a.lean + (b.lean - a.lean) * alpha;
+              plan.roomTaken = a.roomTaken + (b.roomTaken - a.roomTaken) * alpha;
               blendAlpha = alpha;
             }
           }
@@ -2474,8 +2505,9 @@ pub struct RenderCore {
     shotGapNs = longestGapNs;       // up to this frame: the shot's own read-back, after it, is not a frame a person sees
     mark(" shot: prepare ends, draw begins\n", 0u64);
     let head = self.readHeadPose();
-    self.pickForPose(if self.view.set { self.view.eye } else { plan.feet + head.offset }, true);
-    self.draw(plan.feet + head.offset, head.look, file);
+    let eye = plan.feet + head.offset + roomShift(&plan, &head);
+    self.pickForPose(if self.view.set { self.view.eye } else { eye }, true);
+    self.draw(eye, head.look, file);
     mark(" shot: draw ends\n", 0u64);
   }
 
@@ -3339,6 +3371,9 @@ actor Render {
       core.xrPanels.tellScreen(blankView());
     }
   }
+
+  // Player -> Render (event, PEGASUS_XR_SIM `realstep`): where the script's wearer is in the room, level
+  pub async fn simHead(self, at: Vec3) { core.simHeadAt = at; core.simHeadOn = true; }
 
   // Player -> Render (event, PEGASUS_XR_SIM): the script's ray, from 'from' turned 'aim', and each controller's grip, in the world
   pub async fn simHand(self, from: Vec3, aim: Quat, rightGrip: HeadsetPose, leftGrip: HeadsetPose) {
