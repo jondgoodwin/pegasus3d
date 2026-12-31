@@ -138,7 +138,7 @@ float4 noiseAndGradient(float3 p) {
     return float4(value, gradient);
 }
 
-// ---- A flowing pool: a brook (W714, its looks W715). Every number of the look is here ----
+// ---- A flowing pool: a brook (W714, its looks W715). The numbers two places share and the main ones to tune are named here ----
 
 // The speed in m/s under which the water is nearly smooth, and the one at which it is as rough as it gets
 static const float SMOOTH_SPEED = 0.1, ROUGH_SPEED = 1.1;
@@ -149,6 +149,8 @@ static const float SMALL_CELLS = 6.5, SMALL_HEIGHT = 0.009, SMALL_PACE = 1.55, S
 static const float FOAM_FROM = 0.05, FOAM_FULL = 0.32;
 // The foam's two sizes of lace, noise cells a metre, and the metres between the samples that draw it out along the flow
 static const float FOAM_CELLS = 9.0, FOAM_FINE_CELLS = 23.0, FOAM_STREAK = 0.05;
+// The lace's mean over the water: what its contrast is stretched about, and what stands for it where it is too fine to see
+static const float FOAM_MEAN = 0.7;
 // How much further the small ripples are tilted for the sun's glint than for everything else
 static const float GLINT_BREAK = 5.0;
 
@@ -194,10 +196,10 @@ float foamAt(float3 world, float3 along, float speed, float t) {
             coarse += (1.0 - abs(2.0 * noiseAndGradient((q + along * (FOAM_STREAK * float(j))) * FOAM_CELLS).x - 1.0)) / 3.0;
         }
         float fine = 1.0 - abs(2.0 * noiseAndGradient(q * FOAM_FINE_CELLS + 7.0).x - 1.0);
-        sum += share * (coarse * 0.65 + fine * 0.35 - 0.7);
+        sum += share * (coarse * 0.65 + fine * 0.35 - FOAM_MEAN);
         weights += share * share;
     }
-    return saturate(0.7 + 1.3 * sum / sqrt(weights));   // the contrast the samples' mean took away
+    return saturate(FOAM_MEAN + 1.3 * sum / sqrt(weights));   // the contrast the samples' mean took away
 }
 
 // The water of a brook at one point. `across` is metres from the middle and `half` half the width (0 for a closed section),
@@ -216,7 +218,8 @@ float4 brook(VertexOutput input, float t, float3 body, float cover, float3 L, fl
     float rough = lerp(0.12, 1.0, smoothstep(SMOOTH_SPEED, ROUGH_SPEED, abs(params.b.w)));
     float bigFade = 1.0 - smoothstep(0.35 / BIG_CELLS, 0.9 / BIG_CELLS, pixel);
     float smallFade = 1.0 - smoothstep(0.2 / SMALL_CELLS, 0.6 / SMALL_CELLS, pixel);
-    float3 g = float3(0.0, 0.0, 0.0), fine = float3(0.0, 0.0, 0.0);
+    float3 g = float3(0.0, 0.0, 0.0);                                 // the slope the two sizes of ripple give
+    float3 fine = float3(0.0, 0.0, 0.0);                              // and the small ripples' share of it, for the glint
     if (bigFade > 0.0) g = bigFade * rippleSlope(input.world, along, speed * BIG_PACE, t, BIG_CELLS, BIG_HEIGHT, BIG_ROUND);
     if (smallFade > 0.0) fine = smallFade * rippleSlope(input.world + 11.0, along, speed * SMALL_PACE, t, SMALL_CELLS, SMALL_HEIGHT, SMALL_ROUND);
     g = (g + fine) * rough;
@@ -232,7 +235,8 @@ float4 brook(VertexOutput input, float t, float3 body, float cover, float3 L, fl
     float3 sky = specularCube.SampleLevel(environmentSampler, normalize(R), lerp(0.6, 2.5, far)).rgb * frame.viewport.w;
 
     // Deeper in the middle: darker and less see-through there, clear at the edges, which fade and do not cut
-    float3 deep = body * lightOn * lerp(1.0, 0.75, mid);    float cloudy = saturate(cover * lerp(0.75, 1.3, mid));
+    float3 deep = body * lightOn * lerp(1.0, 0.75, mid);
+    float cloudy = saturate(cover * lerp(0.75, 1.3, mid));
     float alpha = cloudy + F * (1.0 - cloudy);
     float3 color = deep * cloudy * (1.0 - F) + sky * F;
 
@@ -240,7 +244,7 @@ float4 brook(VertexOutput input, float t, float3 body, float cover, float3 L, fl
     float amount = smoothstep(FOAM_FROM, FOAM_FULL, steep);
     float foam = 0.0;
     if (amount > 0.0) {
-        float lace = lerp(foamAt(input.world, along, speed, t), 0.6, far);
+        float lace = lerp(foamAt(input.world, along, speed, t), FOAM_MEAN, far);
         foam = smoothstep(0.95 - 0.55 * amount, 1.3 - 0.45 * amount, lace) * saturate(amount * 4.0);
         float3 white = float3(0.9, 0.93, 0.93) * (frame.ambient.rgb + frame.lightColor.rgb * (max(L.y, 0.0) / RENDER_PI));
         float covers = foam * (0.45 + 0.35 * amount);                 // part see-through: the water shows in it
