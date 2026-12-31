@@ -32,8 +32,8 @@ function Test-Directory([string]$Pegasus) {
   $list = "$Pegasus\worlds\directory.txt"
   if (-not (Test-Path -LiteralPath $list)) { return 'worlds\directory.txt is missing' }
   foreach ($line in Get-Content -LiteralPath $list) {
-    if ($line -match '^\s*(#|$)') { continue }
-    $f = @($line -split '\|' | ForEach-Object { $_.Trim() })
+    if ($line -match '^\s*(#|$|\[[^|]*$)') { continue }   # ([Showcase] and the like head a list's part)
+    $f =@($line -split '\|' | ForEach-Object { $_.Trim() })
     if ($f.Count -lt 2 -or -not $f[1]) { "directory.txt: no address: $line"; continue }
     # (a whole path is another repository's world on this laptop, such as C:/src/island-worlds/...)
     $file = if ([IO.Path]::IsPathRooted($f[1])) { $f[1] } else { "$Pegasus\$($f[1])" }

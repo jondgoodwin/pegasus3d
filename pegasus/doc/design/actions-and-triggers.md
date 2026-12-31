@@ -120,8 +120,8 @@ a key and a click take one road. The names: `browser.menu`, `browser.who.toggle`
 person; Tab raises it while the menu is open, and does nothing while it is shut), `browser.menu.travel`, `browser.when`,
 `browser.activity` (value: 1 Explore, 2 Build; choosing one shuts the menu; Build only where the person may build), `browser.back`,
 `browser.forward`, `browser.reload`, `browser.address`, `browser.bookmark`, `browser.history`, `browser.fly`
-(Build mode only), `browser.travel.tab` (value: 0 Favorites, 1 History, 2 Home, 3 Showcase), `browser.travel.pick` (value: card
-number), `browser.you.tab` (value: tab number), `browser.you.sign-in`, `browser.you.profiles`, `browser.you.profile` (value:
+(Build mode only), `browser.travel.tab` (value: 0 Showcase, 1 Favorites, 2 History, 3 Builder), `browser.travel.pick` (value: card
+number), `browser.menu.places` (the character's list of this world's places), `browser.place.pick` (value: place number), `browser.you.tab` (value: tab number), `browser.you.sign-in`, `browser.you.profiles`, `browser.you.profile` (value:
 profile number), `browser.settings.full-view`, `browser.settings.quit`, `browser.walk.way` (value: 1 to 3) and
 `browser.walk.turning` (value: 1 or 2). A world can bind only `world.*` names, so it cannot reach
 `browser.*`; letting a world hook them is a later design.

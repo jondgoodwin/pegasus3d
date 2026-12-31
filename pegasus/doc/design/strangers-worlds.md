@@ -80,7 +80,7 @@ ConeScript's resilience ([The content language](content-language.md)) means, for
 Not decided; taken up with safety and identity.
 
 - **The origin decides what an asset may do.** An asset's rights would follow from where it came from and stay the same wherever it is placed. It would forbid rights that depend on where an asset is used. Questions: who checks it at entry (Player is the candidate); what a world read from the person's own disk may do that a remote world may not.
-- **The browser draws its own prompts and keeps its reserved inputs.** It would forbid a world drawing sign-in or consent, or taking the way out. Questions: the list of reserved inputs (the exit, the menu, the summoning gesture, the permission prompts, a panic mode); which prompts only the browser may draw; whether the destination a portal names is shown by the browser's own interface before crossing, because a host world could dress any portal as another.
+- **The browser draws its own prompts and keeps its reserved inputs.** It would forbid a world drawing sign-in or consent, or taking the way out. Questions: the list of reserved inputs (the exit, the menu, the permission prompts, a panic mode); which prompts only the browser may draw; whether the destination a portal names is shown by the browser's own interface before crossing, because a host world could dress any portal as another.
 - **The browser's own interface.** Options: a trusted local world with its own Sim, written in the content language, drawn above the worlds and tested first for clicks; or plain code inside Player. Recommended: the local world, with the cost that the browser's most trusted prompts then depend on the content language's runtime being correct.
 
 ## What lives elsewhere
