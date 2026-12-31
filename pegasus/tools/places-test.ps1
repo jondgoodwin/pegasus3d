@@ -63,12 +63,12 @@ Set-Content "$out\fade.drive" @(
   'wait 8000')
 $windowEnv = @{ PEGASUS_DOOR_SLOW = '8000'; PEGASUS_JUMP_FADE_MS = '3000' }
 if ($Mutant) { $windowEnv.PEGASUS_MUTANT = $Mutant }
-$r = Run-Script @(@{ Name = 'fade'; World = "$fixtures/places.ddd"; Script = "$out\fade.drive"; Env = $windowEnv })
+$r = Run-Script @(@{ Name = 'fade'; World = "$fixtures/places.ddd#arrivals.pier"; Script = "$out\fade.drive"; Env = $windowEnv })
 $l = $r['fade'].Log
 $closed = (Select-String -Path $l -Pattern "the doorway closes: the person jumps" | Select-Object -First 1).LineNumber
 $jumped = (Select-String -Path $l -Pattern "player: jumped" | Select-Object -First 1).LineNumber
 Check "a typed address with a place closed the doorway being prepared, and then jumped" ($closed -and $jumped -and $closed -lt $jumped -and (Lines $l "the person arrives at 'arrivals.lodge'").Count -ge 1)
-Check "one typed in the menu's address field jumped too, with the world read once" ((Lines $l 'player: jumped').Count -eq 2 -and (Lines $l "the person arrives at 'arrivals.places-far.pier'").Count -ge 1 -and (Lines $l 'loader: world .*places\.ddd: \d+ parts').Count -eq 1)
+Check "one typed in the menu's address field jumped too, with the world read once" ((Lines $l 'player: jumped').Count -eq 2 -and (Lines $l "the person arrives at 'arrivals.places-far.pier'").Count -ge 2 -and (Lines $l 'loader: world .*places\.ddd: \d+ parts').Count -eq 1)
 
 # the mean brightness of a picture, 0 to 255 (-1: there is none), from every eighth pixel each way
 Add-Type -AssemblyName System.Drawing
