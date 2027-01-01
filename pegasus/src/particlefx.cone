@@ -316,9 +316,13 @@ struct KeptRec {
   rec: ParticlesRec;
 }
 
-// The picture of a `picture:` set, on the GPU while a zone that brought it holds it
+// The picture of a `picture:` set, on the GPU while a zone that brought it holds it: as it came (a single picture), and for
+// a sheet of frames a texture of its own, its rows turned top first with only the mip levels sheetLevels allows
 struct HeldPicture {
   key: ContentKey;
+  sheet: bool;
+  width: u32;
+  height: u32;
   texture: Texture;
   zones: List[u32];
 }
@@ -335,12 +339,21 @@ struct EmitterDraw {
   drawn: u32;
 }
 
-// One of vfx's emitters: whether it holds anything to draw, and the picture it holds (0: none ever set; PARTICLES_DISC: the
-// round disc set after one)
+// What an emitter of vfx's holds as its picture (0: none ever set; PARTICLES_DISC: the round disc set after one), and the
+// frames across and down it (0 by 0 unless the picture is a sheet)
+struct Worn {
+  picture: u64;
+  columns: u32;
+  rows: u32;
+}
+
+fn worn(picture: u64) Worn { Worn(picture, 0u32, 0u32) }
+
+// One of vfx's emitters: whether it holds anything to draw, and the picture it holds
 struct DrawSlot {
   handle: EmitterHandle;
   used: bool;
-  picture: u64;
+  holds: Worn;
 }
 
 // vfx's emitters at one place in the order of drawing, one of each style: PLACE_GLOW, PLACE_SMOKE and PLACE_TRAILS
@@ -386,26 +399,29 @@ fn makeDisc(device: &uni Device, smoky: bool) Texture {
   texture
 }
 
-// Gives the emitter 'h' of vfx's the picture it draws this frame, when it holds another: `want` is the set's key (0: none). Returns
-// what it now holds
-fn dress(r: &uni ParticleRenderer, device: &uni Device, h: EmitterHandle, holds: u64, want: u64, smoky: bool,
-    pictures: &HeldPictures, discs: &uni Option[Discs]) u64 {
+// Gives the emitter 'h' of vfx's the picture it draws this frame, when it holds another: `want` is the set's key (0: none)
+// with its sheet's frames. Returns what it now holds
+fn dress(r: &uni ParticleRenderer, device: &uni Device, h: EmitterHandle, holds: Worn, want: Worn, smoky: bool,
+    pictures: &HeldPictures, discs: &uni Option[Discs]) Worn {
   var at = pictures.len();
-  if want != 0u64 && !mutantIs("no-picture") {      // (the mutant: no emitter is ever given its picture)
+  if want.picture != 0u64 && !mutantIs("no-picture") {      // (the mutant: no emitter is ever given its picture)
     var i = 0usize;
     while i < pictures.len() {
-      if pictures[i].key == want { at = i; }
+      let p = &pictures[i];
+      // (a sheet whose pixels do not divide into its frames is drawn without it: the Loader says so)
+      if p.key == want.picture && p.sheet == (want.columns > 0u32)
+          && (want.columns == 0u32 || (p.width % want.columns == 0u32 && p.height % want.rows == 0u32)) { at = i; }
       i = i + 1usize;
     }
   }
   if at < pictures.len() {
-    if holds != want {
+    if holds.picture != want.picture || holds.columns != want.columns || holds.rows != want.rows {
       let view = pictures[at].texture.createView();
-      r.setPicture(device, h, &view, 1u32, 1u32);
+      r.setPicture(device, h, &view, want.columns.max(1u32), want.rows.max(1u32));
     }
     return want;
   }
-  if holds == 0u64 || holds == PARTICLES_DISC || mutantIs("no-disc") { return holds; }    // (the mutant leaves the last picture on)
+  if holds.picture == 0u64 || holds.picture == PARTICLES_DISC || mutantIs("no-disc") { return holds; }    // (the mutant leaves the last picture on)
   var make = false;
   match discs {
     case is None[Discs] { make = true; }
@@ -423,7 +439,41 @@ fn dress(r: &uni ParticleRenderer, device: &uni Device, h: EmitterHandle, holds:
     }
     else {}
   }
-  PARTICLES_DISC
+  worn(PARTICLES_DISC)
+}
+
+// The mip levels made of a picture of 'w' by 'h' that is a sheet of 'columns' by 'rows' frames: the smaller levels mix
+// neighbouring frames, so only those at which a frame is still at least 16 pixels on its shorter side (and the picture itself)
+fn sheetLevels(w: u32, h: u32, columns: u32, rows: u32) u32 {
+  let all = mipLevelCount(w, h);
+  let side = if w / columns < h / rows { w / columns } else { h / rows };
+  var levels = 1u32;
+  while levels < all && (side >> levels) >= 16u32 { levels = levels + 1u32; }
+  levels
+}
+
+// Each of the 'levels' mip levels of 'chain' (RGBA, a picture of 'w' by 'h' first) turned over: the sets' rows are bottom
+// first, and vfx reads a particle's picture, and the frames of a sheet, from the top
+fn topFirst(chain: &Array[u8], w: u32, h: u32, levels: u32) List[u8] {
+  var out = List[u8].withCapacity(chain.len);
+  var start = 0usize;
+  var wide = usize.from(w);
+  var high = usize.from(h);
+  var l = 0u32;
+  while l < levels {
+    let row = wide * 4usize;
+    var j = high;
+    while j > 0usize {
+      j = j - 1usize;
+      var i = 0usize;
+      while i < row { out.push(chain[start + j * row + i]); i = i + 1usize; }
+    }
+    start = start + row * high;
+    wide = if wide > 1usize { wide / 2usize } else { 1usize };
+    high = if high > 1usize { high / 2usize } else { 1usize };
+    l = l + 1u32;
+  }
+  out
 }
 
 struct ParticleFx {
@@ -482,31 +532,91 @@ struct ParticleFx {
     false
   }
 
-  // A picture's set as it landed, `colour` its colour map with its mip chain, brought by zone 'z'
+  // A picture's set as it landed, `colour` its colour map with its mip chain, brought by zone 'z'. A texture is made for
+  // each way a record draws it, as one picture or as a sheet of frames, when there is none yet; a sheet's record that came
+  // after the set was taken brings the set again
   fn takePicture(self: &uni, device: &uni Device, key: ContentKey, colour: &MapChain, z: u32) {
     var i = 0usize;
     while i < pictures.len() {
       if pictures[i].key == key {
         let p = &uni pictures[i];
         if !p.zones.contains(&z) { p.zones.push(z); }
-        return;
       }
       i = i + 1usize;
     }
     if colour.width <= 0 { return; }
+    self.makePicture(device, key, colour, false, z);
+    self.makePicture(device, key, colour, true, z);
+  }
+
+  // The texture of the picture 'key' drawn as 'sheet' says, if a record draws it so. A sheet's has its rows turned top
+  // first (vfx reads a sheet's frames from the top row) and the levels sheetLevels allows for every sheet that names it; a
+  // single picture's is the set as it came
+  fn makePicture(self: &uni, device: &uni Device, key: ContentKey, colour: &MapChain, sheet: bool, z: u32) {
     let w = u32.from(colour.width);
     let h = u32.from(colour.height);
+    var wanted = false;
+    var levels = mipLevelCount(w, h);
+    each k in &recs {
+      if k.rec.picture == key && (k.rec.columns > 0u32) == sheet {
+        wanted = true;
+        if sheet {
+          let most = sheetLevels(w, h, k.rec.columns, k.rec.rows);
+          if most < levels { levels = most; }
+        }
+      }
+    }
+    if !wanted { return; }
+    var found = pictures.len();
+    var zones = List[u32]();
+    var i = 0usize;
+    while i < pictures.len() {
+      if pictures[i].key == key {
+        if pictures[i].sheet == sheet { found = i; }
+        zones = pictures[i].zones.clone();       // (those that hold the file hold each of its textures)
+      }
+      i = i + 1usize;
+    }
+    if found < pictures.len() {
+      if pictures[found].texture.mipLevelCount <= levels { return; }
+      self.undress(device, key);
+      _ = pictures.remove(found);
+    }
+    if !zones.contains(&z) { zones.push(z); }
     let format = if colour.kind == MIP_LINEAR { TEXTURE_FORMAT_RGBA8_UNORM } else { TEXTURE_FORMAT_RGBA8_UNORM_SRGB };
-    let levels = mipLevelCount(w, h);
     let desc = TextureDescriptor(w, h, format, TEXTURE_USAGE_TEXTURE_BINDING | TEXTURE_USAGE_COPY_DST, levels);
     var texture = device.createTexture(&desc);
-    let bytes = colour.chain.view();
+    var turned = List[u8]();
+    if sheet { turned = topFirst(colour.chain.view(), w, h, levels); }
+    let bytes = if sheet { turned.view() } else { colour.chain.view() };
     if levels > 1u32 { device.queue.writeTextureLevels(&texture, &bytes[0] as *u8); }
     else { device.queue.writeTexture(&texture, &bytes[0] as *u8, w * 4u32); }
-    var zones = List[u32]();
-    zones.push(z);
-    pictures.push(HeldPicture(key, texture, zones));
-    print <- "render: particles: a picture, "; print <- u64.from(w); print <- " x "; print <- u64.from(h); print <- "\n";
+    pictures.push(HeldPicture(key, sheet, w, h, texture, zones));
+    print <- "render: particles: a picture, "; print <- u64.from(w); print <- " x "; print <- u64.from(h);
+    if sheet { print <- ", a sheet with "; print <- u64.from(levels); print <- " mip levels"; }
+    print <- "\n";
+  }
+
+  // The emitters that hold the picture 'key' are given the disc
+  fn undress(self: &uni, device: &uni Device, key: ContentKey) {
+    match &uni renderer {
+      case var &uni Some(r) {
+        var n = 0usize;
+        while n < places.len() {
+          let at = &uni places[n];
+          var s = 0usize;
+          while s < PLACE_SLOTS {
+            let slot = at.slots[s];
+            if slot.holds.picture == key {
+              at.slots[s].holds = dress(&uni *r, device, slot.handle, slot.holds, worn(0u64), s == PLACE_SMOKE, &pictures, &uni discs);
+            }
+            s = s + 1usize;
+          }
+          n = n + 1usize;
+        }
+      }
+      else {}
+    }
   }
 
   // The pictures no zone holds any more leave the GPU, the emitters that drew them first given the disc
@@ -520,24 +630,7 @@ struct ParticleFx {
       }
       if p.zones.len() > 0usize { i = i + 1usize; continue; }
       let key = p.key;
-      match &uni renderer {
-        case var &uni Some(r) {
-          var n = 0usize;
-          while n < places.len() {
-            let at = &uni places[n];
-            var s = 0usize;
-            while s < PLACE_SLOTS {
-              let slot = at.slots[s];
-              if slot.picture == key {
-                at.slots[s].picture = dress(&uni *r, device, slot.handle, key, 0u64, s == PLACE_SMOKE, &pictures, &uni discs);
-              }
-              s = s + 1usize;
-            }
-            n = n + 1usize;
-          }
-        }
-        else {}
-      }
+      self.undress(device, key);
       _ = pictures.remove(i);
     }
   }
@@ -653,7 +746,8 @@ struct ParticleFx {
             let glow = r.addEmitter(device, STYLE_SPRITES);
             let smoke = r.addEmitter(device, STYLE_SMOKE);
             let trails = r.addEmitter(device, STYLE_TRAILS);
-            places.push(DrawPlace([DrawSlot(glow, false, 0u64), DrawSlot(smoke, false, 0u64), DrawSlot(trails, false, 0u64)]));
+            places.push(DrawPlace([DrawSlot(glow, false, worn(0u64)), DrawSlot(smoke, false, worn(0u64)),
+              DrawSlot(trails, false, worn(0u64))]));
           }
           let at = &uni places[place];
           // smoke and streaks are drawn over what is behind (STYLE_SMOKE)
@@ -663,7 +757,8 @@ struct ParticleFx {
           let event = Event(d.rec.seed, d.start, d.stop, particlesPlacement(&d.place, d.rec.facing));
           let slot = at.slots[style];
           if style != PLACE_TRAILS {      // (a trail draws no picture)
-            at.slots[style].picture = dress(&uni *r, device, slot.handle, slot.picture, d.rec.picture, style == PLACE_SMOKE,
+            let want = Worn(d.rec.picture, d.rec.columns, d.rec.rows);
+            at.slots[style].holds = dress(&uni *r, device, slot.handle, slot.holds, want, style == PLACE_SMOKE,
               &pictures, &uni discs);
           }
           let trail = &heard[d.at].trail;
