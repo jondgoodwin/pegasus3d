@@ -4,7 +4,8 @@
 # usage: update-test.ps1 [-Repo <the tree whose scripts are tested>] [-Keep]      exit 0 if all pass
 param([string]$Repo = "$PSScriptRoot\..", [switch]$Keep)
 $ErrorActionPreference = 'Stop'
-$Repo = [IO.Path]::GetFullPath($Repo)
+$env:BROWSER_TURN = '1'   # its Pegasus is a stand-in, so no wait for memory (waitmemory.ps1)
+$Repo =[IO.Path]::GetFullPath($Repo)
 $t = (New-Item -ItemType Directory -Force "$env:TEMP\update-test-$PID").FullName
 $main = "$t\pegasus3d"; $standing = "$t\pegasus3d-publish"; $hub = "$t\pegasus-hub"; $box = "$t\box"
 $laptopRecord = "$hub\installed.txt"; $serverRecord = "$box\installed"
@@ -47,7 +48,7 @@ New-Item -ItemType Directory -Force $box | Out-Null
 git init --quiet --bare -b master "$t\origin.git"
 git clone --quiet "$t\origin.git" $main 2>$null
 Invoke-Git config user.email test@example.invalid; Invoke-Git config user.name test; Invoke-Git config core.autocrlf false
-foreach ($f in 'tools\update.ps1', 'tools\update-server.sh', 'tools\coneenv.ps1', 'pegasus\tools\hub-refresh.ps1', 'pegasus\tools\hub-edited.ps1') {
+foreach ($f in 'tools\update.ps1', 'tools\update-server.sh', 'tools\coneenv.ps1', 'tools\waitmemory.ps1', 'pegasus\tools\hub-refresh.ps1', 'pegasus\tools\hub-edited.ps1') {
   Set-Text "$main\$f" (Get-Content -Raw "$Repo\$f").Replace('C:\src\', "$t\").TrimEnd()
 }
 Set-Text "$main\.gitignore" 'build/'
