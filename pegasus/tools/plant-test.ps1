@@ -173,6 +173,9 @@ $r = Open-World $heavy 'heavy'
 $lines = @($r.out -split "`r?`n" | Where-Object { $_ -match "^build: (plant|part)" })
 Write-Output $lines
 Check 'a plant too heavy is told once, by its own name' ($lines.Count -eq 1 -and $lines[0] -match "^build: plant 'a' left out: .*too heavy" -and $r.lost -eq 1)
+$lint = & $lintExe $heavy 2>&1 | Out-String
+Set-Content -Path (Join-Path $dir 'lint-heavy.txt') -Value $lint
+Check 'worldlint tells a plant too heavy once too' ((Count $lint "plant 'a' left out: .*too heavy") -eq 1 -and $lint -notmatch '#' -and $lint -match '1 part not built')
 
 # ---- a shared world: the client builds what the server's world shows locally
 $shared = Small 'shared' "  part a: plant(species: s, seed: 3);`n  part b: plant(species: s, seed: 4), at: (4, 0, 0);"
