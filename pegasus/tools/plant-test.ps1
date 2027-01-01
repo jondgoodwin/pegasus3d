@@ -213,8 +213,12 @@ $t1 = Shot $flut 'tree-1' $tree 120 'flutter'
 $t2 = Shot $flut 'tree-2' $tree 147 'flutter'
 $moved = Moved $t1 $t2
 Check "with flutter: the leaves move between two moments ($moved pixels)" ($t1.run.code -eq 0 -and $moved -gt 2000)
-Check "and they still do from the cache (built $($t2.run.built), hits $($t2.run.hits))" ($t2.run.built -eq 0 -and $t2.run.hits -gt 0)
-$moved = Moved (Shot $stillWorld 'none-1' $tree 120 'flutter-none') (Shot $stillWorld 'none-2' $tree 147 'flutter-none')
+$n1 = Shot $stillWorld 'none-1' $tree 120 'flutter-none'
+$n2 = Shot $stillWorld 'none-2' $tree 147 'flutter-none'
+# (the second moment was drawn from the cache: it still differs from the tree whose leaves are still)
+$moved = Moved $t2 $n2
+Check "and they still do from the cache (built $($t2.run.built), hits $($t2.run.hits), $moved pixels from the still tree)" ($t2.run.built -eq 0 -and $t2.run.hits -gt 0 -and $moved -gt 2000)
+$moved = Moved $n1 $n2
 Check "left out, the two are the same ($moved pixels)" ($moved -eq 0)
 $moved = Moved (Shot $flut 'trunk-1' $trunk 120 'flutter') (Shot $flut 'trunk-2' $trunk 147 'flutter')
 Check "the trunk doesn't move ($moved pixels)" ($moved -eq 0)
