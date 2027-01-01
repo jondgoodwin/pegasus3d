@@ -1,8 +1,8 @@
-# Covers: pegasuscore/src/worldimage.cone, pegasuscore/src/simrules.cone, pegasuscore/src/simactor.cone, pegasuscore/src/soundmaker.cone, pegasuscore/src/soundfile.cone, pegasus/tools/fixtures/sound.ddd, pegasus/tools/fixtures/sound-past.ddd, pegasus/tools/fixtures/sound-refused.ddd
+# Covers: pegasuscore/src/worldimage.cone, pegasuscore/src/simrules.cone, pegasuscore/src/simactor.cone, pegasuscore/src/soundmaker.cone, pegasuscore/src/soundfile.cone, pegasus/tools/fixtures/sound.ddd, pegasus/tools/fixtures/sound-past.ddd, pegasus/tools/fixtures/sound-refused.ddd, pegasus/tools/fixtures/sound-made.ddd
 # Sound 1: `sound` lines (fixtures\sound.ddd). One run of the scripted walk on one machine, then a server: a visitor who stands,
 # one who walks into the porch and puts the burner out, and one who joins after. It judges by the log: a sound whose loudness a
 # formula gives says each change. Then a world of wrong lines (sound-refused.ddd), and a walk past a burner on the right
-# (sound-past.ddd) whose mix is written to a file. The test makes its own WAV files, beside a copy of each world. Headless,
+# (sound-past.ddd) whose mix is written to a file, and a sound a function makes (sound-made.ddd), heard in its own mix. The test makes its own WAV files, beside a copy of each world. Headless,
 # nothing on the speakers. Build first
 # (pegasus\build.ps1 and pegasusserver\build.ps1).
 #   pwsh tools\sound-test.ps1 [-Keep]      (-Keep leaves the world, its WAV files and the logs, and says where)
@@ -161,6 +161,17 @@ try {
   Remove-Item Env:PEGASUS_AUDIO_WAV
   $left, $right = Get-Ears (Join-Path $tmp 'sound-past.wav')
   Check ("the mix is louder in the right ear (rms left {0:N4}, right {1:N4})" -f $left, $right) ($right -gt 1.2 * $left -and $right -gt 0.005)
+
+  # a sound a function makes (W737): the SoundMaker bakes it, and it is heard
+  $made = Join-Path $tmp 'sound-made.ddd'
+  Copy-Item -LiteralPath (Join-Path $here 'fixtures\sound-made.ddd') -Destination $made
+  $env:PEGASUS_AUDIO_WAV = Join-Path $tmp 'sound-made.wav'
+  $bake = Start-P $exe 'made' @('--world', "`"$made`"", '--steps', '300')
+  Check 'the world with a made sound ran and ended' ($bake.proc.WaitForExit(120000) -and $bake.proc.ExitCode -eq 0)
+  Remove-Item Env:PEGASUS_AUDIO_WAV
+  Check 'its wave is made' ([bool](Select-String -Path $bake.out -Pattern 'loader: sound soundMade\.post\.roar, made in' -Quiet))
+  $left, $right = Get-Ears (Join-Path $tmp 'sound-made.wav')
+  Check ("and heard (rms left {0:N4}, right {1:N4})" -f $left, $right) ($left -gt 0.005 -and $right -gt 0.005)
 }
 finally {
   foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
