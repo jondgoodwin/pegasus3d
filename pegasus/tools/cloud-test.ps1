@@ -1,4 +1,4 @@
-# Covers: pegasus/src/cloudfx.cone, pegasus/src/cloudfx.slang, pegasus/src/cloudfx.spv, pegasus/worlds/island.ddd, pegasus/tools/shotdiff.py, pegasus/tools/shotred.py, pegasus/tools/fixtures/clouds-*.ddd
+# Covers: pegasus/src/cloudfx.cone, pegasus/src/cloudfx.slang, pegasus/src/cloudfx.spv, pegasus/worlds/island.ddd, pegasus/tools/shotdiff.py, pegasus/tools/shotred.py, pegasus/tools/shotmean.py, pegasus/src/skylight.cone, pegasus/tools/fixtures/clouds-*.ddd
 # W567 (Sky 3), W751: the clouds' pictures; the island's with the test hook, then the worlds of tools\fixtures\clouds-*.ddd (their
 # layers, drift, stretch and full cover; below). The island part: Runs pegasus.exe --shot of worlds\island.ddd from the island's start place (the cove's
 # beach, x -22 m, z 499 m, eye 1.6 m, facing -z), looking 20 degrees up and at the zenith, with the test hook PEGASUS_CLOUDS (an internal
@@ -116,6 +116,51 @@ foreach ($k in '20', 'zenith') {
   $o = & python -I "$PSScriptRoot\shotred.py" $p 110 $last
   Write-Output "full cover ${k}: $o (rows 110-$last)"
   if ($o -notmatch '^notred=0 ') { Write-Output "FAIL full cover ${k}: clear sky"; $ok = $false }
+}
+# W753: one number moves clouds and fog together (fixtures\clouds-formula.ddd, its `storm` written at 0, 0.5 and 1), and a tint
+# over the sky parts changes neither
+$env:PEGASUS_SHOT_BIG = ''
+function Shot($name, $text, $v) {
+  $world = "$Out\$name.ddd"
+  Set-Content -NoNewline -Path $world -Value $text
+  $file = "$Out\$name.png"
+  Remove-Item $file -ErrorAction SilentlyContinue
+  & pwsh -NoProfile -File $lr -LrBuild -LrLane $Lane -LrCores 2 $exe --no-audio --world $world --shot $file --shot-size 640x360 --shot-view $v --shot-after 30 | Out-Null
+  if (-not (Test-Path $file)) { throw "no picture $file" }
+  $file
+}
+$formula = Get-Content -Raw "$PSScriptRoot\fixtures\clouds-formula.ddd"
+function Storm($s) { $formula.Replace('var storm: number = 0.5;', "var storm: number = $s;") }
+$look = $views['20']
+$null = Shot 'storm-warmup' (Storm '0.0') $look
+$s0 = Shot 'storm-0' (Storm '0.0') $look
+$s5 = Shot 'storm-half' (Storm '0.5') $look
+$s1 = Shot 'storm-1' (Storm '1.0') $look
+foreach ($pair in @(@('0 to half', $s0, $s5), @('half to 1', $s5, $s1))) {
+  $n, $total = Differ $pair[1] $pair[2] 2
+  Write-Output "storm $($pair[0]): differs in $n of $total pixels"
+  if ($n -lt $total / 4) { Write-Output "FAIL storm $($pair[0]): clouds and fog did not move"; $ok = $false }
+}
+$tinted = (Storm '0.5') -replace '(?s)(  part clouds: .*?part haze: [^\n]*\n)', "  part shade: box(width: 0.1, height: 0.1, depth: 0.1), material: matte(srgb(90, 90, 90)), at: (0, 0, 0), tint: 0.1 {`n`$1  }`n"
+if ($tinted -notmatch 'tint: 0\.1') { throw 'the tinted world was not written' }
+$st = Shot 'storm-half-tinted' $tinted $look
+$n, $total = Differ $s5 $st 2
+Write-Output "storm half under a tint of 0.1: differs in $n of $total pixels"
+if ($n -gt $total / 1000) { Write-Output "FAIL a tint over the sky parts changed the picture"; $ok = $false }
+# W753: in a world with no skyDome, the lawn darkens steadily as cover rises through the change from the metered exposure to
+# the fixed one (a box of lawn, low on the right of the view from the island's path)
+$plain = Get-Content -Raw "$root\worlds\island.ddd"
+$last = $null
+foreach ($c in '0.40', '0.45', '0.50', '0.55', '0.60', '0.65', '0.70', '0.75', '0.80') {
+  $sky = "part clouds: cloudLayers([cloudLayer(altitude: 1800 m, thickness: 200 m, cover: $c, density: 1, scale: 2500 m)]), at: around(camera, rotation: world);"
+  $text = $plain.Replace('// the sky is made from the sun', "// the sky is made from the sun`n  $sky")
+  $p = Shot "lawn-$c" $text '-1600,750,36500,-1600,850,32500,75'
+  $o = & python -I "$PSScriptRoot\shotmean.py" $p 400 270 620 340
+  if ($o -notmatch 'green=([\d.]+)') { throw "shotmean: $o" }
+  $green = [double]$Matches[1]
+  Write-Output "lawn at cover ${c}: $o"
+  if ($null -ne $last -and ($green -gt $last + 1 -or [math]::Round($last - $green, 1) -gt 8)) { Write-Output "FAIL lawn at cover ${c}: green $last to $green"; $ok = $false }
+  $last = $green
 }
 if ($ok) { Write-Output "cloud-test: ok" }
 exit $(if ($ok) { 0 } else { 1 })

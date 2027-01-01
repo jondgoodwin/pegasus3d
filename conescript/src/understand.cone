@@ -228,6 +228,12 @@ pub const P_GLOW = 1034u32;
 pub const P_RATE = 1035u32;
 /// How far a plant has grown (`grown:` of `plant`, W747), a plain number that is held to 0..1; the target is the plant.
 pub const P_GROWN = 1036u32;
+/// The density of a `heightFog`, a rate per meter, when a formula gives it (W753); a derive sets it.
+pub const P_FOGDENSITY = 1037u32;
+/// The cover of a cloud layer, when a formula gives it (W753): this plus the layer's place from the lowest, 0 to 3.
+pub const P_CLOUDCOVER = 1040u32;
+/// The density of a cloud layer, as `P_CLOUDCOVER`.
+pub const P_CLOUDDENSITY = 1044u32;
 
 /// What kind of thing a part is, which depends on what makes it.
 pub enum Kind {
@@ -1229,6 +1235,10 @@ pub fn isPlaceProp(prop: u32) bool inline { prop == P_AT_X || prop == P_AT_Y || 
 /// True for the properties that are a light's strength (`P_CANDELA`, `P_LUX`) or a sound's loudness (`P_LOUDNESS`): a
 /// number the snapshot carries in the look, which a formula may keep up to date.
 pub fn isStrengthProp(prop: u32) bool inline { prop == P_CANDELA || prop == P_LUX || prop == P_LOUDNESS }
+
+/// True for the properties that are a number of the sky and air a formula keeps up to date (W753): a fog's density
+/// (`P_FOGDENSITY`) and a cloud layer's cover and density (`P_CLOUDCOVER`, `P_CLOUDDENSITY`, each plus the layer).
+pub fn isAirProp(prop: u32) bool inline { prop == P_FOGDENSITY || (prop >= P_CLOUDCOVER && prop < P_CLOUDDENSITY + 4u32) }
 
 // What is wrong with a function a stepper starts
 const SAYS_SHAPE = "a function a stepper starts runs as the world runs, where nothing is made with the vocabulary: it cannot make a shape";
@@ -4400,6 +4410,21 @@ struct Checker {
   fn dynValue(self: &uni, e: &Expr, want: Ty, scope: usize) Option[Val] {
     let truth = want == Ty.Truth;
     if !truth && want != Ty.Pure && want != Ty.Length && want != Ty.Angle && want != Ty.Duration && want != Ty.Frequency {
+      // W753: `(...) per m` is read as the bracket times `1 per m`, so a bracket that is not a plain number lands here
+      match e {
+        case let Binary(b) {
+          match &b.operands[1usize] {
+            case let Number(n) {
+              if want == Ty.PerLength && b.op == '*' && n.unit == N_PER_M && n.value == 1. {
+                self.fail(e.spot(), "the bracket before 'per m' must be a plain number", "", "");
+                return None;
+              }
+            }
+            else {}
+          }
+        }
+        else {}
+      }
       self.fail(e.spot(), "expected ", tyName(want), ", not a number or truth worked out as the code runs");
       return None;
     }
@@ -5938,6 +5963,7 @@ struct Checker {
     else if target.prop == P_GLOW { want = Ty.Luminance; owner = target.index; }
     else if target.prop == P_GROWN { owner = target.index; }
     else if isStrengthProp(target.prop) { want = if target.prop == P_LUX { Ty.Illuminance } else { Ty.Intensity }; owner = target.index; }
+    else if isAirProp(target.prop) { want = if target.prop == P_FOGDENSITY { Ty.PerLength } else { Ty.Pure }; owner = target.index; }
     // W706: its index is a step of a pose, its part the one written on. W709: a movement's number is its time, a
     // duration or a plain number of seconds
     else if target.prop == P_POSE {
@@ -6038,8 +6064,11 @@ struct Checker {
   // place, and W752: their `rate:`, with 1/s, which is the same whatever the formula says, so that their record is. Each
   // such argument of the call that changes has a derive of its own. None where nothing changes: the call is read as it stands
   fn strengthFormula(self: &uni, e: &Expr, slot: usize) Option[Expr] {
+    if isCloudLayers(e) { return self.cloudFormula(e, slot); }
     match e {
       case let Call(c) {
+        if c.callee.len() == 1usize && *c.callee[0] == N_HEIGHTFOG { return self.airCall(e, slot, 0usize); }
+        if c.callee.len() == 1usize && *c.callee[0] == N_CLOUDLAYER { return None; }      // (a layer is read inside `cloudLayers`)
         let smoke = c.callee.len() == 1usize && *c.callee[0] == N_PARTICLES;
         var args = List[Arg].withCapacity(c.args.len());
         var changed = false;
@@ -6059,6 +6088,120 @@ struct Checker {
           k = k + 1usize;
         }
         if changed { Some[Expr](Expr.Call(c.at, copyNames(&c.callee), args)) } else { None }
+      }
+      else { None }
+    }
+  }
+
+  // W753: one `heightFog` or `cloudLayer` call 'e' whose `density:` or `cover:` changes while the world runs: each such
+  // number becomes a derive of the part at 'slot', and the call is read with 0 in its place, which the derive writes over from
+  // the first step. 'layer' is a cloud layer's place from the lowest. None where nothing changes
+  fn airCall(self: &uni, e: &Expr, slot: usize, layer: usize) Option[Expr] {
+    match e {
+      case let Call(c) {
+        let fog = *c.callee[0] == N_HEIGHTFOG;
+        let none = List[Bound]();
+        var args = List[Arg].withCapacity(c.args.len());
+        var changed = false;
+        var k = 0usize;
+        while k < c.args.len() {
+          var value = fold(&c.args[k].value, &none);
+          if followsArg(e, k) && self.strengthChanges(&c.args[k].value, slot) {
+            let cover = !fog && (c.args[k].label == N_COVER || (c.args[k].label == N_NONE && k == 2usize));
+            let prop = if fog { P_FOGDENSITY } else if cover { P_CLOUDCOVER + u32.from(layer) } else { P_CLOUDDENSITY + u32.from(layer) };
+            let at = c.args[k].value.spot();
+            self.addDerive(Target(prop, slot), &c.args[k].value, at, slot);
+            value = Expr.Number(at, 0., if fog { N_PER_M } else { N_NONE });
+            changed = true;
+          }
+          args.push(Arg(c.args[k].label, value));
+          k = k + 1usize;
+        }
+        if changed { Some[Expr](Expr.Call(c.at, copyNames(&c.callee), args)) } else { None }
+      }
+      else { None }
+    }
+  }
+
+  // W753: `cloudLayers([...])` with a layer's `cover:` or `density:` that changes (`airCall`). The drawing keeps the layers
+  // from the lowest up (layers at one height in the order written), so a derive names its layer by that place
+  fn cloudFormula(self: &uni, e: &Expr, slot: usize) Option[Expr] {
+    match e {
+      case let Call(c) {
+        if c.args.len() != 1usize { return None; }
+        match &c.args[0usize].value {
+          case let Items(l) {
+            var any = false;
+            var i = 0usize;
+            while i < l.items.len() {
+              match &l.items[i] {
+                case let Call(layer) {
+                  var k = 0usize;
+                  while k < layer.args.len() {
+                    if followsArg(&l.items[i], k) && self.strengthChanges(&layer.args[k].value, slot) { any = true; }
+                    k = k + 1usize;
+                  }
+                }
+                else {}
+              }
+              i = i + 1usize;
+            }
+            if !any || l.items.len() > 4usize { return None; }      // (more than four layers is told by `cloudLayers`)
+            var heights = List[f64]();
+            i = 0usize;
+            while i < l.items.len() {
+              match self.layerAltitude(&l.items[i], slot) {
+                case let Some(h) { heights.push(h); }
+                case is None {
+                  self.fail(l.items[i].spot(), "clouds that follow a formula need each layer written as cloudLayer(...) with its altitude: as a fixed length", "", "");
+                  return None;
+                }
+              }
+              i = i + 1usize;
+            }
+            let none = List[Bound]();
+            var items = List[Expr].withCapacity(l.items.len());
+            i = 0usize;
+            while i < l.items.len() {
+              var below = 0usize;
+              var j = 0usize;
+              while j < heights.len() {
+                if *heights[j] < *heights[i] || (*heights[j] == *heights[i] && j < i) { below = below + 1usize; }
+                j = j + 1usize;
+              }
+              var item = fold(&l.items[i], &none);
+              match self.airCall(&l.items[i], slot, below) { case let Some(x) { item = fold(&x, &none); } case is None {} }
+              items.push(item);
+              i = i + 1usize;
+            }
+            var args = List[Arg].withCapacity(1usize);
+            args.push(Arg(c.args[0usize].label, Expr.Items(l.at, items)));
+            Some[Expr](Expr.Call(c.at, copyNames(&c.callee), args))
+          }
+          else { None }
+        }
+      }
+      else { None }
+    }
+  }
+
+  // The altitude of a `cloudLayer` call, in meters, where it is a fixed length
+  fn layerAltitude(self: &uni, e: &Expr, slot: usize) Option[f64] {
+    match e {
+      case let Call(c) {
+        if c.callee.len() != 1usize || *c.callee[0] != N_CLOUDLAYER { return None; }
+        let label = self.names.intern("altitude");
+        var i = 0usize;
+        while i < c.args.len() {
+          if c.args[i].label == label || (i == 0usize && c.args[i].label == N_NONE) {
+            match self.value(&c.args[i].value, Ty.Length, slot) {
+              case let Some(v) { return if isNum(&v) { Some[f64](numOf(&v)) } else { None[f64] }; }
+              case is None { return None; }
+            }
+          }
+          i = i + 1usize;
+        }
+        None
       }
       else { None }
     }
@@ -10000,6 +10143,7 @@ struct Checker {
         else if t.prop == P_EMITTING { names.append("the emitting of part "); names.append(self.names.text(self.nodes[t.index].name)); }
         else if t.prop == P_GLOW { names.append("the glow of part "); names.append(self.names.text(self.nodes[t.index].name)); }
         else if t.prop == P_RATE { names.append("the rate of part "); names.append(self.names.text(self.nodes[t.index].name)); }
+        else if isAirProp(t.prop) { names.append("the fog or cloud numbers of part "); names.append(self.names.text(self.nodes[t.index].name)); }
         else if t.prop == P_GROWN { names.append("the growth of plant "); names.append(self.names.text(self.nodes[t.index].name)); }
         else { names.append("the tint of part "); names.append(self.names.text(self.nodes[t.index].name)); }
         (&uni self.derives[d]).live = false;
@@ -11078,6 +11222,8 @@ fn showTarget(w: &Understood, t: Target) {
   else if t.prop == P_EMITTING { print <- ".emitting"; }
   else if t.prop == P_GLOW { print <- ".glow"; }
   else if t.prop == P_RATE { print <- ".rate"; }
+  else if t.prop == P_FOGDENSITY { print <- ".fogDensity"; }
+  else if isAirProp(t.prop) { print <- if t.prop < P_CLOUDDENSITY { ".cloudCover" } else { ".cloudDensity" }; print <- (t.prop - P_CLOUDCOVER) % 4u32; }
   else if t.prop == P_GROWN { print <- ".grown"; }
   else if t.prop == P_AT_Y { print <- ".at.y"; }
   else if t.prop == P_AT_Z { print <- ".at.z"; }
