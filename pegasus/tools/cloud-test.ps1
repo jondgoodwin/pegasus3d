@@ -7,8 +7,8 @@
 #   - overcast at the zenith differs from no clouds over most of the scene (cover 1 is nearly all cloud),
 #   - the three kinds of picture at both views exist.
 # Pictures stay in -Out (clouds-20-fair.png etc. are BMP data under a .png name, as every --shot is) for looking at.
-# Run from the repository root: pwsh -NoProfile -File pegasus\tools\cloud-test.ps1 [-Out <folder>] [-Lane <n>]
-param($Out = "$env:TEMP\w567-clouds", $Lane = 5872)
+# Run from the repository root: pwsh -NoProfile -File pegasus\tools\cloud-test.ps1 [-Out <folder>] [-Lane <n>] [-Before <folder>]
+param($Out = "$env:TEMP\w567-clouds", $Lane = 5872, $Before = '')
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..").Path
 . "$PSScriptRoot\testenv.ps1"
@@ -53,6 +53,39 @@ foreach ($k in '20', 'zenith') {
   $n3, $t3 = Differ $none $over
   Write-Output "${k}: overcast differs from no clouds in $n3 of $t3 pixels"
   if ($k -eq 'zenith' -and $n3 -lt $t3 * 0.9) { Write-Output "FAIL zenith: overcast covers under 90% of the scene"; $ok = $false }
+}
+# W751: worlds with clouds of their own (tools\fixtures\clouds-*.ddd), from the ground under a sky of their own. -Before is a folder of
+# pictures of clouds-one and clouds-two taken before a change (the same names): each must then be the same picture. They are taken in
+# one fixed order with a person file of their own, so that the same pictures show the same chrome.
+$env:PEGASUS_BROWSER_FILE = "$Out\person-own.txt"
+Remove-Item $env:PEGASUS_BROWSER_FILE -ErrorAction SilentlyContinue
+$own = @{ '20' = '0,160,0,0,3580,-9397,70'; 'zenith' = '0,160,0,0,10160,-1,70' }
+function TakeWorld($name, $world, $v) {
+  $file = "$Out\$name.png"
+  Remove-Item $file -ErrorAction SilentlyContinue
+  & pwsh -NoProfile -File $lr -LrBuild -LrLane $Lane -LrCores 2 $exe --no-audio --world "$root\tools\fixtures\$world.ddd" --shot $file --shot-view $v --shot-after 30 | Out-Null
+  if (-not (Test-Path $file)) { throw "no picture $file" }
+  $file
+}
+$null = TakeWorld 'warmup' 'clouds-one' $own['20']
+foreach ($w in 'clouds-one', 'clouds-two') {
+  foreach ($k in '20', 'zenith') {
+    $p = TakeWorld "$w-$k" $w $own[$k]
+    if ($Before) {
+      $n, $total = Differ "$Before\$w-$k.png" $p 2
+      $exact, $total = Differ "$Before\$w-$k.png" $p
+      Write-Output "$w ${k}: differs from the picture before the change in $n of $total pixels by more than 2 levels ($exact at all)"
+      if ($n -gt 0) { Write-Output "FAIL $w ${k}: not as before"; $ok = $false }
+    }
+  }
+}
+foreach ($w in 'clouds-turned', 'clouds-four') {
+  foreach ($k in '20', 'zenith') {
+    $p = TakeWorld "$w-$k" $w $own[$k]
+    $n, $total = Differ "$Out\clouds-two-$k.png" $p
+    Write-Output "$w ${k}: differs from clouds-two in $n of $total pixels"
+    if ($n -lt $total / 50) { Write-Output "FAIL $w ${k}: the same picture as two unturned layers"; $ok = $false }
+  }
 }
 if ($ok) { Write-Output "cloud-test: ok" }
 exit $(if ($ok) { 0 } else { 1 })
