@@ -4,7 +4,7 @@
 // made by skyfx.cone and drawn through Pegasus's draw list; the mesh it is given is mesh's plane (-1 to 1 in x and z), whose x and z are
 // the screen's. Group 0 is render's frame; group 1 the material's: its parameters (288 bytes: the package's DaySkyParams from skyrec.cone's
 // `packSky`, then the atmosphere's AtmosphereParams and the clouds' two vectors, skydraw.cone; W754: under clouds the atmosphere's
-// colour is grayed and dimmed, and the discs and stars keep the share of light that comes through), the sky-view table and render's sampler. Compiled by
+// colour is grayed and dimmed as the cover closes, and the discs and stars keep `CloudDim.seen`), the sky-view table and render's sampler. Compiled by
 // tools/shaders/shaders.py and embedded in skyfx.cone.
 //
 // Where no geometry is below the horizon (past the sea's end, 4 km: the far plane is a fraction of the way to the true horizon when the eye
@@ -18,7 +18,7 @@ import atmosphere;
 struct Params {
     DaySkyParams sky;
     AtmosphereParams air;
-    float4 clouds;     // x the share of light kept, y the gray, z the brightness
+    float4 clouds;     // x the share of stars and discs kept, y the gray, z the brightness
     float4 grayTint;
 };
 
