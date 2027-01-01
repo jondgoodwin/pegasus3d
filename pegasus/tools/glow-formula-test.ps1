@@ -74,6 +74,13 @@ try {
   # a, b and one change together, so one card material holds the three of them
   Check 'parts that change together share a material (5 strengths or fewer at once)' (($glow | Measure-Object made -Sum).Sum -le 4)
 
+  # a strength that moves on every step: the card material is written in place, and nothing else is made or uploaded
+  $fade = Get-Picture 'fade' ([IO.Path]::GetFullPath((Join-Path $here 'fixtures\glow-fade.ddd'))) 240 @()
+  $glow = @(Get-Glow $fade)
+  Check "a moving strength writes on most steps ($(@($glow | Where-Object { $_.writes -gt 0 }).Count) frames wrote)" (@($glow | Where-Object { $_.writes -gt 0 }).Count -ge 60)
+  Check 'while it moves no material is made' (@($glow | Select-Object -Skip 1 | Where-Object { $_.made -gt 0 }).Count -eq 0)
+  Check 'while it moves no mesh and no material is uploaded' ([bool](Select-String -Path $fade.out -Pattern 'bytes uploaded over 1 frames' -Quiet))
+
   # a shared world, joined by a visitor after the rule has run
   $u = New-Object System.Net.Sockets.UdpClient 0; $port = $u.Client.LocalEndPoint.Port; $u.Close()
   $server = Start-P $srvExe 'server' @('--port', "$port", '--world', "`"$world`"", '--loopback', '--dev-names')
