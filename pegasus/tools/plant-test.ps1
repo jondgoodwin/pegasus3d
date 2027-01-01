@@ -10,7 +10,13 @@ $here = Split-Path -Parent $PSCommandPath
 . (Join-Path $here 'testenv.ps1')
 $exe = (Resolve-Path (Join-Path $here '..\build\release\pegasus.exe')).Path
 $serverExe = (Resolve-Path (Join-Path $here '..\..\pegasusserver\build\release\pegasusserver.exe')).Path
-$lintExe = (Resolve-Path (Join-Path $here '..\..\worldlint\build\release\worldlint.exe')).Path
+$lintDir = (Resolve-Path (Join-Path $here '..\..\worldlint')).Path
+$lintExe = Join-Path $lintDir 'build\release\worldlint.exe'
+if (-not (Test-Path $lintExe)) {     # a tree that has built only the browser and the server
+  Push-Location $lintDir
+  python "$snap\tools\congo\congo.py" build --release 2>&1 | Select-Object -Last 5 | ForEach-Object { Write-Host $_ }
+  Pop-Location
+}
 $dir = Join-Path $env:TEMP "plant-test-$PID"
 if ($Keep) { $dir = $Keep }
 $null = New-Item -ItemType Directory -Force $dir
@@ -152,7 +158,8 @@ Check 'worldlint finds no flicker among a plant''s pieces' ($lint -notmatch 'fli
 
 # ---- a shared world: the client builds what the server's world shows locally
 $shared = Small 'shared' "  part a: plant(species: s, seed: 3);`n  part b: plant(species: s, seed: 4), at: (4, 0, 0);"
-$local = Open-World $shared 'shared-local' @('--shot', (Join-Path $dir 'local.bmp'), '--shot-view', '0,200,900,0,150,0,45') 0
+$view = @('--shot-size', '1280x720', '--shot-view', '0,200,900,0,150,0,45')    # (shotdiff compares rows 110 to 619)
+$local = Open-World $shared 'shared-local' (@('--shot', (Join-Path $dir 'local.bmp')) + $view) 0
 $u = New-Object System.Net.Sockets.UdpClient 0; $port = $u.Client.LocalEndPoint.Port; $u.Close()
 $so = Join-Path $dir 'server.txt'
 $env:PEGASUS_MESH_CACHE = Join-Path $dir 'cache-server'
@@ -160,7 +167,7 @@ $server = Start-Process $serverExe -ArgumentList @('--port', "$port", '--world',
 try {
   $end = (Get-Date).AddSeconds(60)
   while ((Get-Date) -lt $end -and -not $server.HasExited -and -not ((Test-Path $so) -and (Select-String -Path $so -Pattern "Serving on UDP port $port" -Quiet))) { Start-Sleep -Milliseconds 150 }
-  $client = Open-World $shared 'shared-client' @('--join', "127.0.0.1:$port", '--shot', (Join-Path $dir 'client.bmp'), '--shot-view', '0,200,900,0,150,0,45') 0
+  $client = Open-World $shared 'shared-client' (@('--join', "127.0.0.1:$port", '--shot', (Join-Path $dir 'client.bmp')) + $view) 0
 } finally {
   if (-not $server.HasExited) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
 }
