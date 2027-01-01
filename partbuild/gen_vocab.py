@@ -258,6 +258,7 @@ def generate():
     out.append(f"  v.materialList = {names.index('[material]')}u32;")
     for form in ("level", "sum", "product", "pitch", "curve"):
         out.append(f"  v.{form}Row = {names.index('[' + form + ']')}u32;")
+    out.append("  v.duskHour = Some[&fn(f64, f64) f64](&toolDuskHour);")
     out.append("  v")
     out.append("}")
     out.append("")
