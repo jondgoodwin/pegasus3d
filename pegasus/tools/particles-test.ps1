@@ -249,6 +249,69 @@ $a = Join-Path $OutDir 'car-wall-0.bmp'; $b = Join-Path $OutDir 'car-wallhard-0.
 $apart = if ((Test-Path -LiteralPath $a) -and (Test-Path -LiteralPath $b)) { Get-Difference $a $b 370 300 680 650 } else { 0 }
 Check "PEGASUS_MUTANT=hard-smoke is caught: the eye's smoke at the wall differs from the soft one ($apart)" ($soft.exit -eq 0 -and $hard.exit -eq 0 -and $apart -gt 0.5)
 
+# W750: rain and snow placed around(camera, rotation: world) with an offset overhead, drawn as `look: streaks`: seen
+# standing and after the viewer has walked (--shot has a fixed eye, so --drive), and not brighter than the night round it
+function New-Weather($name, $fall, $on, $clock = 12.0, $moon = '-0.404, -0.588, -0.700') {
+  $drop = if ($fall -eq 'rain') { 'from: disc(radius: 9 m), rate: 1000/s, lasts: 1.5 s, speed: 8 m/s, facing: down, spread: 2 deg, size: 3 cm, color: color(0.78, 0.82, 0.88, 0.5)' }
+    else { 'from: disc(radius: 10 m), rate: 400/s, lasts: 9 s, speed: 1 m/s, facing: down, spread: 20 deg, size: 7 cm, color: color(0.95, 0.96, 1, 0.85)' }
+  New-World $name @"
+world weather {
+  let clock: number = $clock;
+  let moonWay: direction = ($moon);
+  material lawn: matte(srgb(90, 110, 60));
+  material red: matte(srgb(170, 60, 50));
+  light sun: sunLight(direction: sunDirection(latitude: 45 deg, day: 288, hour: clock), lux: 128000 lux, discSize: 1.26 deg, castsShadow: true);
+  light moon: sunLight(direction: moonWay, discSize: 4 deg);
+  part sky: skyDome(sun: sun, aerosol: 0.15, ground: 0.3), at: around(camera, rotation: world);
+  part ground: box(width: 60 m, height: 0.1 m, depth: 60 m), material: lawn, at: (0, -0.05, 0);
+  part post: box(width: 0.4 m, height: 2 m, depth: 0.4 m), material: red, at: (0, 0, 0);
+  part fall: particles(emitting: $on, $drop, look: streaks), at: around(camera, rotation: world) + (0, 8, 0);
+  waypoint start, at: (0, 0, 9), facing: (0, 0, -1), eye: 1.7 m;
+}
+"@
+}
+# The brightest pixel of a picture's rows $y0 to $y1
+function Get-Brightest($a, $y0, $y1) {
+  $one = [System.Drawing.Bitmap]::new($a)
+  $max = 0.0
+  for ($y = $y0; $y -lt $y1; $y += 2) { for ($x = 0; $x -lt $one.Width; $x += 2) {
+    $p = $one.GetPixel($x, $y); $max = [math]::Max($max, ($p.R + $p.G + $p.B) / 3) } }
+  $one.Dispose()
+  [math]::Round($max, 1)
+}
+# A run of $world in a window: a picture standing, a walk forward, a picture again
+function Invoke-Walk($tag, $world) {
+  $dir = Join-Path $OutDir $tag
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  Remove-Item "$dir\*" -ErrorAction SilentlyContinue
+  $script = Join-Path $dir 'walk.drive'
+  Set-Content $script "wait-log triangles:`nwait 3000`nshot standing.bmp`nkey w down`nwait 2500`nkey w up`nwait 200`nshot moved.bmp"
+  $log = Join-Path $dir 'walk.log'
+  $argv = @('--world', "`"$world`"", '--no-audio', '--drive', "`"$script`"", '--drive-log', "`"$log`"", '--drive-dir', "`"$dir`"")
+  $p = Start-Process -FilePath $Exe -ArgumentList $argv -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+  $null = $p.Handle
+  if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force }
+  [pscustomobject]@{ exit = $p.ExitCode; log = $log; standing = (Join-Path $dir 'standing.bmp'); moved = (Join-Path $dir 'moved.bmp') }
+}
+foreach ($fall in 'rain', 'snow') {
+  $wet = Invoke-Shot $fall (New-Weather $fall $fall 'true') 120
+  $dry = Invoke-Shot "$fall-dry" (New-Weather "$fall-dry" $fall 'false') 120
+  $d = Get-Drawn $wet.log
+  $seen = if ($wet.ok -and $dry.ok) { Get-Difference $wet.png $dry.png 0 0 960 180 } else { 0 }
+  Check "$fall round the viewer, standing, is drawn ($(Format-Drawn $d)) and seen in the sky ($seen)" ($wet.exit -eq 0 -and $d.Count -eq 1 -and $d[0].drawn -gt 500 -and $seen -gt 1)
+  $wet = Invoke-Walk "$fall-walk" (New-Weather "$fall-walk" $fall 'true')
+  $dry = Invoke-Walk "$fall-walk-dry" (New-Weather "$fall-walk-dry" $fall 'false')
+  $seen = 0
+  if ((Test-Path $wet.moved) -and (Test-Path $dry.moved)) { $seen = Get-Difference $wet.moved $dry.moved 0 0 1280 240 }
+  Check "$fall round the viewer, after walking, is seen ($seen), its drops left where they were born" ($wet.exit -eq 0 -and $seen -gt 1 -and [bool](Select-String -LiteralPath $wet.log -Pattern 'render: particles: .*, moving: ' -Quiet))
+}
+$wet = Invoke-Shot 'rain-night' (New-Weather 'rain-night' 'rain' 'true' 23.0 '0.504, 0.785, 0.361') 120
+$dry = Invoke-Shot 'rain-night-dry' (New-Weather 'rain-night-dry' 'rain' 'false' 23.0 '0.504, 0.785, 0.361') 120
+# (the night sky is nearly black, so lit drops stand out against it a little; glowing ones would outshine everything round them)
+$drops = 999; $round = 0
+if ($wet.ok -and $dry.ok) { $drops = Get-Brightest $wet.png 0 180; $round = Get-Brightest $dry.png 0 360 }
+Check "rain at night is not brighter than its surroundings (brightest drop $drops, brightest round it $round, of 255)" ($wet.exit -eq 0 -and $drops -le $round)
+
 if ($script:failed) { Write-Output "particles-test: FAIL ($($script:failed))"; exit 1 }
 Write-Output 'particles-test: PASS'
 exit 0
