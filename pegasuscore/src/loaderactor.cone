@@ -71,6 +71,8 @@ pub struct Built {
   pub body: MeshSkin;
   /// What was left out of one piece of a plant, as lines naming the plant, for the Loader to say once; else empty.
   pub told: List[String];
+  /// For a step of a growing plant (W748), its mesh in chunks with their displacements; none for any other build.
+  pub chunks: Option[StepChunks] = None;
 }
 
 // The skin of a built part that follows a skeleton (W708), said in a line: its triangles, its joints and how long it took.
@@ -313,7 +315,7 @@ actor Worker {
       // a heightfield's content is its grid, not a mesh: it is never read from the cache or kept in it
       let isGrid = job.recipe.shape.view() == HEIGHTFIELD_SHAPE;
       // (a step of a growing plant carries the positions it grows from, which an entry doesn't keep: never read, never kept)
-      if !cacheDir.isEmpty() && !isGrid && !isStepRecipe(&job.recipe) {
+      if !cacheDir.isEmpty() && !isGrid && !job.forDrawnStep {
         mark(" mesh cache read begins\n", u64.from(job.recipe.slot));
         outcome = loadEntry(&cacheDir, job.key, CACHE_MESH, stamp, lax, &uni cached);
         mark(" mesh cache read ends (1 hit, 2 miss, 3 corrupt, 4 old)\n", u64.from(outcome));
@@ -374,7 +376,10 @@ actor Worker {
           let entry = if outcome != 0u32 { entryToKeep(job.key, CACHE_MESH, stamp, &p) } else { List[u8]() };
           mark(" mesh entry bytes ready\n", u64.from(entry.len()));
           let body = skinned(&job, &p);
-          return Built(p, outcome, entry, body, told);
+          var built = Built(p, outcome, entry, body, told);
+          // a step of a growing plant is cut into chunks here, off the Loader's turns
+          if job.forDrawnStep { built.chunks = Some[StepChunks](stepChunks(&built.products.mesh, &built.products.fromPositions, &built.products.fromNormals)); }
+          return built;
         }
         else {}
       }
@@ -1636,6 +1641,46 @@ pub actor Loader {
     }
   }
 
+  /// Tells the Loader, for the renderer, that it needs the step `name` of a growing plant's piece (W748). The step is built ahead
+  /// of what is far, cut into chunks, and sent as `RenderSink.plantStep`; Sim gets nothing of it. One the Loader cannot make is
+  /// sent with no chunks.
+  pub async fn wantStep(self, name: StepName) {
+    if gone || simOnly { return; }
+    let key = core.wantStep(name);
+    if key == NO_CONTENT { render.plantStep(StepContent(name, List[StepChunk]())); return; }
+    // a part the early reading alone declared is numbered in its text, and so is its step
+    if earlyOnly.contains(&name.part) && !earlyOnly.contains(&key) { earlyOnly.push(key); }
+    if !settling {
+      settling = true;
+      selfactor.settle();
+    }
+  }
+
+  /// Tells the Loader, for the renderer, that it lets the step `name` go (W748), so that it is not built, or built again if asked.
+  pub async fn releaseStep(self, name: StepName) { core.releaseStep(name); }
+
+  // A step's chunks go to the renderer alone, if it still holds the step
+  fn sendStep(self: &uni, key: ContentKey, chunks: Option[StepChunks]) {
+    if gone || simOnly { return; }
+    var held = chunks;
+    match core.stepNameOf(key) {
+      case let Some(name) {
+        var out = List[StepChunk]();
+        match &uni held { case var &uni Some(c) { out <-> *c; } case is None {} }
+        render.plantStep(StepContent(name, out));
+      }
+      case is None[StepName] {}
+    }
+  }
+
+  // Worker `w` has built a step of a growing plant: as `landed`, but nothing of it is cached, counted or Sim's
+  fn landedStep(self: &uni, w: usize, key: ContentKey, chunks: Option[StepChunks]) {
+    busy.set(w, false);
+    lost.set(w, false);
+    if core.done(key) == DONE_DELIVER { self.sendStep(key, chunks); }
+    self.afterBuild();
+  }
+
   /// Tells the Loader, for the renderer, that the run uses the file `name` in the cache folder, so that eviction leaves it (W733:
   /// Render's pipelines).
   pub async fn holdNamed(self, name: String) { cache.holdNamed(name); }
@@ -1790,6 +1835,16 @@ pub actor Loader {
     let w = core.workerOf(key);
     if w != NO_WORKER { lost.set(w, true); }
     if w != NO_WORKER && !core.fail(key) { return; }       // (no user wants it: nothing to deliver)
+    match core.stepNameOf(key) {
+      case let Some(name) {
+        // a step of a growing plant: its piece shows nothing at that step, and no part of the world is counted as left out
+        printStr(numberLine("loader: a plant's step (number ", u64.from(name.step), ") was given up on\n").view());
+        self.sendStep(key, None[StepChunks]);
+        self.afterBuild();
+        return;
+      }
+      case is None[StepName] {}
+    }
     var line = String();
     line <- "loader: "; line <- (if isMaterial { "material" } else { "mesh" }); line <- " key "; line <- key; line <- " ("; line.append(shape.view());
     line <- "): "; line.append(why); line <- ". Dropped: its parts are left without it and the world goes on\n";
@@ -1820,6 +1875,7 @@ pub actor Loader {
     let slow = libc.getenv("PEGASUS_SLOW_LOADS_MS");
     if (slow as usize) != 0usize { _ = await aio.sleep(Duration.fromMicros(i64.from(argNumber(slow)) * 1000i64)); }
     // a server's Loader sends the renderer nothing, so it works out no skin
+    let step = job.forDrawnStep;
     var sent = job;
     if simOnly { sent.recipe.joints = List[f32](); }
     var built = await worker.build(sent);
@@ -1830,6 +1886,12 @@ pub actor Loader {
     var body = MeshSkin.none();
     body <-> built.body;
     self.sayOnce(&built.told);
+    if step {
+      var chunks: Option[StepChunks] = None;
+      chunks <-> built.chunks;
+      self.landedStep(w, key, chunks);
+      return;
+    }
     if isSecondLand(&products, core.knowsShape(LAND_SHAPE)) {
       // one land to a world: a heightfield beside the island's land is left out
       printStr(SECOND_LAND_LINE);
@@ -2166,6 +2228,11 @@ pub actor Loader {
         }
       }
     }
+    self.afterBuild();
+  }
+
+  // After any build lands: the next jobs start, and the world's arrival and its counts are looked at
+  fn afterBuild(self: &uni) {
     self.pump();
     self.checkReady();
     // (a key built for a part's wrong early key, and dropped, was started and discarded: it is no key of the world)

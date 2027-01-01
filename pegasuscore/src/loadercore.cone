@@ -61,7 +61,22 @@ struct CatalogEntry {
   worker: usize;
   /// True if the renderer's want queued it and Sim has not asked for it, so Sim holds no shapes for it and gets none.
   byWant: bool;
+  /// True for a step of a growing plant (W748), which only the renderer holds: it is no key of the world, so it is in none of
+  /// the counts and holds no arrival back.
+  isStep: bool = false;
 }
+/// The user of a step's entry: the renderer, which is no part of the world.
+const STEP_USER = 0xFFFFFFFEu32;
+
+/// A step the renderer has asked for and not let go, and the content key it is built under.
+struct StepKey {
+  /// The content key.
+  key: ContentKey;
+  /// The name the renderer asked by.
+  name: StepName;
+}
+/// The steps held.
+alias StepKeys = List[StepKey];
 /// The loader's entries, one per content key that is queued, building or built.
 alias Catalog = List[CatalogEntry];
 
@@ -183,11 +198,13 @@ pub struct LoaderCore {
   /// The keys of the bark that growing plants block with, one for each step of a plant's bark asked for. Only Sim uses them:
   /// they are no keys of the world, so no count of keys, of freed ones or of discarded ones takes them in.
   barks: List[BarkKey];
+  /// The steps of growing plants the renderer holds (W748).
+  steps: StepKeys;
 
   /// Makes an empty loader core. `offByOne` is a mutant switch for the checks and is false in normal use.
   pub fn make(offByOne: bool) LoaderCore {
     LoaderCore(KnownRecipes(), Catalog(), 0., true, false, offByOne, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0i64, List[ContentKey](),
-        Ladders(), PartLadders(), 0u64, PendingWants(), false, 0usize, 0u64, List[ContentKey](), List[BarkKey]())
+        Ladders(), PartLadders(), 0u64, PendingWants(), false, 0usize, 0u64, List[ContentKey](), List[BarkKey](), StepKeys())
   }
 
   /// Asks, for Sim, for the triangles that the plant's bark with key `base` blocks with at step `step` of its growth: the
@@ -227,6 +244,65 @@ pub struct LoaderCore {
     var i = 0usize;
     while i < barks.len() { if barks[i].key == key { return *barks[i]; } i = i + 1usize; }
     BarkKey(NO_CONTENT, NO_CONTENT, 0u32)
+  }
+
+  /// Tells the loader, for the renderer, that it needs the step `name` of a growing plant's piece: the piece's recipe at that
+  /// level of detail and the step's ages, queued ahead of what is far. Returns the step's content key, or `NO_CONTENT` when the
+  /// loader has no recipe for the piece.
+  pub fn wantStep(self: &uni, name: StepName) ContentKey {
+    match self.recipeFor(name.part) {
+      case let Some(r) {
+        var recipe = r.copy();
+        if name.lod > 0u32 { recipe.lod = name.lod; }
+        recipe.from = grownFrom(name.step);
+        recipe.to = grownTo(name.step);
+        let key = keyOf(&recipe);
+        if self.stepOf(key) == steps.len() { steps.push(StepKey(key, name)); }
+        var at = self.find(key);
+        // built and sent already, and asked for again with no release between: its products are gone, so it is built again
+        if at < catalog.len() && catalog[at].state == STATE_BUILT { catalog.remove(at); at = catalog.len(); }
+        if at < catalog.len() {
+          let e = &uni catalog[at];
+          let user = STEP_USER;
+          if !e.users.contains(&user) { e.users.push(user); }
+        } else {
+          var users = List[PartId]();
+          users.push(STEP_USER);
+          catalog.push(CatalogEntry(key, recipe, STATE_QUEUED, users, 0., 0i64, NO_WORKER, true, true));
+          fresh = true;
+        }
+        key
+      }
+      case is None[Recipe] { NO_CONTENT }
+    }
+  }
+
+  /// Tells the loader that the renderer lets the step `name` go: a queued one is not built, and one being built is thrown away
+  /// when it comes.
+  pub fn releaseStep(self: &uni, name: StepName) {
+    var i = 0usize;
+    while i < steps.len() && !sameStep(steps[i].name, name) { i = i + 1usize; }
+    if i == steps.len() { return; }
+    let key = steps[i].key;
+    steps.remove(i);
+    let at = self.find(key);
+    if at == catalog.len() { return; }
+    if catalog[at].state == STATE_BUILDING { catalog[at].users.clear(); }      // (`done` finds it empty)
+    else { catalog.remove(at); }
+  }
+
+  // Where the step built under `key` is in `steps`, or their number
+  fn stepOf(self: &, key: ContentKey) usize {
+    var i = 0usize;
+    while i < steps.len() && steps[i].key != key { i = i + 1usize; }
+    i
+  }
+
+  /// Gives the name the renderer asked for `key` by, if it is a step it still holds.
+  pub fn stepNameOf(self: &, key: ContentKey) Option[StepName] {
+    let i = self.stepOf(key);
+    if i == steps.len() { return None[StepName]; }
+    Some[StepName](steps[i].name)
   }
 
   /// Teaches that a part solid in its own triangles has `key` as its level 0, so that the shapes built for `key` carry its triangles.
@@ -424,12 +500,12 @@ pub struct LoaderCore {
     if at == catalog.len() || catalog[at].state != STATE_BUILDING { return false; }
     late.push(key);
     if catalog[at].users.len() == 0usize {
+      if !catalog[at].isStep { discarded = discarded + 1u64; }
       catalog.remove(at);
-      discarded = discarded + 1u64;
       return false;
     }
     catalog[at].state = STATE_BUILT;
-    failed = failed + 1u64;
+    if !catalog[at].isStep { failed = failed + 1u64; }
     true
   }
 
@@ -440,8 +516,10 @@ pub struct LoaderCore {
     while i < catalog.len() {
       if catalog[i].state == STATE_QUEUED {
         catalog[i].state = STATE_BUILT;
-        started = started + 1u64;
-        failed = failed + 1u64;
+        if !catalog[i].isStep {
+          started = started + 1u64;
+          failed = failed + 1u64;
+        }
         out.push(catalog[i].key);
       }
       i = i + 1usize;
@@ -564,6 +642,8 @@ pub struct LoaderCore {
     let e = &uni catalog[best];
     e.state = STATE_BUILDING;
     e.startedAt = clock;
+    // a step is the renderer's alone: it is in no count, and in no order of the world's keys
+    if e.isStep { return Some[BuildJob](BuildJob(e.key, e.recipe.copy(), e.nearness, true)); }
     started = started + 1u64;
     if e.byWant { startedByWant = startedByWant + 1u64; }
     if !fresh && started > 1u64 && e.nearness < lastNearness { outOfOrder = true; }
@@ -582,8 +662,8 @@ pub struct LoaderCore {
     let at = self.find(key);
     if at == catalog.len() { discarded = discarded + 1u64; return DONE_DISCARD; }
     if catalog[at].users.len() == 0usize {
+      if !catalog[at].isStep && !self.isBarkKey(key) { discarded = discarded + 1u64; }
       catalog.remove(at);
-      if !self.isBarkKey(key) { discarded = discarded + 1u64; }
       return DONE_DISCARD;
     }
     catalog[at].state = STATE_BUILT;
@@ -663,7 +743,10 @@ pub struct LoaderCore {
   pub fn nearReady(self: &, radius: f32) bool {
     var any = false;
     var all = true;
+    var ofWorld = 0usize;
     each e in &catalog {
+      if e.isStep { continue; }
+      ofWorld = ofWorld + 1usize;
       if e.nearness <= radius {
         any = true;
         if e.state != STATE_BUILT { return false; }
@@ -674,7 +757,7 @@ pub struct LoaderCore {
     if mutantIs("far-never-ready") { return false; }
     // (the keys the whole reading names: Sim's asks for them follow the world, so with fewer asked than named it is not yet ready.
     // The mutant `named-not-counted` leaves this out)
-    wholeRead && all && catalog.len() > 0usize && (catalog.len() >= keysNamed || mutantIs("named-not-counted"))
+    wholeRead && all && ofWorld > 0usize && (ofWorld >= keysNamed || mutantIs("named-not-counted"))
   }
 
   // The mutant `read-not-ready` says false here (such a world then waits for a delivery that never comes).

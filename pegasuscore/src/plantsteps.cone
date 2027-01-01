@@ -1,0 +1,858 @@
+// What Render holds of the growing plants it draws (W748): for each plant the step of growth it is shown at, the one it is
+// changing to and the one after; for each of those steps, what has been uploaded; and the morphed copies, which plants that
+// look the same share. It calls no graphics card. Each frame Render gives it the growing pieces it draws and, as they come,
+// the steps the Loader sends; it answers which steps to ask for and let go, which one upload to make, what each piece
+// draws, at what weight, and which copies to drop. Its caller carries that out and decides none of it.
+//
+// A plant's number is its level (grown.cone). A stage is what a plant is shown at: nothing, one of the steps, or the ordinary
+// full-grown shape. A plant changes its stage or its level of detail only when every chunk of every piece of the next one is
+// uploaded and copied, so its pieces never show different steps. Until then it waits at the end of the step it shows, and what
+// it is behind by at the change is made up over a second. Steps meet exactly, so nothing jumps.
+
+/// The stage of a plant that shows nothing.
+pub const STAGE_NOTHING = -1i32;
+/// The stage of a full-grown plant, drawn as its ordinary shape. The stages between are the steps, 0 to `GROWN_STEPS - 1`.
+pub const STAGE_WHOLE = i32.from(GROWN_STEPS);
+// there is no step to come
+const STAGE_NONE = -2i32;
+
+/// An operation that uploads one chunk's mesh of a step.
+pub const STEP_OP_MESH = 0u32;
+/// An operation that uploads one chunk's morph set of a step (after its mesh).
+pub const STEP_OP_SET = 1u32;
+/// An operation that makes one chunk of a morphed copy of a step (after its mesh and set).
+pub const STEP_OP_COPY = 2u32;
+
+/// One piece of a growing plant that Render would draw this frame. The pieces of one plant are given one after another.
+pub struct GrowingPiece {
+  /// The plant's slot (`PartState.pieceOf`).
+  pub plant: u32;
+  /// How far the plant has grown, a level from 0 to `GROWN_FULL`.
+  pub level: u32;
+  /// How far the plant is from the eye.
+  pub distance: f32;
+  /// The piece.
+  pub part: PartId;
+  /// The piece's level-0 mesh key (`PartState.key`).
+  pub key: ContentKey;
+  /// The level of detail picked for the piece; none until there is a pick.
+  pub lod: Option[u32];
+  /// Whether the ordinary full-grown mesh of that level of detail is resident.
+  pub whole: bool;
+}
+
+/// A step to ask the Loader of zone `zone` for, or to let go.
+pub struct StepAsk {
+  /// The zone whose Loader it is.
+  pub zone: u32;
+  /// The step.
+  pub name: StepName;
+}
+
+/// The one upload a frame may make.
+pub struct StepOp {
+  /// `STEP_OP_MESH`, `STEP_OP_SET` or `STEP_OP_COPY`.
+  pub kind: u32;
+  /// The step it is of.
+  pub name: StepName;
+  /// For a copy, the copy it is a chunk of; 0 otherwise.
+  pub copy: u32;
+  /// The chunk, an index into the step's chunks.
+  pub chunk: u32;
+  /// For a copy, the level within the step it is made at (its weight is `stepWeight`).
+  pub level: u32;
+}
+
+/// A copy whose weight has changed: its chunks are to be given the weight of `level`.
+pub struct CopyLevel {
+  /// The copy.
+  pub copy: u32;
+  /// Its step.
+  pub name: StepName;
+  /// The level within the step.
+  pub level: u32;
+}
+
+/// What a growing piece draws.
+pub enum PieceDraw {
+  /// Nothing.
+  Empty;
+  /// Its ordinary full-grown mesh, as a part that is not growing is drawn.
+  Whole;
+  /// The chunks of this copy.
+  Copy(u32);
+}
+
+/// What Render is to do after a frame of `PlantHolding.run`, in the order of the fields.
+pub struct StepOrders {
+  /// Copies to drop.
+  pub drops: List[u32];
+  /// Steps to let go: the Loader is told, and their meshes and sets dropped.
+  pub releases: List[StepAsk];
+  /// Steps to ask the Loader for.
+  pub asks: List[StepAsk];
+  /// Copies to give a new weight.
+  pub levels: List[CopyLevel];
+  /// The one upload of this frame, if there is one.
+  pub op: Option[StepOp];
+}
+
+/// The weight of a copy of the step `step` at the level `level`: 1 at the step's start, 0 at its end, since a step's mesh is
+/// its end and its one morph target moves it to its start.
+pub fn stepWeight(step: u32, level: u32) f32 {
+  let from = step * GROWN_PER_STEP;
+  let along = if level > from { f32.from(level - from) / f32.from(GROWN_PER_STEP) } else { 0.f32 };
+  if along < 1. { 1.f32 - along } else { 0.f32 }
+}
+
+// One piece as it is held. The three copies are ids, 0 for none: the one its shown step is to have this frame, the one it is
+// changing to, and the one made ready for the step after. `current` is the one it draws
+struct HeldPiece {
+  part: PartId;
+  key: ContentKey;
+  lod: Option[u32];
+  shownLod: u32;
+  whole: bool;
+  current: u32;
+  own: u32;
+  pending: u32;
+  next: u32;
+  seen: bool;
+}
+
+// One plant as it is held. `h` is the level it is shown at, held inside its shown step; `lag` is how far that is behind the
+// number and `rate` how fast it is made up
+struct HeldPlant {
+  plant: u32;
+  level: u32;
+  distance: f32;
+  shown: i32;
+  desired: i32;
+  next: i32;
+  h: f32;
+  lag: f32;
+  rate: f32;
+  jump: bool;
+  up: bool;
+  seen: bool;
+  pieces: List[HeldPiece];
+}
+
+// A step Render holds or has asked for: how many chunks it has once it has arrived, and how many of its mesh and set uploads
+// are done (two to a chunk, mesh first)
+struct HeldStep {
+  name: StepName;
+  zone: u32;
+  chunks: Option[u32];
+  uploaded: u32;
+  held: bool;
+}
+
+// A morphed copy of a step: `level` is the weight it should have, `told` the one Render was last given, `made` its chunks made
+struct HeldCopy {
+  id: u32;
+  name: StepName;
+  level: u32;
+  told: u32;
+  made: u32;
+  claimed: bool;
+}
+
+// A piece and what it draws, in the order of the plants held
+struct DrawnPiece {
+  part: PartId;
+  draw: PieceDraw;
+}
+
+// The stage a plant of level `level` is to be at
+fn stageOf(level: u32) i32 {
+  if level == 0u32 { return STAGE_NOTHING; }
+  if level >= GROWN_FULL { return STAGE_WHOLE; }
+  i32.from(grownStep(level))
+}
+
+fn isStep(stage: i32) bool { stage > STAGE_NOTHING && stage < STAGE_WHOLE }
+
+// The lowest and highest level of a step
+fn stageLow(stage: i32) u32 { u32.from(stage) * GROWN_PER_STEP }
+
+// The stage a plant shown at `shown` is to change to, or `shown` itself: the neighbour toward the number, or the number's own
+// stage after a jump or when nothing is shown. The ends (nothing, and the ordinary shape) wait until the shown level has
+// come to them
+fn desiredStage(shown: i32, level: u32, h: f32, jump: bool) i32 {
+  if jump || shown == STAGE_NOTHING || shown == STAGE_WHOLE { return stageOf(level); }
+  let low = stageLow(shown);
+  if level > low + GROWN_PER_STEP { return shown + 1i32; }
+  if level < low { return shown - 1i32; }
+  if level == GROWN_FULL && h >= f32.from(GROWN_FULL) - 0.5 { return STAGE_WHOLE; }
+  if level == 0u32 && h <= 0.5 { return STAGE_NOTHING; }
+  shown
+}
+
+// The step to make ready after `desired`, going up or down
+fn nextStage(desired: i32, up: bool) i32 {
+  let next = if up { desired + 1i32 } else { desired - 1i32 };
+  if isStep(next) { next } else { STAGE_NONE }
+}
+
+// The level a plant is shown at as it changes from `shown` to `desired`: where they meet, or the number after a jump
+fn changeLevel(shown: i32, desired: i32, level: u32, h: f32, jump: bool) u32 {
+  if desired == shown { return u32.from(h + 0.5); }
+  if jump { return level; }
+  if desired > shown { return stageLow(desired); }
+  stageLow(desired + 1i32)
+}
+
+fn stageStepName(key: ContentKey, lod: u32, stage: i32) StepName { StepName(key, lod, u32.from(stage)) }
+
+/// Render's holding of every growing plant it draws.
+pub struct PlantHolding {
+  zone: u32;
+  plants: List[HeldPlant];
+  steps: List[HeldStep];
+  copies: List[HeldCopy];
+  nearest: List[u32];
+  drawn: List[DrawnPiece];
+  lastCopy: u32;
+  /// What the last `run` asks of Render.
+  pub orders: StepOrders;
+
+  /// Holds nothing.
+  pub fn make() PlantHolding {
+    PlantHolding(0u32, List[HeldPlant](), List[HeldStep](), List[HeldCopy](), List[u32](), List[DrawnPiece](), 0u32,
+      StepOrders(List[u32](), List[StepAsk](), List[StepAsk](), List[CopyLevel](), None[StepOp]))
+  }
+
+  /// Starts a frame of the growing plants of zone `zone`, the one drawn. Every growing piece of it is then given with `piece`,
+  /// and `run` ends the frame.
+  pub fn begin(self: &uni, zone: u32) {
+    if zone != self.zone { self.plants.clear(); self.zone = zone; }
+    var i = 0usize;
+    while i < plants.len() {
+      let p = &uni self.plants[i];
+      p.seen = false;
+      var k = 0usize;
+      while k < p.pieces.len() { p.pieces[k].seen = false; k = k + 1usize; }
+      i = i + 1usize;
+    }
+  }
+
+  /// Gives one growing piece of this frame.
+  pub fn piece(self: &uni, g: &GrowingPiece) {
+    var at = plants.len();
+    if at > 0usize && plants[at - 1usize].plant == g.plant { at = at - 1usize; }
+    else {
+      at = 0usize;
+      while at < plants.len() && plants[at].plant != g.plant { at = at + 1usize; }
+    }
+    if at == plants.len() {
+      // first seen above 0 it shows at the number; first seen at 0 it grows from there
+      self.plants.push(HeldPlant(g.plant, g.level, g.distance, STAGE_NOTHING, STAGE_NOTHING, STAGE_NONE, f32.from(g.level), 0.,
+        0., g.level > 0u32, true, true, List[HeldPiece]()));
+    }
+    let p = &uni self.plants[at];
+    if !p.seen {
+      p.seen = true;
+      p.distance = g.distance;
+      if g.level != p.level {
+        let far = if g.level > p.level { g.level - p.level } else { p.level - g.level };
+        if far > GROWN_PER_STEP { p.jump = true; }
+        p.up = g.level > p.level;
+        p.level = g.level;
+      }
+    }
+    var k = 0usize;
+    while k < p.pieces.len() && p.pieces[k].part != g.part { k = k + 1usize; }
+    if k == p.pieces.len() {
+      var lod = 0u32;
+      match g.lod { case let Some(l) { lod = l; } case is None {} }
+      p.pieces.push(HeldPiece(g.part, g.key, g.lod, lod, g.whole, 0u32, 0u32, 0u32, 0u32, true));
+    }
+    let piece = &mut p.pieces[k];
+    piece.seen = true;
+    piece.key = g.key;
+    piece.lod = g.lod;
+    piece.whole = g.whole;
+  }
+
+  /// Takes the arrival of the step `name` in `chunks` chunks, and tells whether it is held: Render keeps its meshes for the
+  /// uploads to come, or else drops them.
+  pub fn arrived(self: &uni, name: StepName, chunks: usize) bool {
+    let i = self.stepAt(name);
+    if i == steps.len() { return false; }
+    let s = &uni self.steps[i];
+    match s.chunks { case let Some(_) { return false; } case is None {} }
+    s.chunks = Some[u32](u32.from(chunks));
+    true
+  }
+
+  /// Ends a frame `dt` seconds after the last: moves each plant on, changes those whose next stage is ready, and fills
+  /// `orders`.
+  pub fn run(self: &uni, dt: f32) {
+    self.orders.drops.clear();
+    self.orders.releases.clear();
+    self.orders.asks.clear();
+    self.orders.levels.clear();
+    self.orders.op = None[StepOp];
+    self.forgetUnseen();
+    var i = 0usize;
+    while i < plants.len() { self.advance(i, dt); i = i + 1usize; }
+    self.holdSteps();
+    self.claimCopies();
+    self.dropCopies();
+    self.sendLevels();
+    self.pickOp();
+    self.fillDraws();
+  }
+
+  /// What the growing piece `part` draws. `at` is the caller's place in the search, which goes on from there: pieces asked for in
+  /// the order they were given are found at once.
+  pub fn drawOf(self: &, part: PartId, at: &uni usize) PieceDraw {
+    let n = drawn.len();
+    var i = 0usize;
+    while i < n {
+      let j = (*at + i) % n;
+      if drawn[j].part == part {
+        *at = j;
+        match drawn[j].draw {
+          case is Empty { return PieceDraw.Empty; }
+          case is Whole { return PieceDraw.Whole; }
+          case let Copy(c) { return PieceDraw.Copy(c); }
+        }
+      }
+      i = i + 1usize;
+    }
+    PieceDraw.Empty
+  }
+
+  /// Tells whether the growing piece `part` was given before the last `run`.
+  pub fn knows(self: &, part: PartId) bool {
+    var i = 0usize;
+    while i < drawn.len() {
+      if drawn[i].part == part { return true; }
+      i = i + 1usize;
+    }
+    false
+  }
+
+  /// Tells whether every growing plant is shown as its number says: its stage, its level and its level of detail.
+  pub fn settled(self: &) bool {
+    var i = 0usize;
+    while i < plants.len() {
+      let p = &plants[i];
+      i = i + 1usize;
+      // (a number on the edge between two steps is shown by either, and they look the same)
+      let atTop = isStep(p.shown) && p.level < GROWN_FULL && p.level == stageLow(p.shown) + GROWN_PER_STEP;
+      if p.shown != stageOf(p.level) && !atTop { return false; }
+      if !isStep(p.shown) { continue; }
+      if u32.from(p.h + 0.5) != p.level { return false; }
+      var k = 0usize;
+      while k < p.pieces.len() {
+        let piece = &p.pieces[k];
+        k = k + 1usize;
+        match piece.lod { case let Some(l) { if l != piece.shownLod { return false; } } case is None { return false; } }
+        let at = self.stepAt(stageStepName(piece.key, piece.shownLod, p.shown));
+        if at == steps.len() { return false; }
+        match steps[at].chunks {
+          case let Some(n) {
+            if n == 0u32 { continue; }
+            let c = self.copyAt(piece.current);
+            if c == copies.len() || copies[c].level != p.level { return false; }
+          }
+          case is None { return false; }
+        }
+      }
+    }
+    true
+  }
+
+  /// The steps, copies and plants held, for the trace and the check.
+  pub fn heldSteps(self: &) usize { steps.len() }
+  /// The copies held.
+  pub fn heldCopies(self: &) usize { copies.len() }
+
+  // Where the step `name` is in `steps`, or their number
+  fn stepAt(self: &, name: StepName) usize {
+    var i = 0usize;
+    while i < steps.len() && !sameStep(steps[i].name, name) { i = i + 1usize; }
+    i
+  }
+
+  // Where the copy `id` is in `copies`, or their number
+  fn copyAt(self: &, id: u32) usize {
+    if id == 0u32 { return copies.len(); }
+    var i = 0usize;
+    while i < copies.len() && copies[i].id != id { i = i + 1usize; }
+    i
+  }
+
+  // The chunks of the step `name`, once it has arrived
+  fn chunksOf(self: &, name: StepName) Option[u32] {
+    let i = self.stepAt(name);
+    if i == steps.len() { return None[u32]; }
+    match steps[i].chunks { case let Some(n) { return Some[u32](n); } case is None {} }
+    None[u32]
+  }
+
+  // Whether copy `id` is a copy of `name` with all its chunks
+  fn complete(self: &, id: u32, name: StepName) bool {
+    let c = self.copyAt(id);
+    if c == copies.len() || !sameStep(copies[c].name, name) { return false; }
+    match self.chunksOf(name) { case let Some(n) { return copies[c].made == n; } case is None {} }
+    false
+  }
+
+  // The plants and pieces no longer given
+  fn forgetUnseen(self: &uni) {
+    var i = 0usize;
+    while i < plants.len() {
+      if !plants[i].seen { _ = self.plants.remove(i); continue; }
+      var k = 0usize;
+      while k < plants[i].pieces.len() {
+        if !plants[i].pieces[k].seen { _ = (&uni self.plants[i]).pieces.remove(k); continue; }
+        k = k + 1usize;
+      }
+      i = i + 1usize;
+    }
+  }
+
+  // Moves plant `i` on by `dt` seconds, and changes its stage if the next one is ready
+  fn advance(self: &uni, i: usize, dt: f32) {
+    let p = &uni self.plants[i];
+    if isStep(p.shown) && !p.jump {
+      if p.lag > 0. {
+        p.lag = p.lag - p.rate * dt;
+        if p.lag <= 0. { p.lag = 0.; p.rate = 0.; }
+      } else if p.lag < 0. {
+        p.lag = p.lag + p.rate * dt;
+        if p.lag >= 0. { p.lag = 0.; p.rate = 0.; }
+      }
+      let low = f32.from(stageLow(p.shown));
+      let high = low + f32.from(GROWN_PER_STEP);
+      let h = f32.from(p.level) - p.lag;
+      p.h = if h < low { low } else if h > high { high } else { h };
+    }
+    p.desired = desiredStage(p.shown, p.level, p.h, p.jump);
+    // a jump that lands in the shown stage is there already
+    if p.jump && p.desired == p.shown {
+      p.jump = false;
+      p.lag = 0.;
+      p.rate = 0.;
+      if isStep(p.shown) { p.h = f32.from(p.level); }
+    }
+    let changing = self.changing(i);
+    if changing && self.ready(i) { self.change(i); }
+    let q = &uni self.plants[i];
+    q.next = nextStage(q.desired, q.up);
+  }
+
+  // Whether plant `i` is to change its stage or a piece's level of detail
+  fn changing(self: &, i: usize) bool {
+    let p = &plants[i];
+    if p.desired != p.shown { return true; }
+    if !isStep(p.shown) { return false; }
+    var k = 0usize;
+    while k < p.pieces.len() {
+      match p.pieces[k].lod { case let Some(l) { if l != p.pieces[k].shownLod { return true; } } case is None {} }
+      k = k + 1usize;
+    }
+    false
+  }
+
+  // The copy of `name` made ready for this piece, or 0: one it was changing to or had ready
+  fn readyCopy(self: &, piece: &HeldPiece, name: StepName) u32 {
+    if self.complete(piece.pending, name) { return piece.pending; }
+    if self.complete(piece.next, name) { return piece.next; }
+    if self.complete(piece.current, name) { return piece.current; }
+    0u32
+  }
+
+  // Whether everything of plant `i`'s desired stage is in
+  fn ready(self: &, i: usize) bool {
+    let p = &plants[i];
+    if p.desired == STAGE_NOTHING { return true; }
+    var k = 0usize;
+    while k < p.pieces.len() {
+      let piece = &p.pieces[k];
+      k = k + 1usize;
+      var lod = 0u32;
+      match piece.lod { case let Some(l) { lod = l; } case is None { return false; } }
+      if p.desired == STAGE_WHOLE {
+        if !piece.whole { return false; }
+        continue;
+      }
+      let name = stageStepName(piece.key, lod, p.desired);
+      let at = self.stepAt(name);
+      if at == steps.len() { return false; }
+      match steps[at].chunks {
+        case let Some(n) {
+          if n > 0u32 && (steps[at].uploaded < 2u32 * n || self.readyCopy(piece, name) == 0u32) { return false; }
+        }
+        case is None { return false; }
+      }
+    }
+    true
+  }
+
+  // Changes plant `i` to its desired stage: all its pieces at once
+  fn change(self: &uni, i: usize) {
+    let shown = plants[i].shown;
+    let desired = plants[i].desired;
+    let level = plants[i].level;
+    let h = changeLevel(shown, desired, level, plants[i].h, plants[i].jump);
+    var k = 0usize;
+    while k < plants[i].pieces.len() {
+      var lod = plants[i].pieces[k].shownLod;
+      match plants[i].pieces[k].lod { case let Some(l) { lod = l; } case is None {} }
+      let copy = if isStep(desired) { self.readyCopy(&plants[i].pieces[k], stageStepName(plants[i].pieces[k].key, lod, desired)) } else { 0u32 };
+      let piece = &mut self.plants[i].pieces[k];
+      piece.shownLod = lod;
+      piece.current = copy;
+      k = k + 1usize;
+    }
+    let p = &uni self.plants[i];
+    p.shown = desired;
+    p.jump = false;
+    if isStep(desired) {
+      p.h = f32.from(h);                                  // (the number itself after a jump)
+      p.lag = f32.from(level) - p.h;
+      let behind = if p.lag < 0. { 0. - p.lag } else { p.lag };
+      // a catch-up already under way keeps its pace through the steps it passes
+      p.rate = if p.lag == 0. { 0.f32 } else if behind > p.rate { behind } else { p.rate };
+    } else {
+      p.h = if desired == STAGE_WHOLE { f32.from(GROWN_FULL) } else { 0.f32 };
+      p.lag = 0.;
+      p.rate = 0.;
+    }
+    p.desired = desiredStage(p.shown, p.level, p.h, false);
+  }
+
+  // Holds the step `name`, asking for it when it is new
+  fn hold(self: &uni, name: StepName) {
+    let i = self.stepAt(name);
+    if i == steps.len() {
+      self.steps.push(HeldStep(name, zone, None[u32], 0u32, true));
+      self.orders.asks.push(StepAsk(zone, name));
+      return;
+    }
+    let s = &uni self.steps[i];
+    s.held = true;
+    // asked of a zone left behind before it came: asked again of this one
+    var waiting = false;
+    match s.chunks { case let Some(_) {} case is None { waiting = true; } }
+    if waiting && s.zone != zone {
+      self.orders.releases.push(StepAsk(s.zone, name));
+      self.orders.asks.push(StepAsk(zone, name));
+      s.zone = zone;
+    }
+  }
+
+  // Holds each plant's shown, desired and next steps, and lets the others go
+  fn holdSteps(self: &uni) {
+    var i = 0usize;
+    while i < steps.len() { (&uni self.steps[i]).held = false; i = i + 1usize; }
+    i = 0usize;
+    while i < plants.len() {
+      let shown = plants[i].shown;
+      let desired = plants[i].desired;
+      let next = plants[i].next;
+      var k = 0usize;
+      while k < plants[i].pieces.len() {
+        let key = plants[i].pieces[k].key;
+        if isStep(shown) { self.hold(stageStepName(key, plants[i].pieces[k].shownLod, shown)); }
+        var lod = None[u32];
+        match plants[i].pieces[k].lod { case let Some(l) { lod = Some[u32](l); } case is None {} }
+        match lod {
+          case let Some(l) {
+            if isStep(desired) { self.hold(stageStepName(key, l, desired)); }
+            if isStep(next) { self.hold(stageStepName(key, l, next)); }
+          }
+          case is None {}
+        }
+        k = k + 1usize;
+      }
+      i = i + 1usize;
+    }
+    i = 0usize;
+    while i < steps.len() {
+      if steps[i].held { i = i + 1usize; continue; }
+      let s = self.steps.remove(i);
+      self.orders.releases.push(StepAsk(s.zone, s.name));
+    }
+  }
+
+  // A copy of `name` for a piece that wants it at `level`: one already wanted at that level, else `prefer`, else a free
+  // complete one or a free one being made, else a new one
+  fn claim(self: &uni, name: StepName, level: u32, prefer: u32) u32 {
+    var i = 0usize;
+    while i < copies.len() {
+      if copies[i].claimed && copies[i].level == level && sameStep(copies[i].name, name) { return copies[i].id; }
+      i = i + 1usize;
+    }
+    var found = self.copyAt(prefer);
+    if found < copies.len() && (copies[found].claimed || !sameStep(copies[found].name, name)) { found = copies.len(); }
+    if found == copies.len() {
+      var best = 0u32;                             // 3 complete at the level, 2 complete, 1 being made
+      i = 0usize;
+      while i < copies.len() {
+        if !copies[i].claimed && sameStep(copies[i].name, name) {
+          let whole = self.complete(copies[i].id, name);
+          let rank = if whole && copies[i].level == level { 3u32 } else if whole { 2u32 } else { 1u32 };
+          if rank > best { best = rank; found = i; }
+        }
+        i = i + 1usize;
+      }
+    }
+    if found == copies.len() {
+      self.lastCopy = lastCopy + 1u32;
+      self.copies.push(HeldCopy(lastCopy, name, level, level, 0u32, true));
+      return lastCopy;
+    }
+    let c = &uni self.copies[found];
+    c.claimed = true;
+    c.level = level;
+    c.id
+  }
+
+  // Whether the step `name` has anything to copy (it may not have come yet)
+  fn copied(self: &, name: StepName) bool {
+    match self.chunksOf(name) { case let Some(n) { return n > 0u32; } case is None {} }
+    true
+  }
+
+  // The plants nearest first
+  fn orderPlants(self: &uni) {
+    self.nearest.clear();
+    var i = 0usize;
+    while i < plants.len() {
+      self.nearest.push(u32.from(i));
+      var k = i;
+      while k > 0usize && plants[usize.from(*nearest[k - 1usize])].distance > plants[usize.from(*nearest[k])].distance {
+        self.nearest.swap(k - 1usize, k);
+        k = k - 1usize;
+      }
+      i = i + 1usize;
+    }
+  }
+
+  // Gives every piece its copies. A piece's shown step comes first, and keeps its own copy before any other piece may take a
+  // free one: a piece that parts from those it shared with draws the old copy until its own has been made
+  fn claimCopies(self: &uni) {
+    var i = 0usize;
+    while i < copies.len() { (&uni self.copies[i]).claimed = false; i = i + 1usize; }
+    self.orderPlants();
+    // 0 and 1: the shown step (own copy first, then the rest); 2: the step changed to; 3: the step after
+    var pass = 0u32;
+    while pass < 4u32 {
+      i = 0usize;
+      while i < nearest.len() {
+        self.claimPlant(usize.from(*nearest[i]), pass);
+        i = i + 1usize;
+      }
+      pass = pass + 1u32;
+    }
+  }
+
+  fn claimPlant(self: &uni, i: usize, pass: u32) {
+    let shown = plants[i].shown;
+    let desired = plants[i].desired;
+    let next = plants[i].next;
+    let changing = self.changing(i);
+    let shownLevel = u32.from(plants[i].h + 0.5);
+    let toLevel = changeLevel(shown, desired, plants[i].level, plants[i].h, plants[i].jump);
+    let nextLevel = if next > desired { stageLow(next) } else { stageLow(next + 1i32) };
+    var k = 0usize;
+    while k < plants[i].pieces.len() {
+      let key = plants[i].pieces[k].key;
+      let shownLod = plants[i].pieces[k].shownLod;
+      let current = plants[i].pieces[k].current;
+      var lod = None[u32];
+      match plants[i].pieces[k].lod { case let Some(l) { lod = Some[u32](l); } case is None {} }
+      if pass == 0u32 {
+        var own = 0u32;
+        if isStep(shown) {
+          let name = stageStepName(key, shownLod, shown);
+          let c = self.copyAt(current);
+          if c < copies.len() && sameStep(copies[c].name, name) {
+            // another plant may have taken this level already: share that copy if it is whole
+            var same = 0u32;
+            var j = 0usize;
+            while j < copies.len() {
+              if copies[j].claimed && copies[j].level == shownLevel && sameStep(copies[j].name, name) && self.complete(copies[j].id, name) {
+                same = copies[j].id;
+                break;
+              }
+              j = j + 1usize;
+            }
+            if same != 0u32 { own = same; }
+            else if !copies[c].claimed {
+              let held = &uni self.copies[c];
+              held.claimed = true;
+              held.level = shownLevel;
+              own = current;
+            }
+          }
+        }
+        self.plants[i].pieces[k].own = own;
+      } else if pass == 1u32 {
+        if isStep(shown) {
+          let name = stageStepName(key, shownLod, shown);
+          var own = plants[i].pieces[k].own;
+          if self.copied(name) {
+            if own == 0u32 { own = self.claim(name, shownLevel, 0u32); }
+          } else { own = 0u32; }
+          self.plants[i].pieces[k].own = own;
+        } else {
+          let piece = &mut self.plants[i].pieces[k];
+          piece.own = 0u32;
+          piece.current = 0u32;
+        }
+      } else if pass == 2u32 {
+        var copy = 0u32;
+        match lod {
+          case let Some(l) {
+            if changing && isStep(desired) {
+              let name = stageStepName(key, l, desired);
+              if self.copied(name) {
+                var prefer = plants[i].pieces[k].pending;
+                let p = self.copyAt(prefer);
+                if p == copies.len() || !sameStep(copies[p].name, name) { prefer = plants[i].pieces[k].next; }
+                copy = self.claim(name, toLevel, prefer);
+              }
+            }
+          }
+          case is None {}
+        }
+        self.plants[i].pieces[k].pending = copy;
+      } else {
+        var copy = 0u32;
+        match lod {
+          case let Some(l) {
+            if isStep(next) {
+              let name = stageStepName(key, l, next);
+              if self.copied(name) { copy = self.claim(name, nextLevel, plants[i].pieces[k].next); }
+            }
+          }
+          case is None {}
+        }
+        self.plants[i].pieces[k].next = copy;
+      }
+      k = k + 1usize;
+    }
+    if pass == 1u32 && isStep(shown) { self.adopt(i); }
+  }
+
+  // Moves the pieces of plant `i` to the copies claimed for its shown step, all at once: until every one of them is whole,
+  // each draws the copy it has, which is kept
+  fn adopt(self: &uni, i: usize) {
+    let shown = plants[i].shown;
+    var whole = true;
+    var k = 0usize;
+    while k < plants[i].pieces.len() {
+      let piece = &plants[i].pieces[k];
+      if piece.own != 0u32 && !self.complete(piece.own, stageStepName(piece.key, piece.shownLod, shown)) { whole = false; }
+      k = k + 1usize;
+    }
+    k = 0usize;
+    while k < plants[i].pieces.len() {
+      let own = plants[i].pieces[k].own;
+      if whole || own == 0u32 && !self.copied(stageStepName(plants[i].pieces[k].key, plants[i].pieces[k].shownLod, shown)) {
+        self.plants[i].pieces[k].current = own;
+      } else {
+        let c = self.copyAt(plants[i].pieces[k].current);
+        if c < copies.len() { (&uni self.copies[c]).claimed = true; }
+      }
+      k = k + 1usize;
+    }
+  }
+
+  // The copies nobody claimed go
+  fn dropCopies(self: &uni) {
+    var i = 0usize;
+    while i < copies.len() {
+      if copies[i].claimed { i = i + 1usize; continue; }
+      let c = self.copies.remove(i);
+      if c.made > 0u32 { self.orders.drops.push(c.id); }
+    }
+  }
+
+  // The weights that have changed
+  fn sendLevels(self: &uni) {
+    var i = 0usize;
+    while i < copies.len() {
+      let c = &uni self.copies[i];
+      if c.made > 0u32 && c.level != c.told { self.orders.levels.push(CopyLevel(c.id, c.name, c.level)); }
+      c.told = c.level;
+      i = i + 1usize;
+    }
+  }
+
+  // Makes the next upload the copy `id` needs the frame's one, and tells whether there was one
+  fn opFor(self: &uni, id: u32) bool {
+    let c = self.copyAt(id);
+    if c == copies.len() { return false; }
+    let name = copies[c].name;
+    let at = self.stepAt(name);
+    if at == steps.len() { return false; }
+    var n = 0u32;
+    match steps[at].chunks { case let Some(count) { n = count; } case is None { return false; } }
+    let done = steps[at].uploaded;
+    if done < 2u32 * n {
+      (&uni self.steps[at]).uploaded = done + 1u32;
+      let kind = if done % 2u32 == 0u32 { STEP_OP_MESH } else { STEP_OP_SET };
+      self.orders.op = Some[StepOp](StepOp(kind, name, 0u32, done / 2u32, 0u32));
+      return true;
+    }
+    let made = copies[c].made;
+    if made < n {
+      let held = &uni self.copies[c];
+      held.made = made + 1u32;
+      held.told = held.level;
+      self.orders.op = Some[StepOp](StepOp(STEP_OP_COPY, name, held.id, made, held.level));
+      return true;
+    }
+    false
+  }
+
+  // The one upload of the frame: what a plant shows or is changing to before what is next, then the nearest plant
+  fn pickOp(self: &uni) {
+    var tier = 0u32;
+    while tier < 2u32 {
+      var i = 0usize;
+      while i < nearest.len() {
+        let at = usize.from(*nearest[i]);
+        var k = 0usize;
+        while k < plants[at].pieces.len() {
+          if tier == 0u32 {
+            if self.opFor(plants[at].pieces[k].own) { return; }
+            if self.opFor(plants[at].pieces[k].pending) { return; }
+          } else if self.opFor(plants[at].pieces[k].next) {
+            return;
+          }
+          k = k + 1usize;
+        }
+        i = i + 1usize;
+      }
+      tier = tier + 1u32;
+    }
+  }
+
+  // What each piece draws this frame
+  fn fillDraws(self: &uni) {
+    self.drawn.clear();
+    var i = 0usize;
+    while i < plants.len() {
+      let shown = plants[i].shown;
+      var k = 0usize;
+      while k < plants[i].pieces.len() {
+        let current = plants[i].pieces[k].current;
+        var draw = PieceDraw.Empty;
+        if shown == STAGE_WHOLE { draw = PieceDraw.Whole; }
+        else if current != 0u32 { draw = PieceDraw.Copy(current); }
+        self.drawn.push(DrawnPiece(plants[i].pieces[k].part, draw));
+        k = k + 1usize;
+      }
+      i = i + 1usize;
+    }
+  }
+}

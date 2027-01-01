@@ -88,6 +88,8 @@ The rows listed under Design choices are decided; the others are proposed, and a
 | Loader → Render | the mesh for a mesh key; the material and its textures for a material key | bulk (move) | |
 | Render → Loader | K dropped (eviction, device lost): re-supply if still used; memory budget left | event; state | |
 | Render → Loader | want: part P of this scene needs its level L drawn (Render sends it only when its pick changes; the Loader keeps the last one for a part Sim has not asked for yet and serves it after Sim's ask) | event | |
+| Render → Loader | a growing plant's step (a piece's key, detail level and step) is wanted; it is let go | event | |
+| Loader → Render | that step, its mesh in chunks with their displacements (none if it cannot be made) | bulk (move) | |
 | Loader → Audio | decoded samples for K | bulk (move) | |
 | Surface → Render | newest picture, with its changed rectangle (open: [Surfaces](surfaces.md)) | latest value | |
 | Render → Surface | visible or not, size on screen (open: [Surfaces](surfaces.md)) | latest value | |
