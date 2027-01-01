@@ -33,7 +33,7 @@ world day {
   part sky: skyDome(sun: sun, aerosol: 0.1, ground: 0.3), at: around(camera, rotation: world);
   part ground: box(width: 30, height: 0.2, depth: 30), material: materials.stone, at: (0, -0.1, 0);
   part post: box(width: 0.2, height: 2, depth: 0.2), material: materials.stone, at: (1, 1, 0) {
-    light lamp: pointLight(intensity: lampLevel * 40 candela, temperature: 2400 K, reach: 8 m), at: (-0.5, 0.8, 0.5);
+    light lamp: pointLight(intensity: lampLevel * 400 candela, temperature: 2400 K, reach: 8 m), at: (-0.5, 0.8, 0.5);
   }
   waypoint start, at: (0, 0, 6), facing: (0, 0.1, -1);
 }
@@ -46,24 +46,24 @@ world day {
   Check "${name}: ran and ended" ($p.ExitCode -eq 0)
   Check "${name}: the world has no problems" ([bool](Select-String -Path $out -Pattern ', 0 problems, 0 parts dropped' -Quiet))
   Check "${name}: the picture was taken" (Test-Path (Join-Path $ShotDir "$name.png"))
-  # the values the lamp was set to, in order: it starts at 0, and a lamp never set is at 0
-  @(Select-String -Path $out -Pattern 'sim: lamp: step (\d+), day\.post\.lamp at (\S+)' | ForEach-Object {
+  # the values the lamp was set to, in order (a lamp never set is at 0), left in $lamp: what is written out here is the checks
+  $script:lamp = @(Select-String -Path $out -Pattern 'sim: lamp: step (\d+), day\.post\.lamp at (\S+)' | ForEach-Object {
     [pscustomobject]@{ step = [int]$_.Matches[0].Groups[1].Value; value = [double]$_.Matches[0].Groups[2].Value } })
 }
 
 try {
-  $noon = @(Invoke-Day 'noon' '12 min')
+  Invoke-Day 'noon' '12 min'; $noon = $lamp
   Check "noon: the lamp is dark ($($noon.value -join ', '))" (-not @($noon | Where-Object { $_.value -gt 0 }).Count)
   # dusk at day 288 is hour 17.475: a minute of the clock is an hour of the day
-  $dusk = @(Invoke-Day 'dusk' '1056 s')
-  Check "dusk: the lamp is coming up ($($dusk[0].value) to $($dusk[-1].value) candela)" ($dusk.Count -gt 1 -and $dusk[0].value -gt 0 -and $dusk[-1].value -lt 40 -and $dusk[-1].value -gt $dusk[0].value)
-  $night = @(Invoke-Day 'midnight' '0 s')
-  Check "midnight: the lamp is lit at its full 40 at once ($($night[0].value) at step $($night[0].step))" ($night.Count -ge 1 -and $night[0].value -eq 40 -and $night[0].step -le 1 -and $night[-1].value -eq 40)
+  Invoke-Day 'dusk' '1056 s'; $dusk = $lamp
+  Check "dusk: the lamp is coming up ($($dusk[0].value) to $($dusk[-1].value) candela)" ($dusk.Count -gt 1 -and $dusk[0].value -gt 0 -and $dusk[-1].value -lt 400 -and $dusk[-1].value -gt $dusk[0].value)
+  Invoke-Day 'midnight' '0 s'; $night = $lamp
+  Check "midnight: the lamp is lit at its full 400 at once ($($night[0].value) at step $($night[0].step))" ($night.Count -ge 1 -and $night[0].value -eq 400 -and $night[0].step -le 1 -and $night[-1].value -eq 400)
   # dawn is hour 6.525
-  $dawn = @(Invoke-Day 'dawn' '383 s')
-  Check "dawn: the lamp is going down ($($dawn[0].value) to $($dawn[-1].value) candela)" ($dawn.Count -gt 1 -and $dawn[0].value -lt 40 -and $dawn[-1].value -gt 0 -and $dawn[-1].value -lt $dawn[0].value)
-  $cross = @(Invoke-Day 'across' '1439 s')
-  Check "across midnight: the lamp stays lit ($($cross.Count) values)" ($cross.Count -ge 1 -and -not @($cross | Where-Object { $_.value -ne 40 }).Count)
+  Invoke-Day 'dawn' '383 s'; $dawn = $lamp
+  Check "dawn: the lamp is going down ($($dawn[0].value) to $($dawn[-1].value) candela)" ($dawn.Count -gt 1 -and $dawn[0].value -lt 400 -and $dawn[-1].value -gt 0 -and $dawn[-1].value -lt $dawn[0].value)
+  Invoke-Day 'across' '1439 s'; $cross = $lamp
+  Check "across midnight: the lamp stays lit ($($cross.Count) values)" ($cross.Count -ge 1 -and -not @($cross | Where-Object { $_.value -ne 400 }).Count)
 }
 finally {
   foreach ($p in $procs) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
