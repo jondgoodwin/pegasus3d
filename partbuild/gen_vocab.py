@@ -261,6 +261,7 @@ def generate():
     out.append(f"  v.outlineList = {names.index('[outline]')}u32;")
     out.append(f"  v.materialList = {names.index('[material]')}u32;")
     out.append(f"  v.plantRow = {names.index('[plant]')}u32;")
+    out.append(f"  v.flutterRow = {names.index('[flutter]')}u32;")
     for form in ("level", "sum", "product", "pitch", "curve"):
         out.append(f"  v.{form}Row = {names.index('[' + form + ']')}u32;")
     out.append("  v.duskHour = Some[&fn(f64, f64) f64](&toolDuskHour);")

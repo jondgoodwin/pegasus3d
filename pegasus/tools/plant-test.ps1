@@ -3,6 +3,8 @@
 # name or two, and another seed does not; a second start reads them from the cache; a library of one species changes both worlds
 # that import it; a click on a plant's bark or leaf runs its handler once; a refused plant is told once, by its own name, here and
 # in worldlint; and a client of a shared world builds the meshes the server's world shows locally.
+# W745, by pictures at two moments: leaves with flutter: move, from the cache too; the trunk, a box of the leaf's own named
+# material and a tree without flutter: don't.
 #   pwsh tools\plant-test.ps1 [-Keep DIR]
 # Needs pegasus.exe, pegasusserver.exe and worldlint.exe built (release).
 param([string]$Keep = '')
@@ -93,7 +95,7 @@ $tail
 $cold = Open-World $page 'page-cold' @() 200 'page'
 Check 'the page world runs with nothing left out' ($cold.code -eq 0 -and $cold.lost -eq 0)
 $said = @($cold.out -split "`r?`n" | Where-Object { $_ -match '\.ddd:\d+:' })
-Check 'its only notice is flutter, not built yet' ($said.Count -gt 0 -and @($said | Where-Object { $_ -notmatch 'flutter' }).Count -eq 0)
+Check 'it gives no notice' ($said.Count -eq 0)
 $warm = Open-World $page 'page-warm' @() 200 'page'
 Check "a second start reads the meshes from the cache (built $($warm.built), hits $($warm.hits))" ($warm.built -eq 0 -and $warm.hits -gt 0 -and $warm.hashes -eq $cold.hashes)
 
@@ -176,6 +178,52 @@ Check 'a plant too heavy is told once, by its own name' ($lines.Count -eq 1 -and
 $lint = & $lintExe $heavy 2>&1 | Out-String
 Set-Content -Path (Join-Path $dir 'lint-heavy.txt') -Value $lint
 Check 'worldlint tells a plant too heavy once too' ((Count $lint "plant 'a' left out: .*too heavy") -eq 1 -and $lint -notmatch '#' -and $lint -match '1 part not built')
+
+# ---- flutter: pictures of one tree at two moments (no shadows, so what moves is what is drawn there)
+function Flutter-World($name, $flutter) {
+  Save "$name.ddd" (@"
+world w {
+$materials
+  species s: tree(height: 3 m, bareTrunk: 0.4, bark: materials.bark,
+    leaves: leaf(shape: [(0, 0), (3 cm, 4 cm), (0, 10 cm)], length: 12 cm, $flutter material: materials.leaf));
+  part a: plant(species: s, seed: 3);
+  part crate: box(width: 0.6 m, height: 0.6 m, depth: 0.6 m), material: materials.leaf, at: (20 m, 0.5 m, 0);
+  part floor: box(width: 60 m, height: 0.1 m, depth: 40 m), material: materials.white, at: (0, -0.1 m, 0);
+  light sun: sunLight(direction: (0.4, 1, 0.6), color: color(1, 0.96, 0.9), lux: 20000 lux);
+  waypoint start, at: (0, 1.6 m, 8 m), facing: (0, 0, -1);
+}
+"@)
+}
+# The picture of `$world` from `$view` after step `$step`, with the cache `$cache`
+function Shot($world, $name, $view, $step, $cache) {
+  $file = Join-Path $dir "$name.bmp"
+  $r = Open-World $world $name @('--shot', $file, '--shot-size', '1280x720', '--shot-view', $view, '--shot-after', "$step") 0 $cache
+  [pscustomobject]@{ file = $file; run = $r }
+}
+function Moved($one, $two) {
+  $said = python -I (Join-Path $here 'shotdiff.py') $one.file $two.file --tol 8
+  if ($said -match 'differing=(\d+)') { [int]$Matches[1] } else { -1 }
+}
+$tree = '0,180,550,0,170,0,45'
+$trunk = '0,60,150,0,60,0,40'
+$crate = '2000,80,220,2000,50,0,45'
+$flut = Flutter-World 'flutter' 'flutter: 20 deg,'
+$stillWorld = Flutter-World 'flutter-none' ''
+$t1 = Shot $flut 'tree-1' $tree 120 'flutter'
+$t2 = Shot $flut 'tree-2' $tree 147 'flutter'
+$moved = Moved $t1 $t2
+Check "with flutter: the leaves move between two moments ($moved pixels)" ($t1.run.code -eq 0 -and $moved -gt 2000)
+$n1 = Shot $stillWorld 'none-1' $tree 120 'flutter-none'
+$n2 = Shot $stillWorld 'none-2' $tree 147 'flutter-none'
+# (the second moment was drawn from the cache: it still differs from the tree whose leaves are still)
+$moved = Moved $t2 $n2
+Check "and they still do from the cache (built $($t2.run.built), hits $($t2.run.hits), $moved pixels from the still tree)" ($t2.run.built -eq 0 -and $t2.run.hits -gt 0 -and $moved -gt 2000)
+$moved = Moved $n1 $n2
+Check "left out, the two are the same ($moved pixels)" ($moved -eq 0)
+$moved = Moved (Shot $flut 'trunk-1' $trunk 120 'flutter') (Shot $flut 'trunk-2' $trunk 147 'flutter')
+Check "the trunk doesn't move ($moved pixels)" ($moved -eq 0)
+$moved = Moved (Shot $flut 'crate-1' $crate 120 'flutter') (Shot $flut 'crate-2' $crate 147 'flutter')
+Check "a box of the leaf's named material doesn't move ($moved pixels)" ($moved -eq 0)
 
 # ---- a shared world: the client builds what the server's world shows locally
 $shared = Small 'shared' "  part a: plant(species: s, seed: 3);`n  part b: plant(species: s, seed: 4), at: (4, 0, 0);"
