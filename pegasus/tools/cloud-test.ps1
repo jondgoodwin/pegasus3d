@@ -60,10 +60,10 @@ foreach ($k in '20', 'zenith') {
 $env:PEGASUS_BROWSER_FILE = "$Out\person-own.txt"
 Remove-Item $env:PEGASUS_BROWSER_FILE -ErrorAction SilentlyContinue
 $own = @{ '20' = '0,160,0,0,3580,-9397,70'; 'zenith' = '0,160,0,0,10160,-1,70' }
-function TakeWorld($name, $world, $v) {
+function TakeWorld($name, $world, $v, $after = 30) {
   $file = "$Out\$name.png"
   Remove-Item $file -ErrorAction SilentlyContinue
-  & pwsh -NoProfile -File $lr -LrBuild -LrLane $Lane -LrCores 2 $exe --no-audio --world "$root\tools\fixtures\$world.ddd" --shot $file --shot-view $v --shot-after 30 | Out-Null
+  & pwsh -NoProfile -File $lr -LrBuild -LrLane $Lane -LrCores 2 $exe --no-audio --world "$root\tools\fixtures\$world.ddd" --shot $file --shot-view $v --shot-after $after | Out-Null
   if (-not (Test-Path $file)) { throw "no picture $file" }
   $file
 }
@@ -86,6 +86,32 @@ foreach ($w in 'clouds-turned', 'clouds-four') {
     Write-Output "$w ${k}: differs from clouds-two in $n of $total pixels"
     if ($n -lt $total / 50) { Write-Output "FAIL $w ${k}: the same picture as two unturned layers"; $ok = $false }
   }
+}
+# drift: 1800 steps (30 s) on, the drifting world's picture has moved; the still one's has not
+foreach ($k in '20', 'zenith') {
+  $a = TakeWorld "clouds-drift-$k" 'clouds-drift' $own[$k]
+  $b = TakeWorld "clouds-drift-$k-later" 'clouds-drift' $own[$k] 1830
+  $n, $total = Differ $a $b 2
+  Write-Output "drift ${k}: 30 s later differs in $n of $total pixels by more than 2 levels"
+  if ($n -lt $total / 50) { Write-Output "FAIL drift ${k}: did not move"; $ok = $false }
+  $c = TakeWorld "clouds-two-$k-later" 'clouds-two' $own[$k] 1830
+  $n, $total = Differ "$Out\clouds-two-$k.png" $c 2
+  Write-Output "still ${k}: 30 s later differs in $n of $total pixels by more than 2 levels"
+  if ($n -gt $total / 1000) { Write-Output "FAIL still ${k}: moved without a drift"; $ok = $false }
+}
+# three layers (big and small cumulus under cirrus drawn out five times): a picture to look at, unlike the two-layer one
+$p = TakeWorld 'clouds-three-20' 'clouds-three' $own['20']
+$n, $total = Differ "$Out\clouds-two-20.png" $p
+Write-Output "clouds-three 20: differs from clouds-two in $n of $total pixels"
+if ($n -lt $total / 50) { Write-Output "FAIL clouds-three: the same picture as two layers"; $ok = $false }
+# a full cover: red and opaque, so any clear sky above the horizon shows (rows 110 to 430 of the view up are over 8 degrees, above the
+# horizon's fade; the whole scene looking at the zenith)
+foreach ($k in '20', 'zenith') {
+  $p = TakeWorld "clouds-full-$k" 'clouds-full' $own[$k]
+  $last = if ($k -eq '20') { 430 } else { 620 }
+  $o = & python -I "$PSScriptRoot\shotred.py" $p 110 $last
+  Write-Output "full cover ${k}: $o (rows 110-$last)"
+  if ($o -notmatch '^notred=0 ') { Write-Output "FAIL full cover ${k}: clear sky"; $ok = $false }
 }
 if ($ok) { Write-Output "cloud-test: ok" }
 exit $(if ($ok) { 0 } else { 1 })
