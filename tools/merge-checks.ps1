@@ -209,6 +209,7 @@ $group = @(foreach ($l in @(if ($picks) { $picks.Libs })) {
 # 1. builds (the build scripts' own settings; congo's exit code is the step's; no hub refresh). An up-to-date program is only checked.
 $checks = if ($picks) { $picks.Checks } else { 'pegasus', 'server' }
 $build = if ($picks) { $picks.Build } else { 'pegasus', 'server', 'accountservice' }
+. "$PSScriptRoot\waitmemory.ps1"
 function New-PegasusBuild { New-Step 'build-pegasus' $congo $py @($congo, 'build', '--release') "$tree\pegasus" }
 function Add-Loader { if (Test-Path $xrLoader) { Copy-Item $xrLoader "$tree\pegasus\build\release\" -Force } }   # beside the exe, as pegasus\build.ps1 does
 # the guide browser's two C shims are built by hand (cef\build-shim.ps1, shim\build-shim.ps1) and not kept in git: a fresh worktree
@@ -231,6 +232,7 @@ if ('guide' -in $build -and (-not $env:GUIDE_EXE -or ($picks -and $picks.Tests.C
 if ('accountservice' -in $build) { $group += New-Step 'build-accountservice' $congo $py @($congo, 'build') "$tree\accountservice" }     # debug: signin-test starts build\debug\accountservice.exe
 # When more than one builds at once, Pegasus's build, the longest, starts first.
 if ($buildsAtOnce -gt 1) { $group = @($group | Where-Object Name -eq 'build-pegasus') + @($group | Where-Object Name -ne 'build-pegasus') }
+if ('pegasus' -in $build) { Wait-PegasusMemory }
 if ($group) { Wait-Steps $group $buildsAtOnce }
 if ('pegasus' -in $build) { Add-Loader }
 if ('server' -in $build -and (Test-Path $srvExe)) { Copy-Item $srvExe "$tree\pegasusserver\build\release\pegasus-server.exe" -Force }
@@ -253,6 +255,7 @@ if ($picks) {
   # them; without one the installed program stands there for this run (congo always links anew, so it never takes it for its own).
   $placed = @()
   function Build-Instead {
+    Wait-PegasusMemory
     Wait-Steps @(New-PegasusBuild) 1
     Add-Loader
     $script:borrow = $false; $script:placed = @()
