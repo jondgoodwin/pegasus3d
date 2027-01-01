@@ -1057,7 +1057,7 @@ fn unitDim(unit: u32) Ty {
   if unit == N_LUX { return Ty.Illuminance; }
   if unit == N_CANDELA { return Ty.Intensity; }
   if unit == N_NITS { return Ty.Luminance; }
-  if unit == N_S || unit == N_MS || unit == N_MIN { return Ty.Duration; }
+  if unitSeconds(unit) > 0. { return Ty.Duration; }
   if unit == N_PX { return Ty.PixelLength; }
   if unit == N_K { return Ty.Temperature; }
   if unit == N_PER_M { return Ty.PerLength; }
@@ -1139,10 +1139,25 @@ fn dimOver(a: u8, b: u8) u8 {
   DIM_ANY
 }
 
-fn unitScale(unit: u32) f64 {
-  if unit == N_CM { return 0.01; }
-  if unit == N_MM || unit == N_MS { return 0.001; }
+// The units of time: how many seconds of the world's clock one is, 0 for a unit that is none (W746: a day is 24 of its
+// hours, and has nothing to do with a world's own day and night). `day` and `hour` are units only after a number
+fn unitSeconds(unit: u32) f64 {
+  if unit == N_S { return 1.; }
+  if unit == N_MS { return 0.001; }
   if unit == N_MIN { return 60.; }
+  if unit == N_HOUR || unit == N_HOURS { return 3600.; }
+  if unit == N_DAY || unit == N_DAYS { return 86400.; }
+  0.
+}
+
+// W746: one unit's word for both: `days` is `day`, so `1 day + 2 days` adds as `1 s + 2 s` does
+fn unitWord(unit: u32) u32 { if unit == N_DAYS { N_DAY } else if unit == N_HOURS { N_HOUR } else { unit } }
+
+fn unitScale(unit: u32) f64 {
+  let seconds = unitSeconds(unit);
+  if seconds > 0. { return seconds; }
+  if unit == N_CM { return 0.01; }
+  if unit == N_MM { return 0.001; }
   if unit == N_DEG || unit == N_DEGSIGN || unit == N_DEG_S { return 3.14159265358979323846 / 180.; }
   1.
 }
@@ -5958,8 +5973,39 @@ struct Checker {
     match part { case let Some(s) { self.fieldNamed(s, *names[n - 1usize]) } case is None { None } }
   }
 
+  // W746: is the expression a duration, as far as its text shows: a written one, `since`, a field or a handler's parameter of
+  // type `duration`, a sum or difference of durations, a duration scaled by a plain number, or an `if` that gives one either way
+  fn isDuration(self: &uni, e: &Expr, scope: usize) bool {
+    match e {
+      case let Number(n) { unitDim(n.unit) == Ty.Duration }
+      case let Call(c) { c.callee.len() == 1usize && *c.callee[0] == N_SINCE }
+      case let Path(p) {
+        if p.names.len() == 1usize {
+          match argNamed(self, *p.names[0]) { case let Some(i) { return self.args[i].ty == Ty.Duration; } case is None {} }
+        }
+        match self.fieldAt(&p.names, p.at, scope) { case let Some(f) { self.fields[f].ty == Ty.Duration } case is None { false } }
+      }
+      case let If(i) { self.isDuration(&i.parts[1], scope) && self.isDuration(&i.parts[2], scope) }
+      case let Binary(b) {
+        if b.op == '+' || b.op == '-' { return self.isDuration(&b.operands[0], scope) && self.isDuration(&b.operands[1], scope); }
+        if b.op == '*' {
+          return (self.isDuration(&b.operands[0], scope) && self.plainNumber(&b.operands[1], scope))
+            || (self.isDuration(&b.operands[1], scope) && self.plainNumber(&b.operands[0], scope));
+        }
+        b.op == '/' && self.isDuration(&b.operands[0], scope) && self.plainNumber(&b.operands[1], scope)
+      }
+      else { false }
+    }
+  }
+
+  // W746: is `a op b` a duration over a duration, which is a plain number?
+  fn isDurationQuotient(self: &uni, op: u8, a: &Expr, b: &Expr, scope: usize) bool {
+    op == '/' && self.isDuration(a, scope) && self.isDuration(b, scope)
+  }
+
   // Is the expression a plain number: a written one, the clock `now(world)`, a field or a handler's parameter of type `number`,
-  // or a sum, difference, product or quotient of these? What is wrong with it is told by 'calc', which reads it after
+  // a duration over a duration, or a sum, difference, product or quotient of these? What is wrong with it is told by 'calc',
+  // which reads it after
   fn plainNumber(self: &uni, e: &Expr, scope: usize) bool {
     match e {
       case let Number(n) { n.unit == N_NONE }
@@ -5972,6 +6018,7 @@ struct Checker {
       }
       case let Binary(b) {
         if self.isClockTime(e, scope) { return true; }      // W741: `now(world) + 7 min` is a number, as `now(world)` is
+        if self.isDurationQuotient(b.op, &b.operands[0], &b.operands[1], scope) { return true; }
         (b.op == '+' || b.op == '-' || b.op == '*' || b.op == '/')
           && self.plainNumber(&b.operands[0], scope) && self.plainNumber(&b.operands[1], scope)
       }
@@ -6124,6 +6171,19 @@ struct Checker {
         if b.op != '+' && b.op != '-' && b.op != '*' && b.op != '/' {
           self.fail(b.at, "a formula adds, subtracts, multiplies, divides or compares, for now", "", "");
           return None;
+        }
+        // W746: a duration over a duration is a plain number: both sides are read as seconds
+        if want == Ty.Pure && self.isDurationQuotient(b.op, &b.operands[0], &b.operands[1], scope) {
+          var parts = List[Calc]();
+          var i = 0usize;
+          while i < 2usize {
+            match self.calc(&b.operands[i], Ty.Duration, scope, reads, uses) {
+              case let Some(c) { parts.push(c); }
+              case is None { return None; }
+            }
+            i = i + 1usize;
+          }
+          return Some[Calc](Calc.Arith(b.op, parts));
         }
         // W741: `now(world)` with a duration added or taken away is the clock in seconds, wherever `now(world)` is taken
         if want == Ty.Pure && self.isClockTime(e, scope) {
@@ -6686,6 +6746,7 @@ struct Checker {
       case let Binary(b) {
         if isTestOp(b.op) { return Some[Ty](Ty.Truth); }
         if self.isClockTime(e, scope) { return Some[Ty](Ty.Pure); }      // W741: not the duration beside it
+        if self.isDurationQuotient(b.op, &b.operands[0], &b.operands[1], scope) { return Some[Ty](Ty.Pure); }
         let l = self.kindOf(&b.operands[0], scope);
         let r = self.kindOf(&b.operands[1], scope);
         let a = match l { case let Some(t) { t } case is None { return r; } };
@@ -7886,9 +7947,9 @@ struct Checker {
   fn stepExpr(self: &uni, e: &Expr, sc: &uni FnScope) Option[FnExpr] {
     match e {
       case let Number(n) {
-        if n.unit != N_NONE && n.unit != N_M && n.unit != N_CM && n.unit != N_MM && n.unit != N_S && n.unit != N_MS && n.unit != N_MIN
+        if n.unit != N_NONE && n.unit != N_M && n.unit != N_CM && n.unit != N_MM && unitDim(n.unit) != Ty.Duration
           && n.unit != N_DEG && n.unit != N_DEGSIGN && n.unit != N_RAD && n.unit != N_HZ {
-          self.fail(n.at, "a number in a function is plain, or in m, cm, mm, s, ms, min, deg, rad or Hz, for now", "", "");
+          self.fail(n.at, "a number in a function is plain, or in m, cm, mm, s, ms, min, hours, days, deg, rad or Hz, for now", "", "");
           return None;
         }
         var x = sx(SX_NUM, ST_NUM);
@@ -9824,7 +9885,7 @@ fn calcsHold(parts: &List[Calc], since: bool) bool {
 // W605: the clock, a number in seconds, or a `since`
 fn durationOrClock(e: &Expr) bool {
   match e {
-    case let Number(n) { n.unit == N_S || n.unit == N_MS || n.unit == N_MIN }
+    case let Number(n) { unitDim(n.unit) == Ty.Duration }
     case let Call(c) { isClock(e) || (c.callee.len() == 1usize && *c.callee[0] == N_SINCE) }
     else { false }
   }
