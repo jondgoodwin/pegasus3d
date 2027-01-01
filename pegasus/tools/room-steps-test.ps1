@@ -57,7 +57,6 @@ function Test-Run($r, $say) {
 # open or never begun at some place the picture spends its time), and tools\frametimes.py reads them
 function Test-Times {
   $log = Join-Path $out 'run.log'
-  $bad = @()
   function Check($what, $ok) { Write-Host ("{0} {1}" -f $(if ($ok) { 'ok  ' } else { 'FAIL' }), $what); if (-not $ok) { $script:timesBad += $what } }
   $script:timesBad = @()
   $lines = @(Select-String -Path $log -Pattern 'frame \d+: times over' | ForEach-Object { $_.Line })
