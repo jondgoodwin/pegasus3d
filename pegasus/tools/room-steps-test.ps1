@@ -1,5 +1,6 @@
-# Covers: pegasus/src/renderactor.cone, pegasus/src/playeractor.cone, pegasus/src/xrsim.cone, pegasuscore/src/walker.cone, pegasuscore/src/simactor.cone, pegasus/tools/drive/room-steps.xrsim, pegasus/tools/fixtures/room-steps.ddd
+# Covers: pegasus/src/renderactor.cone, pegasus/src/playeractor.cone, pegasus/src/xrsim.cone, pegasuscore/src/walker.cone, pegasuscore/src/simactor.cone, pegasus/tools/drive/room-steps.xrsim, pegasus/tools/fixtures/room-steps.ddd, pegasus/src/frametimes.cone, tools/frametimes.py
 # Real steps move the person, with no headset (PEGASUS_XR_SIM, `realstep`): the eye drawn goes through Render, Player and Sim.
+# The main run also says where its pictures' time went (PEGASUS_FRAME_TIMES, W771), and those lines are checked.
 # Usage: pwsh -NoProfile -File tools\room-steps-test.ps1 [-Mutants]   (exit 0 = ok)
 # -Mutants adds two runs that must FAIL: room-not-sent (the steps are drawn and never asked of the body, so the eyes pass the wall) and
 # room-not-walked (the body refuses them all). A merge does not run them: whoever changes this test runs it once with -Mutants.
@@ -52,8 +53,30 @@ function Test-Run($r, $say) {
   $script:bad
 }
 
+# W771: the main run's times lines: each stage's figure in the longest picture adds up to that picture (so none was left
+# open or never begun at some place the picture spends its time), and tools\frametimes.py reads them
+function Test-Times {
+  $log = Join-Path $out 'run.log'
+  function Check($what, $ok) { Write-Host ("{0} {1}" -f $(if ($ok) { 'ok  ' } else { 'FAIL' }), $what); if (-not $ok) { $script:timesBad += $what } }
+  $script:timesBad = @()
+  $lines = @(Select-String -Path $log -Pattern 'frame \d+: times over' | ForEach-Object { $_.Line })
+  Check "a times line is printed ($($lines.Count))" ($lines.Count -ge 1)
+  foreach ($line in $lines) {
+    if ($line -notmatch 'picture [\d.]+/([\d.]+); .*; cpu: (.*?); card: ') { Check "a times line reads: $line" $false; continue }
+    $longest = [double]$Matches[1]
+    $figures = @($Matches[2] -split ', ' | ForEach-Object { [double]($_ -replace '^.*/', '') })
+    $sum = ($figures | Measure-Object -Sum).Sum
+    Check "the longest picture's stages add up to it ($sum of $longest ms)" ([math]::Abs($sum - $longest) -le 0.1 * $figures.Count)
+  }
+  $said = (python (Join-Path $pg '..\tools\frametimes.py') $log) -join "`n"
+  Check 'tools\frametimes.py reads the log and names card wait' ($LASTEXITCODE -eq 0 -and $said -match 'card wait')
+  $script:timesBad
+}
+
+$env:PEGASUS_FRAME_TIMES = '1'
 $r = Read-Run 'run' ''
-$bad = @(Test-Run $r $true)
+Remove-Item Env:PEGASUS_FRAME_TIMES
+$bad = @(Test-Run $r $true) + @(Test-Times)
 $script:fail = $bad.Count
 if ($Mutants) {
   foreach ($m in 'room-not-sent', 'room-not-walked') {

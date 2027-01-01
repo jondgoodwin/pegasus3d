@@ -1,0 +1,596 @@
+// Where each picture's time goes (W771), so that what to make faster is chosen from numbers. Every 90 pictures one line says
+// it: in pegasus-xr.log in the headset (while the session is FOCUSED), and in a window only when PEGASUS_FRAME_TIMES is set,
+// printed as `render: <seconds> frame N: times ...`. A headless run and a --shot say nothing. tools\frametimes.py reads them.
+//
+//   frame N: times over 90 pictures, ms median/longest: picture 61.2/140.3; missed 296 periods of 13.9 ms; cpu: between
+//   1.2/0.9, ..., not timed 0.3/0.4; card: plants 0.0/0.0, left eye 5.1/7.0, right eye 4.0/6.2; busy: cores 63%,
+//   pegasus 9%; at zone 0 feet (1.000, 0.000, 2.000)
+//
+// N is Render's frame number of the last of the 90. The first figure of each pair is the median of the 90; the second is its
+// value IN THE LONGEST PICTURE, not its own largest, so the second figures of the `cpu:` stages add up to that picture. A
+// picture runs from the start of `prepare` to the next start of `prepare`. Missed periods are, for each picture,
+// round(dt / period) - 1 when that is over 0: in the headset dt is the step from the last display time, in a window the
+// picture's own time against 1/72 s. A picture the headset's session is not FOCUSED for is thrown away.
+//
+// THE PROCESSOR'S STAGES, in the order they happen (a stage entered twice adds up):
+//   between     from the end of `finish` to the next `prepare`: the loop's sleep, Render's other messages, `sendWants`,
+//               `keepPipelines`
+//   wait        headset: the runtime's events and frame wait, the hands and eyes. Window: the wait for the screen's picture
+//   card wait   waiting for the card to free a frame; in a window also for the card to be idle, which dropping the window's
+//               read-back buffer does at each picture's end
+//   upload      meshes, materials, texture sets
+//   state       the snapshots blended, the head pose read, arrivals and crossings noted
+//   look        the world's light, sky and camera, particles, clouds
+//   choose      what is drawn: levels picked, plants grown, parts chosen, glows, the shadows' reach
+//   list        the rest of the draw list: sky, cards, marker, panels, hands and beams, the inspector
+//   eye image   the runtime's wait for a picture to draw into, both eyes
+//   left eye    recording the left eye (in a window, the one picture). With one set of the sun's shadows for both eyes,
+//               the shadows are recorded here
+//   right eye   the same, the right eye
+//   submit      the eyes' (or the window's) commands given to the card
+//   mirror      the left eye copied to the laptop's window and presented
+//   end         the eye's image given back and the frame ended (window: present)
+//   log         the headset's log lines (this one too), the ray and the drawn frame published
+//   not timed   the picture's time less the sum of the stages
+//
+// THE CARD'S STAGES are `plants` (a growing plant's compute), `left eye` and `right eye` (in a window `left eye` only, the
+// picture): two timestamps of this file's own round each, read without waiting once the card has finished the frame. A
+// stage that records nothing is 0; one not read back is left out of the median, and `-` in the longest picture. NOT covered:
+// the card's copying of uploads, the mirror's copy, and what render submits by itself (the view surfaces' pictures, such
+// as a mirror's). The sun's and lamps' shadows are inside the eye that draws them.
+//
+// `busy` is the share of all processor time since the line before that was not idle, and this program's share of the same
+// (Windows only; the first line says `not known`). The card's use by other programs is not in it.
+//
+// PEGASUS_MUTANT=frame-times-untimed-zero (`not timed` always 0) must fail `checkFrameTimes`.
+
+const FT_BETWEEN = 0usize;
+const FT_WAIT = 1usize;
+const FT_CARD_WAIT = 2usize;
+const FT_UPLOAD = 3usize;
+const FT_STATE = 4usize;
+const FT_LOOK = 5usize;
+const FT_CHOOSE = 6usize;
+const FT_LIST = 7usize;
+const FT_EYE_IMAGE = 8usize;
+const FT_LEFT_EYE = 9usize;
+const FT_RIGHT_EYE = 10usize;
+const FT_SUBMIT = 11usize;
+const FT_MIRROR = 12usize;
+const FT_END = 13usize;
+const FT_LOG = 14usize;
+const FT_STAGES = 15usize;
+
+const FT_CARD_PLANTS = 0usize;
+const FT_CARD_LEFT = 1usize;           // the right eye's is the next
+const FT_CARDS = 3usize;
+
+// A summary's columns: the picture, the processor's stages, `not timed`, the card's stages
+const FT_COL_PICTURE = 0usize;
+const FT_COL_STAGE = 1usize;
+const FT_COL_UNTIMED = 16usize;
+const FT_COL_CARD = 17usize;
+const FT_COLUMNS = 20usize;
+
+const FT_BLOCK = 90usize;              // the pictures a line is of
+const FT_LATE = 4u32;                  // the pictures after a block's last before its line is written: their card times are in
+const FT_ROWS = 96usize;               // the pictures kept: a block and those that follow before its line
+const FT_SLOTS = 8usize;               // the pictures whose card timestamps can be waiting to be read
+const FT_NOT_READ: f32 = -1.;          // a card stage recorded and not read back
+
+// One picture
+struct FtRow {
+  frame: u64;
+  totalNs: u64;
+  cpu: Array[u64, 15];
+  card: Array[f32, 3];                 // milliseconds
+  missed: u64;
+  periodNs: u64;
+  zone: u32;
+  feet: Vec3;
+}
+
+fn ftBlankRow(frame: u64) FtRow {
+  FtRow(frame, 0u64, Array[u64, 15]() <- fill 0u64, Array[f32, 3]() <- fill 0f32, 0u64, 0u64, 0u32, Vec3(0., 0., 0.))
+}
+
+// One picture's card timestamps on their way back
+struct FtSlot {
+  frame: u64;                          // the picture they are of
+  row: usize;                          // where it is kept, if it is
+  tags: Array[u64, 3];                 // the device's frame each stage was submitted in
+  written: u32;                        // a bit for each stage recorded
+  pending: u32;                        // ... and for each submitted and not yet read
+}
+
+// What a block's line says
+struct FtSummary {
+  frame: u64;
+  pictures: usize;
+  median: Array[f32, 20];              // milliseconds, by column; FT_NOT_READ: no picture's was read
+  longest: Array[f32, 20];             // ... and in the longest picture
+  missed: u64;
+  periodNs: u64;
+  zone: u32;
+  feet: Vec3;
+}
+
+// How busy the machine was since the line before, in percent
+struct FtBusy {
+  known: bool;
+  cores: u32;
+  pegasus: u32;
+}
+
+// The collector: a field of Render's, off until the first picture drawn on a GPU says where its lines go
+struct FrameTimes {
+  rows: List[FtRow];                   // a ring of FT_ROWS, filled once
+  slots: List[FtSlot];                 // FT_SLOTS of them, filled once
+  queries: QuerySet;
+  resolved: Buffer;
+  readback: Buffer;
+  open: FtRow;                         // the picture now open
+  begunNs: Array[u64, 15];             // when each open stage began (0: not open)
+  busyTimes: Array[u64, 3];            // idle, all processor time and this program's, at the line before
+  on: bool = false;
+  decided: bool = false;
+  headset: bool = false;
+  block: usize = FT_BLOCK;
+  startNs: u64 = 0u64;                 // when the open picture began (0: none is open)
+  discarded: bool = false;             // it is to be thrown away
+  shownNs: i64 = 0i64;                 // the last display time (headset; 0: none to step from)
+  count: u64 = 0u64;                   // pictures kept
+  blockFirst: u64 = 0u64;              // the first picture of the block being filled
+  lineFirst: u64 = 0u64;               // the first picture of the block whose line is to come
+  lineWait: u32 = 0u32;                // pictures still to close before it (0: none is to come)
+  lineDue: bool = false;
+  cardMade: bool = false;
+  busyKnown: bool = false;
+  untimedZero: bool = false;           // the mutant
+
+  pub fn off() FrameTimes {
+    FrameTimes(List[FtRow](), List[FtSlot](), QuerySet.none(), Buffer.none(), Buffer.none(), ftBlankRow(0u64),
+      Array[u64, 15]() <- fill 0u64, Array[u64, 3]() <- fill 0u64)
+  }
+
+  // Turned on, its storage made once: lines of `block` pictures, for the headset's log or printed
+  fn turnOn(self: &uni, headset: bool, block: usize) {
+    on = true;
+    decided = true;
+    self.headset = headset;
+    self.block = block;
+    untimedZero = mutantIs("frame-times-untimed-zero");
+    rows = List[FtRow].withCapacity(FT_ROWS);
+    while rows.len() < FT_ROWS { self.rows.push(ftBlankRow(0u64)); }
+    slots = List[FtSlot].withCapacity(FT_SLOTS);
+    while slots.len() < FT_SLOTS { self.slots.push(FtSlot(0u64, 0usize, Array[u64, 3]() <- fill 0u64, 0u32, 0u32)); }
+  }
+
+  // The first picture on a GPU: the headset's log, or a window's standard output when PEGASUS_FRAME_TIMES asks, else nothing
+  fn decide(self: &uni, xr: bool, window: bool) {
+    if decided { return; }
+    decided = true;
+    if xr || (window && (libc.getenv("PEGASUS_FRAME_TIMES") as usize) != 0usize) { self.turnOn(xr, FT_BLOCK); }
+  }
+
+  // ---- The arithmetic, on numbers alone ----
+
+  // A picture begins at `nowNs`: the one open is closed
+  fn startAt(self: &uni, frame: u64, nowNs: u64) {
+    if !on { return; }
+    if startNs != 0u64 { self.closeAt(nowNs); }
+    startNs = nowNs;
+    discarded = false;
+    open = ftBlankRow(frame);
+    var k = 0usize;
+    while k < FT_STAGES { begunNs[k] = 0u64; k = k + 1usize; }
+  }
+
+  fn closeAt(self: &uni, nowNs: u64) {
+    self.endAt(FT_BETWEEN, nowNs);
+    if lineWait > 0u32 {
+      lineWait = lineWait - 1u32;
+      if lineWait == 0u32 { lineDue = true; }
+    }
+    if discarded { return; }
+    open.totalNs = nowNs - startNs;
+    if !headset {
+      open.periodNs = 1000000000u64 / HEADLESS_HZ;
+      open.missed = missedPeriods(open.totalNs, open.periodNs);
+    }
+    self.rows[usize.from(count % u64.from(FT_ROWS))] = open;
+    count = count + 1u64;
+    if count - blockFirst >= u64.from(block) {
+      lineFirst = blockFirst;
+      blockFirst = count;
+      lineWait = FT_LATE;
+    }
+  }
+
+  fn beginAt(self: &uni, stage: usize, nowNs: u64) {
+    if on { begunNs[stage] = nowNs; }
+  }
+
+  // A stage not begun adds nothing: its time shows in `not timed`
+  fn endAt(self: &uni, stage: usize, nowNs: u64) {
+    if !on || begunNs[stage] == 0u64 { return; }
+    open.cpu[stage] = open.cpu[stage] + (nowNs - begunNs[stage]);
+    begunNs[stage] = 0u64;
+  }
+
+  // The headset: the open picture is shown at `displayNs`
+  fn shown(self: &uni, displayNs: i64, periodNs: i64) {
+    if !on { return; }
+    open.periodNs = u64.from(periodNs);
+    if shownNs != 0i64 && displayNs > shownNs { open.missed = missedPeriods(u64.from(displayNs - shownNs), open.periodNs); }
+    shownNs = displayNs;
+  }
+
+  // The open picture is not counted, and the next display time steps from none
+  fn discard(self: &uni) {
+    discarded = true;
+    shownNs = 0i64;
+  }
+
+  fn place(self: &uni, zone: u32, feet: Vec3) {
+    open.zone = zone;
+    open.feet = feet;
+  }
+
+  // The block whose line is due, once
+  fn takeDue(self: &uni) Option[FtSummary] {
+    if !lineDue { return None[FtSummary]; }
+    lineDue = false;
+    Some[FtSummary](self.summary(lineFirst, block))
+  }
+
+  // One column of one picture, in milliseconds
+  fn value(self: &, row: &FtRow, column: usize) f32 {
+    if column == FT_COL_PICTURE { return ftMsOf(row.totalNs); }
+    if column >= FT_COL_CARD { return row.card[column - FT_COL_CARD]; }
+    if column < FT_COL_UNTIMED { return ftMsOf(row.cpu[column - FT_COL_STAGE]); }
+    var timed = 0u64;
+    var k = 0usize;
+    while k < FT_STAGES { timed = timed + row.cpu[k]; k = k + 1usize; }
+    if untimedZero || timed >= row.totalNs { return 0.; }
+    ftMsOf(row.totalNs - timed)
+  }
+
+  // The `n` pictures from the `first` kept
+  fn summary(self: &, first: u64, n: usize) FtSummary {
+    var s = FtSummary(0u64, n, Array[f32, 20]() <- fill 0f32, Array[f32, 20]() <- fill 0f32, 0u64, 0u64, 0u32, Vec3(0., 0., 0.));
+    var longest = 0usize;
+    var longestNs = 0u64;
+    var i = 0usize;
+    while i < n {
+      let at = usize.from((first + u64.from(i)) % u64.from(FT_ROWS));
+      s.missed = s.missed + rows[at].missed;
+      if rows[at].totalNs >= longestNs { longest = at; longestNs = rows[at].totalNs; }
+      i = i + 1usize;
+    }
+    let last = &rows[usize.from((first + u64.from(n) - 1u64) % u64.from(FT_ROWS))];
+    s.frame = last.frame;
+    s.periodNs = last.periodNs;
+    s.zone = last.zone;
+    s.feet = last.feet;
+    var sorted = Array[f32, 96]() <- fill 0f32;
+    var column = 0usize;
+    while column < FT_COLUMNS {
+      var known = 0usize;
+      i = 0usize;
+      while i < n {
+        let v = self.value(&rows[usize.from((first + u64.from(i)) % u64.from(FT_ROWS))], column);
+        if v >= 0. {
+          var k = known;
+          while k > 0usize && sorted[k - 1usize] > v { sorted[k] = sorted[k - 1usize]; k = k - 1usize; }
+          sorted[k] = v;
+          known = known + 1usize;
+        }
+        i = i + 1usize;
+      }
+      s.median[column] = if known == 0usize { FT_NOT_READ } else { sorted[known / 2usize] };
+      s.longest[column] = self.value(&rows[longest], column);
+      column = column + 1usize;
+    }
+    s
+  }
+
+  // ---- Render's calls: the clock, the card, the machine. Off, each returns at once ----
+
+  fn startPicture(self: &uni, frame: u64) {
+    if !on { return; }
+    self.startAt(frame, ftNow());
+    match self.takeDue() {
+      case let Some(s) {
+        self.beginAt(FT_LOG, ftNow());
+        let busy = self.busy();
+        let line = ftLine(&s, &busy);
+        if headset {
+          xrLog(line.view());
+        } else {
+          print <- "render: ", format.fixed(f64.from(ftNow()) * 1.0e-9, 3), " ", line.view(), "\n";
+          printFlush();      // (a run that is ended from outside keeps the lines it printed)
+        }
+        self.endAt(FT_LOG, ftNow());
+      }
+      case is None[FtSummary] {}
+    }
+  }
+
+  fn begin(self: &uni, stage: usize) {
+    if on { self.beginAt(stage, ftNow()); }
+  }
+
+  fn end(self: &uni, stage: usize) {
+    if on { self.endAt(stage, ftNow()); }
+  }
+
+  // The card's wait for a frame, timed by itself, and the timestamps the card has finished read. Called where a frame may
+  // not be begun: off, nothing is begun early
+  fn cardWait(self: &uni, device: &uni Device) {
+    if !on { return; }
+    self.beginAt(FT_CARD_WAIT, ftNow());
+    device.beginFrame();
+    self.endAt(FT_CARD_WAIT, ftNow());
+  }
+
+  // Once a picture: the card stages that have come back. The first call makes the queries
+  fn collect(self: &uni, device: &uni Device) {
+    if !on { return; }
+    if !cardMade {
+      cardMade = true;
+      if device.timestampPeriod > 0. {
+        queries = device.createQuerySet(QUERY_TYPE_TIMESTAMP, u32.from(FT_SLOTS * FT_CARDS * 2usize));
+        resolved = device.createBuffer(256u64, BUFFER_USAGE_QUERY_RESOLVE | BUFFER_USAGE_COPY_SRC);
+        readback = device.createBuffer(u64.from(FT_SLOTS * FT_CARDS * 16usize), BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
+      }
+    }
+    if !queries.isValid() { return; }
+    var s = 0usize;
+    while s < FT_SLOTS {
+      var c = 0usize;
+      while c < FT_CARDS {
+        let bit = 1u32 << u32.from(c);
+        if (slots[s].pending & bit) != 0u32 && device.frameDone(slots[s].tags[c]) {
+          self.slots[s].pending = slots[s].pending - bit;
+          let row = slots[s].row;
+          if rows[row].frame == slots[s].frame {
+            self.rows[row].card[c] = self.ticksMs(s * FT_CARDS + c, f64.from(device.timestampPeriod));
+          }
+        }
+        c = c + 1usize;
+      }
+      s = s + 1usize;
+    }
+  }
+
+  fn ticksMs(self: &, pair: usize, period: f64) f32 trust {
+    let ticks = readback.mappedRange() as *u64;
+    f32.from(f64.from(*(ticks + (pair * 2usize + 1usize)) - *(ticks + pair * 2usize)) * period / 1000000.0)
+  }
+
+  // The card stage `card` of the open picture begins in `encoder`
+  fn cardBegin(self: &uni, encoder: &uni CommandEncoder, card: usize) {
+    if !on || !queries.isValid() { return; }
+    let s = usize.from(open.frame % u64.from(FT_SLOTS));
+    if slots[s].frame != open.frame {
+      self.slots[s] = FtSlot(open.frame, usize.from(count % u64.from(FT_ROWS)), Array[u64, 3]() <- fill 0u64, 0u32, 0u32);
+    }
+    encoder.writeTimestamp(&queries, u32.from((s * FT_CARDS + card) * 2usize));
+  }
+
+  // ... and ends in it: the pair is copied to where it is read
+  fn cardEnd(self: &uni, encoder: &uni CommandEncoder, card: usize) {
+    if !on { return; }
+    open.card[card] = FT_NOT_READ;
+    if !queries.isValid() { return; }
+    let s = usize.from(open.frame % u64.from(FT_SLOTS));
+    let pair = s * FT_CARDS + card;
+    encoder.writeTimestamp(&queries, u32.from(pair * 2usize + 1usize));
+    encoder.resolveQuerySet(&queries, u32.from(pair * 2usize), 2u32, &resolved, 0u64);
+    encoder.copyBufferToBuffer(&resolved, 0u64, &readback, u64.from(pair * 16usize), 16u64);
+    self.slots[s].written = slots[s].written | (1u32 << u32.from(card));
+  }
+
+  // The encoder that holds stage `card` was submitted in the device's frame `deviceFrame`
+  fn cardSubmitted(self: &uni, card: usize, deviceFrame: u64) {
+    if !on || !queries.isValid() { return; }
+    let s = usize.from(open.frame % u64.from(FT_SLOTS));
+    let bit = 1u32 << u32.from(card);
+    if slots[s].frame != open.frame || (slots[s].written & bit) == 0u32 { return; }
+    self.slots[s].tags[card] = deviceFrame;
+    self.slots[s].pending = slots[s].pending | bit;
+  }
+
+  // How busy the machine has been since the line before
+  fn busy(self: &uni) FtBusy {
+    var now = Array[u64, 3]() <- fill 0u64;
+    if !ftMachineTimes(&uni now) { return FtBusy(false, 0u32, 0u32); }
+    let known = busyKnown;
+    let idle = now[0usize] - busyTimes[0usize];
+    let all = now[1usize] - busyTimes[1usize];
+    let own = now[2usize] - busyTimes[2usize];
+    busyTimes = now;
+    busyKnown = true;
+    if !known || all == 0u64 || idle > all { return FtBusy(false, 0u32, 0u32); }
+    FtBusy(true, u32.from(((all - idle) * 100u64 + all / 2u64) / all), u32.from((own * 100u64 + all / 2u64) / all))
+  }
+}
+
+// The periods a step of `dtNs` went past without a picture
+fn missedPeriods(dtNs: u64, periodNs: u64) u64 {
+  if periodNs == 0u64 { return 0u64; }
+  let periods = (dtNs + periodNs / 2u64) / periodNs;
+  if periods > 1u64 { periods - 1u64 } else { 0u64 }
+}
+
+fn ftNow() u64 { u64.from(Instant.now().nanos()) }
+
+fn ftMsOf(ns: u64) f32 { f32.from(f64.from(ns) / 1000000.0) }
+
+// Into `out`: the idle time and all the time of every processor (the kernel's includes the idle), and this program's, in the
+// system's own ticks. False where they are not to be had
+#if #os == .windows {
+  extern {
+    fn @c("GetSystemTimes") winSystemTimes(idle: *u64, kernel: *u64, user: *u64) i32;
+    fn @c("GetProcessTimes") winProcessTimes(process: *u8, creation: *u64, exit: *u64, kernel: *u64, user: *u64) i32;
+  }
+
+  fn ftMachineTimes(out: &uni Array[u64, 3]) bool {
+    var idle = 0u64;
+    var kernel = 0u64;
+    var user = 0u64;
+    if winSystemTimes(&uni idle as *u64, &uni kernel as *u64, &uni user as *u64) == 0i32 { return false; }
+    out[0usize] = idle;
+    out[1usize] = kernel + user;
+    var created = 0u64;
+    var exited = 0u64;
+    if winProcessTimes(winCurrentProcess(), &uni created as *u64, &uni exited as *u64, &uni kernel as *u64, &uni user as *u64) == 0i32 { return false; }
+    out[2usize] = kernel + user;
+    true
+  }
+} #else {
+  fn ftMachineTimes(out: &uni Array[u64, 3]) bool { false }
+}
+
+// ---- The line ----
+
+fn ftColumnName(column: usize) &str {
+  let names: Array[&str, 20] = ["picture", "between", "wait", "card wait", "upload", "state", "look", "choose", "list", "eye image",
+    "left eye", "right eye", "submit", "mirror", "end", "log", "not timed", "plants", "left eye", "right eye"];
+  names[column]
+}
+
+fn ftFigure(t: &uni String, ms: f32) {
+  if ms < 0. { t <- "-"; }
+  else { t <- format.fixed(f64.from(ms), 1); }
+}
+
+// "name median/longest" of each column from `first` up to `past`
+fn ftColumns(t: &uni String, s: &FtSummary, first: usize, past: usize) {
+  var column = first;
+  while column < past {
+    if column > first { t <- ", "; }
+    t <- ftColumnName(column), " ";
+    ftFigure(t, s.median[column]);
+    t <- "/";
+    ftFigure(t, s.longest[column]);
+    column = column + 1usize;
+  }
+}
+
+fn ftLine(s: &FtSummary, busy: &FtBusy) String {
+  var t = String.withCapacity(768usize);      // (a line runs to some 650 bytes)
+  t <- "frame ", s.frame, ": times over ", u64.from(s.pictures), " pictures, ms median/longest: ";
+  ftColumns(&uni t, s, FT_COL_PICTURE, FT_COL_STAGE);
+  t <- "; missed ", s.missed, " periods of ", format.fixed(f64.from(s.periodNs) / 1000000.0, 1), " ms; cpu: ";
+  ftColumns(&uni t, s, FT_COL_STAGE, FT_COL_CARD);
+  t <- "; card: ";
+  ftColumns(&uni t, s, FT_COL_CARD, FT_COLUMNS);
+  if busy.known { t <- "; busy: cores ", u64.from(busy.cores), "%, pegasus ", u64.from(busy.pegasus), "%"; }
+  else { t <- "; busy: not known"; }
+  let feet = vecText(s.feet);
+  t <- "; at zone ", u64.from(s.zone), " feet ", feet.view();
+  t
+}
+
+// ---- The driven check (`pegasus --checks`, W771) ----
+
+// A made-up time, in milliseconds after a start (never 0: a stage that began at 0 reads as not begun)
+fn ftAt(ms: u64) u64 { 1000000000u64 + ms * 1000000u64 }
+
+// Stage `stage` of the open picture, from `from` to `to` milliseconds
+fn ftSpan(t: &uni FrameTimes, stage: usize, from: u64, to: u64) {
+  t.beginAt(stage, ftAt(from));
+  t.endAt(stage, ftAt(to));
+}
+
+fn ftExpect(ok: &uni bool, said: bool, what: &str) {
+  if said { return; }
+  *ok = false;
+  print <- "check frame times: FAILED: "; printStr(what); print <- "\n";
+}
+
+// The line's arithmetic on made-up times: the median, the longest picture's own stage values, missed periods, `not timed`, a
+// stage entered twice, a picture thrown away, the line due 4 pictures late, and the line's text.
+// PEGASUS_MUTANT=frame-times-untimed-zero must fail it
+fn checkFrameTimes() bool {
+  var ok = true;
+  let period = 10000000u64;
+  ftExpect(&uni ok, missedPeriods(period, period) == 0u64, "a gap of 1.0 periods misses none");
+  ftExpect(&uni ok, missedPeriods(period * 14u64 / 10u64, period) == 0u64, "a gap of 1.4 periods misses none");
+  ftExpect(&uni ok, missedPeriods(period * 16u64 / 10u64, period) == 1u64, "a gap of 1.6 periods misses one");
+  ftExpect(&uni ok, missedPeriods(period * 3u64, period) == 2u64, "a gap of 3 periods misses two");
+
+  // five pictures of 10, 20, 40, 15 and 30 ms. The longest is the third; `upload` is longest in the first
+  var t = FrameTimes.off();
+  t.turnOn(true, 5usize);
+  t.startAt(1u64, ftAt(0u64));
+  t.shown(100000000i64, 10000000i64);
+  ftSpan(&uni t, FT_UPLOAD, 1u64, 10u64);
+  t.startAt(2u64, ftAt(10u64));
+  t.shown(110000000i64, 10000000i64);         // 1.0 periods
+  t.startAt(3u64, ftAt(30u64));
+  t.shown(124000000i64, 10000000i64);         // 1.4
+  ftSpan(&uni t, FT_WAIT, 30u64, 50u64);
+  ftSpan(&uni t, FT_UPLOAD, 50u64, 52u64);
+  ftSpan(&uni t, FT_STATE, 52u64, 55u64);
+  ftSpan(&uni t, FT_STATE, 60u64, 64u64);     // entered twice: 7 ms
+  t.end(FT_LOOK);                             // never begun: nothing added
+  t.open.card[FT_CARD_LEFT] = FT_NOT_READ;
+  t.startAt(4u64, ftAt(70u64));
+  t.shown(140000000i64, 10000000i64);         // 1.6
+  t.startAt(5u64, ftAt(85u64));
+  t.shown(170000000i64, 10000000i64);         // 3.0
+  t.place(2u32, Vec3(1., 0., 2.));
+  var frame = 5u64;
+  var at = 115u64;
+  var early = false;
+  var due = None[FtSummary];
+  while frame < 9u64 {                        // closes pictures 5 to 8: the block's last, then 3 that follow
+    frame = frame + 1u64;
+    t.startAt(frame, ftAt(at));
+    at = at + 10u64;
+    match t.takeDue() { case let Some(s) { early = true; } case is None[FtSummary] {} }
+  }
+  ftExpect(&uni ok, !early, "no line before 4 pictures have followed the block's last");
+  t.startAt(10u64, ftAt(at));
+  due = t.takeDue();
+  match due {
+    case let Some(s) {
+      ftExpect(&uni ok, s.frame == 5u64 && s.pictures == 5usize, "the line is of the 5 pictures up to frame 5");
+      ftExpect(&uni ok, s.median[FT_COL_PICTURE] == 20. && s.longest[FT_COL_PICTURE] == 40., "the median picture is 20 ms, the longest 40");
+      ftExpect(&uni ok, s.longest[FT_COL_STAGE + FT_UPLOAD] == 2., "upload in the longest picture is its own 2 ms, not the largest 9");
+      ftExpect(&uni ok, s.longest[FT_COL_STAGE + FT_STATE] == 7., "a stage entered twice adds up");
+      ftExpect(&uni ok, s.longest[FT_COL_STAGE + FT_LOOK] == 0., "a stage never begun is 0");
+      ftExpect(&uni ok, s.longest[FT_COL_UNTIMED] == 11., "not timed is the picture less its stages");
+      ftExpect(&uni ok, s.missed == 3u64, "the display times miss 3 periods");
+      let busy = FtBusy(false, 0u32, 0u32);
+      let line = ftLine(&s, &busy);
+      let want = "frame 5: times over 5 pictures, ms median/longest: picture 20.0/40.0; missed 3 periods of 10.0 ms; cpu: between 0.0/0.0, wait 0.0/20.0, card wait 0.0/0.0, upload 0.0/2.0, state 0.0/7.0, look 0.0/0.0, choose 0.0/0.0, list 0.0/0.0, eye image 0.0/0.0, left eye 0.0/0.0, right eye 0.0/0.0, submit 0.0/0.0, mirror 0.0/0.0, end 0.0/0.0, log 0.0/0.0, not timed 15.0/11.0; card: plants 0.0/0.0, left eye 0.0/-, right eye 0.0/0.0; busy: not known; at zone 2 feet (1.000, 0.000, 2.000)";
+      if line.view() != want { ftExpect(&uni ok, false, "the line's text"); printStr(line.view()); print <- "\n"; }
+    }
+    case is None[FtSummary] { ftExpect(&uni ok, false, "the line is due when 4 pictures have followed"); }
+  }
+
+  // thrown away: a pause of 100 ms is no picture's, and the next steps from no display time
+  var p = FrameTimes.off();
+  p.turnOn(true, 5usize);
+  p.startAt(1u64, ftAt(0u64));
+  p.shown(100000000i64, 10000000i64);
+  p.discard();
+  p.startAt(2u64, ftAt(100u64));
+  p.shown(200000000i64, 10000000i64);
+  p.startAt(3u64, ftAt(110u64));
+  ftExpect(&uni ok, p.count == 1u64 && p.rows[0usize].totalNs == 10000000u64 && p.rows[0usize].missed == 0u64,
+    "a picture thrown away leaves the next one's time and missed periods its own");
+
+  // a window's missed periods are its pictures' own times against 1/72 s
+  var w = FrameTimes.off();
+  w.turnOn(false, 5usize);
+  w.startAt(1u64, ftAt(0u64));
+  w.startAt(2u64, ftAt(42u64));
+  ftExpect(&uni ok, w.rows[0usize].missed == 2u64 && w.rows[0usize].periodNs == 13888888u64, "a window's 42 ms picture misses 2 periods of 13.9 ms");
+  if ok { print <- "check frame times: ok\n"; }
+  ok
+}
