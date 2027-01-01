@@ -1,4 +1,4 @@
-# Covers: pegasuscore/src/simactor.cone pegasuscore/src/loadercore.cone pegasuscore/src/loaderactor.cone partbuild/src/plantplan.cone
+# Covers: pegasuscore/src/simactor.cone, pegasuscore/src/walker.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/loadercore.cone, pegasuscore/src/loaderactor.cone, partbuild/src/plantplan.cone
 # W749: what a growing plant blocks with and is touched by follows its growth, on a server and its clients. Headless. Build
 # first (pegasus\build.ps1 and pegasusserver\build.ps1). About a minute.
 #   pwsh tools\plant-solid-test.ps1
@@ -120,6 +120,29 @@ world growing {
     Write-Output "   over a whole growth the $who made the plant's body $($made.Count) times, holding at most $most shape(s) (the bed's is one)"
     Check "the $who swaps the body step by step (at least 18 bodies) and holds one shape for the plant" ($made.Count -ge 18 -and $made.Count -le 22 -and $most -le 2)
   }
+  # from nothing to full grown at once with a person standing where the trunk is: pushed out, they can walk away (this
+  # client walks forward, toward -z, for two seconds from step 60)
+  $world = Join-Path $tmp 'jumping.ddd'
+  [IO.File]::WriteAllText($world, @"
+world jumping {
+  material stone: matte(srgb(150, 140, 130));
+  species s: tree(height: 20 m, bark: stone);
+  var sown: bool = false;
+  part bed: box(width: 0.8, height: 0.8, depth: 0.8), material: stone, at: (0, 0.4, 0) {
+    on clicked() { sown = true; }
+  }
+  part sprout: plant(species: s, grown: if sown { 1 } else { 0 }), at: (4, 0, 0);
+  waypoint start, at: (4, 0, -0.05), facing: (0, 0, -1);
+}
+"@)
+  $udp = Free-Udp
+  $s = Start-Server $world $udp
+  $c = Run-Client @('--no-audio', '--join', "127.0.0.1:$udp", '--world', "`"$world`"", '--steps', '300', '--press', '40,0,0')
+  Kill-P $s
+  $end = @(foreach ($l in $c) { if ($l -match '^sim: the person ends at \((-?[\d.]+), (-?[\d.]+)\)') { [double]$Matches[1], [double]$Matches[2] } })
+  Write-Output "   the person who stood in the trunk's place walked to ($($end -join ', ')); the plant is at (4, 0)"
+  Check 'grown from nothing to full at once round a person: they are pushed out' (@($c | Where-Object { $_ -match 'body pushed a walker out: (?:\w+\.)?sprout' }).Count -ge 1)
+  Check 'and they walk away' ($end.Count -eq 2 -and [Math]::Sqrt([Math]::Pow($end[0] - 4, 2) + [Math]::Pow($end[1], 2)) -gt 2)
   $done = $true
 }
 finally {
