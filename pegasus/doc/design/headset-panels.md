@@ -94,8 +94,13 @@ desktop places the same card in the window (`menuDeskSheet`).
   across at the menu's distance, drawn over the panel; a screen counts even when a part of the world is nearer. The point is
   the one a press uses (`panelHit`). Since the panels are painted over the world without depth, the beam is drawn a second
   time over them: a flat strip 8 mm wide from 10 cm ahead of the hand to the dot, turned to face the eye
-  (`beamStripPlace`), in the colour the beam drawn with the world shows at the eye's exposure (`xrStripColour`: the headset
-  eye's tone mapping worked on the CPU, plus a fitted share for daylight on the beam's surface).
+  (`beamStripPlace`), tone mapped (`xrStripColour`: the headset eye's tone mapping worked on the CPU) from the same exposed
+  value as the beam drawn with the world.
+- **The pointer's glows** (1 Jan 2027) are exposed values, what each shows after the exposure (1 is about a sunlit white
+  surface), so they are the same at every exposure, noon or night: the beam 1, its dot 2, the marker's and Building's
+  bodies 0.15, the hands' bodies and joints 0.04, a handle's band 0.3 and its line-yellow nub 0.33. They are kept in one place
+  (the head of `xrhands.cone`'s pointer code). A material's nits are the value over the exposure from before a jump's fade, and
+  are written again only when the exposure has moved more than 2%. The beam and dot have no surface colour of their own.
 - **The line in the world** (27 Dec) is 10 m at most and ends at the first part or portal card it meets; a part whose box
   holds the hand (a room's shell, the land) is passed over. It has a dot only where a pull would do something: a part that
   answers a click, itself or through a holder (`SimRules.clickable`, the rule `clickBy` runs), or a card within 1.5 m. A
