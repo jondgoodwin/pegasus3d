@@ -1,11 +1,10 @@
-// W567 (Sky 3): the island's two layers of cloud as a pass of their own: one full-screen draw at the far plane, drawn see-through
+// W567 (Sky 3), W751: up to four layers of cloud as a pass of their own: one full-screen draw at the far plane, drawn see-through
 // (premultiplied, ALPHA_BLEND) over whatever the sky behind it is, tested against the scene's depth, so it is drawn behind nothing but
-// the camera. A port of the cloud parts of the old browser's skyshader.slang (hash21, vnoise, fbm, lowDensity, highDensity, the plane
-// intersection, the shading by a second density sample towards the sun, the silver lining, the horizon fade), STATIC: no wind (the
-// plane's coordinates are the camera's and the ray's alone, so walking under the clouds still gives parallax) and no shape morph (the
-// circles each octave was carried round are gone), so the same record gives the same picture every frame. The island's shader blends
-// the two layers inside the sky draw, lerp(lerp(sky, high, ha), low, la); here the same result is one premultiplied blend,
-//   rgb = low * la + (1 - la) * ha * high,  alpha = 1 - (1 - la) * (1 - ha).
+// the camera. The lowest layer is "puffy" (a port of the old browser's low cloud: a fractal warped by a second, shaded by a second
+// density sample towards the sun, the silver lining, the horizon fade) and every other is "streaky" (its cirrus): names for the code,
+// which no author writes. No wind and no shape morph: the same record gives the same picture every frame. The layers are blended
+// front (the lowest) over back into one premultiplied result. A pixel costs, in octaves of noise: 18 for the puffy layer (9, twice)
+// and 4 for each streaky one, so 22 for two layers and 30 for four.
 // Left out: the old shader fades the stars by the cloud (this pass does not know the stars). cloudfx.cone's cloudDensityLow and
 // cloudDensityHigh are the same functions in Cone (cloudcheck.cone checks them); keep the two in step.
 // Group 0 is render's frame; group 1 the material's parameters (CloudRec's, packed by cloudfx.cone), and render's sampler (unused).
@@ -13,13 +12,17 @@
 
 import renderframe;
 
+struct Layer {
+    float4 shape;        // x height above the camera (m), y plane unit (m), z cover 0..1, w opacity
+    float4 light;        // rgb: a white cloud's radiance in the layer from the sun and the moon, nits
+    float4 tint;         // rgb: the layer's colour
+};
+
 struct Params {
-    float4 layers;       // x low layer's height (m), y its plane unit (m), z high layer's height, w its unit
-    float4 covers;       // x low layer's cover 0..1, y high layer's, z density, w light scale
-    float4 sun;          // xyz towards the sun, unit length; w the low layer's opacity
-    float4 lowLight;     // rgb: a white cloud's radiance in the low layer from the sun and the moon, nits; w the higher layer's opacity
-    float4 ambient;      // rgb: the sky's ambient radiance, nits
-    float4 highLight;    // rgb: the same radiance in the higher layer
+    float4 sun;          // xyz towards the sun, unit length; w how many layers
+    float4 ambient;      // rgb: the sky's ambient radiance, nits; w light scale
+    float4 turn;         // x cosine and y sine of the turn of the patterns about up; z density
+    Layer layers[4];     // the lowest first
 };
 
 [[vk::binding(0, 1)]] ConstantBuffer<Params> params;
@@ -87,6 +90,11 @@ float highDensity(float2 uv, float cover) {
     return smoothstep(t0, t0 + 0.2, n);
 }
 
+// A plane point turned back by the record's turn of the patterns about up (x is the world's x, y its z)
+float2 turned(float2 p) {
+    return float2(p.x * params.turn.x - p.y * params.turn.y, p.x * params.turn.y + p.y * params.turn.x);
+}
+
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target {
     // The direction this pixel looks in (the sky draw's way: where the ray crosses the far plane, or, with an oblique near plane
@@ -98,30 +106,37 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
     float3 dir = normalize(farPoint.w > 0.0 ? farDir : nearDir);
     if (dir.y <= 0.005) { return float4(0.0, 0.0, 0.0, 0.0); }
 
-    float density = params.covers.z;
+    float density = params.turn.z;
     float3 sunDir = params.sun.xyz;
     float2 sunPlane = normalize(float2(sunDir.x, sunDir.z) + float2(0.0001, 0.0));
     float3 ambientC = params.ambient.rgb * 0.8;
-    float3 light = params.lowLight.rgb * params.covers.w;
-
-    // The low layer
-    float2 plane = (frame.cameraPosition.xz + dir.xz * (params.layers.x / dir.y)) / params.layers.y;
-    float dens = lowDensity(plane, params.covers.x);
-    float towardSun = lowDensity(plane + sunPlane * 0.03, params.covers.x);
-    float shadow = saturate((towardSun - dens) * 2.0 + dens * 0.3);
     float cosSun = max(dot(dir, sunDir), 0.0);
-    float3 lit = light * 0.95 + ambientC;
-    float3 dark = ambientC * 0.5;
-    float3 lowColor = lerp(lit, dark, shadow) + light * (pow(1.0 - dens, 4.0) * pow(cosSun, 8.0) * 0.8);
-    float lowAlpha = saturate(dens * params.sun.w * density) * smoothstep(0.0, 0.14, dir.y);
 
-    // The high layer
-    float2 hp = (frame.cameraPosition.xz + dir.xz * (params.layers.z / dir.y)) / params.layers.w;
-    float hd = highDensity(hp, params.covers.y);
-    float3 highColor = params.highLight.rgb * params.covers.w + ambientC * 0.6;
-    float highAlpha = saturate(hd * params.lowLight.w * density) * smoothstep(0.0, 0.18, dir.y);
-
-    float3 color = lowColor * lowAlpha + highColor * (highAlpha * (1.0 - lowAlpha));
-    float alpha = 1.0 - (1.0 - lowAlpha) * (1.0 - highAlpha);
-    return float4(min(color * frame.exposure.x, 200.0), alpha);
+    float3 color = float3(0.0, 0.0, 0.0);
+    float through = 1.0;     // how much of what is behind the layers so far still shows
+    int count = int(params.sun.w);
+    for (int i = 0; i < count; i++) {
+        Layer layer = params.layers[i];
+        float cover = layer.shape.z;
+        float3 light = layer.light.rgb * params.ambient.w;
+        float2 plane = (frame.cameraPosition.xz + dir.xz * (layer.shape.x / dir.y)) / layer.shape.y;
+        float3 layerColor;
+        float layerAlpha;
+        if (i == 0) {        // puffy
+            float dens = lowDensity(turned(plane), cover);
+            float towardSun = lowDensity(turned(plane + sunPlane * 0.03), cover);
+            float shadow = saturate((towardSun - dens) * 2.0 + dens * 0.3);
+            float3 lit = light * 0.95 + ambientC;
+            float3 dark = ambientC * 0.5;
+            layerColor = lerp(lit, dark, shadow) + light * (pow(1.0 - dens, 4.0) * pow(cosSun, 8.0) * 0.8);
+            layerAlpha = saturate(dens * layer.shape.w * density) * smoothstep(0.0, 0.14, dir.y);
+        } else {             // streaky
+            float hd = highDensity(turned(plane), cover);
+            layerColor = light + ambientC * 0.6;
+            layerAlpha = saturate(hd * layer.shape.w * density) * smoothstep(0.0, 0.18, dir.y);
+        }
+        color += layerColor * layer.tint.rgb * (layerAlpha * through);
+        through *= 1.0 - layerAlpha;
+    }
+    return float4(min(color * frame.exposure.x, 200.0), 1.0 - through);
 }
