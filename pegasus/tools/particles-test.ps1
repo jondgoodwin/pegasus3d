@@ -1,4 +1,6 @@
-# Covers: pegasus/src/particlefx.cone, pegasus/src/renderactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/simactor.cone, pegasuscore/src/loaderactor.cone, pegasus/tools/fixtures/particles.ddd, pegasus/tools/fixtures/smoke-moving.ddd, pegasus/tools/fixtures/smoke-star.png
+# Covers: pegasus/src/particlefx.cone, pegasus/src/renderactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/simactor.cone, pegasuscore/src/loaderactor.cone, pegasus/tools/fixtures/particles.ddd, pegasus/tools/fixtures/smoke-moving.ddd, pegasus/tools/fixtures/smoke-star.png, pegasus/tools/fixtures/particle-sheet.ddd, pegasus/tools/fixtures/sheet-colors.png, pegasus/tools/fixtures/flame.png
+# W762: the third fixture (fixtures\particle-sheet.ddd; make-sheets.py writes its two pictures): a sheet of frames, its first
+# frame at the start of a particle's life and its last at the end; a sheet that does not divide and a picture on trails, told.
 # W696: `particles(...)`. Pictures off screen of the fixture (the burner as the brief writes it and a smoky chimney): day,
 # night, in fog, and the chimney already smoking at the first step; the burner drawing nothing while `burning` is false; two events
 # when `emitting:` goes false and true again while the old particles finish; the headset path (the eye bench); the limits (5,000
@@ -93,7 +95,7 @@ Check "the eye bench draws them and writes its picture ($(($eyes | ForEach-Objec
 
 # the limits: five more emitters behind the chimney, the nearest of them over 5,000 alive (its rate is cut), and a small one
 # farthest of all. With the burner and the chimney the first three of 5,000 fit under 20,000; the fourth does not, and the
-# small one behind it, which would fit, is left out with it. (vfx draws 1.2 times the number alive, for the jitter on life.)
+# small one behind it, which would fit, is left out with it. (vfx draws 1.2 times the number alive of these, for the glowing look's jitter on life.)
 $more = @('  part m1: particles(rate: 6000/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -5);',
   '  part m2: particles(rate: 5000/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -10);',
   '  part m3: particles(rate: 5000/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -15);',
@@ -336,6 +338,42 @@ if ($hasServer) {
   $d = Get-Drawn $r.log
   Check "a late visitor draws the present spell of a ramped rain ($(Format-Drawn $d))" ($r.exit -eq 0 -and $r.ok -and $d.Count -eq 1 -and $d[0].events -eq 1 -and $d[0].drawn -gt 500)
 }
+
+# W762: the third fixture (fixtures\particle-sheet.ddd): the brief's two lines, a sheet of 32 colors on one particle, and the
+# same image as one picture beside it
+$sheetDir = Join-Path $PSScriptRoot 'fixtures'
+foreach ($f in 'sheet-colors.png', 'flame.png') { Copy-Item -LiteralPath (Join-Path $sheetDir $f) -Destination $OutDir -Force }
+$sheet = Get-Content -LiteralPath (Join-Path $sheetDir 'particle-sheet.ddd') -Raw
+$sheetView = @('--shot-view', '0,150,600,0,150,0,50')
+# The counts of the clearly red, green and blue pixels of the box (x0, y0) to (x1, y1) of a picture
+function Get-Hues($png, $x0, $y0, $x1, $y1) {
+  $bmp = [System.Drawing.Bitmap]::new($png)
+  $red = 0; $green = 0; $blue = 0
+  for ($y = $y0; $y -lt $y1; $y += 2) { for ($x = $x0; $x -lt $x1; $x += 2) {
+    $p = $bmp.GetPixel($x, $y)
+    if ($p.R -gt 50 -and $p.R -gt 2 * $p.G -and $p.R -gt 2 * $p.B) { $red++ }
+    if ($p.G -gt 50 -and $p.G -gt 2 * $p.R) { $green++ }
+    if ($p.B -gt 50 -and $p.B -gt 2 * $p.R -and $p.B -gt 2 * $p.G) { $blue++ } } }
+  $bmp.Dispose()
+  [pscustomobject]@{ red = $red; green = $green; blue = $blue }
+}
+$world = New-World 'sheet' $sheet
+$r = Invoke-Shot 'sheet-first' $world 12 $sheetView
+$late = Invoke-Shot 'sheet-last' $world 468 $sheetView
+$loaded = [bool](Select-String -LiteralPath $r.log -Pattern ', 0 problems, 0 parts dropped' -Quiet)
+Check "the sheet fixture is read with no problem (exit $($r.exit), $($late.exit))" ($r.exit -eq 0 -and $late.exit -eq 0 -and $r.ok -and $late.ok -and $loaded)
+$young = $old = $all = [pscustomobject]@{ red = 0; green = 0; blue = 0 }
+if ($r.ok -and $late.ok) {
+  # the particle's place over the black wall, early and late; the whole picture to its right
+  $young = Get-Hues $r.png 450 220 550 268; $old = Get-Hues $late.png 510 225 600 268
+  $all = Get-Hues $late.png 685 218 800 325
+}
+Check "a sheet's first frame at the start of life is red (red $($young.red), blue $($young.blue))" ($young.red -gt 400 -and $young.blue -eq 0)
+Check "and its last at the end is blue (red $($old.red), blue $($old.blue))" ($old.blue -gt 300 -and $old.red -eq 0)
+Check "the same image as one picture is drawn whole beside it (red $($all.red), green $($all.green), blue $($all.blue))" ($all.red -gt 20 -and $all.green -gt 500 -and $all.blue -gt 20)
+$told = New-World 'sheet-told' ($sheet -replace 'look: streaks,\s+variation: 0, picture: imageFile\("sheet-colors.png", columns: 8', 'look: streaks, variation: 0, picture: imageFile("sheet-colors.png", columns: 7' -replace 'look: glowing,\s+buoyancy', 'look: trails, buoyancy')
+$r = Invoke-Shot 'sheet-told' $told 12 $sheetView
+Check 'a sheet whose pixels do not divide, and a picture on trails, are told and the rest drawn' ($r.exit -eq 0 -and $r.ok -and [bool](Select-String -LiteralPath $r.log -Pattern 'do not divide into 7 columns and 4 rows' -Quiet) -and [bool](Select-String -LiteralPath $r.log, "$($r.log).err" -Pattern 'not drawn with look: trails' -Quiet) -and [bool](Select-String -LiteralPath $r.log -Pattern ', 0 parts dropped' -Quiet))
 
 if ($script:failed) { Write-Output "particles-test: FAIL ($($script:failed))"; exit 1 }
 Write-Output 'particles-test: PASS'
