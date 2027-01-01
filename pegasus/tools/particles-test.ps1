@@ -345,17 +345,18 @@ $sheetDir = Join-Path $PSScriptRoot 'fixtures'
 foreach ($f in 'sheet-colors.png', 'flame.png') { Copy-Item -LiteralPath (Join-Path $sheetDir $f) -Destination $OutDir -Force }
 $sheet = Get-Content -LiteralPath (Join-Path $sheetDir 'particle-sheet.ddd') -Raw
 $sheetView = @('--shot-view', '0,150,600,0,150,0,50')
-# The counts of the clearly red, green and blue pixels of the box (x0, y0) to (x1, y1) of a picture
+# The counts of the clearly red, green and blue pixels of the box (x0, y0) to (x1, y1) of a picture, and the mean height
+# down the picture of the red ones and of the blue ones (0 when there are none)
 function Get-Hues($png, $x0, $y0, $x1, $y1) {
   $bmp = [System.Drawing.Bitmap]::new($png)
-  $red = 0; $green = 0; $blue = 0
+  $red = 0; $green = 0; $blue = 0; $redDown = 0; $blueDown = 0
   for ($y = $y0; $y -lt $y1; $y += 2) { for ($x = $x0; $x -lt $x1; $x += 2) {
     $p = $bmp.GetPixel($x, $y)
-    if ($p.R -gt 50 -and $p.R -gt 2 * $p.G -and $p.R -gt 2 * $p.B) { $red++ }
+    if ($p.R -gt 50 -and $p.R -gt 2 * $p.G -and $p.R -gt 2 * $p.B) { $red++; $redDown += $y }
     if ($p.G -gt 50 -and $p.G -gt 2 * $p.R) { $green++ }
-    if ($p.B -gt 50 -and $p.B -gt 2 * $p.R -and $p.B -gt 2 * $p.G) { $blue++ } } }
+    if ($p.B -gt 50 -and $p.B -gt 2 * $p.R -and $p.B -gt 2 * $p.G) { $blue++; $blueDown += $y } } }
   $bmp.Dispose()
-  [pscustomobject]@{ red = $red; green = $green; blue = $blue }
+  [pscustomobject]@{ red = $red; green = $green; blue = $blue; redAt = [int]($redDown / [Math]::Max(1, $red)); blueAt = [int]($blueDown / [Math]::Max(1, $blue)) }
 }
 $world = New-World 'sheet' $sheet
 $r = Invoke-Shot 'sheet-first' $world 12 $sheetView
@@ -371,6 +372,7 @@ if ($r.ok -and $late.ok) {
 Check "a sheet's first frame at the start of life is red (red $($young.red), blue $($young.blue))" ($young.red -gt 400 -and $young.blue -eq 0)
 Check "and its last at the end is blue (red $($old.red), blue $($old.blue))" ($old.blue -gt 300 -and $old.red -eq 0)
 Check "the same image as one picture is drawn whole beside it (red $($all.red), green $($all.green), blue $($all.blue))" ($all.red -gt 20 -and $all.green -gt 500 -and $all.blue -gt 20)
+Check "and the right way up, its red (mean y $($all.redAt)) above its blue (mean y $($all.blueAt))" ($all.red -gt 20 -and $all.blue -gt 20 -and $all.redAt -lt $all.blueAt)
 $told = New-World 'sheet-told' ($sheet -replace 'look: streaks,\s+variation: 0, picture: imageFile\("sheet-colors.png", columns: 8', 'look: streaks, variation: 0, picture: imageFile("sheet-colors.png", columns: 7' -replace 'look: glowing,\s+buoyancy', 'look: trails, buoyancy')
 $r = Invoke-Shot 'sheet-told' $told 12 $sheetView
 Check 'a sheet whose pixels do not divide, and a picture on trails, are told and the rest drawn' ($r.exit -eq 0 -and $r.ok -and [bool](Select-String -LiteralPath $r.log -Pattern 'do not divide into 7 columns and 4 rows' -Quiet) -and [bool](Select-String -LiteralPath $r.log, "$($r.log).err" -Pattern 'not drawn with look: trails' -Quiet) -and [bool](Select-String -LiteralPath $r.log -Pattern ', 0 parts dropped' -Quiet))
