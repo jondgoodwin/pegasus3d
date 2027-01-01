@@ -1,0 +1,283 @@
+// Render's side of a growing plant (W748): `PlantHolding` (pegasuscore, plantsteps.cone) decides and this carries it out. Each
+// frame the growing pieces of the drawn snapshot are given to the holding (`RenderCore.growPlants`), and `PlantDraw.run` does
+// what it says: its one upload, the morphed copies (Cone's `Morpher`) at their weights, in an encoder of their own, and what
+// the zones' Loaders are to build and let go. PEGASUS_TRACE_GROW prints a line for each upload and, when it changes, what is
+// held on the GPU.
+
+// The chunks of a copy are resident under keys of their own from here up, so that the pointing ray and a controller's beam
+// find each one's box as they find a mesh's. (A content key is a hash of a recipe: one in this range is not expected.)
+const PLANT_COPY_KEY = 0xFEED000000000000u64;
+
+// One chunk of a step: what came from the Loader (its mesh and displacements are let go once its set is uploaded), and its
+// mesh and set on the GPU
+struct PlantChunk {
+  data: StepChunk;
+  mesh: MeshHandle;
+  set: MorphSetHandle;
+}
+
+struct PlantStep {
+  name: StepName;
+  chunks: List[PlantChunk];
+}
+
+// A chunk of a morphed copy, and the key it is resident under
+struct PlantCopyChunk {
+  morph: MorphHandle;
+  key: ContentKey;
+}
+
+struct PlantCopy {
+  id: u32;                        // the holding's
+  chunks: List[PlantCopyChunk];   // in the order of the step's chunks, as they are made
+}
+
+// What is to be said to zone `zone`'s Loader: a step it is to build, or one it lets go
+struct PlantSay {
+  zone: u32;
+  name: StepName;
+  want: bool;
+}
+alias PlantSays = List[PlantSay];
+
+struct PlantDraw {
+  holding: PlantHolding;
+  steps: List[PlantStep];         // the steps that have come and are held
+  copies: List[PlantCopy];
+  says: PlantSays;                // not yet sent (`takeSays`)
+  seconds: f64 = -1.0;            // the world's clock at the last frame (under 0: none yet)
+  trace: bool = false;            // PEGASUS_TRACE_GROW
+  saidHeld: u64 = 0u64;           // the counts last printed, packed
+  uploads: u64 = 0u64;            // uploads made so far
+
+  pub fn make() PlantDraw {
+    var made = PlantDraw(PlantHolding.make(), List[PlantStep](), List[PlantCopy](), PlantSays());
+    made.trace = (libc.getenv("PEGASUS_TRACE_GROW") as usize) != 0usize;
+    made
+  }
+
+  // A step the Loader sends: kept for the uploads to come if the holding still wants it
+  pub fn take(self: &uni, content: StepContent) {
+    var c = content;
+    let name = c.name;
+    if !self.holding.arrived(name, c.chunks.len()) { return; }
+    var came = List[StepChunk]();
+    came <-> c.chunks;
+    var chunks = List[PlantChunk].withCapacity(came.len());
+    each data in came.drain(0usize, came.len()) { chunks.push(PlantChunk(data, MeshHandle.none(), MorphSetHandle.none())); }
+    self.steps.push(PlantStep(name, chunks));
+  }
+
+  // The words for the Loaders queued since the last call
+  pub fn takeSays(self: &uni) PlantSays {
+    var out = PlantSays();
+    out <-> says;
+    out
+  }
+
+  // Ends a frame the growing pieces have been given to: moves the plants on by the world's clock `now` and carries out what
+  // the holding says. The copies' work is recorded and submitted here, before anything of the frame is drawn
+  pub fn run(self: &uni, card: &uni Gfx, residents: &uni Residents, frame: u64, now: f64) {
+    var dt = if seconds < 0.0 { 0.0 } else { now - seconds };
+    if dt < 0.0 { dt = 0.0; } else if dt > 1.0 { dt = 1.0; }
+    seconds = now;
+    self.holding.run(f32.from(dt));
+    var i = 0usize;
+    while i < holding.orders.drops.len() {
+      self.dropCopy(card, residents, *holding.orders.drops[i]);
+      i = i + 1usize;
+    }
+    i = 0usize;
+    while i < holding.orders.releases.len() {
+      let ask = &holding.orders.releases[i];
+      let name = ask.name;
+      self.says.push(PlantSay(ask.zone, name, false));
+      self.dropStep(card, name);
+      i = i + 1usize;
+    }
+    i = 0usize;
+    while i < holding.orders.asks.len() {
+      let ask = &holding.orders.asks[i];
+      self.says.push(PlantSay(ask.zone, ask.name, true));
+      i = i + 1usize;
+    }
+    var copying = false;
+    match &holding.orders.op {
+      case let Some(o) {
+        let kind = o.kind;
+        let name = o.name;
+        let chunk = usize.from(o.chunk);
+        if trace { traceOp(frame, kind, name, o.copy, chunk); }
+        copying = kind == STEP_OP_COPY;
+        if !copying { self.upload(card, name, chunk, kind == STEP_OP_SET); }
+        uploads = uploads + 1u64;
+      }
+      case is None {}
+    }
+    if copying || holding.orders.levels.len() > 0usize { self.record(card, residents); }
+    if trace { self.traceHeld(frame); }
+  }
+
+  // The frame's compute work, in an encoder of its own: the weights that moved, the copy the upload is, if it is one, and the
+  // morpher's pass for what changed
+  fn record(self: &uni, card: &uni Gfx, residents: &uni Residents) {
+    var encoder = card.device.createCommandEncoder();
+    var i = 0usize;
+    while i < holding.orders.levels.len() {
+      self.weigh(card, i);
+      i = i + 1usize;
+    }
+    match &holding.orders.op {
+      case let Some(o) {
+        if o.kind == STEP_OP_COPY {
+          let name = o.name;
+          self.makeCopy(card, residents, &uni encoder, name, o.copy, usize.from(o.chunk), o.level);
+        }
+      }
+      case is None {}
+    }
+    match &uni card.morpher { case var &uni Some(m) { _ = m.update(&uni card.device, &uni encoder, &card.renderer); } case is None {} }
+    _ = card.device.queue.submit(encoder.finish());
+  }
+
+  // Where the step `name` is in `steps`, or their number
+  fn stepAt(self: &, name: StepName) usize {
+    var i = 0usize;
+    while i < steps.len() && !sameStep(steps[i].name, name) { i = i + 1usize; }
+    i
+  }
+
+  // Where the copy `id` is in `copies`, or their number
+  fn copyAt(self: &, id: u32) usize {
+    var i = 0usize;
+    while i < copies.len() && copies[i].id != id { i = i + 1usize; }
+    i
+  }
+
+  // The mesh of chunk `chunk` of the step `name` uploaded, or (`set`) its morph set, after which its CPU copy goes
+  fn upload(self: &uni, card: &uni Gfx, name: StepName, chunk: usize, set: bool) {
+    let at = self.stepAt(name);
+    if at == steps.len() || chunk >= steps[at].chunks.len() { return; }
+    let c = &mut self.steps[at].chunks[chunk];
+    if !set {
+      c.mesh = card.renderer.addMesh(&uni card.device, &c.data.mesh);
+      return;
+    }
+    if card.morpher is None[Morpher] { card.morpher = Some[Morpher](Morpher.create(&uni card.device)); }
+    match &uni card.morpher {
+      case var &uni Some(m) { c.set = m.addSet(&uni card.device, &c.data.targets, &c.data.mesh); }
+      case is None {}
+    }
+    c.data.mesh = Mesh();
+    c.data.targets = MorphTargets.empty(0usize);
+  }
+
+  // Chunk `chunk` of the copy `id` of the step `name`, made at the weight of `level`, and resident with the chunk's box
+  fn makeCopy(self: &uni, card: &uni Gfx, residents: &uni Residents, encoder: &uni CommandEncoder, name: StepName, id: u32,
+      chunk: usize, level: u32) {
+    let at = self.stepAt(name);
+    if at == steps.len() || chunk >= steps[at].chunks.len() { return; }
+    var k = self.copyAt(id);
+    if k == copies.len() { self.copies.push(PlantCopy(id, List[PlantCopyChunk]())); }
+    let c = &steps[at].chunks[chunk];
+    match &uni card.morpher {
+      case var &uni Some(m) {
+        let morph = m.addCopy(&uni card.device, encoder, &uni card.renderer, c.mesh, c.set, false);
+        var weights = List[f32]();
+        weights.push(stepWeight(name.step, level));
+        m.setWeights(&uni card.renderer, morph, &weights);
+        let key = PLANT_COPY_KEY + (u64.from(id) << 20u64) + u64.from(chunk);
+        let low = c.data.low;
+        let high = c.data.high;
+        // (`extra`: a copy is no key of the world, so it is not counted as one)
+        residents.push(Resident(key, m.mesh(morph), BoxShape((high - low) * 0.5, (high + low) * 0.5), true));
+        self.copies[k].chunks.push(PlantCopyChunk(morph, key));
+      }
+      case is None {}
+    }
+  }
+
+  // The weight of the `i`th copy the holding says has moved, given to its chunks
+  fn weigh(self: &uni, card: &uni Gfx, i: usize) {
+    let moved = &holding.orders.levels[i];
+    let k = self.copyAt(moved.copy);
+    if k == copies.len() { return; }
+    var weights = List[f32]();
+    weights.push(stepWeight(moved.name.step, moved.level));
+    match &uni card.morpher {
+      case var &uni Some(m) {
+        var n = 0usize;
+        while n < copies[k].chunks.len() {
+          m.setWeights(&uni card.renderer, copies[k].chunks[n].morph, &weights);
+          n = n + 1usize;
+        }
+      }
+      case is None {}
+    }
+  }
+
+  fn dropCopy(self: &uni, card: &uni Gfx, residents: &uni Residents, id: u32) {
+    let k = self.copyAt(id);
+    if k == copies.len() { return; }
+    let c = self.copies.remove(k);
+    var n = 0usize;
+    while n < c.chunks.len() {
+      match &uni card.morpher {
+        case var &uni Some(m) { _ = m.removeCopy(&uni card.device, &uni card.renderer, c.chunks[n].morph); }
+        case is None {}
+      }
+      var r = 0usize;
+      while r < residents.len() {
+        if residents[r].key == c.chunks[n].key { _ = residents.remove(r); } else { r = r + 1usize; }
+      }
+      n = n + 1usize;
+    }
+  }
+
+  // The step `name` leaves the GPU. (The holding has dropped its copies first.)
+  fn dropStep(self: &uni, card: &uni Gfx, name: StepName) {
+    let at = self.stepAt(name);
+    if at == steps.len() { return; }
+    let s = self.steps.remove(at);
+    var n = 0usize;
+    while n < s.chunks.len() {
+      match &uni card.morpher {
+        case var &uni Some(m) { _ = m.removeSet(&uni card.device, s.chunks[n].set); }
+        case is None {}
+      }
+      _ = card.renderer.removeMesh(&uni card.device, s.chunks[n].mesh);
+      n = n + 1usize;
+    }
+  }
+
+  // The meshes, sets and copies held on the GPU, printed when they change
+  fn traceHeld(self: &uni, frame: u64) {
+    var meshes = 0u64;
+    var sets = 0u64;
+    var i = 0usize;
+    while i < steps.len() {
+      var n = 0usize;
+      while n < steps[i].chunks.len() {
+        if !steps[i].chunks[n].mesh.isNone() { meshes = meshes + 1u64; }
+        if !steps[i].chunks[n].set.isNone() { sets = sets + 1u64; }
+        n = n + 1usize;
+      }
+      i = i + 1usize;
+    }
+    let all = u64.from(copies.len());
+    let packed = meshes * 1000000u64 * 1000000u64 + sets * 1000000u64 + all;
+    if packed == saidHeld { return; }
+    saidHeld = packed;
+    print <- "render: grow: frame "; print <- frame; print <- " holds "; print <- meshes; print <- " step meshes, "; print <- sets;
+    print <- " sets, "; print <- all; print <- " copies\n";
+  }
+}
+
+fn traceOp(frame: u64, kind: u32, name: StepName, copy: u32, chunk: usize) {
+  print <- "render: grow: frame "; print <- frame; print <- " uploads a ";
+  print <- (if kind == STEP_OP_MESH { "mesh" } else if kind == STEP_OP_SET { "set" } else { "copy" });
+  print <- " of part "; print <- name.part; print <- " lod "; print <- u64.from(name.lod); print <- " step "; print <- u64.from(name.step);
+  print <- " chunk "; print <- u64.from(chunk);
+  if kind == STEP_OP_COPY { print <- " (copy "; print <- u64.from(copy); print <- ")"; }
+  print <- "\n";
+}

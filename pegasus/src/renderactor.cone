@@ -210,6 +210,7 @@ fn savePicture(picture: &Image, file: &str) bool {
 // made on the device comes before it.
 struct Gfx {
   list: DrawList;
+  morpher: Option[Morpher];         // W748: what blends a growing plant's copies (plantrender.cone), made at the first; ends before the device
   renderer: Renderer;
   post: Post;
   eyeFxaa: Option[FxaaPass];        // W672: the headset eyes' edge smoothing (eyesmooth.cone); none: not smoothed (and no other picture is)
@@ -580,6 +581,7 @@ pub struct RenderCore {
   sceneParts: SceneParts;           // W721: the drawn parts' scene items in render, by part id (sceneparts.cone)
   residentIndex: ResidentIndex;     // W721: `residents` and `materials` by key, filled before every part is looked up in them
   plantLevels: List[PlantLevels];   // W743: what each plant's pieces all have resident, refilled by `chooseDrawnAt`
+  plants: PlantDraw;                // W748: the growing plants' holding and what of them is on the GPU (plantrender.cone)
   glows: GlowKeys;                  // W740: the handles of each material whose glow follows a formula (`followGlows`)
   shotUnwritten: bool = false;      // a shot's picture could not be written: the run fails
   worldHour: f32 = -1.;             // W680: the hour of the day the drawn world's sky keeps, for the menu (under 0: none)
@@ -633,7 +635,7 @@ pub struct RenderCore {
       ChromeArt.empty(), StripArt.empty(), KitProof.make(false, 1.), String(), OverlayArt.make(1.), XrPanels.make(0u32), false, Marker.none(), false, Inspector.none(), PanelProof.make(false),
       ViewSurfaces.make(1u32), ViewProof.make(0u32), 0u32, CapProof.make(false), SkyDraw.make(), FogTimer.make(), airFromEnv(),
       WorldFogs(), false, ShadowBox.none(), 0., envText("PEGASUS_SHADOW_TUNE"), BodiesKept(), List[Mat4](),
-      SceneParts.make(), ResidentIndex.make(), List[PlantLevels](), GlowKeys())
+      SceneParts.make(), ResidentIndex.make(), List[PlantLevels](), PlantDraw.make(), GlowKeys())
   }
 
   // A snapshot from zone 'z': drawn if the person is in that zone; else the newest of them waits for the person to cross into it
@@ -1138,12 +1140,21 @@ pub struct RenderCore {
         if !s.wholeWorldRead { return false; }
         each p in &s.parts {
           if p.key == NO_CONTENT { continue; }
+          // W748: a growing piece waits for the plant's holding to show it as its number says, and below full grown for
+          // nothing of its ordinary shape
+          if p.growing {
+            if !plants.holding.knows(p.id) { return false; }
+            if p.grown < GROWN_FULL {
+              if self.materialToDraw(p) is None[MaterialResident] { return false; }
+              continue;
+            }
+          }
           if residentIndex.firstMesh(self.drawKey(p, true)) == NO_RESIDENT { return false; }
           // a part with a pick waits (for a shot) for the level picked, not only for the nearest resident one
           if p.levels.keys.len() > 0usize && hasPick(&picks, zone, p.id) && residentIndex.firstMesh(levelKey(p.key, &p.levels, pickedLevel(&picks, zone, p.id))) == NO_RESIDENT { return false; }
           if self.materialToDraw(p) is None[MaterialResident] { return false; }
         }
-        true
+        plants.holding.settled()
       }
       case is None[Published] { false }
     }
@@ -1151,7 +1162,7 @@ pub struct RenderCore {
 
   // How much of the world has come: its entries resident, its parts in the newest snapshot, and one more once that is the whole
   pub fn shotProgress(self: &) usize {
-    var n = self.residentCount();
+    var n = self.residentCount() + usize.from(plants.uploads);
     match &newer {
       case let Some(s) { n = n + s.parts.len(); if s.wholeWorldRead { n = n + 1usize; } }
       case is None[Published] {}
@@ -1848,6 +1859,42 @@ pub struct RenderCore {
     }
   }
 
+  // W748: gives the growing pieces of the drawn snapshot to the plants' holding, each with the level of detail picked for it,
+  // and carries out what it says (plantrender.cone)
+  fn growPlants(self: &uni, card: &uni Gfx, eye: Vec3) {
+    if space { return; }
+    self.residentIndex.fill(&residents, &materials);
+    self.plants.holding.begin(zone);
+    let snap = newer;
+    match &snap {
+      case let Some(s) {
+        var k = 0usize;
+        each p in &s.parts {
+          if p.growing && p.key != NO_CONTENT {
+            var lod = None[u32];
+            var whole = false;
+            if p.levels.keys.len() == 0usize {
+              lod = Some[u32](0u32);
+              whole = residentIndex.firstMesh(p.key) != NO_RESIDENT;
+            } else if hasPick(&picks, zone, p.id) {
+              let level = pickedLevel(&picks, zone, p.id);
+              lod = Some[u32](u32.from(level));
+              whole = residentIndex.firstMesh(levelKey(p.key, &p.levels, level)) != NO_RESIDENT;
+            }
+            let place = self.blendedPlace(k, p);
+            let distance = (Vec3(place.m[12], place.m[13], place.m[14]) - eye).length();
+            let piece = GrowingPiece(p.pieceOf, p.grown, distance, p.id, p.key, lod, whole);
+            self.plants.holding.piece(&piece);
+          }
+          k = k + 1usize;
+        }
+      }
+      case is None[Published] {}
+    }
+    let now = self.worldSeconds();
+    self.plants.run(card, &uni residents, frame, now);
+  }
+
   // chooseDrawn for a view whose eye is `eye`: a part placed around(camera, rotation: world) is drawn round the eye (roundEye); every
   // other part is drawn where the world has it. (The eye is the drawing camera's; the part's own placement, and so the snapshot
   // and every message, never carries it.)
@@ -1873,6 +1920,7 @@ pub struct RenderCore {
           }
         }
         var plantAt = 0usize;                                        // (where the plant of the last piece stood)
+        var growingAt = 0usize;                                      // (W748: where the holding has the last growing piece)
         var k = 0usize;
         each p in &s.parts {
           if p.key == NO_CONTENT { k = k + 1usize; continue; }       // a light, a camera or the sky: nothing to draw
@@ -1880,6 +1928,35 @@ pub struct RenderCore {
           if placedAtCamera(&p.look) && !stayed { place = roundEye(&place, eye); }
           match self.materialToDraw(p) {
             case let Some(mat) {
+              // W748: a growing piece draws nothing, its ordinary shape as any part does, or the chunks of a morphed copy
+              if p.growing {
+                var copy = 0u32;
+                var ordinary = false;
+                match plants.holding.drawOf(p.id, &uni growingAt) {
+                  case is Empty {}
+                  case is Whole { ordinary = true; }
+                  case let Copy(c) { copy = c; }
+                }
+                if !ordinary {
+                  let mine = plants.copyAt(copy);
+                  var n = 0usize;
+                  while mine < plants.copies.len() && n < plants.copies[mine].chunks.len() {
+                    let chunkKey = plants.copies[mine].chunks[n].key;
+                    let found = residentIndex.firstMesh(chunkKey);
+                    if found != NO_RESIDENT {
+                      let r = &residents[found];
+                      var drawn = Chosen(p.id, chunkKey, mat.key, r.mesh, mat.material, place, p.usable, placedAtCamera(&p.look), p.usableWithin);
+                      drawn.tint = p.tint;
+                      drawn.glow = p.glow;
+                      out.push(drawn);     // (from the draw list: a morph copy's mesh keeps no box, only its sphere)
+                      if !placedAtCamera(&p.look) { box.add(&r.bounds, &place); }
+                    }
+                    n = n + 1usize;
+                  }
+                  k = k + 1usize;
+                  continue;
+                }
+              }
               var drawKey = p.key;
               if p.pieceOf != 0u32 && p.levels.keys.len() > 0usize {    // W743: the plant's level, not the piece's own
                 var have = self.residentLevels(p, true);
@@ -2324,6 +2401,7 @@ pub struct RenderCore {
     }
     let framed = u64.from(Instant.now().nanos());
     g.list.clear();
+    self.growPlants(g, drawnFrom);      // W748: before the parts are chosen, and before either kind of frame is drawn
     var chosen = self.chooseDrawnAt(drawnFrom);
     self.followGlows(g, &uni chosen);     // W740
     let chooseNs = u64.from(Instant.now().nanos()) - framed;
@@ -2414,7 +2492,9 @@ pub struct RenderCore {
     // Off screen: drawn only when a shot is asked for. W182, measurement only: PEGASUS_DRAW_EVERY_FRAME set, every frame
     // is drawn off screen too (as a window's would be, with no present), so an arrival's frame times hold the drawing
     if shot.len() == 0usize {
-      if (libc.getenv("PEGASUS_DRAW_EVERY_FRAME") as usize) == 0usize { return; }
+      // (W748: a frame that draws nothing is still ended: a growing plant's uploads and copies were recorded in it, and a
+      // frame has only so many command buffers)
+      if (libc.getenv("PEGASUS_DRAW_EVERY_FRAME") as usize) == 0usize { g.device.endFrame(); return; }
       var offscreen: Option[Texture] = None;       // (the picture is taken out of the Gfx while the world is drawn into it, as the device is in drawFx)
       offscreen <-> g.color;
       match &offscreen {
@@ -3439,7 +3519,7 @@ fn makeGfxRated(window: usize, w: u32, h: u32, rated: bool) Option[Gfx] {
   let target = standInTarget(&uni device, 2u32, 2u32, TEXTURE_FORMAT_RGBA8_UNORM);
   kept.made();
   if window != 0usize { _ = sdl.SetWindowTitle(window as *u8 as *sdl.Window, "Pegasus"); }
-  Some[Gfx](Gfx(DrawList(), renderer, post, None[FxaaPass], Foveation.make(FoveationLevel.Off), false, eyeShadowsShared(), false, fx, swapchain, color, depth, w, h, false, target, Headset.none(), light, None[groundcover.CoverRenderer], false, ParticleFx.none(), device, adapter,
+  Some[Gfx](Gfx(DrawList(), None[Morpher], renderer, post, None[FxaaPass], Foveation.make(FoveationLevel.Off), false, eyeShadowsShared(), false, fx, swapchain, color, depth, w, h, false, target, Headset.none(), light, None[groundcover.CoverRenderer], false, ParticleFx.none(), device, adapter,
     surface, instance, PipelineHandle.none(), false, cloudHook(), 0u64, 0u64, 0u64, List[f32](), Vec3(0., 0., 0.), Vec3(0., 0., 0.), kept))
 }
 
@@ -3526,7 +3606,7 @@ fn makeGfxXr(window: usize, w: u32, h: u32) Option[Gfx] {
     case let Some(p) { print <- "pegasus: the eyes' edges are smoothed (FXAA; PEGASUS_XR_AA=none turns it off)\n"; }
     else { print <- "pegasus: the eyes' edges are not smoothed\n"; }
   }
-  var made = Gfx(DrawList(), renderer, post, eyeFxaa, Foveation.make(fovea), false, eyeShadowsShared(), false, fx, None[SwapChain], None[Texture], None[Texture], w, h, true, target, Headset.none(), light, None[groundcover.CoverRenderer], false,
+  var made = Gfx(DrawList(), None[Morpher], renderer, post, eyeFxaa, Foveation.make(fovea), false, eyeShadowsShared(), false, fx, None[SwapChain], None[Texture], None[Texture], w, h, true, target, Headset.none(), light, None[groundcover.CoverRenderer], false,
     ParticleFx.none(), Device.none(), Adapter.none(), Surface.none(), Instance.none(), PipelineHandle.none(), false, cloudHook(), 0u64, 0u64, 0u64,
     List[f32](), Vec3(0., 0., 0.), Vec3(0., 0., 0.), PipelineFile.none());
   kept.made();
@@ -3638,6 +3718,16 @@ actor Render {
         j = j + 1usize;
       }
       i = i + 1usize;
+    }
+    let says = core.plants.takeSays();      // W748: the steps of growing plants to build and to let go
+    each say in &says {
+      var j = 0usize;
+      while j < core.loaders.len() {
+        if core.loaders[j].zone == say.zone {
+          if say.want { core.loaders[j].loader.wantStep(say.name); } else { core.loaders[j].loader.releaseStep(say.name); }
+        }
+        j = j + 1usize;
+      }
     }
   }
 
@@ -3775,9 +3865,9 @@ actor Render {
   // Loader -> Render (event): nothing uses 'key' now; its mesh or material may go
   pub async fn release(self, key: ContentKey) { core.releaseContent(key); }
 
-  // Loader -> Render (W748): a step of a growing plant's piece, which `PlantHolding` asks for (plantsteps.cone). Render draws
-  // none yet, so it asks for none
-  pub async fn plantStep(self, c: StepContent) { }
+  // Loader -> Render (bulk move, W748): a step of a growing plant's piece, which `PlantHolding` asks for (plantsteps.cone),
+  // uploaded one chunk's buffer a frame
+  pub async fn plantStep(self, c: StepContent) { core.plants.take(c); }
 
   // Loader -> Render (event): a world arriving in files has this many parts (PARTS_NOT_KNOWN: not yet: the first files' parts are
   // declared already, and "every part drawn" waits for the whole)
