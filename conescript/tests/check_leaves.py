@@ -2,7 +2,8 @@
 # THE LEAF HELPERS). A testing tool only: it reads a build's object files with llvm-objdump.
 #
 #   python check_leaves.py [BUILD_DIR ...]     the folders holding a build's package objects (conescript.obj, detmath.obj);
-#                                              default: this package's build\release
+#                                              default: this package's build\release-nolto, or build\release with a
+#                                              Cone from before row 1775
 #
 # The helpers are those 'mathLeaves' puts in the table (src\maths.cone). For each, and everything it can reach:
 #   - every call or jump out of a function goes to a function in these objects (so no panic, no allocator, no __chkstk,
@@ -168,7 +169,10 @@ def check(dirs):
 
 
 if __name__ == '__main__':
-    dirs = sys.argv[1:] or [os.path.join(repo, 'conescript', 'build', 'release')]
+    # congo test --release puts the objects in build\release-nolto from Cone row 1775 on, and in build\release before it
+    built = os.path.join(repo, 'conescript', 'build')
+    nolto = os.path.join(built, 'release-nolto')
+    dirs = sys.argv[1:] or [nolto if os.path.isdir(nolto) else os.path.join(built, 'release')]
     failed = 0
     for d in dirs:
         print('== ' + d)

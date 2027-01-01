@@ -3,8 +3,13 @@
 # every acknowledged step is in the store, whole. -Every N is the writer's floor (--commit-every). -Late runs the check's mutant
 # (each step acknowledged as it is handed over, before its commit), which must fail. A process kill does not test the disk's own cache.
 # usage: killtest.ps1 [-Rounds 20] [-Seed 1] [-Every 1] [-Late]
-param([int]$Rounds = 20, [int]$Seed = 1, [int]$Every = 1, [switch]$Late,[string]$Exe = "$PSScriptRoot\build\release\examples\storekill\storekill.exe")
+param([int]$Rounds = 20, [int]$Seed = 1, [int]$Every = 1, [switch]$Late,[string]$Exe = '')
 $ErrorActionPreference = 'Stop'
+if (-not $Exe) {   # congo test --release puts it in build\release-nolto from Cone row 1775 on, and in build\release before it
+  $built = "$PSScriptRoot\build\release-nolto"
+  if (-not (Test-Path $built)) { $built = "$PSScriptRoot\build\release" }
+  $Exe = "$built\examples\storekill\storekill.exe"
+}
 $folder = Join-Path $env:TEMP "w311-kill-$PID"
 New-Item -ItemType Directory $folder | Out-Null
 $rng = [System.Random]::new($Seed)
