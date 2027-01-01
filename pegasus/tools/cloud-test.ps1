@@ -129,6 +129,23 @@ function Shot($name, $text, $v) {
   if (-not (Test-Path $file)) { throw "no picture $file" }
   $file
 }
+# W767: at night a closed cover does not brighten the picture (fixtures\clouds-night.ddd against itself at cover 0, mostly sky)
+$night = Get-Content -Raw "$PSScriptRoot\fixtures\clouds-night.ddd"
+if ($night -notmatch 'cover: 1,') { throw 'clouds-night.ddd has no cover to clear' }
+$clearNight = $night.Replace('cover: 1,', 'cover: 0,')
+function Luma($p) {
+  $o = & python -I "$PSScriptRoot\shotmean.py" $p 0 0 640 360
+  if ($o -notmatch 'red=([\d.]+) green=([\d.]+) blue=([\d.]+)') { throw "shotmean: $o" }
+  [math]::Round(0.2126 * [double]$Matches[1] + 0.7152 * [double]$Matches[2] + 0.0722 * [double]$Matches[3], 1)
+}
+$null = Shot 'night-warmup' $clearNight $own['20']
+foreach ($k in '20', 'zenith') {
+  $a = Shot "night-$k-clear" $clearNight $own[$k]
+  $b = Shot "night-$k-overcast" $night $own[$k]
+  $ya = Luma $a; $yb = Luma $b
+  Write-Output "night ${k}: mean luma clear $ya, overcast $yb"
+  if ($yb -gt $ya) { Write-Output "FAIL night ${k}: overcast is brighter than clear"; $ok = $false }
+}
 $formula = Get-Content -Raw "$PSScriptRoot\fixtures\clouds-formula.ddd"
 function Storm($s) { $formula.Replace('var storm: number = 0.5;', "var storm: number = $s;") }
 $look = $views['20']
