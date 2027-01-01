@@ -32,7 +32,9 @@ const LANDS_HANDLE = 3usize;
 const SPINES_HANDLE = 4usize;
 /// Where the bake context of a world function's picture is kept (W555).
 const BAKE_HANDLE = 5usize;
-const KEPT_HANDLES = 6usize;
+/// Where the graph of the sound being read is kept, a new one for each sound part.
+const SOUNDS_HANDLE = 6usize;
+const KEPT_HANDLES = 7usize;
 
 // Sets the key of a particle's picture apart from the key a material of the same file has
 const PARTICLES_PICTURE_SALT = 0x5041525449435455u64;
@@ -136,6 +138,11 @@ pub struct PartProducts {
   pub atmosphere: PartAtmosphere;
   /// For a sound, the file name of its recording (`soundFile(...)`); empty for every other kind of part.
   pub soundName: String;
+  /// For a sound, whether its recording plays once (`repeat: 1`) rather than looping.
+  pub soundOnce: bool = false;
+  /// For a sound a function makes (noise, filters, strikes), its blocks, which `soundbake` can bake; None for a
+  /// recording and every other kind of part.
+  pub soundGraph: Option[SoundGraph] = None[SoundGraph];
 }
 
 /// Whether a world's image file name may be fetched, as the reader names it: a path from the world's main file, which may go
@@ -439,6 +446,7 @@ pub struct PartBuilder {
         hs.allocValue(ToolValue.Lands(List[LandRec]()));
         hs.allocValue(ToolValue.Spines(List[Option[sculpt.Path]]()));
         hs.allocValue(ToolValue.Bake(BakeContext(0u64, 0u64, String(), None[TextureSet], String(), 0u64)));
+        hs.allocValue(ToolValue.SoundNodes(SoundGraph.make()));
         var landSlots = List[usize]();
         var landNames = List[String]();
         var l = 0usize;
@@ -749,6 +757,7 @@ pub struct PartBuilder {
       }
     }
     else if kind == Kind.Sound {
+      self.hs.values.set(SOUNDS_HANDLE, Some[ToolValue](ToolValue.SoundNodes(SoundGraph.make())));
       match self.unitFor(s, 0u32) {
         case let Some(u) {
           match self.run(u, &uni out) {
@@ -758,6 +767,7 @@ pub struct PartBuilder {
         }
         case is None { p.made = false; }
       }
+      self.repeatInto(s, &uni p);
     }
     else if kind == Kind.Atmosphere {
       match self.unitFor(s, 0u32) {
@@ -841,16 +851,16 @@ pub struct PartBuilder {
     let p = self.buildMaterial(slot);
     var line = String();
     var set = None[TextureSet];
-    // (the bake context is the last of the handles kept, so after buildMaterial's release it is the last of the values)
-    var held = None[ToolValue];
-    match self.hs.values.pop() { case var Some(v) { held <-> v; } case is None {} }
+    // the set is moved out of the bake context: a spare value takes its place in the list until the context is put back
+    self.hs.values.push(Some[ToolValue](ToolValue.Nothing));
+    let held = self.hs.values.swapRemove(BAKE_HANDLE);
     match held {
       case var Some(t) {
         match t {
           case var Bake(c) {
             line = c.line.clone();
             set <-> c.set;
-            self.hs.values.push(Some[ToolValue](ToolValue.Bake(BakeContext(c.worldKey, 0u64, String(), None[TextureSet], String(), 0u64))));
+            self.hs.values.set(BAKE_HANDLE, Some[ToolValue](ToolValue.Bake(BakeContext(c.worldKey, 0u64, String(), None[TextureSet], String(), 0u64))));
           }
           else {}
         }
@@ -1001,8 +1011,18 @@ pub struct PartBuilder {
   }
 
   // A light's record, a sun or a lamp as the tool made it
-  // The recording a sound plays: its file's name, found among the world's names by its textHash, as an image's is
+  // What a sound plays: a recording, by its file's name, found among the world's names by its textHash as an
+  // image's is; or the blocks of the sound a function made, those its result reaches
   fn soundInto(self: &uni, h: u64, p: &uni PartProducts) {
+    var top = 0u32;
+    var made = false;
+    if usize.from(h) < self.hs.values.len() {
+      match &self.hs.values[usize.from(h)] {
+        case let Some(v) { match v { case let SoundNode(n) { top = *n; made = true; } else {} } }
+        else {}
+      }
+    }
+    if made { self.graphInto(top, p); return; }
     var want = 0u32;
     if usize.from(h) < self.hs.values.len() {
       match &self.hs.values[usize.from(h)] {
@@ -1026,6 +1046,43 @@ pub struct PartBuilder {
     note <- "soundFile: ", named.view(), ": not a name that may be fetched (only http:, https:, a drive or a plain path): the sound is left out";
     p.notes.push(note);
     p.made = false;
+  }
+
+  // `repeat: 1` plays a recording once; a sound that is made always loops, and `repeat:` on one is told
+  fn repeatInto(self: &uni, s: u32, p: &uni PartProducts) {
+    var out = List[u64]();
+    match self.unitFor(s, u32.from(OPT_REPEAT) + 1u32) {
+      case let Some(u) {
+        if self.run(u, &uni out) is None && numAt(&out, 0usize) == 1. {
+          if p.soundGraph is Some { p.notes.push(String.from("sound: `repeat:` is for a recording")); }
+          else { p.soundOnce = true; }
+        }
+      }
+      case is None {}
+    }
+    self.hs.release(KEPT_HANDLES);
+  }
+
+  // The sound at block `top` of the graph being read, checked: a sound that cannot be made, or one strike, is
+  // left out and told
+  fn graphInto(self: &uni, top: u32, p: &uni PartProducts) {
+    var graph = SoundGraph.make();
+    match &self.hs.values[SOUNDS_HANDLE] {
+      case let Some(v) { match v { case let SoundNodes(g) { var got = g.reachedFrom(top); got <-> graph; } else {} } }
+      case is None {}
+    }
+    var why = problemOf(&graph);
+    if why.len() == 0usize && isStruck(&graph) {
+      why.append("this sound is one strike: put it in atRandom(...) to hear it");
+    }
+    if why.len() > 0usize {
+      var note = String.from("sound: ");
+      note.append(why.view());
+      p.notes.push(note);
+      p.made = false;
+      return;
+    }
+    p.soundGraph = Some[SoundGraph](graph);
   }
 
   fn lightInto(self: &uni, h: u64, p: &uni PartProducts) {

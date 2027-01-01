@@ -23,11 +23,12 @@ OUT = HERE / "src" / "gen" / "vocabgen.cone"
 FIRST_EIGHT = ["box", "plain", "srgb", "color", "rotation", "sunLight", "physical", "sphere"]
 
 NUMBERS = {"Pure", "Length", "Angle", "Illuminance", "Duration", "Intensity", "Luminance", "Temperature", "PerLength", "Text", "TexelRate",
-           "Speed", "Rate",
+           "Speed", "Rate", "Frequency",
            # a list of light layer names, which the checker turns into a mask of bits
            "LightLayers"}
 # Ty -> slots
-SLOTS = {"Truth": 1, "SimTime": 1, "Point": 3, "Direction": 3, "Point2": 2, "LengthRange": 2, "Color": 4, "Rotation": 4, "TexelGrid": 2}
+SLOTS = {"Truth": 1, "SimTime": 1, "Point": 3, "Direction": 3, "Point2": 2, "LengthRange": 2, "Color": 4, "Rotation": 4, "TexelGrid": 2,
+         "Frequencies": 2, "Amounts": 2, "Levels": 2}
 # list and handle types: one slot, read through the handles
 HANDLES = {
     "Shape": "readPieces", "Shapes": "readShapes", "Outline": "readOutline", "Outlines": "readOutlines", "Spine": "readSpine",
@@ -38,10 +39,11 @@ HANDLES = {
     "HeightPatch": "readHeightPatch", "Pattern": "readPattern",
     "Height": "readHeight",
     "Light": "readLightRef", "CloudLayer": "readCloudLayer", "CloudLayers": "readCloudLayers", "Volume": "readRegion",
+    "Sound": "readSoundNode", "Pitch": "readPitch", "Tones": "readTones",
 }
 RESULTS = {"Shape", "Material", "Color", "Rotation", "Light", "Volume", "SimTime", "Outline", "Spine", "Modifier",
            "Camera", "Stroke", "SweepTrack", "FaceSet", "HeightPatch", "Height", "Pure", "Pattern",
-           "Atmosphere", "CloudLayer", "Direction", "Sound"}
+           "Atmosphere", "CloudLayer", "Direction", "Sound", "Tone", "Pitch"}
 
 
 def slots_of(ty):
@@ -172,7 +174,7 @@ def unpack(p, offset):
         return "bool", f"slots[{o}usize] != 0u64"
     if ty in ("Point", "Direction"):
         return "Vec3", f"Vec3(f32.from({num(o)}), f32.from({num(o + 1)}), f32.from({num(o + 2)}))"
-    if ty in ("Point2", "LengthRange", "TexelGrid"):
+    if ty in ("Point2", "LengthRange", "TexelGrid", "Frequencies", "Amounts", "Levels"):
         return "Vec2", f"Vec2(f32.from({num(o)}), f32.from({num(o + 1)}))"
     if ty == "Color":
         return "Color", f"Color(f32.from({num(o)}), f32.from({num(o + 1)}), f32.from({num(o + 2)}), f32.from({num(o + 3)}))"
@@ -254,6 +256,8 @@ def generate():
         out.append(f"  v.tools.push(row{i}(names));")
     out.append(f"  v.outlineList = {names.index('[outline]')}u32;")
     out.append(f"  v.materialList = {names.index('[material]')}u32;")
+    for form in ("level", "sum", "product", "pitch", "curve"):
+        out.append(f"  v.{form}Row = {names.index('[' + form + ']')}u32;")
     out.append("  v")
     out.append("}")
     out.append("")
