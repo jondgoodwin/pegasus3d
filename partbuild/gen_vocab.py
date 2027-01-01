@@ -28,7 +28,7 @@ NUMBERS = {"Pure", "Length", "Angle", "Illuminance", "Duration", "Intensity", "L
            "LightLayers"}
 # Ty -> slots
 SLOTS = {"Truth": 1, "SimTime": 1, "Point": 3, "Direction": 3, "Point2": 2, "LengthRange": 2, "Color": 4, "Rotation": 4, "TexelGrid": 2,
-         "Frequencies": 2, "Amounts": 2, "Levels": 2}
+         "Frequencies": 2, "Amounts": 2, "Levels": 2, "Velocity": 3}
 # list and handle types: one slot, read through the handles
 HANDLES = {
     "Shape": "readPieces", "Shapes": "readShapes", "Outline": "readOutline", "Outlines": "readOutlines", "Spine": "readSpine",
@@ -176,7 +176,7 @@ def unpack(p, offset):
         return "", f"readClosure(handles, slots[{o}usize], slots[{o + 1}usize])"
     if ty == "Truth":
         return "bool", f"slots[{o}usize] != 0u64"
-    if ty in ("Point", "Direction"):
+    if ty in ("Point", "Direction", "Velocity"):
         return "Vec3", f"Vec3(f32.from({num(o)}), f32.from({num(o + 1)}), f32.from({num(o + 2)}))"
     if ty in ("Point2", "LengthRange", "TexelGrid", "Frequencies", "Amounts", "Levels"):
         return "Vec2", f"Vec2(f32.from({num(o)}), f32.from({num(o + 1)}))"
