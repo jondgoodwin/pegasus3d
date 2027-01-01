@@ -90,11 +90,11 @@ The island is `C:\src\pegasus3d` master (`browser/src/`); the studio is the bran
   part, and not a door between two worlds]` The studio has no portal and no navigation from world to world.
 - **The manual.** Its parts page makes a part's path its identity, and its designs page copies a design within a world.
   Its packages page says a world names the browser's tools and never a package, and has no import line. `[differs: a
-  world imports parts]`
+  world imports parts]` The portals page makes a portal part of the language with published arrivals `[differs: a
+  portal is an imported part whose entry goes to Player]`.
 - **A species is exported and imported** (W743) as templates and named materials are: `species NAME: tree(...);` in an
   imported file is found by `plant(species: ...)` in the file that imports it, and a file named for its folder whose one
-  declaration is a species is named by the folder. The portals page makes a portal part of the language with published arrivals `[differs: a
-  portal is an imported part whose entry goes to Player]`.
+  declaration is a species is named by the folder.
 
 ## Open
 

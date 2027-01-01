@@ -149,6 +149,7 @@ $r = Open-World $bad 'bad'
 $lines = @($r.out -split "`r?`n" | Where-Object { $_ -match "^build: (plant|part)" })
 Write-Output $lines
 Check 'the refused plant is told once, by its own name' ($lines.Count -eq 1 -and $lines[0] -match "^build: plant 'a' left out: " -and $lines[0] -notmatch '#')
+Check "and counted as one part left out ($($r.lost))" ($r.lost -eq 1)
 $lint = & $lintExe $bad 2>&1 | Out-String
 Set-Content -Path (Join-Path $dir 'lint-bad.txt') -Value $lint
 Write-Output $lint.Trim()
@@ -156,6 +157,22 @@ Check 'worldlint tells it once too, by its name' ((Count $lint "plant 'a' left o
 $lint = & $lintExe $page 2>&1 | Out-String
 Set-Content -Path (Join-Path $dir 'lint-page.txt') -Value $lint
 Check 'worldlint finds no flicker among a plant''s pieces' ($lint -notmatch 'flicker: (maple|another|one) / \1\b' -and $lint -notmatch '#')
+
+# ---- too heavy is known only as the plant is built, since it depends on the points of the leaf's outline
+$points = (0..59 | ForEach-Object { '({0:0.###} cm, {1:0.###} cm)' -f [math]::Abs(3 * [math]::Sin([math]::PI * $_ / 59)), (10 * $_ / 59) }) -join ', '
+$heavy = Save 'heavy.ddd' @"
+world w {
+$materials
+  species m: tree(height: 12 m, width: 0.5, bareTrunk: 0.3,
+    branches: branching(levels: 3, every: 0.35 m, arranged: opposite, angle: 50 deg),
+    leaves: leaf(shape: [$points], length: 10 cm, material: materials.leaf), bark: materials.bark);
+  part a: plant(species: m, seed: 3);
+$tail
+"@
+$r = Open-World $heavy 'heavy'
+$lines = @($r.out -split "`r?`n" | Where-Object { $_ -match "^build: (plant|part)" })
+Write-Output $lines
+Check 'a plant too heavy is told once, by its own name' ($lines.Count -eq 1 -and $lines[0] -match "^build: plant 'a' left out: .*too heavy" -and $r.lost -eq 1)
 
 # ---- a shared world: the client builds what the server's world shows locally
 $shared = Small 'shared' "  part a: plant(species: s, seed: 3);`n  part b: plant(species: s, seed: 4), at: (4, 0, 0);"
