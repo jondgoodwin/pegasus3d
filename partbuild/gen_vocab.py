@@ -124,6 +124,10 @@ def rows():
                     sys.exit(f"{where}: the words of {pname.strip()} must be distinct names")
             ty, _, cast = rest.strip().partition(" as ")
             pname, ty, cast = pname.strip(), ty.strip(), cast.strip()
+            # [name]: given by position only, so the name is no label
+            by_place = pname.startswith("[") and pname.endswith("]")
+            if by_place:
+                pname = pname[1:-1]
             if words and ty != "Pure":
                 sys.exit(f"{where}: {pname} takes words, so it is Pure")
             if words and default.strip() in words:
@@ -147,7 +151,7 @@ def rows():
                 ty, arity = "Function", 0x1402
             elif ty not in NUMBERS and ty not in SLOTS and ty not in HANDLES:
                 sys.exit(f"{where}: unknown parameter type {ty} for {pname}")
-            plist.append({"name": pname, "ty": ty, "cast": cast, "arity": arity, "words": words,
+            plist.append({"name": pname, "ty": ty, "cast": cast, "arity": arity, "words": words, "by_place": by_place,
                           "default": parse_default(default, ty, where) if default.strip() else None})
         names = {p["name"] for p in plist}
         for used in re.findall(r"\{(\w+)\}", expr):
@@ -242,7 +246,7 @@ def generate():
             for w in p["words"]:
                 out.append(f'  words{k}.push(names.intern("{w}"));')
             wl = f"words{k}" if p["words"] else "List[u32]()"
-            out.append(f'  params.push(ToolParam(names.intern("{p["name"]}"), Ty.{p["ty"]}, {"true" if p["default"] is None else "false"}, fallback{k}, {p["arity"]}u32, {wl}));')
+            out.append(f'  params.push(ToolParam(names.intern("{p["name"]}"), Ty.{p["ty"]}, {"true" if p["default"] is None else "false"}, fallback{k}, {p["arity"]}u32, {wl}{", true" if p["by_place"] else ""}));')
         form = r["name"].partition(":")[2]
         form_id = f'names.intern("{form}")' if form else "N_NONE"
         out.append(f"  ToolSignature(path, params, Ty.{r['makes']}, {slots_of(r['makes'])}u32, 1u32, {form_id})")
