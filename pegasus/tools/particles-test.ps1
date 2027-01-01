@@ -286,7 +286,7 @@ function Invoke-Walk($tag, $world) {
   New-Item -ItemType Directory -Force $dir | Out-Null
   Remove-Item "$dir\*" -ErrorAction SilentlyContinue
   $script = Join-Path $dir 'walk.drive'
-  Set-Content $script "wait-log ground built`nwait 3000`nshot standing.bmp`nkey w down`nwait 2500`nkey w up`nwait 200`nshot moved.bmp"
+  Set-Content $script "wait-log render: particles: part`nwait 3000`nshot standing.bmp`nkey w down`nwait 2500`nkey w up`nwait 200`nshot moved.bmp"
   $log = Join-Path $dir 'walk.log'
   $argv = @('--world', "`"$world`"", '--no-audio', '--drive', "`"$script`"", '--drive-log', "`"$log`"", '--drive-dir', "`"$dir`"")
   $p = Start-Process -FilePath $Exe -ArgumentList $argv -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
