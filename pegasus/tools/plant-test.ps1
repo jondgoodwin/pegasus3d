@@ -126,14 +126,15 @@ world w {
 $materials
   species s: $small;
   var hits: number = 0;
-  part a: plant(species: s) { on clicked() { hits = hits + 1; } }
+  part a: plant(species: s), tint: 1 / (1 + 4 * hits) { on clicked() { hits = hits + 1; } }
   part flag: box(width: 0.3, height: 0.3, depth: 0.3), at: (3, 0.5, 0), material: materials.green, tint: 1 / (1 + hits);
 $tail
 "@
 foreach ($piece in '#bark', '#leaf') {
   $r = Open-World $click "click-$($piece.Substring(1))" @('--press-part', "60,a.$piece") 200 'click'
   $tints = @($r.out -split "`r?`n" | Where-Object { $_ -match 'sim: tint: step \d+, flag tint set to' })
-  Check "a click on $piece runs the plant's handler once" ($r.code -eq 0 -and @($tints | Where-Object { $_ -match 'set to 0\.5\b' }).Count -eq 1 -and @($tints | Where-Object { $_ -match 'set to 0\.333' }).Count -eq 0)
+  Check "the plant's own tint: formula follows the click on $piece (to 0.2)" (@($r.out -split "`r?`n" | Where-Object { $_ -match 'sim: tint: step \d+, a tint set to 0\.2\b' }).Count -eq 1)
+  Check "a click on $piece runs the plant's handler once"($r.code -eq 0 -and @($tints | Where-Object { $_ -match 'set to 0\.5\b' }).Count -eq 1 -and @($tints | Where-Object { $_ -match 'set to 0\.333' }).Count -eq 0)
 }
 
 # ---- a refused plant is told once, by its own name, not once a piece
