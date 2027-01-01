@@ -2,7 +2,8 @@
 # and a scratch hub with the installed Pegasus and worldlint.exe copied into it. C:\src\pegasus-hub is read, never written.
 #   pwsh -NoProfile -File tools\world-test.ps1      (needs an installed Pegasus; exit 0 = every case does as it says)
 $ErrorActionPreference = 'Stop'
-$here = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$env:BROWSER_TURN = '1'   # a build it starts never waits for memory (waitmemory.ps1)
+$here =(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $installed = 'C:\src\pegasus-hub'
 if (-not (Test-Path "$installed\pegasus.exe")) { 'FAIL no installed Pegasus (tools\update.ps1)'; exit 1 }
 $dir = (New-Item -ItemType Directory -Force (Join-Path $env:TEMP "world-test-$PID")).FullName
@@ -52,7 +53,7 @@ try {
   git init -q --bare -b master $origin
   git clone -q $origin $tree 2>$null
   git -C $tree config user.name test; git -C $tree config user.email test@example.invalid; git -C $tree config core.autocrlf false
-  foreach ($f in 'tools\world.ps1', 'tools\merge-checks.ps1', 'tools\pick-checks.ps1', 'tools\opened.ps1', 'tools\coneenv.ps1',
+  foreach ($f in 'tools\world.ps1', 'tools\merge-checks.ps1', 'tools\pick-checks.ps1', 'tools\opened.ps1', 'tools\coneenv.ps1', 'tools\waitmemory.ps1',
     'pegasus\tools\testenv.ps1', 'pegasus\tools\hub-edited.ps1') {
     New-Item -ItemType Directory -Force (Split-Path "$tree\$f") | Out-Null; Copy-Item "$here\$f" "$tree\$f"
   }

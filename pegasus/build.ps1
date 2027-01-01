@@ -1,5 +1,7 @@
 # Build Pegasus (this folder) with the Cone compiler that tools\coneenv.ps1 names; prints the last lines of the build
 . "$PSScriptRoot\..\tools\coneenv.ps1"
+. "$PSScriptRoot\..\tools\waitmemory.ps1"
+Wait-PegasusMemory
 Push-Location $PSScriptRoot
 $out = python "$snap\tools\congo\congo.py" build --release 2>&1
 $code = $LASTEXITCODE

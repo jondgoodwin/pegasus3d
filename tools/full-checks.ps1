@@ -227,6 +227,7 @@ try {
   Invoke-Stage 'builds and library tests' {
     $first = @($run | Where-Object { $_.Kind -in 'build', 'library' -and -not ($_.Kind -eq 'library' -and $_.Needs) })
     # when more than one builds at once, Pegasus's build, the longest, starts first
+if ('build-pegasus' -in $first.Name) { Wait-PegasusMemory }   # waitmemory.ps1, loaded by merge-checks.ps1
     Invoke-Checks @(@($first | Where-Object Name -eq 'build-pegasus') + @($first | Where-Object Name -ne 'build-pegasus')) $buildsAtOnce
     Invoke-Checks @($run | Where-Object { $_.Kind -eq 'library' -and $_.Needs }) $buildsAtOnce
   }

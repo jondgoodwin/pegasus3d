@@ -157,6 +157,8 @@ try {
   if ($doPegasus) {
     $env:CONE_ROOT = "C:\src\cone-official\$($Cone.Substring(0, 9))"
     . "$build\tools\coneenv.ps1"
+    . "$PSScriptRoot\waitmemory.ps1"
+    Wait-PegasusMemory
     $linter = Start-ThreadJob {
       Set-Location "$using:build\worldlint"
       python "$using:snap\tools\congo\congo.py" build --release *> "$using:logs\worldlint.log"

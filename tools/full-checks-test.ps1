@@ -2,6 +2,7 @@
 # whose congo.py puts one tiny program where each build would) and stub test scripts. Nothing of the real tree is built or run.
 #   pwsh -NoProfile -File tools\full-checks-test.ps1      (needs the .NET Framework's csc.exe; exit 0 = every case does as it says)
 $ErrorActionPreference = 'Stop'
+$env:BROWSER_TURN = '1'   # its Pegasus is a stand-in, so no wait for memory (waitmemory.ps1)
 $here = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $dir = (New-Item -ItemType Directory -Force (Join-Path $env:TEMP "full-checks-test-$PID")).FullName
 $tree = "$dir\tree"; $cone = "$dir\cone"; $flags = "$dir\flags"
@@ -50,7 +51,7 @@ if sys.argv[1] == 'build':
         open(os.path.join(flags, 'own-build'), 'w').close()
 '@
 
-  foreach ($f in 'merge-checks', 'full-checks', 'opened', 'coneenv', 'pick-checks') {
+  foreach ($f in 'merge-checks', 'full-checks', 'opened', 'coneenv', 'pick-checks', 'waitmemory') {
     New-Item -ItemType Directory -Force "$tree\tools" | Out-Null; Copy-Item "$here\tools\$f.ps1" "$tree\tools"
   }
   foreach ($p in 'pegasus', 'pegasusserver', 'accountservice', 'browser') { New-Item -ItemType Directory -Force "$tree\$p" | Out-Null }
