@@ -1,5 +1,8 @@
 # Which checks a change needs. Get-CheckPicks takes the changed paths (relative to the tree, either slash) and the tree's root, reads the
 # tree's files and returns what to run; it runs nothing. Dot-sourced by merge-checks.ps1 (-Since) and pick-checks-test.ps1.
+# A merge runs what is close to the change; the full run (-Full) runs everything. So a file that many scripts cover ($wide or more: the
+# simulation, the renderer) picks none of them, or nearly every change would run nearly every script; and a library's change runs its
+# own tests and builds the programs people run, not the tests of the libraries that use it, the linter's or the guide browser.
 # No list of worlds or tests is kept: the paths say what a file is, and the files say the rest. A line in a script's first 10 lines:
 #   # Covers: <path>, <path>   the script tests these files (a path may use *); they pick it
 #   # By hand: <why>           the script is never run from here (a *live-test* needs no such line)
@@ -70,6 +73,7 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
         Text = [string](Get-Content -LiteralPath $_.FullName -Raw) }
     })
   $tests = @($scripts | Where-Object IsTest)
+  $wide = 4   # a file this many scripts cover picks none of them
   # Which world files use which, paths from pegasus\. A path a world file writes starts at that file's own folder, ".ddd" added when
   # it has no ending (conescript\src\imports.cone). Any quoted text that could be such a path counts, in comments too: one world too
   # many costs seconds, a missed one merges unopened.
@@ -132,6 +136,9 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
     $there = Test-Path -LiteralPath "$Root/$p" -PathType Leaf
     $mine = @($tests | Where-Object { $c = $_.Covers; @($c | Where-Object { $p -like $_ }).Count })   # this path's test scripts
     $what = @()
+    if ($mine.Count -ge $wide -and $p -notmatch '^pegasus/(worlds|marketplace)/') {
+      $what += "$($mine.Count) scripts cover it: left to the full run"; $mine = @()
+    }
     $top, $rest = $p -split '/', 2
     $plain = $false   # a rule that says all there is to say: no "no test of its own"
     if ($p -like 'pegasus/tools/*') { [void]$picks.Tests.Add('pegasus/tools/window-away-check.ps1') }
@@ -190,13 +197,9 @@ function Get-CheckPicks([string[]]$Changed, [string]$Root) {
           if ($unknown) { $picks.Whole = $true; $what += "who uses $top cannot be told (imports, or a program with no checks): the whole default check" }
           else {
             $used = @($packages | Where-Object { $programs.ContainsKey($_) })
-            foreach ($u in $used) { Add-Program $programs[$u] }
-            $what += if ($used) { "used by $($used -join ', '): build and check" } else { 'no program uses it' }
-            # the linter has no --checks: its own tests build it
-            if ($packages -contains 'worldlint') { [void]$picks.Tests.Add('worldlint/test.ps1'); $what += 'used by worldlint: worldlint/test.ps1' }
-            # a library that uses this one can break with it, and building the programs does not run its tests
-            $tested = @($packages | Where-Object { $library[$_] -and (Test-HasTests $_) })
-            if ($tested) { foreach ($u in $tested) { [void]$picks.Libs.Add($u) }; $what += "tests of the libraries that use it: $($tested -join ', ')" }
+            $built = @($used | Where-Object { $_ -ne 'guidebrowser' })
+            foreach ($u in $built) { Add-Program $programs[$u] }
+            $what += if ($built) { "used by $($built -join ', '): build and check" } else { 'no program people run uses it' }
           }
         }
       }

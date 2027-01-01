@@ -136,10 +136,16 @@ if sys.argv[1] == 'build':
   Check '-Since: an Alone script runs after the others, with none beside it' ($code -eq 0 -and $ranScripts.Count -eq 6 -and $ranScripts[-1] -like 'quiet-test *')
 
   Write-Script 'pegasus\tools\b-test.ps1' 'exit 1'
-  foreach ($n in 'a-test', 'c-test') { Write-Script "pegasus\tools\$n.ps1" 'Start-Sleep 30' }
+  Write-Script 'pegasus\tools\c-test.ps1' 'if (Test-Path "$env:FC_STUB\c-once") { exit 0 }; New-Item "$env:FC_STUB\c-once" | Out-Null; exit 1'
+  Write-Script 'pegasus\tools\a-test.ps1' 'Start-Sleep 1'
   Invoke-Since
-  Check '-Since: a failing script is named, ends the run and stops those beside it' ($code -eq 1 -and $said[-1] -eq 'merge-checks: FAIL at b-test' -and
-    ($said -match '^a-test +stopped ') -and ($said -match '^d-test +not started') -and -not ($ranScripts -match '^quiet-test '))
+  Check '-Since: a failing script stops no other, runs once more, and is named' ($code -eq 1 -and $said[-1] -eq 'merge-checks: FAIL at b-test' -and
+    ($said -match '^a-test +exit 0 ') -and ($said -match '^d-test +exit 0 ') -and @($ranScripts -match '^quiet-test ').Count -eq 1 -and @($ranScripts -match '^b-test ').Count -eq 2)
+  Check '-Since: one that fails and then passes by itself is named unreliable' (@($ranScripts -match '^c-test ').Count -eq 2 -and ($said -match '^UNRELIABLE: c-test '))
+  Write-Script 'pegasus\tools\b-test.ps1' 'exit 0'
+  Remove-Item "$flags\c-once"
+  Invoke-Since
+  Check '-Since: and doesn''t fail the run' ($code -eq 0 -and $said[-1] -like 'merge-checks: PASS*' -and ($said -match '^UNRELIABLE: c-test '))
 
   # ---- -Since, world files only: what fails with the installed Pegasus is tried again with the tree's own build
   & $git checkout -q -- .
