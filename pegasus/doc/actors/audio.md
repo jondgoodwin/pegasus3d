@@ -1,6 +1,22 @@
 # Audio
 
-`[planned]`
+## In brief (checked against the code, 1 Jan 2027)
+
+**For:** the sound the person hears, on the device's own clock (`pegasus\src\audioactor.cone`, `audiocore.cone`).
+
+**Owns:** the mixer and the speakers.
+
+**Works with:** Sim's snapshot says which parts sound and how; the frame as Render drew it gives the listener and
+which world is heard; the Loader moves it the waves. A server has none.
+
+**Large patterns:** a sound is a part's present state, not an event, so a late arrival hears what is playing; the
+mixer's thread is fed through a ring and never waits; at most 24 of 32 voices go to placed sounds, loudest first.
+
+**Open:** the microphone and people talking; sound blocked by walls; thread priority.
+
+## The design as first written
+
+The next paragraph predates Pegasus; Audio is now built.
 
 Audio puts sound out on time. It owns the speakers and the mixer, and it never blocks waiting for Sim, the Loader or a world's code. Most of its design (where its sounds come from, its clock and thread, the microphone) is proposed, and is in Open. The island engine mixes on a thread of its own with a lock-free queue, but the mixer is driven from the view actor and there is no microphone; the studio has no audio of its own.
 

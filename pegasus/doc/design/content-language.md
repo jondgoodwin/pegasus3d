@@ -1,8 +1,17 @@
 # The content language
 
-`[planned]`
+**The large pattern:** a world is ConeScript text. One front end reads and checks it for every program, never failing
+outright: what is wrong is reported and left out. What is fixed is built into data as the world arrives; what is live
+runs in Sim and Render. The manual specifies what an author writes, these notes rule over the manual, the
+specification is public, and the language, not a separate sandbox, protects the engine.
 
-This note is the seam between the browser and the ConeScript manual. It takes the position that the manual is the detailed specification of what a world's author writes and what it means, that these notes rule over it, that the specification is public, and that the language itself, not a separate sandbox, protects the engine. Today the studio interprets a subset of the language and the island uses none.
+**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** the front end is `conescript\`, its words are
+the vocabulary (`vocabulary.cone`), handlers are `created`, `clicked`, `entered`, `struck` and `cameToRest` among
+others (`handlers.cone`), a world may span several files (`imports.cone`), and `worldlint\` reads a world as the
+browser does. The manual's pages are in the website's repository (`web3d`, folder `conescript`). The many format
+sections below were not checked one by one.
+
+This note is the seam between the browser and the manual.
 
 ## Principles
 
@@ -234,9 +243,12 @@ A world can shape a body by sculpting, so that a body made by a program needs no
 
 ### How a world's code becomes something that runs
 
-A world arrives as a program with embedded data ([Arrival](arrival.md)). The browser compiles the world's source itself and never runs native code a stranger supplied ([Strangers' worlds](strangers-worlds.md)). The compiler is part of the Loader. Its intermediate form is the browser's own, and there is no LLVM in the browser. The first working version runs on an interpreter; a native backend, written in Cone, comes later. Changing a world's code reloads the world ([Live editing](live-editing.md)). The stages, the intermediate form, the calls into Cone libraries and the cache are in [Loader](../actors/loader.md), most of them open there.
+A world arrives as a program with embedded data ([Arrival](arrival.md)). The browser compiles the world's source itself and never runs native code a stranger supplied ([Strangers' worlds](strangers-worlds.md)). The compiler is part of the Loader. Its intermediate form is the browser's own, and there is no LLVM in the browser. There are two executors of that form: an interpreter, which the server uses, and a native backend written in Cone, which is on by default on Windows (`conescript\src\native.cone`). Changing a world's code reloads the world ([Live editing](live-editing.md)). The stages, the intermediate form, the calls into Cone libraries and the cache are in [Loader](../actors/loader.md), most of them open there.
 
 ## What exists today
+
+- **Pegasus** reads, checks and runs worlds with the front end and executors described above. The two bullets below on
+  the studio and the island describe the earlier programs only.
 
 - **Many parts from a few shapes cost one draw a shape (W563, 23 Dec; measured, nothing built).** Two parts with the same shape call and arguments have the same mesh key, the Loader builds it once (a world of 1300 parts of 10 shapes built 14 keys, the ground and materials included; the same 1300 with a different size each built 1304), and Render draws the parts that share a mesh and a material as one instanced call (12 draws a frame, against 1302 unshared). On the development laptop the 1300 copies cost 0.8 to 1.2 ms (two batches) beyond the same world with 10 parts (270 triangles a copy; a 640x360 off-screen draw timed to the GPU being idle), the headset not measured. Worlds `guidebrowser\worlds\shared-copies*.ddd`; the figures are in `Sessions\report-island-shared-copies-2026-12-22.md`.
 - **The studio's interpreter** (`C:\src\pegasus3d-wt-incarch17\guidebrowser\src`, branch `incubator-archwalk17`). A world file passes through `lexer.cone`, `parser.cone`, `expand.cone`, `understand.cone` (the checker, with readable errors) and `build.cone` ("the interpreter": it walks the checked values and calls the builders they name), producing parts and a program for the world actor (`world.cone`). Limits: two triggers only, `created` and `clicked(part)` (`understand.cone`); areas feed derived values but raise no entered or left event; a field may live only on the client; `solid` is set aside (`world.cone`); no handler code, no timers. `[differs: the design's language has handlers under a budget]`

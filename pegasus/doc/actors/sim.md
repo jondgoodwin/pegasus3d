@@ -1,6 +1,31 @@
 # Sim
 
-`[planned]`
+## In brief (checked against the code, 1 Jan 2027)
+
+**For:** everything that changes the parts of one world, on a fixed clock of 60 steps a second
+(`pegasuscore\src\simactor.cone`).
+
+**Owns:** the parts and their state, the collision and pick shapes, the physics, and the world's own running code
+(`simrules.cone`).
+
+**Works with:** Player sends intents (latest value) and actions (events). Sim asks the Loader for content by key
+and gets back the world and its shapes. It publishes a snapshot that Render and Audio read and that it never
+changes. It tells Player of things only the browser may do, such as crossing a portal. It never waits for Render.
+
+**Large patterns:**
+- One program, three roles (whole, server, client), so a world's rules are written once.
+- A step in a fixed order: admit, move, sense, react, derive, publish (`stepOnce`). So a contact is answered in
+  the step that caused it, and every machine can compute the same.
+- A client predicts the person's body and takes the rest from the server. The server's truth wins.
+- A world's code is limited in work per run, and a run that goes over is dropped while the rest goes on.
+- A second world (beyond a portal) is a second Sim, not more of this one.
+
+**Open:** who owns what spans a world's scenes; how one Sim's work spreads over cores; rules that run on the client
+(the code has some client-side derives; how far they go was not checked).
+
+## The design as first written
+
+The next paragraph predates Pegasus; Sim is now one actor.
 
 Sim is everything that changes the parts of one scene: physics, triggered behaviours and their consequences, animation, and the world's own code, on one fixed-step clock. This note takes the position that a scene has one Sim, that Sim and the world's code are one block, and that Sim has a client version and a server version. What it exchanges with Render, Audio, the Loader and the server Sim is decided (see Design choices and connected play); its other handshakes, the world's owner and how it spreads its work are open. Nothing of this exists as one actor today: the island splits it across a simulation actor, a view actor and a world actor; the studio's world actor runs one step behind the loop.
 
@@ -178,7 +203,7 @@ Each scene is simulated by its own Sim. How a Sim spreads its work over cores is
 
 - **A bounded wait for Render:** see [Render](render.md), Open.
 - **The manual's "long work yields and resumes"** changes to the drop rule (see Design choices); the manual's events page is edited when the actions proposal is judged.
-- **The handshakes not yet decided.** With Player (client Sim only): in, the signed statement for a world being joined (deferred with safety and identity, see [Player](player.md)); out, admitted or refused, a being offered to inhabit, a page was clicked and offers focus, which contexts are on. To Render: one-off effects (a burst of particles) as events. To Audio: "play sound S on part P" as an event. To the Loader: priorities changed, as state. With Surfaces: open or close a surface for part P and navigate, as events; the page's content changed, as an event back. Recommended: these, as the standard the proposed table of messages in [Messages](messages.md) sets out.
+- **The handshakes not yet decided.** With Player (client Sim only): in, the signed statement for a world being joined (built since: the [account service](accounts.md)'s statement); out, admitted or refused, a being offered to inhabit, a page was clicked and offers focus, which contexts are on. To Render: one-off effects (a burst of particles) as events. To Audio: "play sound S on part P" as an event. To the Loader: priorities changed, as state. With Surfaces: open or close a surface for part P and navigate, as events; the page's content changed, as an event back. Recommended: these, as the standard the proposed table of messages in [Messages](messages.md) sets out.
 - **What a part holds.** Proposed: ids, tree, placement, visibility, look, and references to its content, surfaces and sounds; the physics world holds bodies and contacts. Recommended: this.
 - **How Sim spreads its work.** Proposed: physics as a parallel loop over groups of bodies that do not touch, run deterministically so a replay is exact; scenes side by side, each in its own Sim; the client Sim light (prediction, interpolation and the snapshot) and the server Sim where the whole scene is simulated; a step of 60 a second, as in the island. Recommended: this, measured before the physics loop is split.
 - **The step order's price.** An animator started by a click writes its first value one step later; the manual's events and subscriptions pages change to the reactive order (see Design choices).

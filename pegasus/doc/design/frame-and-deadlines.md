@@ -1,8 +1,12 @@
 # The frame and its deadlines
 
-`[planned]`
+**The large pattern:** nothing delays the picture. Render and Audio never block on the simulation, the Loader or a
+world's code. This note covers who may wait for whom, where the head pose comes from, and what a frame costs.
 
-This note covers the picture and the sound on time: who may wait for whom and for how long, where the head pose comes from, and what a frame costs. The position is that nothing delays the picture: Render and Audio never block on the simulation, the Loader or a world's code. Which clock each actor keeps is mostly open. Today the island runs its actors in turn when alone and overlapped when connected, and the studio does nearly everything on one thread.
+**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** Sim steps 60 times a second and publishes
+snapshots; Render blends the two newest, takes uploads under a 4 MB budget a frame, reads the head last and draws,
+awaiting neither Sim nor the Loader (`renderactor.cone`). All actors share one pool with no priorities, and Render has
+no thread of its own, so that nothing delays it is a matter of each actor behaving, not of a guarantee.
 
 ## Principles
 
@@ -54,6 +58,8 @@ This note covers the picture and the sound on time: who may wait for whom and fo
 - On the desktop the island's input to presented frame measured about 17 ms at p99 on an RTX card and about 15 ms on an integrated one.
 
 ## What exists today
+
+Entries that name the island or the studio describe the earlier programs, not Pegasus.
 
 - Pegasus's Render draws a view surface's picture (a mirror, a camera screen) before the world that shows it, on the same GPU frame, so each is extra GPU work inside the frame's budget: one picture sized to the surface's window on screen (a mirror one for each eye in the headset, a screen one for both), none when a mirror's back faces the eye. Measured on the desktop GPU: about 0.14 ms for a mirror's picture at 65 536 texels and 0.13 ms for a screen's at 116 480 (`pegasus/src/viewsurface.cone`, `pegasus/doc/actors/render.md`). `[not built: a cap on the number of view pictures a frame]`
 - The island steps physics at 1/60 s, banking time and spending whole steps; at 72 frames a second about one frame in six has no step.

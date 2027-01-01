@@ -6,10 +6,46 @@ point at code rather than reproducing it.
 
 Page in the note you need. Do not load the folder.
 
-`[planned]` The browser these notes describe has no code yet. Two earlier programs carry parts of it: the island
-engine (`browser\`) and the studio (`guidebrowser\`). Each note's "What exists today" section says what those two
-already do that the design keeps, and what they do differently. When the new browser's code starts, that section
-becomes "Built", and only divergences are marked from then on.
+The browser these notes describe is built as Pegasus: `pegasus\` (the browser), `pegasuscore\` (what browser and
+server share), `pegasusserver\` (the server). Two earlier programs, the island engine (`browser\`) and the studio
+(`guidebrowser\`), are still in the tree; where a note speaks of them it is describing them, not Pegasus.
+
+## How it works today
+
+Checked against `origin/master` on 1 Jan 2027 (commit 04ca0c09), by reading the code; nothing was built or run.
+
+- **Actors.** Player, Sim, Render, Loader and Audio, each an actor, plus a Signer for sign-in. They share one
+  work-stealing pool with no priorities (`pegasuscore\src\loaderactor.cone`, head). The main thread only owns the
+  window and hands Player the input (`pegasus\src\pegasus.cone`). There is no Surfaces actor.
+- **A picture.** Sim steps 60 times a second and publishes a snapshot that never changes afterwards. Render takes
+  uploads under a 4 MB budget a frame, blends the two newest snapshots, reads the head last, draws, and tells
+  Player, Sim and Audio what it drew. It never waits for Sim, the Loader or a world's code
+  (`pegasus\src\renderactor.cone`).
+- **A world arriving.** The Loader fetches text, reads it (`conescript\`), moves the part table to Sim, then builds
+  each part's content on three workers, nearest first, and keeps what it built on disk (`loaderactor.cone`,
+  `partbuild\`, `meshcache.cone`). Meshes and textures do not cross the network.
+- **A world's code.** One front end checks it; Sim runs it under a limit of work per run. On Windows it runs as
+  machine code by default; the server interprets it (`conescript\src\native.cone`, `simrules.cone`).
+- **Alone or shared.** One Sim program in three roles: whole, server, client. A client predicts its own body and
+  takes the rest from the server (`simactor.cone`, `netplay.cone`).
+- **The server.** `pegasus-server` is that Sim and a Loader with no display. With `--store` it keeps the world's
+  state in SQLite, written off the step by its own actor (`worldstore\`).
+- **The person.** An account service signs people in by an emailed code and signs a statement for each world,
+  with a different id for each stranger's world (`accounts\`, `accountservice\`, `pegasus\src\signin.cone`).
+- **Input, menus, headset.** Player turns keys, mouse, pad, controllers and hands into intents and actions
+  (`playeractor.cone`, `inputmap.cone`). The browser's menu, sheets and strip are its own pictures that Player
+  describes and Render draws; no world can draw them (`surface.cone`, `menuscreens.cone`, `xrscreens.cone`).
+- **Several worlds at once.** Each world held has its own Sim and Loader, so a portal can prepare the far world
+  before the person crosses; at most three wait prepared (`playeractor.cone`, `crossing.cone`, `zonesinks.cone`).
+- **Checking a world.** `worldlint\` reads a world as the Loader does and reports mistakes and flicker.
+
+**The large patterns:** data is handed over, not shared (messages, moves, latest values); the truth is in one
+place (Sim, and the server's Sim when shared); nothing the picture needs waits on anything else; one program
+serves alone, client and server.
+
+**Largest gaps, seen in the code:** the play connection is neither encrypted nor authenticated (the server's key
+is published in a world's manifest, and nothing on the connection uses it); actors have no priorities; web pages
+and documents on parts are not built; no microphone or voice.
 
 ## What the browser is for
 
@@ -107,18 +143,18 @@ could have gone the other way.
 
 | Note | The position | The distance today |
 |---|---|---|
-| [Arrival](arrival.md) | A world arrives as a small program and is built on the person's machine, off every frame | the island is compiled in and built twice at start-up; the studio fetches one world and builds it off the loop, uploading unbudgeted |
-| [The frame and its deadlines](frame-and-deadlines.md) | Nothing delays the picture | the island runs its actors in turn when alone and overlapped when connected; the studio does nearly everything on one thread |
-| [Strangers' worlds](strangers-worlds.md) | One world cannot affect another, or the browser | the island's world is trusted compiled code with no watchdog; the studio's worlds carry almost no code |
-| [Isolation and ownership](isolation.md) | The means of isolation is chosen per structure | data is moved between actors in the island; several structures are built or held twice |
-| [Local and connected](local-and-connected.md) | The server owns a shared world's truth; a world alone runs whole on one machine | two modes in the island; the studio has no network play |
-| [Worlds and scenes](worlds-and-scenes.md) | A world is scenes, each closed and simulated alone, with world-wide state apart | one world, one scene, in both programs; the island's portal joins two places in one scene |
-| [The person](person.md) | Player acts for the human; the avatar is the world's part and the person's choice | a name at join in the island; no identity in the studio |
-| [Actions and triggers](actions-and-triggers.md) | One reactive currency from device to world | five encodings of an action across the two programs |
-| [Parts and imports](parts-and-imports.md) | Worlds are built of parts, their own and imported | no import in either program |
-| [Headset panels](headset-panels.md) | Panels are sized by angle; texture density follows the display's pixels per degree and is mipmapped | text on a Quest panel soft and flickering next to the desktop |
-| [Live editing](live-editing.md) | Worlds change while they run; a code change reloads | the studio reloads on a file change; the island creates nothing after start-up |
-| [The content language](content-language.md) | The seam with the ConeScript manual | the studio interprets a subset; the island uses none |
+| [Arrival](arrival.md) | A world arrives as a small program and is built on the person's machine, off every frame | built; how loading is budgeted beyond uploads is partly open |
+| [The frame and its deadlines](frame-and-deadlines.md) | Nothing delays the picture | built by each actor behaving; no priorities and no thread of Render's own |
+| [Strangers' worlds](strangers-worlds.md) | One world cannot affect another, or the browser | a limit of work per rule run; all worlds share one process and one pool |
+| [Isolation and ownership](isolation.md) | The means of isolation is chosen per structure | actors own their data; the ownership table is unchecked |
+| [Local and connected](local-and-connected.md) | The server owns a shared world's truth; a world alone runs whole on one machine | built; no riding a platform, no takeover, connection not encrypted |
+| [Worlds and scenes](worlds-and-scenes.md) | A world is scenes, each closed and simulated alone, with world-wide state apart | portals between worlds built; one scene a world |
+| [The person](person.md) | Player acts for the human; the avatar is the world's part and the person's choice | sign-in built; no chosen avatar, no grants, no per-world settings |
+| [Actions and triggers](actions-and-triggers.md) | One reactive currency from device to world | named actions and declared messages, not one structure |
+| [Parts and imports](parts-and-imports.md) | Worlds are built of parts, their own and imported | imports built; no registry or published part |
+| [Headset panels](headset-panels.md) | Panels are sized by angle; texture density follows the display's pixels per degree and is mipmapped | built |
+| [Live editing](live-editing.md) | Worlds change while they run; a code change reloads | editing a local world's file from inside; none on a server |
+| [The content language](content-language.md) | The seam with the ConeScript manual | one front end, two executors; the format sections are unchecked |
 
 ## Actors
 
@@ -133,7 +169,7 @@ could have gone the other way.
 
 Beside them: [Messages](../actors/messages.md), the kinds of handshake and who sends what to whom;
 [Network](../actors/network.md), the library the client Sim and the Loader both use; [Server](../actors/server.md),
-the program that runs a shared world.
+the program that runs a shared world; [Account service](../actors/accounts.md), the program that knows who people are.
 
 ## The words
 
@@ -190,9 +226,9 @@ say what the browser must do and why. Where a decided design changes what a page
 
 ## Conventions
 
-- **Status.** A note is `[planned]` as a whole until the new browser has code. Inside "What exists today", a claim
-  names the program (the island, the studio) and the file that carries it.
-- **`[differs: ...]`** marks where one of the two programs does something the design replaces; the design reads as
+- **Status.** A note opens with its large pattern and what Pegasus has built of it. Inside "What exists today", a
+  claim names the file that carries it; one that speaks of the island or the studio describes an earlier program.
+- **`[differs: ...]`** marks where a program does something the design replaces; the design reads as
   ordinary prose and the divergence sits in the brackets.
 - **No history.** A note says what is true now. Who decided what, when and why is in the decisions log; superseded
   reasoning and dated evidence are in the research folder.

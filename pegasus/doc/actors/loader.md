@@ -1,6 +1,31 @@
 # Loader
 
-`[planned]`
+## In brief (checked against the code, 1 Jan 2027)
+
+**For:** a world's text and files in, and everything built from them out (`pegasuscore\src\loaderactor.cone`).
+
+**Owns:** the fetching (its own connection, `worldfetch.cone`), the catalog of content keys and the build queue
+(`loadercore.cone`), three build workers, and the cache on disk (`meshcache.cone`, capped at 512 MiB).
+
+**Works with:** Player asks it to open a world. It moves the part table to Sim first, then builds what Sim and
+Render ask for and moves each product to its user. A server runs the same Loader with no display.
+
+**Large patterns:**
+- The network carries descriptions; meshes and textures are made on the person's machine (`partbuild\`).
+- Content is named by a key made from what it was built from, so one shape is built once and cached.
+- Nearest first, a bounded number of jobs at a time, and a limit of 60 s on any one build.
+- The browser compiles a world's source itself (`conescript\`): checked, then run as machine code on Windows or
+  by an interpreter.
+- A part that fails to build is left out and the world goes on.
+
+**Differs from the design:** the native backend and the server's Loader are built. The server still builds whole
+meshes to get its shapes (not rechecked since 28 Nov). Low priority rests on the job limit, not on the runtime.
+
+**Open:** see the Open section, much of which is now decided by what was built and needs a pass by its owner.
+
+## The design as first written
+
+The next paragraph predates Pegasus.
 
 The Loader takes a world's files and assets in over disk or network and has them built: meshes and textures for Render, parts, collision shapes and behaviour code for Sim. It includes the ConeScript compiler and the way compiled code is executed. It takes the position that arrival is governed (low priority, nearest first, never on a frame's path), that each built thing is moved to its one user, and that a world's code is compiled by the browser itself. The Loader's design is mostly a proposal awaiting judgement: the decided part is short, and the proposed compiler, intermediate form, handshakes, cache and error handling are in Open. The island has no Loader actor and builds its world from compiled Cone code; the studio has a Loader actor that reads and builds one world with an interpreter.
 
@@ -18,7 +43,7 @@ Generation is not one-shot. It runs progressively, near things first, and runs a
 
 The browser ships and compiles a world's source itself, and never runs native code a stranger supplied ([Strangers' worlds](../design/strangers-worlds.md)). Whether the origin of an asset decides what it may do is deferred there, with safety and identity.
 
-**The compiler and the executable side.** The compiler is part of the Loader. Its intermediate form is the browser's own: linear, typed, with structured control flow, built on WebAssembly's principles but with ConeScript's types and direct calls into native data; it is neither LLVM's form nor WebAssembly's format. There is no LLVM in the browser; the native backend is written in Cone, for x64 and then ARM64, and the Cone compiler shares it once the Cone compiler is self-hosted. The first working version runs on an interpreter, with wrappers for calls into native Cone libraries; the native backend comes later. Embedding an existing engine (V8, Luau, QuickJS) is not the direction.
+**The compiler and the executable side.** The compiler is part of the Loader. Its intermediate form is the browser's own: linear, typed, with structured control flow, built on WebAssembly's principles but with ConeScript's types and direct calls into native data; it is neither LLVM's form nor WebAssembly's format. There is no LLVM in the browser; the native backend is written in Cone, for x64 and then ARM64, and the Cone compiler shares it once the Cone compiler is self-hosted. The first working version runs on an interpreter, with wrappers for calls into native Cone libraries; the native backend, called later work when this was written, is now built and on by default on Windows. Embedding an existing engine (V8, Luau, QuickJS) is not the direction.
 
 **Failures.** ConeScript is resilient ([The content language](../design/content-language.md)). In the Loader that means a part that fails to build, including one whose library tool refuses (a boolean that fails), is dropped, and the world loads without it. The same holds for load-time errors and run-time failures: whatever fails is isolated and the rest runs. One load refusal is whole: **a dependency loop** (a `calc`, a derive or a formula on a setting that needs itself, directly or through others; W587). The reader tells it once, naming the values in the loop ("a dependency loop is refused: ..."), and the Loader does not load the world: the person is told on screen, and the world is empty rather than run with the loop's values wrong.
 
@@ -28,7 +53,7 @@ The browser ships and compiles a world's source itself, and never runs native co
 
 **What it fetches of a world.** The Loader fetches a world's rendering file from its URL and reads its pointer: for a server, it opens the rendering for Sim, which joins; for a state file, it fetches that too and opens both, rendering first, for a whole Sim. On a server it reads both from the deployed folder. For a world it joins, it fetches the state file the server reads and gives Sim the rules in it to ask, not to run; the world is still made from the rendering alone. Without the file the world opens, every part usable and none to be grabbed ([Worlds and scenes](../design/worlds-and-scenes.md), a world's state and its rendering). `[design choice]`
 
-**Deferred.** Safety against hostile code beyond the rules above, persistence, and author tooling are later. The compiler's output is chosen so that safety stays possible.
+**Deferred.** Safety against hostile code beyond the rules above, persistence, and author tooling are later (a server's saved state has since been built, see [Server](server.md)). The compiler's output is chosen so that safety stays possible.
 
 ### Who it works with
 
@@ -124,10 +149,13 @@ The Loader runs across spare cores, governed as set out in [The frame and its de
 
 Everything below is proposed, not decided, except where it says a thing is already stated above.
 
+Much of what is proposed below has since been built (the front end, the verified intermediate form, the interpreter and
+the native backend, on by default on Windows). The text has not been sorted into built and open (checked 1 Jan 2027).
+
 ### The requirements, ranked
 
 Proposed, highest first:
-1. Procedural generation gives the same bits on every machine. Shared worlds must show the same geometry, and a cache keyed by inputs is only valid if output is a pure function of them; a wrong mesh is silent.
+1. Procedural generation gives the same bits on every machine. Shared worlds must show the same geometry, and a cache keyed by inputs is only valid if output is a pure function of them; a wrong mesh is silent. (A page of 7 Dec 2026 records that this did not hold: 72 of 217 part hashes differed between Windows and Linux. Not re-checked.)
 2. The frame never waits on the Loader (decided above).
 3. Arrival is fast: something near is visible within a tenth of a second of the world's first bytes, and the rest streams nearest first. Arrival time is generation run time plus compile time.
 4. Sim code keeps to its step budget: what a person controls never waits for a world's code.
@@ -191,7 +219,7 @@ Recommended: this form.
 
 **The interpreter.** Proposed: first, and the permanent fallback where generating code is forbidden. At load it rewrites each unit from the stack encoding to an internal register form with resolved branch targets. Published interpreters of this kind run about 4 to 15 times slower than compiled code (the figure is another engine's, not measured here). It also runs fixed code at load. Guaranteed tail calls would give the fastest dispatch loop and are unverified in Cone; a switch loop is the fallback. Recommended: this.
 
-**The native backend.** Proposed: later; written in Cone, x64 then ARM64; compiles in one pass from the stack form, keeping values in registers while it can. Published baseline compilers of this kind compile 10 to 15 times faster than optimising ones and produce code about 1.2 to 2 times slower (figures from other engines, not measured here). No optimising tier. Recommended: this.
+**The native backend** (built, for x64). Proposed at the time: later; written in Cone, x64 then ARM64; compiles in one pass from the stack form, keeping values in registers while it can. Published baseline compilers of this kind compile 10 to 15 times faster than optimising ones and produce code about 1.2 to 2 times slower (figures from other engines, not measured here). No optimising tier. Recommended: this.
 
 **Where native code pays**, by the code's kind. Proposed reading, to be measured on the guide worlds: procgen glue barely gains, because its time is inside the sculpting library, which is already native Cone; open functions gain most, because an interpreted callback per vertex or texel is where the interpreter's slowness hurts throughput, and their limits (no recursion, bounded loops, pure) are also what could later let them run on the GPU; Sim code gains in proportion to per-step work (handlers are small and rare; per-step derives and step functions across many parts are the hot set); the Cone compiler gains a great deal. So the interpreter carries the first browser a long way, and the backend's first users are open functions, per-step Sim code and the Cone compiler. Recommended: measure before building the backend.
 

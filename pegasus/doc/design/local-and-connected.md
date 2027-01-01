@@ -1,8 +1,15 @@
 # Local and connected
 
-`[planned]`
+**The large pattern:** the server owns the truth of a shared world; a client Sim predicts what the person controls; a
+world with no server runs whole on the person's machine; a rider is held in the frame of what it stands on.
 
-This note follows one concern across every actor: how a scene plays on one machine alone and on many machines together. It takes the position that the server owns the truth of a shared world, that a client Sim predicts what the person controls, that a world with no server runs whole on the person's machine, and that a rider is held in the frame of what it stands on. Much of the detail (interpolation delay, where a world's rules run, how a takeover runs) is open. Today the island plays alone by turn-taking and connected by overlapping, in two modes; the studio has no network play.
+**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** one Sim program runs whole, server or client. A
+client moves its own body at once and reconciles when the server answers; other people are drawn 100 ms in the past;
+the server sends a snapshot every other step, 30 a second (`netplay.cone`, `simactor.cone`). The server keeps the
+world's lasting values on disk. A rider held in a platform's frame and takeover of another being were not found in the
+code. The connection is not encrypted (see [Network](../actors/network.md)).
+
+This note follows one concern across every actor: one machine alone, and many together.
 
 ## Principles
 
@@ -55,6 +62,8 @@ A world declares which of its crossings are routine and which are risky. The exp
 Taking over another being, spectating and riding are each a change of what the person inhabits ([The person](person.md)). A change of who steers or who stands where is a first-class event: boarding, leaving a seat, docking and changing pilot each arrive once and in order, and are never side effects of position.
 
 ## What exists today
+
+The entries below describe the earlier programs, the island and the studio, not Pegasus.
 
 - **Two modes in the island** (`C:\src\pegasus3d`, master). Single player joins the client side and Sim over an in-process connection (`pairInProcess`, `browser\src\simactor.cone`) with the network's message kinds, plus a turn-taking pair (`Frame`, `FrameDone`): the frame passes from the shell to the view, Sim, the world, Sim, the view and Render in turn (`browser\src\browser.cone` loop, `viewactor.cone`). Connected, the view awaits no one (`viewactor.cone`, `frame`). `[differs: one model of play]`
 - **Prediction and interpolation are the view's** (`browser\src\viewactor.cone`): it predicts the person's body with the server's own `Being.step` code, reconciles on the echoed input number and blends the difference over 0.1 s (`CORRECTION_SECONDS`), draws others 6 steps (100 ms, `DELAY_TICKS`) in the past, and builds the snapshot Render reads. In single player it also steps every other being itself (`predictOthers`). `[differs: the client Sim predicts only what the person controls]`

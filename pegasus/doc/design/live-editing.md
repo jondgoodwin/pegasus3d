@@ -1,8 +1,13 @@
 # Live editing
 
-`[planned]`
+**The large pattern:** editing is a first-class part of play, on a person's machine and on a server; a change to a
+world's code reloads the world. This note covers creating and destroying parts, editing in place and saving back.
 
-This note covers changing a world while it runs: creating and destroying parts, editing in place, saving back, and what a change to a world's code does. It takes the position that editing is a first-class part of play, on a person's machine and on a server, and that a change to a world's code reloads the world. Today the studio re-reads its configuration and documents when files change, and the island creates nothing after start-up.
+**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** a first form is built. From inside the world a
+part can be moved, turned or a copy of a design added, and the change is written into the world's own file
+(`worldedit.cone`). A world opened from this machine's disk is reopened when one of its files changes; a world from the
+web or a server is not watched (`playeractor.cone`, `watchFile`). Editing on a server, and parts created or destroyed
+by a world's code while it runs, were not found.
 
 ## Principles
 
@@ -30,6 +35,8 @@ Inherits: [Parts and imports](parts-and-imports.md) (a part is an id, and Sim ow
 Changing a world's code reloads the world: the running instance ends and a new instance starts from the changed definition ([Worlds and scenes](worlds-and-scenes.md)). Nothing swaps code under a running instance, and an instance is never copied live. What state survives a reload is open.
 
 ## What exists today
+
+Entries that name the island or the studio describe the earlier programs, not Pegasus.
 
 - **The studio re-reads files** (`C:\src\pegasus3d-wt-incarch17\guidebrowser\src`, branch `incubator-archwalk17`). It polls its two configuration files every 250 ms and compares whole text (`incubator.cone`, `incubatorcfg.cone`): one holds what exists and where it is meant to be, the other what the person did in the room; the newer entry per item wins, a bad edit keeps the last good layout and shows the error, and the person's moves are written back one second after the last change through a temporary file renamed into place. Documents reload on a change of modification time, with margin marks on changed blocks, and keep the last good page when a change fails to parse (`docpanel.cone`). Reloading is done by the loop thread; who does it in the design is open. `[differs: closing a page stalls on the GPU (a wait for device idle in incubator.cone), and nothing may delay the picture]`
 - **The studio loads a world file once per process:** `Loader.arrive` has one call site (`guidebrowser.cone`). `[differs: a changed world file does not reload the world]`

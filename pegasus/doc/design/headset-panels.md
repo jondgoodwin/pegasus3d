@@ -2,8 +2,10 @@
 
 `[built]` (xrpanel.cone, xrscreens.cone; row W523 for the density and the mips)
 
-The headset's screens (menu, sheet, portal, keyboard, the inspector's panels) are `KitSurface`s drawn as textures on flat
-planes in the world, after the world and with no depth test. This note holds the two decisions about how they look.
+**The large pattern:** the headset's screens (menu, sheet, portal, keyboard, the inspector's panels) are
+`KitSurface`s drawn as textures on flat planes in the world, after the world and with no depth test; each is sized by
+angle, and its texture follows the display's density and is mipmapped. This note holds those two decisions about how
+they look. (Checked in `xrpanel.cone` on `origin/master`, 1 Jan 2027, by reading.)
 
 ## Size by angle
 

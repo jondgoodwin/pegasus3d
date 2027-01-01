@@ -1,6 +1,30 @@
 # Player
 
-`[planned]`
+## In brief (checked against the code, 1 Jan 2027)
+
+**For:** acting for the person at this machine (`pegasus\src\playeractor.cone`).
+
+**Owns:** input and its bindings (`inputmap.cone`), the menu, sheets and strip as state, the person's places and
+choices, and the worlds held open: one Sim and Loader each, with the crossing between them (`crossing.cone`).
+
+**Works with:** it sends Sim movement and look (latest values) and actions (events); tells Render what to show and
+Audio which world is gone; asks the Loader to open worlds; and uses the Signer (`signin.cone`) to get the account
+service's statement, which the world's server checks.
+
+**Large patterns:**
+- The privacy gate: a world gets only what Player hands over. Each stranger's world gets a different id.
+- Devices end here: a world sees actions, not keys.
+- The browser's own screens are Player's state drawn by Render, so no world can imitate its way into them.
+- A portal prepares its far world on the person's ask, or on nearness only for a site already visited.
+
+**Differs from the design:** accounts, profiles and signed statements are built; the notes' "deferred" identity
+is partly decided in code. The browser's interface is plain code in Player, not a local world.
+
+**Open:** the microphone; grants; safety and comfort (blocks, mutes, personal space).
+
+## The design as first written
+
+The next paragraph predates Pegasus.
 
 Player is the actor that acts for the human at this machine: it establishes who they are, holds what is attached to them, and turns what they do on their devices into actions for the actor each is meant for. This note takes the position that Player is one actor and the browser's privacy gate: a world learns only what Player hands over ([Strangers' worlds](../design/strangers-worlds.md)). Much of who Player exchanges what with, and in what kind, is still open. The rules about identity, settings, safety and avatars are in [The person](../design/person.md); this note says what Player does and owns. The island has an action layer in its shell and a name for a person; the studio has a hand-written input cascade and no identity.
 
@@ -40,7 +64,7 @@ The kinds of handshake are those of [Messages](messages.md). The kinds of the ro
 **The focused page or document (a Surface).**
 - Out: text, straight to the focused field ([Strangers' worlds](../design/strangers-worlds.md)). How the pointer reaches the page is open (see Open).
 
-**The identity service (on a server).** Player establishes who the person is: a signed-in account, or a guest. What passes between Player and the identity service is deferred (see Open).
+**The identity service (on a server).** Player establishes who the person is: a signed-in account, or a guest. What passes between Player and the identity service is deferred (see Open). Built since: sign-in through the [account service](accounts.md).
 
 **Entering a world** goes through Player, and runs one sequence ([Worlds and scenes](../design/worlds-and-scenes.md)). The sequence starts the world's Sim (Player starts it for now and asks the Loader to open the world for it; the Loader moves the world image and Sim units to that Sim, see [Sim](sim.md)), hands it what Player gives that world about the person, chooses the avatar, and, for a portal, has the old world's Sim release the avatar. What is checked first, under the rule about origins, is deferred (see Open).
 
@@ -76,7 +100,7 @@ Player is one actor: its work is a sequence of handoffs down one stack (who they
 
 ## Open
 
-- **The form of the browser's own interface.** It is the palette, keyboard, HUD, error card and the prompts no world may draw. Options: a trusted local world with its own Sim, written in the content language, drawn above the worlds and tested first for clicks; or plain code inside Player. Recommended: the local world, so one model of parts and triggers serves everything. The cost is that the browser's most trusted prompts then depend on the content language's runtime being correct. Rows of [Messages](messages.md) that depend on this are marked.
+- **The form of the browser's own interface.** Built so far as plain code; no record found settles it. It is the palette, keyboard, HUD, error card and the prompts no world may draw. Options: a trusted local world with its own Sim, written in the content language, drawn above the worlds and tested first for clicks; or plain code inside Player. Recommended: the local world, so one model of parts and triggers serves everything. The cost is that the browser's most trusted prompts then depend on the content language's runtime being correct. Rows of [Messages](messages.md) that depend on this are marked.
 - **Preparing and entering** are settled as two requests, with the crossing's order and when a portal prepares, in [Worlds and scenes](../design/worlds-and-scenes.md), crossing a portal. Still proposed: Player's own interface shows the destination a portal names before crossing, as a browser shows a link's address, because a host world could dress any portal to look like another; and an imported part's code runs in its host with the host's authority, except the portal's requests, which Player judges. Recommended: yes.
 - **Navigation.** What an address names (a world, a scene, an arrival), history, back and home. Options: an address names a world and the world says where a person arrives. Recommended: none yet.
 - **Who fetches the person's avatar file into a world, and how other people's browsers get it in a connected world.** Options: from the person's own store; through the world's server. This touches the Loader and the origin rule.

@@ -1,6 +1,31 @@
 # Server
 
-`[planned]`
+## In brief (checked against the code, 1 Jan 2027)
+
+**For:** holding the truth of a shared world (`pegasusserver\src\pegasusserver.cone`).
+
+**Owns:** a server Sim and a Loader (both from `pegasuscore\`, the browser's own), its X25519 key
+(`serverkey.cone`), and with `--store FILE` the world's saved state (`worldstore\`, `namedstore.cone`).
+
+**Works with:** clients over [Network](network.md), and the account service only through its public keys.
+
+**Large patterns:**
+- The same code as the browser, with stand-ins for display and sound.
+- People join by a statement signed by the account service. Joining by bare name must be asked for (`--dev-names`).
+- One writer actor commits off the step, and a press is reported applied only once it is on disk.
+- A client whose copy of the world differs from the server's is refused.
+- A changed world folder starts a new instance; running ones keep their definition. A server with nobody in it
+  for 30 s saves and rests.
+
+**Differs from the design:** one world and one Sim per instance, not several scenes. Saved state and admission,
+listed as open below, are built.
+
+**Open:** the world's owner; many scenes on one server; who may run a server; how old instances retire.
+Gap: the connection is not encrypted and the published server key is not used on it.
+
+## The design as first written
+
+The next paragraph predates Pegasus; the studio and island sentences describe those programs only.
 
 The server is the program that runs a shared world. It holds the truth of the world: it runs one server Sim for each scene it hosts, and admits and serves the people who join. Most of its design is undecided. The island engine's `--serve` mode already runs one headless server on one machine for eight players with admission by a firewall rule per address; the studio has no server.
 
@@ -23,13 +48,13 @@ The kinds of handshake are those of [Messages](messages.md); the proposed kinds 
 - **Client Sims**, over [Network](network.md). Each server Sim carries a state and event conversation with the client Sims. The server supports many connections.
   - Each scene's snapshot goes out as a shared part encoded once for everyone and a personal part for each client ([Sim](sim.md), connected play; the cells that hold them are in [Network](network.md)).
   - Decided provisionally under delegation: each person's input is read from that connection's own latest-value cell once a step (see [Network](network.md)).
-- **An identity service.** How a person is identified to a world's server, and what the server learns of them, is deferred (see Open).
+- **An identity service.** How a person is identified to a world's server, and what the server learns of them, is deferred (see Open). Built since: the [account service](accounts.md)'s signed statement.
 - **The Loader** ([Loader](loader.md)). The server's Loader builds only what the server's Sim needs.
 
 ### What it owns
 
 - The scenes' Sims and the truth they hold.
-- The world's saved state, where the world is saved on the server: Open.
+- The world's saved state, where the world is saved on the server: built, with `--store` (`worldstore\`); the wider questions of saved state are under Open.
 
 ### How it spreads its work
 
@@ -59,15 +84,15 @@ Each scene it hosts has its own Sim, as a separate actor doing its own simulatio
 - **What a server runs besides Sim.** Proposed: a server has no Audio, Surfaces or Player, and, as [Render](render.md) decides, no Render. Recommended: yes.
 - **The server's clock and what it keeps.** Proposed: the server runs on its own step clock, not the clients' frames; the server Sim keeps the catch-up a late joiner receives. Recommended: this.
 - **What serves a world's files.** Options: the project's existing web server first; a Cone server in files mode later; one general server (`--serve ADDRESS`) that does both. Recommended: the existing web server first.
-- **Admission and scale.** Options: approval by firewall rule (today); a token per person with an address that moves; public access for invited visits; encrypted and authenticated packets. The number of players a server accepts per core is unmeasured; the network plan is a hundred to a thousand. Recommended: tokens first, then the rest as the network library gains encryption.
-- **Saved state.** What "saved" means in the language, whose servers hold a home island, and a ledger for ownership and credits. Recommended: three records per person on the project's servers (who they are, what they own, their island), with the world told what the person owns by a claim in the statement, and a world's own data kept by that world's server under the world's own id; the business side is the author's to decide.
+- **Admission and scale.** Built since in Pegasus: a joiner gives a signed statement from the account service. Options as written: approval by firewall rule (the island); a token per person with an address that moves; public access for invited visits; encrypted and authenticated packets. The number of players a server accepts per core is unmeasured; the network plan is a hundred to a thousand. Recommended: tokens first, then the rest as the network library gains encryption.
+- **Saved state.** A world's lasting values are kept by its server (built). Still open: what "saved" means in the language, whose servers hold a home island, and a ledger for ownership and credits. Recommended: three records per person on the project's servers (who they are, what they own, their island), with the world told what the person owns by a claim in the statement, and a world's own data kept by that world's server under the world's own id; the business side is the author's to decide.
 - **Who may run a server.** Whether strangers may host worlds with our identity service, and what a stranger's server may ask of it.
 - **An AI character's home.** Where a character's mind runs and how it reaches the scene's Sim (a service the world's server runs is one option) is open.
 - **One server, many scenes.** How a person moves from one scene's cells to another's on one endpoint, are designed in outline only.
 
 ### Deferred, with safety and identity
 
-- **Identity.** Proposed: our own identity service, with other companies' logins only as ways into it; a separate id for the person in each world by default; a signed statement for the world they join, carrying that world's id for the person and claims such as "guest" and what the person owns, which the world's server checks itself; guests first-class; ownership and payment on the person's account. Reason: every platform studied converges on it, it lets a world learn only what is handed over, and it still lets a marketplace work; it sets the business's account model. Recommended: this. The service itself is undesigned: accounts and sign-in ways (passkey, email, linked logins), recovery (designed with the same care as sign-in), a second factor, parental links, where it runs, and how the world's server learns the service's signing key. No source designs it.
+- **Identity.** Largely built since (see the [account service](accounts.md)), with no record found that it is agreed. Proposed: our own identity service, with other companies' logins only as ways into it; a separate id for the person in each world by default; a signed statement for the world they join, carrying that world's id for the person and claims such as "guest" and what the person owns, which the world's server checks itself; guests first-class; ownership and payment on the person's account. Reason: every platform studied converges on it, it lets a world learn only what is handed over, and it still lets a marketplace work; it sets the business's account model. Recommended: this. The service itself is undesigned: accounts and sign-in ways (passkey, email, linked logins), recovery (designed with the same care as sign-in), a second factor, parental links, where it runs, and how the world's server learns the service's signing key. No source designs it.
 
 ## What lives elsewhere
 

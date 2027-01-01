@@ -1,8 +1,13 @@
 # Arrival
 
-`[planned]`
+**The large pattern:** a world arrives as a small program with its data embedded, and is built on the person's
+machine, off every frame. This note covers what crosses the wire, where it is built, in what order and on what budget.
 
-This note covers how a world gets from an address to the screen: what crosses the wire, where it is built, in what order, for whom and under what budget. The position is that a world arrives as a small program with its data embedded, and is built on the person's machine, off every frame. How loading is ordered and budgeted, and how built products are tracked, is mostly open. Today the island is compiled in and builds each object twice at start-up, and the studio fetches one world and builds it off the loop but uploads without a budget.
+**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** the Loader fetches a world's text from an address
+or a file, Sim declares the parts, three workers build their content nearest first, what was built is kept on disk
+under a key of what made it (`loaderactor.cone`, `meshcache.cone`), and Render takes uploads under a 4 MB budget a
+frame. A manifest world's later files are built as they arrive; a world that only imports files is read whole first.
+Meshes and textures do not cross the network.
 
 ## Principles
 
@@ -73,6 +78,8 @@ The budgets that arrival answers to are owned by the performance perspective: th
 - Nothing has been measured about a long session.
 
 ## What exists today
+
+Entries that name the island or the studio describe the earlier programs, not Pegasus.
 
 - Pegasus opens a world from an `https://` address as the normal path and from a file as the exception (`--world` takes either): `actorhttp`'s client, TLS with the system's certificate verifier, HTTP/2 offered (GitHub's raw host used it); a bad certificate refuses the fetch, said once, and the world does not open; the manifest, its checks, kept files and the cache work the same. Connected play: the server's Welcome names the world's address and a client with no copy (`--world-from-server`) fetches it from there, the definition-sum check holding. Arrival over the real internet from GitHub's CDN (this laptop, medians of 3): first.ddd cold first part 42.6 ms, every part 445 ms; split world cold first part 28.3, every part 237 ms; warm 42.6 and 28.8 ms (loopback figures and the rest in [Loader](../actors/loader.md), W150). `[differs: only a CDN near this laptop has been measured, not a far or slow link; no cap on fetches at once]`
 

@@ -1,6 +1,22 @@
 # Messages
 
-`[planned]`
+## In brief (checked against the code, 1 Jan 2027)
+
+Actors share nothing they can change. They talk by a few kinds of handover: **events** (a call that happens once,
+in order), **moves** (the value goes to the receiver), **latest values** (only the newest matters; nobody waits)
+and **bulk** moves taken under a budget. Why: so that no picture waits on another actor.
+
+- The shared message types are in `pegasuscore\src\messages.cone`. The calls are the receiving actor's
+  `pub async fn`s. What Sim and the Loader call outward is named by traits, `RenderSink`, `AudioSink` and
+  `BrowserSink` (`pegasuscore.cone`), so a server can supply a stand-in and a second world a tagged one.
+- Latest values: movement and look (Player to Sim), the frame as drawn (Render to Player, Sim, Audio), and the
+  snapshot (Sim to Render, Audio), published whole.
+- Client and server exchange bytes laid out in `netplay.cone`; see [Network](network.md).
+
+**Open:** the code's headers still call every row proposed. The table below is a design proposal and was not
+checked row by row against the code.
+
+## The design as first written
 
 This note owns the kinds of handshake between actors and the table of who sends what to whom. The kinds, state included, are decided: the index's word list defines them. The rows the first browser is built to are decided; the rest of the table of messages is proposed and held in Open, with rows that depend on another open question marked. Today the island carries its exchanges as typed messages over one connection and the studio as channels; neither names kinds.
 
@@ -63,7 +79,7 @@ The rows listed under Design choices are decided; the others are proposed, and a
 | Player → client Sim | movement and look intents, sampled with a sequence number | state | |
 | Player → client Sim | pointer pressed or released along a ray, at the drawn frame's time; a button or gesture action | event | T (`Clicked`, `Pressed`) |
 | Player → client Sim | inhabit being X, with camera Y; leave | event | T (`Boarded`, `Left`) |
-| Player → client Sim | the signed statement for the world being joined (open: [Player](player.md), identity) | event | |
+| Player → client Sim | the signed statement for the world being joined (built: [account service](accounts.md)) | event | |
 | client Sim → Player | inhabit granted or refused; focus offered (a page was clicked) | event | |
 | Player → Render | inhabiting avatar X, camera Y, mode (eyes, chase, spectate) | event | |
 | Player → Render | the browser interface's snapshot (open: [Player](player.md)) | latest value | |
@@ -74,7 +90,7 @@ The rows listed under Design choices are decided; the others are proposed, and a
 | Player → Audio | who may hear the microphone (open: [Player](player.md), the microphone) | event | |
 | Audio → Player | the microphone, for whoever Player allows (open: [Player](player.md), the microphone; and [Audio](audio.md) and [Network](network.md), for how it reaches people in a scene) | bulk (stream) | |
 | Player → Surface | keys, text, pointer on the focused surface | event | |
-| Player ↔ identity service | sign-in; the account, synced settings, and a signed statement for a world (open: [Player](player.md), identity) | event | |
+| Player ↔ identity service | sign-in; the account, synced settings, and a signed statement for a world (sign-in and the statement are built, in the [account service](accounts.md); synced settings are not) | event | |
 | client Sim → Render, Audio | the snapshot after each step, never changed after publishing | latest value | |
 | client Sim → Audio | play sound S on part P | event | |
 | client Sim → Render | one-off effects (a burst of particles) | event | |
