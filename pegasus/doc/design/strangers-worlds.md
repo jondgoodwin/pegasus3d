@@ -1,8 +1,15 @@
 # Strangers' worlds
 
-`[planned]`
+**The large pattern:** the world is the unit of isolation; inside it the language and a budget guard the engine. This
+note covers what a world's code may reach and cost, what a world may learn of the person, and what the browser keeps
+for itself.
 
-This note covers trust, privacy and safety: what a world's code may reach, what a world may learn about the person, what a world may cost, and what the browser always keeps for itself. The position is that the world is the unit of isolation, and that the language and a time budget guard the engine inside it. Much of this subject is open: how a stranger's code is turned into something that runs, what rights an asset's origin gives, and what the browser keeps for its own prompts and inputs. Today the island's world is trusted compiled code with no watchdog, and the studio's worlds carry almost no code.
+**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** a world is text, checked by one front end, and no
+native code of a stranger's is run. One run of a rule is stopped after a fixed amount of work (`RULE_FUEL`,
+`simrules.cone`). A world cannot bind or draw the browser's own actions and screens. A stranger's world gets its own id
+for the person. Worlds share one process and one actor pool with no priorities, so a fault in the engine or a heavy
+world is not walled off; no cap on a world's total memory or parts was looked for thoroughly enough to claim either
+way.
 
 ## Principles
 
@@ -52,6 +59,8 @@ ConeScript's resilience ([The content language](content-language.md)) means, for
 - **A world's depth is limited** (W657). Whatever reads a world walks its tree by recursion on stacks of 1 MB, so an expression, a function's blocks or parts that nest too deeply would end the program. The reader counts where the tree is made (the height of an expression's tree, so a long sum counts; and how many parts stand one inside another, designs put in place and loops included), and past the limit tells one problem at that line, "this is nested too deeply: at most N", and leaves the part out. A function's blocks and the expression inside them share one count. The limits are `MAX_NEST` (100) and `MAX_PART_NEST` (20) in `parser.cone`: at least four times the deepest found in the shipped worlds (23 and 4) and at most half the depth that overflows the browser or the server (232 for calls and brackets, 40 for parts). A walk that raises a frame's size must be checked against these depths again.
 
 ## What exists today
+
+Entries that name the island or the studio describe the earlier programs, not Pegasus.
 
 - The island's world holds only a `Door`: it reserves ids, sends requests and reads mail, and never sees a scene table, the render system or a GPU handle (`browser/src/worldactor.cone`, `browser/src/bakedworld/bakedworld.cone`, `browser/src/parts/parts.cone`). It is trusted compiled Cone code in the same process. `[differs: no time budget and no watchdog on a handler; Sim awaits the world's turn in single player, so a hung world freezes everything]`
 - The island has one world, and its portal joins two places in one scene (`browser/src/parts/portal.cone`). `[differs: no portal between worlds, no admission of an avatar into another world]`

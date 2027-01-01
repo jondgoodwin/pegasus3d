@@ -1,6 +1,18 @@
 # Surfaces
 
-`[planned]`
+## In brief (checked against the code, 1 Jan 2027)
+
+**Not built as designed:** Pegasus has no Surfaces actor, no web pages and no documents on parts. What exists is
+inside Render: the browser's own kit drawn to textures (`pegasus\src\surface.cone`), panels on a part's surface
+(`panelworld.cone`), a captured window or desktop as a proof (`panelcapture.cone`), and mirrors and camera screens
+(`viewsurface.cone`).
+
+**The design, still wanted:** each live 2-D picture has its own source and clock and hands Render textures, so a
+slow page never stalls a frame.
+
+## The design as first written
+
+The next paragraph predates Pegasus.
 
 Surfaces are the live 2-D pictures shown on parts: documents, web pages and the desktop. Each has its own source and its own clock, and each hands Render a picture; how surfaces are threaded and how they talk to Sim are open. The studio shows all three; its desktop capture runs on its own thread as the design proposes, while its pages and documents run on the main thread and stall the GPU. The island has no surfaces.
 

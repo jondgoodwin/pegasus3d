@@ -1,13 +1,17 @@
 # Parts and imports
 
-`[planned]`
+**The large pattern:** worlds are built of parts, their own and imported; a part is an id; Sim owns the live ones.
+
+**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** a world imports files by path or web address,
+with their designs, templates, materials and species; a file from the web is refused files on the person's machine
+(`conescript\src\imports.cone`). An imported file's content runs as the world's own. A registry of published parts,
+portals or avatars as imported parts, and rights belonging to an author were not found.
 
 This note covers parts as the unit a world is made of: what a part is, who owns the live ones, how a world reaches them,
 and how a world imports parts published elsewhere (portals and a person's avatar among them), with the technical side
 of the registry that holds them. It takes the position that worlds are built of parts, their own and imported, that a
 part is an id, and that Sim owns the live ones. What a published part is, how ids cross worlds and how a portal's
-requests are judged are open. Neither program has any import today, and both keep a part's data in tables owned by one
-actor.
+requests are judged are open.
 
 ## Principles
 
@@ -66,7 +70,8 @@ A person's own avatar is an imported part, like a portal; how it lends its look 
 
 ## What exists today
 
-The island is `C:\src\pegasus3d` master (`browser/src/`); the studio is the branch `incubator-archwalk17`
+The entries below that name the island or the studio describe the earlier programs, not Pegasus, which has imports as
+said at the top. The island is `C:\src\pegasus3d` master (`browser/src/`); the studio is the branch `incubator-archwalk17`
 (`guidebrowser/src/`).
 
 - **Parts and ids.** The island's registry is a pool of part records with generational ids (`parts/parts.cone`,

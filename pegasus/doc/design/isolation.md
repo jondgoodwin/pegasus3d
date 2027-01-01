@@ -1,8 +1,12 @@
 # Isolation and ownership
 
-`[planned]`
+**The large pattern:** the means of isolation is chosen per structure, and local data and local ownership come first.
+This note covers where to isolate, by which means, and who owns each kind of data.
 
-This note covers where to isolate, by which means, and who owns each kind of data. The position is that the means of isolation is chosen per structure, and that local data and local ownership come first. Several rows of the ownership table, and the whole memory model, are open. Today the island moves data between actors and several structures are built or held twice.
+**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** each concern is an actor that owns its data; each
+world held has its own Sim and Loader; built content is moved to its one user; Sim's snapshot is shared, never changed
+after it is published (`Published = Arc[imm, Snapshot]`, `messages.cone`). The ownership table below was not checked
+row by row.
 
 ## Principles
 
@@ -66,6 +70,8 @@ Each row is a per-structure decision `[design choice]`. Parts are Sim's and mesh
 How memory is chosen for a structure follows from how long it lives and who changes it. The models that choose memory are not decided. What is measured: the island makes about 640 allocations and 1.8 MB of allocation a frame on one small world (counted at the new size, so overstated), and no cost in time has been shown for it.
 
 ## What exists today
+
+Entries that name the island or the studio describe the earlier programs, not Pegasus.
 
 - The island moves data between actors by value. The snapshot is built by the View and moved to Render and back each frame (`browser/src/parts/snapshot.cone`, `browser/src/viewactor.cone`); the registry is lent to the world for each turn (`browser/src/worldactor.cone`).
 - The island keeps two placement trees, Sim's and the View's (`browser/src/parts/parts.cone`, `browser/src/parts/viewscene.cone`), builds each object twice, and computes collision solids separately in Sim, in the View, in the village and on join. `[differs: one build, moved to its one user]`

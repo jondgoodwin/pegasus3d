@@ -1,8 +1,15 @@
 # Worlds and scenes
 
-`[planned]`
+**The large pattern:** a world is scenes, each closed and simulated by one Sim; what spans them has an owner of its
+own; a person is in one at a time and gets from one to another through Player.
 
-This note covers what a world is made of while it runs: its scenes, the instances that simulate them, the state that spans scenes, the world's own owner, and how a person enters and leaves a world. It takes the position that a world is scenes, each closed and simulated by one Sim, with an owner for what spans them, and that entering a world goes through Player. The world's owner, the steps of entering and how crossing stays seamless are open. Both programs today have one world with one scene, and the island's portal joins two places in one scene.
+**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** a world is one scene. Player holds several worlds
+at once, each with its own Sim and Loader (at most three prepared and not entered), and crosses by a fixed order:
+prepare, be admitted, show the new one when what is near is ready, then release the old (`crossing.cone`,
+`zonesinks.cone`). A world's server keeps its lasting values (`worldstore\`). Several scenes in one world, and an owner
+for state that spans them, were not found in the code. The code's "zone" for a held world is not this note's zone.
+
+This note covers what a world is made of while it runs, and how a person enters and leaves one.
 
 ## Nothing lies in the same place
 
@@ -109,6 +116,8 @@ Between worlds and between scenes, crossing is meant to be seamless and rapid: a
 
 ## What exists today
 
+Entries that name the island or the studio describe the earlier programs, not Pegasus.
+
 - **Two surfaces in one place flicker, and `worldlint` names them (W674, 26 Dec).** The depth picture keeps one number for each pixel, the nearest face's. Where two faces that look different lie in one plane, face one way and overlap, neither is nearer by more than the rounding of that number, so which one wins differs from pixel to pixel and from eye place to eye place (a millimetre of head movement swaps whole patches, which smoothing does not cure). The depth buffer is 32-bit float with the near plane at 0.1 m and the far at 4000 m, so one step is 0.005 mm at 3 m, 0.060 mm at 10 m and 0.54 mm at 30 m. `worldlint [--since OLD] [--gap MM] WORLD` (`worldlint/`) reads a world through the one loader, builds its parts and reports each pair of parts (or two faces of one part) that face the same way within 1 degree, lie within the gap (1 mm unless given) and overlap by more than 4 cm2, with the gap, the area and a point in the world's coordinates; pairs that look the same (material, colour, texture placing) cannot be seen to swap and are not told. Land and sea parts are not looked at. A world is cleared as under "Nothing lies in the same place" above (a beam ends inside its wall or short of the face, a rug's foot is sunk in the floor). The other worlds were cleared the same way (W675): what they still list is hidden from a visitor (faces on the ground or under water, faces into a wall, ends inside the next piece of the same part) and is written down in `pegasus/tools/fixtures/samesurface/hidden.txt`; `pegasus/tools/worlds-samesurface-test.ps1` fails on a pair of our worlds that is not there.
 
 - **How far the sun's shadows reach (W666, 25 Dec; `pegasus/src/shadowreach.cone`, `shadowcheck.cone`).** Pegasus works it out from what it draws, and a world writes nothing: the distance from the eye to the farthest point of the box round the parts that can take or cast a shadow (parts placed around the camera left out), between 10 and 120 m, in steps (10, 15, 22, 32, 45, 65, 90, 120) with a margin before it steps back. A world whose land is drawn keeps 120 m, indoors too (the island's sea is only left out of the box): a shorter reach there loses the far shadows seen through the windows, and a higher cascade `splitLambda` sharpens some distances only by coarsening others. A tall caster outside the reach still casts, held at the maps' near plane. `[differs: a room in a big world keeps the coarse shadows of an open one]`
@@ -137,7 +146,12 @@ Between worlds and between scenes, crossing is meant to be seamless and rapid: a
 - **What a person sees through a portal.** Proposed: what the person sees through a portal into another world is drawn from that world's snapshot, and the person is not in it.
 
 - **The promise of seamless crossing.** The manual's glossary uses "zoning" for a loading screen. The manual promises crossing between scenes without a pause by preparing the scene beyond a portal; whether that holds when each scene is closed with its own Sim is open. Recommended: crossing stays seamless by preparing the next scene before the person reaches it, on the person's ask or by the world's declared neighbours; "region" stays reserved.
-- **The world's owner.** Its role, what it holds (world-wide state, the person's possessions that travel between scenes), where it runs, and who starts it. It takes over starting and retiring the scene Sims once worlds have more than one scene; until then Player starts them (see Design). Recommended for the rest: none yet.
+- **The world's owner.** Its role, what it holds (world-wide state, the person's possessions that travel between scenes), where it runs, and who starts it. It takes over starting and retiring the scene Sims once worlds have more than one scene; until then Player starts them (see Design). Recommended for the rest: none yet. A page of 7 Dec 2026 records that the
+  author chose a world-level owner (27 Nov) and proposes, not agreed, what it does: it holds world-wide state, each
+  player's record, the world clock and its timers; it starts and stops scene instances, moves a person's presence
+  between them and carries messages between scenes; it simulates nothing; it runs where the world's truth is, and may
+  share a thread with the Sim while a world has one scene. Part of this (keeping lasting values and players' values) is
+  done today by the server's store.
 - **Saved state.** What "saved" means in the language (a field's lifetime, or a list the engine owns), whose servers hold a person's home island, and a ledger for what a person owns. It belongs with the world's owner and the identity service ([Server](../actors/server.md)).
 - **Navigation.** Addresses, history, back and home, and what an address names: a world, a scene, an arrival. Whether the way back and home is the browser's alone is open.
 - **Showing the destination before crossing.** Proposed: the destination a portal names is shown by Player's own interface before crossing, as a browser shows a link's address, because a host world could dress any portal to look like another. Recommended: yes. It waits on the browser's own prompts, deferred with safety and identity ([Strangers' worlds](strangers-worlds.md)).

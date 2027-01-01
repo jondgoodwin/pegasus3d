@@ -1,6 +1,20 @@
 # Network
 
-`[planned]`
+## In brief (checked against the code, 1 Jan 2027)
+
+Not an actor. Two separate paths, so a large download never delays play:
+- **Play:** one `netmsg` connection over UDP between a client Sim and its server, with reliable messages for events
+  and latest-value streams for input and snapshots (`pegasuscore\src\netplay.cone`, `partsync.cone`).
+- **Assets:** the Loader's own web client, over https or from disk (`webfetch\`, `worldfetch.cone`).
+
+**Large pattern:** the server encodes one shared snapshot for everyone and a small personal part for each, and
+measures changes against what that client acknowledged, so a lost packet is repaired.
+
+**Gap:** nothing on the play connection is encrypted or authenticated, signed statements included.
+
+**Open:** that encryption; a snapshot larger than about eight packets; voice; reconnecting.
+
+## The design as first written
 
 Network is not an actor. It is the library the client Sim and the Loader both use to talk to servers: the client Sim for a shared world's state and events, the Loader for assets. This note says what the browser needs from that library and what crosses the wire. The island engine uses it for play over UDP at protocol 7 with eight players; the studio fetches one world over HTTP and has no network play.
 
@@ -71,7 +85,7 @@ The library's I/O work scales across cores, first among its requirements; each c
 - **How files travel.** Options: HTTP/2 multiplexing on one connection (about one round trip plus the transfer for a 30 to 40 file world); several HTTP/1.1 connections; packing a world into fewer files, which fails for files from other sites. Recommended: HTTP/2 if round trips dominate the measured world arrival; the memory ownership of Cone's I/O is fixed first.
 - **Live traffic on QUIC.** Unreliable datagrams give no head-of-line blocking and match latest-value traffic; reliable streams on one connection carry events. Recommended: build on an existing QUIC implementation, not our own, after the I/O ownership work and after the native library carries play.
 - **Encryption and authentication.** Nothing on the wire is encrypted or authenticated, and a name is not identity. Options: encryption and authentication in the native library, QUIC's TLS later. Recommended: both, because shared worlds with accounts depend on them.
-- **Scale and admission.** Eight players are built; the plan is a hundred to a thousand, and public access for invited visits. The library's admission limits exist; the number a server should accept per core is unmeasured. See [Server](server.md).
+- **Scale and admission.** Eight players were built in the island, and Pegasus's server limits a world to 16; the plan is a hundred to a thousand, and public access for invited visits. The library's admission limits exist; the number a server should accept per core is unmeasured. See [Server](server.md).
 - **Voice and text chat between people.** Who carries it, over which stream, and who may mute whom. Voice is small packets judged by tail latency.
 - **Reconnecting.** A rejoin is a fresh join; whether a session resumes is open.
 

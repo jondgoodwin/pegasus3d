@@ -1,10 +1,16 @@
 # Actions and triggers
 
-`[planned]`
+**The large pattern:** one data structure carries every "do this" from a device to a world's code, and a world never
+sees a device.
+
+**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** partly there. Devices become named actions in one
+input map, which the menu also uses (`inputmap.cone`), and a world's code works by declared messages and the engine's
+`clicked`, `created`, `entered` and a few others (`conescript\src\handlers.cone`). These are still different forms,
+not one structure.
 
 This note covers the reactive layer: what an action is, what a trigger is, how a device signal becomes an action, the
 four domains an action may be aimed at, and what is not reactive. It takes the position that one data structure
-carries every "do this" from a device to a world's code, and that a world never sees a device. The two programs encode
+carries every "do this" from a device to a world's code, and that a world never sees a device. The two earlier programs encode
 "do this" five ways between them, and the manual and the code give "action", "trigger", "event" and "message" two or
 three meanings each.
 

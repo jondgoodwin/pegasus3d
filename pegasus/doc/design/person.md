@@ -1,12 +1,13 @@
 # The person
 
-`[planned]`
+**The large pattern:** Player acts for the human at this machine; the avatar is the world's part and the person's
+choice; the person's own data is written only by the person.
 
-This note covers who the person is to the browser and to a world: what Player holds for them, how their avatar and its
-camera are chosen, and where an AI character stands. It takes the position that Player acts for the human at this
-machine, that the avatar is the world's part and the person's choice, and that the person's own data is written only by
-the person. How the person is identified, what a world is told at entry, and how safety and comfort are enforced are
-open. The island asks for a name at join and the studio has no identity at all, so almost all of this is unbuilt.
+**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** signing in is built. An
+[account service](../actors/accounts.md) signs, for each world and each join, a short statement of who the person is,
+with a different id in each stranger's world; a guest's is signed by a key on their own device. A world's server checks
+it. Choosing one's own avatar, per-world settings, grants, spectating and riding, and AI characters as designed here are
+not built.
 
 ## Principles
 
@@ -62,6 +63,19 @@ The manual's authors meet the person as a visitor.
 An AI is not a Player: Player acts for the human at this machine. Where an AI character lives is open (below).
 
 ## What exists today
+
+- **Identity (Pegasus).** Sign-in is by an emailed code; the token kept on the device is in the operating system's
+  protected store (`pegasus\src\signin.cone`). An account holds profiles (a name and an age band), can invite and hand
+  over a profile, and signs in a headset by a code typed on another device (`accounts\`). A server started with the
+  account keys asks each joiner for a statement with a fresh nonce, and admits guests only if told to
+  (`pegasuscore\src\simactor.cone`). It logs the age claim; no rule of a world reads it.
+- **Avatar (Pegasus).** The person wears the design the world declares for visitors, or the browser's own figure
+  (`simactor.cone`, `avatarDesign`).
+- **Camera (Pegasus).** Player tells Render which avatar is inhabited and from which camera part
+  (`renderactor.cone`, `inhabit`). No chase camera was found.
+- **Comfort (Pegasus).** Snap turning in the headset (`pegasus\src\xrhands.cone`). No per-world settings or grants.
+
+The entries below describe the two earlier programs, except the one marked Pegasus and the one on the manual.
 
 - **Identity.** The island's identity is a name string (`browser/src/browser.cone`, option `--name`, default the
   machine's name). The server checks its length, characters and uniqueness at join (`browser/src/simactor.cone`,
@@ -131,7 +145,8 @@ An AI is not a Player: Player acts for the human at this machine. Where an AI ch
 
 ### Deferred, with safety and identity
 
-Not decided; taken up with safety and identity.
+Not decided; taken up with safety and identity. Much of the identity model and service recommended below has since
+been built (see the [account service](../actors/accounts.md)); no record found says it is agreed, so it stays here.
 
 - **Each world sees its own identity for the person.** It would forbid two worlds joining their records to find the
   same person. Question: is a stable id across worlds ever given, and on whose consent?

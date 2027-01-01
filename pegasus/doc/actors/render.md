@@ -1,6 +1,31 @@
 # Render
 
-`[planned]`
+## In brief (checked against the code, 1 Jan 2027)
+
+**For:** the picture on the display or the headset, every frame (`pegasus\src\renderactor.cone`).
+
+**Owns:** the GPU, which only it submits to; the resident meshes, materials and textures; the headset session; the
+drawing of the browser's own menu, sheets and strip.
+
+**Works with:** it takes the snapshot from Sim, built content from the Loader, and from Player what to show (which
+avatar, which world, the menus). It gives back the frame as drawn, the head and hands included, and tells the
+Loader which level of detail or growth step it now wants.
+
+**Large patterns:**
+- Never wait: draw from the two newest snapshots, blended, and show a part when its content is resident.
+- Read the head pose last.
+- Content arrives under an upload budget of 4 MB a frame.
+- Meshes and materials are kept by content key, apart, so parts share them and are drawn together.
+- The browser's own drawing is a layer no world can write to.
+
+**Differs from the design:** Render has no thread or priority of its own; it is an actor on the shared pool.
+
+**Open:** what is done when a frame cannot be made in time in the headset; dividing Render's work inside itself
+was not checked.
+
+## The design as first written
+
+The next paragraph predates Pegasus.
 
 Render puts the picture on the display and the headset on time, every frame. It owns the GPU copies of meshes and textures and the display, and it draws; it does not build content or simulate. It never blocks on the other actors, and it takes new content under a budget; how it is fed is decided (see Design choices), and what remains undecided is listed in Open. The island engine has a Render actor that owns the GPU, but the data it draws from is assembled by the actor that also predicts the body; the studio draws on its main loop thread.
 
@@ -10,7 +35,7 @@ The frame's deadline rules are in [The frame and its deadlines](../design/frame-
 
 ### Design choices
 
-- **Render's deadline is every display frame,** on the display's clock (in the headset, the runtime's wait for the next frame), on its own high-priority thread. A server has no Render. `[design choice]`
+- **Render's deadline is every display frame,** on the display's clock (in the headset, the runtime's wait for the next frame), on its own high-priority thread. A server has no Render. `[design choice]` `[differs: Render has no thread or priority of its own; it shares one pool]`
 - **Render draws from Sim's snapshot and never waits for it:** it keeps the two newest and blends between them by the display time, then composes the eye last: the platform's pose, the body in the platform, the avatar's camera part, the newest head pose ([Sim](sim.md)). `[design choice]`
 - **Render reads the head pose itself, last, before drawing,** because only the reader that knows the display time can ask the runtime for the right moment. In the headset it reads OpenXR at the predicted display time; on the desktop it reads Player's mouse look, a latest value. It publishes the frame's display time and the head and hands as drawn, a latest value Player and Sim read, so a ray means what the person saw. Player owns the controllers and the actions. `[design choice]`
 - **Render is the only code that submits to the GPU, for now.** The Loader moves meshes, textures and materials to Render as CPU-side buffers; Render uploads them on a transfer queue beside drawing, under a per-frame upload budget, and a part shows when its content is resident. Whether other owners record their own GPU work for Render to submit is left until a surface or a GPU procgen job needs it. `[design choice]`
@@ -127,7 +152,7 @@ These are proposed settlements, not decided design. Each says what it proposes a
 - **Controllers in the headset.** To check: whether OpenXR lets one thread run the frame loop while another syncs actions on the same session; if not, Render reads the actions on its thread and publishes them to Player.
 - **Other GPU submitters.** When a surface or a GPU procgen job needs the GPU: each records its own work and Render submits it under its budgets, or each submits under Render's rules. Lean: the first, so no second submitter waits on the device.
 - **Surfaces.** Proposed: surfaces run on their own threads and hand Render pictures as latest values; Render tells each whether it is visible and how large it is drawn, so a hidden or distant page stops painting. Recommended: this.
-- **How the browser's own interface reaches Render.** Options: a trusted local world with its own Sim that publishes a snapshot Render draws as a top layer, or plain code inside Player that hands Render a list of quads. Recommended: the local world, so one model of parts and triggers serves everything; the cost is that the browser's most trusted prompts then depend on the content language's runtime.
+- **How the browser's own interface reaches Render.** Options: a trusted local world with its own Sim that publishes a snapshot Render draws as a top layer, or plain code inside Player that hands Render a list of quads. Recommended: the local world, so one model of parts and triggers serves everything; the cost is that the browser's most trusted prompts then depend on the content language's runtime. Built so far: plain code, which Player describes and Render draws; no record found settles it.
 - **Whether to fan out command recording, or move to GPU-driven rendering.** Options: parallel recording over chunks of equal cost; GPU-driven culling and indirect draws, with mesh shaders as the later form. Neither touches the per-pixel cost that dominates the island. Recommended: measure CPU recording time against GPU time per pass in the headset, then study the two before choosing.
 - **Synchronisation and memory.** Options: leave barriers as built (they cost at most about 0.2 ms an eye); derive barriers from the accesses each pass declares, which changes the public shape of Cone's `gpu` package; later, suballocation and aliasing for a standalone headset. Recommended: leave as built until the overlap of independent passes is measured.
 - **Speed in the headset.** Options: fixed foveated shading, both eyes in one pass, shared shadow cascades. The effect of each in this browser is unmeasured.
