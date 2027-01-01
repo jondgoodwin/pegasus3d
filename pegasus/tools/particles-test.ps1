@@ -93,7 +93,7 @@ Check "the eye bench draws them and writes its picture ($(($eyes | ForEach-Objec
 
 # the limits: five more emitters behind the chimney, the nearest of them over 5,000 alive (its rate is cut), and a small one
 # farthest of all. With the burner and the chimney the first three of 5,000 fit under 20,000; the fourth does not, and the
-# small one behind it, which would fit, is left out with it. (vfx draws 1.2 times the number alive, for the jitter on life.)
+# small one behind it, which would fit, is left out with it. (vfx draws 1.2 times the number alive of these, for the glowing look's jitter on life.)
 $more = @('  part m1: particles(rate: 6000/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -5);',
   '  part m2: particles(rate: 5000/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -10);',
   '  part m3: particles(rate: 5000/s, lasts: 1 s, size: 5 cm, color: color(1, 1, 1)), at: (0, 3, -15);',
