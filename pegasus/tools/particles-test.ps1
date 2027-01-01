@@ -303,7 +303,8 @@ foreach ($fall in 'rain', 'snow') {
   $dry = Invoke-Walk "$fall-walk-dry" (New-Weather "$fall-walk-dry" $fall 'false')
   $seen = 0
   if ((Test-Path $wet.moved) -and (Test-Path $dry.moved)) { $seen = Get-Difference $wet.moved $dry.moved 0 0 1280 240 }
-  Check "$fall round the viewer, after walking, is seen ($seen), its drops left where they were born" ($wet.exit -eq 0 -and $seen -gt 1 -and [bool](Select-String -LiteralPath $wet.log -Pattern 'render: particles: .*, moving: ' -Quiet))
+  # (how far the walk goes varies with the run: rain read 0.92 to 1.08, and no rain at all reads near 0)
+  Check "$fall round the viewer, after walking, is seen ($seen), its drops left where they were born" ($wet.exit -eq 0 -and $seen -gt 0.6-and [bool](Select-String -LiteralPath $wet.log -Pattern 'render: particles: .*, moving: ' -Quiet))
 }
 $wet = Invoke-Shot 'rain-night' (New-Weather 'rain-night' 'rain' 'true' 23.0 '0.504, 0.785, 0.361') 120
 $dry = Invoke-Shot 'rain-night-dry' (New-Weather 'rain-night-dry' 'rain' 'false' 23.0 '0.504, 0.785, 0.361') 120
