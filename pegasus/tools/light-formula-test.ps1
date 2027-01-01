@@ -63,6 +63,15 @@ try {
     ($dim | Measure-Object -Maximum).Maximum -eq 100 -and @($dim | Where-Object { $_ -gt 30 -and $_ -lt 90 }).Count -gt 6)
   Check 'Render leaves a lamp at 0 out' ([bool](Select-String -Path $run.out -Pattern 'render: light: .* 2 lamps \(first 20\.000 cd\)' -Quiet))
 
+  # a value a formula works out is printed only when PEGASUS_TRACE_VALUES is set, as testenv.ps1 sets it for the run above
+  $env:PEGASUS_TRACE_VALUES = $null
+  $quiet = Invoke-World 'quiet' $world
+  $env:PEGASUS_TRACE_VALUES = '1'
+  $traced = @(Select-String -Path $run.out -Pattern '^sim: step \d+, .* is now ').Count
+  $told = @(Select-String -Path $quiet.out -Pattern '^sim: step \d+, .* is now ', '^sim: lamp:')
+  Check "with PEGASUS_TRACE_VALUES unset no derive or lamp line is printed ($($told.Count) such lines; $traced is now lines with it set)" ($traced -gt 0 -and $told.Count -eq 0)
+  Check 'that run ran and ended with pegasus: ok' ($quiet.proc.ExitCode -eq 0 -and [bool](Select-String -Path $quiet.out -Pattern '^pegasus: ok' -Quiet))
+
   # W676: `approach` of a light's strength gives what the long way gives, step by step
   $fade = Join-Path $tmp 'fade.ddd'
   # the target of `back` turns round at several points of the way up and of the way down (seconds, then the new target)
