@@ -303,7 +303,8 @@ foreach ($fall in 'rain', 'snow') {
   $dry = Invoke-Walk "$fall-walk-dry" (New-Weather "$fall-walk-dry" $fall 'false')
   $seen = 0
   if ((Test-Path $wet.moved) -and (Test-Path $dry.moved)) { $seen = Get-Difference $wet.moved $dry.moved 0 0 1280 240 }
-  Check "$fall round the viewer, after walking, is seen ($seen), its drops left where they were born" ($wet.exit -eq 0 -and $seen -gt 1 -and [bool](Select-String -LiteralPath $wet.log -Pattern 'render: particles: .*, moving: ' -Quiet))
+  # (how far the walk goes varies with the run: rain read 0.92 to 1.08, and no rain at all reads near 0)
+  Check "$fall round the viewer, after walking, is seen ($seen), its drops left where they were born" ($wet.exit -eq 0 -and $seen -gt 0.6-and [bool](Select-String -LiteralPath $wet.log -Pattern 'render: particles: .*, moving: ' -Quiet))
 }
 $wet = Invoke-Shot 'rain-night' (New-Weather 'rain-night' 'rain' 'true' 23.0 '0.504, 0.785, 0.361') 120
 $dry = Invoke-Shot 'rain-night-dry' (New-Weather 'rain-night-dry' 'rain' 'false' 23.0 '0.504, 0.785, 0.361') 120
@@ -311,6 +312,30 @@ $dry = Invoke-Shot 'rain-night-dry' (New-Weather 'rain-night-dry' 'rain' 'false'
 $drops = 999; $round = 0
 if ($wet.ok -and $dry.ok) { $drops = Get-Brightest $wet.png 0 180; $round = Get-Brightest $dry.png 0 360 }
 Check "rain at night is not brighter than its surroundings (brightest drop $drops, brightest round it $round, of 255)" ($wet.exit -eq 0 -and $drops -le $round)
+
+
+# W752: a rate a formula gives: rain thickening from a tenth to all of it between 1 s and 7 s, taken up in new spells
+function New-Storm($name, $storm) { New-World $name ((Get-Content -LiteralPath (New-Weather $name 'rain' 'true') -Raw) -replace 'rate: 1000/s', 'rate: storm * 1000/s' -replace 'let clock: number', "calc storm: number = $storm;`n  let clock: number") }
+$ramp = New-Storm 'storm' 'if now(world) < 1 { 0.1 } else if now(world) < 7 { 0.1 + (now(world) - 1) * 0.15 } else { 1 }'
+$dry = Invoke-Shot 'storm-dry' (New-Weather 'storm-dry' 'rain' 'false') 60
+$low = Invoke-Shot 'storm-low' $ramp 60
+$high = Invoke-Shot 'storm-high' $ramp 600
+$dl = Get-Drawn $low.log; $dh = Get-Drawn $high.log
+$seenLow = 0; $seenHigh = 0
+if ($dry.ok -and $low.ok -and $high.ok) { $seenLow = Get-Difference $low.png $dry.png 0 0 960 180; $seenHigh = Get-Difference $high.png $dry.png 0 0 960 180 }
+Check "rain that ramps is thin at first and thick later (drawn $(Format-Drawn $dl), then $(Format-Drawn $dh); seen $seenLow, then $seenHigh)" ($low.exit -eq 0 -and $high.exit -eq 0 -and $dl.Count -eq 1 -and $dh.Count -eq 1 -and $dl[0].drawn -gt 0 -and $dh[0].drawn -gt 4 * $dl[0].drawn -and $seenHigh -gt 2 * $seenLow)
+$spells = @(Select-String -LiteralPath $high.log -Pattern 'sim: particles: step (\d+), \S*fall gives off (\S+) a second' | ForEach-Object { [pscustomobject]@{ step = [int]$_.Matches[0].Groups[1].Value; rate = [double]$_.Matches[0].Groups[2].Value } })
+$most = @(Select-String -LiteralPath $high.log -Pattern 'render: particles: part \d+ at .* (\d+) events,' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value } | Measure-Object -Maximum).Maximum
+Check "in new spells, none once the rain holds ($($spells.Count) lines, the last at step $($spells[-1].step) of $($spells[-1].rate) a second; at most $most events)" ($spells.Count -gt 5 -and $spells.Count -le 17 -and $spells[-1].step -le 450 -and $spells[-1].rate -ge 950 -and $most -le 6)
+Check 'and no particle is cut as it ramps' (-not (Select-String -LiteralPath $high.log -Pattern 'over 5000 alive for one part' -Quiet))
+$none = Invoke-Shot 'storm-none' (New-Storm 'storm-none' '0 * now(world)') 120
+$d = Get-Drawn $none.log
+Check "at 0 nothing falls ($(Format-Drawn $d))" ($none.exit -eq 0 -and $none.ok -and @($d | Where-Object { $_.drawn -gt 0 }).Count -eq 0 -and [bool](Select-String -LiteralPath $none.log -Pattern ', 0 problems, 0 parts dropped' -Quiet))
+if ($hasServer) {
+  $r = Invoke-Visit 'storm-visitor' (New-Storm 'storm-visitor' 'if now(world) < 4 { now(world) / 4 } else { 1 }') @()
+  $d = Get-Drawn $r.log
+  Check "a late visitor draws the present spell of a ramped rain ($(Format-Drawn $d))" ($r.exit -eq 0 -and $r.ok -and $d.Count -eq 1 -and $d[0].events -eq 1 -and $d[0].drawn -gt 500)
+}
 
 if ($script:failed) { Write-Output "particles-test: FAIL ($($script:failed))"; exit 1 }
 Write-Output 'particles-test: PASS'
