@@ -222,6 +222,8 @@ pub const P_POSE = 1031u32;
 pub const P_EMITTING = 1032u32;
 /// The loudness of a sound, a plain number, which its `loudness:` gives; a derive sets it, as `P_CANDELA`.
 pub const P_LOUDNESS = 1033u32;
+/// The strength of a material's glow, in nits, when a formula gives it (W740); a derive sets it.
+pub const P_GLOW = 1034u32;
 
 /// What kind of thing a part is, which depends on what makes it.
 pub enum Kind {
@@ -1234,6 +1236,37 @@ fn keepApartOf(l: &Option[List[Apart]]) List[Apart] {
   }
 }
 
+/// The strength a material is read with where its `glowing` strength is a formula (W740): far below any a world writes, so
+/// the material is built glowing its colour at 1 nit, marked as following, and the mark is part of what keys it.
+pub const GLOW_FOLLOWS: f64 = -3.0e38;
+
+// W740: a material's `glowing` strength written as a formula, by the part ('slot') that writes the material
+struct GlowForm {
+  slot: usize;
+  formula: Expr;
+}
+
+// Does 'e' read a value of the visitor's own ('me')?
+fn readsMe(e: &Expr) bool {
+  match e {
+    case let Path(p) { *p.names[0] == N_ME }
+    case let Call(c) {
+      var i = 0usize;
+      while i < c.args.len() { if readsMe(&c.args[i].value) { return true; } i = i + 1usize; }
+      false
+    }
+    case let If(i) {
+      var k = 0usize;
+      while k < i.parts.len() { if readsMe(&i.parts[k]) { return true; } k = k + 1usize; }
+      false
+    }
+    case let Binary(b) { readsMe(&b.operands[0]) || readsMe(&b.operands[1]) }
+    case let Negative(g) { readsMe(&g.operand[0]) }
+    case let Not(g) { readsMe(&g.operand[0]) }
+    else { false }
+  }
+}
+
 // A world understood as it grows (W616): the checker and the world it has made so far. Between two calls of 'grow' the
 // lists a check adds to are the checker's, and the units, which parts are alive, the order and the solidity are the world's
 struct Growing {
@@ -1277,6 +1310,13 @@ struct Growing {
 
   fn growOnce(self: &uni, parts: &List[PartDecl], holders: &List[usize], lines: &List[bool], problems: &uni List[Problem]) {
     let since = self.mark();
+    // W740: a material kept by a part a check was rewound past is forgotten with it
+    var kept = List[GlowForm]();
+    while self.c.glowForms.len() > 0usize {
+      let g = self.c.glowForms.remove(0usize);
+      if g.slot < since.nodes { kept.push(g); }
+    }
+    self.c.glowForms <-> kept;
     var units = List[Unit]();
     units <-> self.w.units;
     if holders.len() > 0usize {
@@ -1284,6 +1324,7 @@ struct Growing {
       if since.nodes == 0usize && holders.len() == 1usize && lines[0] { self.growFirst(&parts[0], &uni units); }
       else { self.growMore(parts, holders, lines, &uni units); }
     }
+    self.c.addGlows(since.nodes, &units);
     self.c.settleDerives(&since);
     settleHandlers(&uni self.c, &since);      // after the derives: a handler may not set what one sets
     settleWhens(&uni self.c);                 // after both: a trigger's sends may name the handlers, and its height needs the derives
@@ -1597,7 +1638,7 @@ fn newGrowing(names: Names, vocab: Vocabulary) Growing {
     Untaken.none(), 0u32, List[Option[List[u32]]](), List[Option[List[DesignText]]](), List[Apart](),
     List[usize](), List[u32](), List[usize](), List[usize](), List[usize](), List[usize](), List[usize](), 0u32, List[u32](), List[Val](), 0u32, false, false,
     N_NONE, List[FieldUse](), List[ZoneRead](), 0u32, List[HandlerInfo](), List[SendSite](), List[PendingHandler](), List[WhenInfo](), List[usize](), List[PendingHandler](), List[HandlerParam](),
-    List[CurveInfo](), false, List[u32](), false, List[SkyHourRead](), List[f64](), List[JointInfo](), List[PoseStepInfo](), List[SpeciesAt](), List[PlantAt](), List[Spot]());
+    List[CurveInfo](), false, List[u32](), false, List[SkyHourRead](), List[f64](), List[JointInfo](), List[PoseStepInfo](), List[SpeciesAt](), List[PlantAt](), List[Spot](), List[GlowForm]());
   Growing(c, newWorld(), 0u64)
 }
 
@@ -1886,6 +1927,7 @@ struct Checker {
   species: List[SpeciesAt];  // W743: the species written, by the part that holds each (species.cone)
   plants: List[PlantAt];     // ... and the plants, by node, for their pieces
   pieceOptions: List[Spot];  // ... and where the options of their pieces are written
+  glowForms: List[GlowForm]; // W740: the materials whose glow strength is a formula, by the part that writes each
 
   // The part a name is looked for in after the part at 's', for a line written at 'at': the part holding it, but where a copy
   // meets a line its design wrote, the part holding the design's text, not the part holding the copy (W257c; the manual's
@@ -3307,6 +3349,7 @@ struct Checker {
             match e { case let Call(c) { if c.callee.len() == 1usize && self.names.text(*c.callee[0]) == "skyDome" { self.skyDomed = true; } } else {} }
             var written: Option[Expr] = None;
             if kind == Kind.Light || kind == Kind.Atmosphere { written = self.strengthFormula(e, slot); }
+            if kind == Kind.Material { written = self.glowFormula(e, slot); }
             let from = self.problems.len();
             match &written {
               case let Some(w) {
@@ -3500,7 +3543,14 @@ struct Checker {
             self.fail(d.options[i].value.spot(), "only one number is allowed for scale for now: scale: 2", "", "");
           }
           else {
-            match self.value(&d.options[i].value, opts[k].ty, slot) {
+            var glow: Option[Expr] = None;
+            if label == N_MATERIAL { glow = self.glowFormula(&d.options[i].value, slot); }
+            var said: Option[Val] = None;
+            match &glow {
+              case let Some(g) { said = self.value(g, opts[k].ty, slot); }
+              case is None { said = self.value(&d.options[i].value, opts[k].ty, slot); }
+            }
+            match said {
               case let Some(v) {
                 if label == N_DETAILBYSIZE { self.checkDetailBySize(&v, d.options[i].value.spot()); }
                 if label == scaleName && !(isNum(&v) && numOf(&v) > 0.) {
@@ -5877,6 +5927,7 @@ struct Checker {
     else if target.prop == P_ROTATION { want = Ty.Angle; owner = target.index; }
     else if isPlaceProp(target.prop) { want = Ty.Length; owner = target.index; }
     else if target.prop == P_LOUDNESS { want = Ty.Pure; owner = target.index; }
+    else if target.prop == P_GLOW { want = Ty.Luminance; owner = target.index; }
     else if isStrengthProp(target.prop) { want = if target.prop == P_LUX { Ty.Illuminance } else { Ty.Intensity }; owner = target.index; }
     // W706: its index is a step of a pose, its part the one written on. W709: a movement's number is its time, a
     // duration or a plain number of seconds
@@ -5997,6 +6048,128 @@ struct Checker {
         }
       }
       case is None { None }
+    }
+  }
+
+  // Does a glow's strength change while the world runs: as a light's strength does, or by the visitor's own values?
+  fn strengthChanges(self: &uni, e: &Expr, slot: usize) bool {
+    self.placeChanges(e, slot, true) || readsMe(e)
+  }
+
+  // W740: a material 'e' whose glow strength changes: the formula is kept for the part at 'slot', and the material is read
+  // with `GLOW_FOLLOWS` in its place. Of several `glowing`, the last counts; one it makes none of itself is its base's.
+  // None where nothing changes: the material is read as it stands
+  fn glowFormula(self: &uni, e: &Expr, slot: usize) Option[Expr] {
+    match e {
+      case let Items(l) {
+        if l.items.len() == 0usize { return None; }
+        var last = 0usize;                     // the place of the last glowing this list writes, 0 for none
+        var k = 1usize;
+        while k < l.items.len() {
+          match &l.items[k] {
+            case let Call(c) { if c.callee.len() == 1usize && *c.callee[0] == N_GLOWING { last = k; } }
+            else {}
+          }
+          k = k + 1usize;
+        }
+        let none = List[Bound]();
+        var items = List[Expr].withCapacity(l.items.len());
+        var read = false;                      // is anything read otherwise than written?
+        k = 0usize;
+        while k < l.items.len() {
+          var item = fold(&l.items[k], &none);
+          if k == 0usize {
+            let held = self.glowForms.len();
+            match self.glowFormula(&l.items[0usize], slot) {
+              case let Some(b) {
+                item = fold(&b, &none);
+                read = true;
+                // a glowing written here counts, not the base's
+                while last != 0usize && self.glowForms.len() > held { _ = self.glowForms.pop(); }
+              }
+              case is None {}
+            }
+          }
+          else {
+            match &l.items[k] {
+              case let Call(c) {
+                var s = c.args.len();
+                match followingArg(&l.items[k]) { case let Some(i) { s = i; } case is None {} }
+                if c.callee.len() == 1usize && *c.callee[0] == N_GLOWING && s < c.args.len()
+                    && self.strengthChanges(&c.args[s].value, slot) {
+                  let at = c.args[s].value.spot();
+                  let strength = if k == last { GLOW_FOLLOWS } else { 0. };      // an earlier one is not used
+                  var args = List[Arg].withCapacity(c.args.len());
+                  var a = 0usize;
+                  while a < c.args.len() {
+                    args.push(Arg(c.args[a].label, if a == s { Expr.Number(at, strength, N_NITS) } else { fold(&c.args[a].value, &none) }));
+                    a = a + 1usize;
+                  }
+                  if k == last { self.glowForms.push(GlowForm(slot, fold(&c.args[s].value, &none))); }
+                  item = Expr.Call(c.at, copyNames(&c.callee), args);
+                  read = true;
+                }
+              }
+              else {}
+            }
+          }
+          items.push(item);
+          k = k + 1usize;
+        }
+        if read { Some[Expr](Expr.Items(l.at, items)) } else { None }
+      }
+      else { None }
+    }
+  }
+
+  // The formula of the glow the material 'v' has, by its place in 'glowForms', where a named material it is built on has one
+  fn glowSource(self: &, v: &Val, units: &List[Unit], depth: u32) Option[usize] {
+    if depth > 16u32 { return None; }
+    match v {
+      case let Ref(s) {
+        var i = 0usize;
+        while i < self.glowForms.len() { if self.glowForms[i].slot == *s { return Some[usize](i); } i = i + 1usize; }
+        self.glowSource(&units[*s].make, units, depth + 1u32)
+      }
+      case let Make(m) {
+        if m.tool != self.vocab.materialList || m.args.len() == 0usize { return None; }
+        var k = m.args.len() - 1usize;
+        while k > 0usize {
+          match &m.args[k] {
+            case let Make(g) {
+              let p = &self.vocab.tools[usize.from(g.tool)].path;
+              if p.len() == 1usize && *p[0usize] == N_GLOWING { return None; }      // a fixed one of its own
+            }
+            else {}
+          }
+          k = k - 1usize;
+        }
+        self.glowSource(&m.args[0usize], units, depth + 1u32)
+      }
+      else { None }
+    }
+  }
+
+  // Once every part is checked, a named material written after a part included: each shape whose material's glow strength is
+  // a formula gets a derive for it
+  fn addGlows(self: &uni, from: usize, units: &List[Unit]) {
+    var s = from;
+    while s < self.nodes.len() {
+      if self.nodes[s].kind == Kind.Shape && s < units.len() && OPT_MATERIAL < units[s].options.len() {
+        var source: Option[usize] = None;
+        var i = 0usize;
+        while i < self.glowForms.len() { if self.glowForms[i].slot == s { source = Some[usize](i); } i = i + 1usize; }
+        if source is None { source = self.glowSource(&units[s].options[OPT_MATERIAL], units, 0u32); }
+        match source {
+          case let Some(g) {
+            let none = List[Bound]();
+            let formula = fold(&self.glowForms[g].formula, &none);
+            self.addDerive(Target(P_GLOW, s), &formula, formula.spot(), self.glowForms[g].slot);
+          }
+          case is None {}
+        }
+      }
+      s = s + 1usize;
     }
   }
 
@@ -9728,6 +9901,7 @@ struct Checker {
         else if isStrengthProp(t.prop) { names.append("the strength of light ");names.append(self.names.text(self.nodes[t.index].name)); }
         else if t.prop == P_POSE { names.append(if self.poseSteps[t.index].kind == STEP_MOTION { "the time of a movement of the pose of part " } else { "a turn of the pose of part " }); names.append(self.names.text(self.nodes[self.poseSteps[t.index].part].name)); }
         else if t.prop == P_EMITTING { names.append("the emitting of part "); names.append(self.names.text(self.nodes[t.index].name)); }
+        else if t.prop == P_GLOW { names.append("the glow of part "); names.append(self.names.text(self.nodes[t.index].name)); }
         else { names.append("the tint of part "); names.append(self.names.text(self.nodes[t.index].name)); }
         (&uni self.derives[d]).live = false;
       }
@@ -10803,6 +10977,7 @@ fn showTarget(w: &Understood, t: Target) {
   else if isStrengthProp(t.prop) { print <- ".strength"; }
   else if t.prop == P_POSE { print <- ".pose"; }
   else if t.prop == P_EMITTING { print <- ".emitting"; }
+  else if t.prop == P_GLOW { print <- ".glow"; }
   else if t.prop == P_AT_Y { print <- ".at.y"; }
   else if t.prop == P_AT_Z { print <- ".at.z"; }
   else { print <- ".tint"; }
