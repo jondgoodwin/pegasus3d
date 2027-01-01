@@ -226,6 +226,8 @@ pub const P_LOUDNESS = 1033u32;
 pub const P_GLOW = 1034u32;
 /// How many a second a part's `particles` give off, when a formula says (W752); a derive sets it.
 pub const P_RATE = 1035u32;
+/// How far a plant has grown (`grown:` of `plant`, W747), a plain number that is held to 0..1; the target is the plant.
+pub const P_GROWN = 1036u32;
 
 /// What kind of thing a part is, which depends on what makes it.
 pub enum Kind {
@@ -382,6 +384,10 @@ pub struct Node {
   pub bone: u8 = 0u8;
   /// True if the part is one of a plant's pieces: to the world's author the plant, its holder, is the one part.
   pub piece: bool = false;
+  /// True for a plant whose `grown:` is a formula, or a fixed number below 1.
+  pub growing: bool = false;
+  /// For a growing plant, how far it has grown as the world is defined, 0 to 1: the fixed number, or 0 for a formula.
+  pub grownAtStart: f64 = 1.;
 }
 
 /// The part a person means by the part at `slot`: the slot itself, or for one of a plant's pieces the plant, its holder. No
@@ -5930,6 +5936,7 @@ struct Checker {
     else if isPlaceProp(target.prop) { want = Ty.Length; owner = target.index; }
     else if target.prop == P_LOUDNESS { want = Ty.Pure; owner = target.index; }
     else if target.prop == P_GLOW { want = Ty.Luminance; owner = target.index; }
+    else if target.prop == P_GROWN { owner = target.index; }
     else if isStrengthProp(target.prop) { want = if target.prop == P_LUX { Ty.Illuminance } else { Ty.Intensity }; owner = target.index; }
     // W706: its index is a step of a pose, its part the one written on. W709: a movement's number is its time, a
     // duration or a plain number of seconds
@@ -5950,7 +5957,9 @@ struct Checker {
     var uses = List[usize]();
     uses.push(slot);
     uses.push(owner);
-    match self.calc(formula, want, slot, &uni reads, &uni uses) {
+    let made = if target.prop == P_GROWN { self.growthCalc(formula, slot, &uni reads, &uni uses) }
+      else { self.calc(formula, want, slot, &uni reads, &uni uses) };
+    match made {
       case let Some(c) { self.derives.push(DeriveInfo(at, target, c, reads, uses, true, false, false, [0., 1., 0.])); }
       case is None {}
     }
@@ -6847,6 +6856,96 @@ struct Checker {
       }
       case is None { None }
     }
+  }
+
+  // W747: a plant's `grown:`. Where `since(m) / D` (D a duration that never changes) is the whole of it, or a whole branch
+  // of its `if`, the `since` is done at D: the growth is held to 1, so nothing after can change. Anywhere else it is not,
+  // since a done `since` answers infinity, which would jump `since(m) / D * 0.5` to full grown
+  fn growthCalc(self: &uni, e: &Expr, scope: usize, reads: &uni List[usize], uses: &uni List[usize]) Option[Calc] {
+    match e {
+      case let If(i) {
+        var parts = List[Calc]();
+        match self.calc(&i.parts[0usize], Ty.Truth, scope, reads, uses) {
+          case let Some(c) { parts.push(c); }
+          case is None { return None; }
+        }
+        var k = 1usize;
+        while k < 3usize {
+          match self.growthCalc(&i.parts[k], scope, reads, uses) {
+            case let Some(c) { parts.push(c); }
+            case is None { return None; }
+          }
+          k = k + 1usize;
+        }
+        return Some[Calc](Calc.Choose(parts));
+      }
+      case let Binary(b) {
+        if b.op == '/' {
+          match &b.operands[0usize] {
+            case let Call(c) {
+              if c.callee.len() == 1usize && *c.callee[0usize] == N_SINCE {
+                let secs = self.fixedSeconds(&b.operands[1usize], scope);
+                if secs > 0. {
+                  var parts = List[Calc]();
+                  match self.sinceCalc(c.at, &c.args, Ty.Duration, secs, scope, reads, uses) {
+                    case let Some(s) { parts.push(s); }
+                    case is None { return None; }
+                  }
+                  parts.push(Calc.Num(secs));
+                  return Some[Calc](Calc.Arith('/', parts));
+                }
+              }
+            }
+            else {}
+          }
+        }
+      }
+      else {}
+    }
+    self.calc(e, Ty.Pure, scope, reads, uses)
+  }
+
+  // The seconds of a written duration, or of a field of type `duration` that never changes; 0 for anything else
+  fn fixedSeconds(self: &uni, e: &Expr, scope: usize) f64 {
+    match e {
+      case let Number(n) { if unitDim(n.unit) != Ty.Duration { return 0.; } }
+      case let Path(p) { if !self.isDuration(e, scope) || self.placeChanges(e, scope, false) { return 0.; } }
+      else { return 0.; }
+    }
+    match self.value(e, Ty.Duration, scope) { case let Some(v) { if isNum(&v) { numOf(&v) } else { 0. } } case is None { 0. } }
+  }
+
+  // W747: a plant's `grown:`, kept on the plant at `slot`: a value that never changes is held to 0..1, and one that
+  // does is a derive. Either way a plant that does not stand full grown is marked as growing
+  fn grownSetting(self: &uni, e: &Expr, slot: usize) {
+    if self.placeChanges(e, slot, false) || readsMe(e) {
+      let from = self.derives.len();
+      self.addDerive(Target(P_GROWN, slot), e, e.spot(), slot);
+      if self.derives.len() > from { self.growsFrom(slot, 0., e.spot()); }
+      return;
+    }
+    match self.value(e, Ty.Pure, slot) {
+      case let Some(v) {
+        if isNum(&v) {
+          let n = numOf(&v);
+          if n < 1. { self.growsFrom(slot, if n > 0. { n } else { 0. }, e.spot()); }
+        }
+      }
+      case is None {}
+    }
+  }
+
+  // Marks the plant at `slot` as growing from `start`. That growth isn't drawn yet is said once a load
+  fn growsFrom(self: &uni, slot: usize, start: f64, at: Spot) {
+    {
+      let plant = &uni self.nodes[slot];
+      plant.growing = true;
+      plant.grownAtStart = start;
+    }
+    let m = "grown: is not drawn yet: a plant that has it is drawn, and blocks, as full grown";
+    var i = 0usize;
+    while i < self.later.len() { if self.later[i].message.view() == m { return; } i = i + 1usize; }
+    self.later.push(Problem(at, String.from(m)));
   }
 
   // A formula that ends by `limit` where it is a `since` written directly
@@ -9907,6 +10006,7 @@ struct Checker {
         else if t.prop == P_EMITTING { names.append("the emitting of part "); names.append(self.names.text(self.nodes[t.index].name)); }
         else if t.prop == P_GLOW { names.append("the glow of part "); names.append(self.names.text(self.nodes[t.index].name)); }
         else if t.prop == P_RATE { names.append("the rate of part "); names.append(self.names.text(self.nodes[t.index].name)); }
+        else if t.prop == P_GROWN { names.append("the growth of plant "); names.append(self.names.text(self.nodes[t.index].name)); }
         else { names.append("the tint of part "); names.append(self.names.text(self.nodes[t.index].name)); }
         (&uni self.derives[d]).live = false;
       }
@@ -10984,6 +11084,7 @@ fn showTarget(w: &Understood, t: Target) {
   else if t.prop == P_EMITTING { print <- ".emitting"; }
   else if t.prop == P_GLOW { print <- ".glow"; }
   else if t.prop == P_RATE { print <- ".rate"; }
+  else if t.prop == P_GROWN { print <- ".grown"; }
   else if t.prop == P_AT_Y { print <- ".at.y"; }
   else if t.prop == P_AT_Z { print <- ".at.z"; }
   else { print <- ".tint"; }
