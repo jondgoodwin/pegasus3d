@@ -4,6 +4,8 @@
 $env:PEGASUS_TEST_WINDOW = 'away'
 # Vulkan's validation layer is off in Pegasus unless asked for; a test asks, so that its "Vulkan error" checks check something.
 $env:PEGASUS_VALIDATE = '1'
+# Sim prints each value a formula works out, as it changes, only when asked; the test scripts read those lines.
+$env:PEGASUS_TRACE_VALUES = '1'
 # Which Cone tree and libraries the test runs with (tools\coneenv.ps1).
 . "$PSScriptRoot\..\..\tools\coneenv.ps1"
 # W479: a test never reads or writes the person's own history and bookmarks (.pegasus\person-default.txt in their home folder). Until
