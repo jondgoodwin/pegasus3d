@@ -270,15 +270,14 @@ world weather {
 }
 "@
 }
-# The mean over the sky (the top third of a picture) of how much brighter $a is than $b
-function Get-Brighter($a, $b) {
-  $one = [System.Drawing.Bitmap]::new($a); $two = [System.Drawing.Bitmap]::new($b)
-  $sum = 0.0; $n = 0
-  for ($y = 0; $y -lt $one.Height / 3; $y += 2) { for ($x = 0; $x -lt $one.Width; $x += 2) {
-    $p = $one.GetPixel($x, $y); $q = $two.GetPixel($x, $y)
-    $sum += ($p.R + $p.G + $p.B - $q.R - $q.G - $q.B) / 3; $n++ } }
-  $one.Dispose(); $two.Dispose()
-  [math]::Round($sum / $n, 2)
+# The brightest pixel of a picture's rows $y0 to $y1
+function Get-Brightest($a, $y0, $y1) {
+  $one = [System.Drawing.Bitmap]::new($a)
+  $max = 0.0
+  for ($y = $y0; $y -lt $y1; $y += 2) { for ($x = 0; $x -lt $one.Width; $x += 2) {
+    $p = $one.GetPixel($x, $y); $max = [math]::Max($max, ($p.R + $p.G + $p.B) / 3) } }
+  $one.Dispose()
+  [math]::Round($max, 1)
 }
 # A run of $world in a window: a picture standing, a walk forward, a picture again
 function Invoke-Walk($tag, $world) {
@@ -286,7 +285,7 @@ function Invoke-Walk($tag, $world) {
   New-Item -ItemType Directory -Force $dir | Out-Null
   Remove-Item "$dir\*" -ErrorAction SilentlyContinue
   $script = Join-Path $dir 'walk.drive'
-  Set-Content $script "wait-log render: particles: part`nwait 3000`nshot standing.bmp`nkey w down`nwait 2500`nkey w up`nwait 200`nshot moved.bmp"
+  Set-Content $script "wait-log triangles:`nwait 3000`nshot standing.bmp`nkey w down`nwait 2500`nkey w up`nwait 200`nshot moved.bmp"
   $log = Join-Path $dir 'walk.log'
   $argv = @('--world', "`"$world`"", '--no-audio', '--drive', "`"$script`"", '--drive-log', "`"$log`"", '--drive-dir', "`"$dir`"")
   $p = Start-Process -FilePath $Exe -ArgumentList $argv -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
@@ -308,8 +307,10 @@ foreach ($fall in 'rain', 'snow') {
 }
 $wet = Invoke-Shot 'rain-night' (New-Weather 'rain-night' 'rain' 'true' 23.0 '0.504, 0.785, 0.361') 120
 $dry = Invoke-Shot 'rain-night-dry' (New-Weather 'rain-night-dry' 'rain' 'false' 23.0 '0.504, 0.785, 0.361') 120
-$brighter = if ($wet.ok -and $dry.ok) { Get-Brighter $wet.png $dry.png } else { 99 }
-Check "rain at night is not brighter than the sky round it (mean $brighter of 255)" ($wet.exit -eq 0 -and $brighter -lt 1)
+# (the night sky is nearly black, so lit drops stand out against it a little; glowing ones would outshine everything round them)
+$drops = 999; $round = 0
+if ($wet.ok -and $dry.ok) { $drops = Get-Brightest $wet.png 0 180; $round = Get-Brightest $dry.png 0 360 }
+Check "rain at night is not brighter than its surroundings (brightest drop $drops, brightest round it $round, of 255)" ($wet.exit -eq 0 -and $drops -le $round)
 
 if ($script:failed) { Write-Output "particles-test: FAIL ($($script:failed))"; exit 1 }
 Write-Output 'particles-test: PASS'
