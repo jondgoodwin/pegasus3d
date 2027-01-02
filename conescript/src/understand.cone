@@ -622,6 +622,8 @@ pub struct Understood {
   pub handlers: List[HandlerInfo];
   /// The sends those handlers make, by their number.
   pub sends: List[SendSite];
+  /// The values of handlers that are read as formulas read them (`SX_FORMULA` names one by its number).
+  pub formulas: List[Calc];
   /// The triggers that `when c { ... }` declares, in the order read.
   pub whens: List[WhenInfo];
   /// The numbers of the live triggers in the order they run: by the height of what each watches, then by where it is written.
@@ -968,9 +970,9 @@ pub struct WhenInfo {
   /// The slots of the parts it needs: the part where it is written, and the parts it names.
   pub uses: List[usize];
   /// What it does as the formula becomes true.
-  pub then: List[HandlerStmt];
+  pub then: List[FnStmt];
   /// What it does as the formula becomes false: empty with no `else`.
-  pub otherwise: List[HandlerStmt];
+  pub otherwise: List[FnStmt];
   /// How far the formula stands from the values nothing works out: 1 for one that reads only `var`s, and one more for each
   /// `calc` it reads through and each `held` in it. Triggers run in the order of their heights.
   pub height: u32;
@@ -1779,6 +1781,7 @@ fn swapLists(c: &uni Checker, w: &uni Understood) {
   w.landsAsked <-> c.landsAsked;
   w.handlers <-> c.handlers;
   w.sends <-> c.sends;
+  w.formulas <-> c.formulas;
   w.whens <-> c.whens;
   w.whenOrder <-> c.whenOrder;
   w.curves <-> c.curves;
@@ -1791,7 +1794,7 @@ fn newWorld() Understood {
   Understood(List[Node](), List[Unit](), List[bool](), List[usize](), Names.empty(), List[FieldInfo](), List[AreaInfo](),
     List[DeriveInfo](), List[usize](), List[RuleInfo](), List[FnInfo](), List[MoveInfo](), Vocabulary.empty(), List[usize](),
     List[PortalInfo](), List[StatePointerInfo](), List[StepperInfo](), List[PlaceField](), List[u32](), List[u32](), List[FieldInfo](),
-    List[Solidity](), List[usize](), List[Val](), List[HandlerInfo](), List[SendSite](), List[WhenInfo](), List[usize](), List[CurveInfo](), List[f64](), List[Killed](), List[JointInfo](), List[PoseStepInfo]())
+    List[Solidity](), List[usize](), List[Val](), List[HandlerInfo](), List[SendSite](), List[Calc](), List[WhenInfo](), List[usize](), List[CurveInfo](), List[f64](), List[Killed](), List[JointInfo](), List[PoseStepInfo]())
 }
 
 fn newGrowing(names: Names, vocab: Vocabulary) Growing {
@@ -1802,7 +1805,7 @@ fn newGrowing(names: Names, vocab: Vocabulary) Growing {
     List[Spot](), 0u32, List[Shadow](), List[PartHeld](), List[Claim](),
     Untaken.none(), 0u32, List[Option[List[u32]]](), List[Option[List[DesignText]]](), List[u32](), List[Apart](),
     List[usize](), List[u32](), List[usize](), List[usize](), List[usize](), List[usize](), List[usize](), 0u32, List[u32](), List[Val](), 0u32, false, false,
-    N_NONE, List[FieldUse](), List[ZoneRead](), 0u32, List[HandlerInfo](), List[SendSite](), List[PendingHandler](), List[WhenInfo](), List[usize](), List[PendingHandler](), List[HandlerParam](),
+    N_NONE, List[FieldUse](), List[ZoneRead](), 0u32, List[HandlerInfo](), List[SendSite](), List[Calc](), List[PendingHandler](), List[WhenInfo](), List[usize](), List[PendingHandler](), List[HandlerParam](),
     List[CurveInfo](), false, List[u32](), false, List[SkyHourRead](), List[f64](), List[JointInfo](), List[PoseStepInfo](), List[SpeciesAt](), List[PlantAt](), List[Spot](), List[GlowForm]());
   Growing(c, newWorld(), 0u64)
 }
@@ -2080,6 +2083,7 @@ struct Checker {
   heldSites: u32;            // how many `held(...)`s, `since(...)`s and `approach(...)`es the formulas so far hold: the number the next one gets
   handlers: List[HandlerInfo];
   sends: List[SendSite];
+  formulas: List[Calc];
   pendingHandlers: List[PendingHandler]; // the handlers read and not yet checked (handlers.cone)
   whens: List[WhenInfo];
   whenOrder: List[usize];
@@ -4220,6 +4224,10 @@ struct Checker {
       case let Not(n) { return self.dynValue(e, want, scope); }
       case let Below(r) {
         self.fail(r.at, "expected ", tyName(want), ": a range written '..<' is for 'each', for now");
+        return None;
+      }
+      case let Block(b) {
+        self.fail(b.at, "expected ", tyName(want), ", not statements");       // only a handler's body is one
         return None;
       }
       case let Closure(c) {
@@ -8054,6 +8062,8 @@ struct Checker {
   }
 
   fn stepStmt(self: &uni, st: &Stmt, sc: &uni FnScope, out: &uni List[FnStmt]) bool {
+    if sc.handler { return handlerStmt(self, st, sc, out); }
+    if st.kind == STMT_SET_PATH { self.fail(st.at, "a function does not set a field", "", ""); return false; }
     if st.kind == STMT_LET || st.kind == STMT_VAR {
       if self.clashes(st.name, st.at, sc.slot) { return false; }
       // nothing in 'let x = [];' says what the list holds (W205c)
@@ -8624,9 +8634,90 @@ struct Checker {
 
   // W657: the arms of 'stepExpr' that hold much are functions of their own, so that each level of a deep expression costs only
   // the frame of the arm it goes through
+  // A name read in a handler, which reads as formulas do: `None`, a parameter, a sky's hour, a field; else a part
+  fn handlerName(self: &uni, e: &Expr, names: &List[u32], at: Spot, sc: &uni FnScope) Option[FnExpr] {
+    let first = *names[0usize];
+    if first == N_NOTHING && names.len() == 1usize { return Some[FnExpr](sx(SX_NONE, ST_OPT)); }
+    if names.len() == 1usize {
+      match argNamed(self, first) {
+        case let Some(i) { let ty = self.args[i].ty; return Some[FnExpr](formulaLeaf(self, Calc.Arg(i), ty)); }
+        case is None {}
+      }
+    }
+    if self.isSkyHour(names, at, sc.slot) { return handlerFormula(self, e, Ty.Pure, sc.slot); }
+    match self.fieldAt(names, at, sc.slot) {
+      case let Some(f) { let ty = self.fields[f].ty; return handlerFormula(self, e, ty, sc.slot); }
+      case is None {}
+    }
+    match self.partRead(first, at, sc.slot) {
+      case let Some(s) {
+        var slot = s;
+        var i = 1usize;
+        while i < names.len() {
+          match self.childNamed(slot, *names[i]) { case let Some(k) { slot = k; i = i + 1usize; } case is None { break; } }
+        }
+        if i == names.len() {
+          var x = sx(SX_PART, ST_PART);
+          x.index = u32.from(slot);
+          return Some[FnExpr](x);
+        }
+      }
+      case is None {}
+    }
+    handlerFormula(self, e, Ty.Pure, sc.slot)      // told as a formula tells it
+  }
+
+  // A call in a handler: what a formula calls, of the kind the call gives
+  fn handlerCall(self: &uni, e: &Expr, sc: &uni FnScope) Option[FnExpr] {
+    var want = Ty.Pure;
+    match e {
+      case let Call(c) {
+        if c.callee.len() == 1usize {
+          let name = *c.callee[0usize];
+          if name == N_NOW && c.args.len() == 0usize { want = Ty.Moment; }
+          else if name == N_HELD || name == N_OCCUPIED { want = Ty.Truth; }
+          else if name == N_SINCE { want = Ty.Duration; }
+          else { match curveSeen(self, name, c.at, sc.slot) { case let Some(k) { want = self.curves[k].kind; } case is None {} } }
+        }
+      }
+      else {}
+    }
+    handlerFormula(self, e, want, sc.slot)
+  }
+
+  // What a handler asks of an operator beyond a function: a moment is not worked with, and two values compared are of
+  // one kind, numbers or truths. False where it is told
+  fn handlerJoin(self: &uni, at: Spot, op: u8, a: &FnExpr, c: &FnExpr) bool {
+    let cmp = op == '<' || op == '>' || op == 'l' || op == 'g' || op == 'E' || op == 'N';
+    if !cmp {
+      if (a.ty == ST_NUM && a.vty == Ty.Moment) || (c.ty == ST_NUM && c.vty == Ty.Moment) {
+        self.fail(at, "a moment is not added to, subtracted from, multiplied or divided, for now", "", "");
+        return false;
+      }
+      return true;
+    }
+    if a.ty == ST_BOOL && c.ty == ST_BOOL && op != 'E' && op != 'N' {
+      self.fail(at, "only `==` and `!=` compare true or false: which is greater is asked of numbers", "", "");
+      return false;
+    }
+    if a.ty == ST_NUM && c.ty == ST_NUM {
+      if a.vty != Ty.Pure && !isNumberTy(a.vty) { self.fail(at, "a comparison takes numbers, or true or false, not ", tyName(a.vty), ""); return false; }
+      if a.vty != Ty.Pure && c.vty != Ty.Pure && a.vty != c.vty {
+        var m = String.from("a comparison takes two values of the same kind, not ");
+        m.append(if a.vty == Ty.Duration { "a duration" } else { tyName(a.vty) });
+        m.append(" and ");
+        m.append(if c.vty == Ty.Duration { "a duration" } else { tyName(c.vty) });
+        self.problems.push(Problem(at, m));
+        return false;
+      }
+    }
+    true
+  }
+
   fn stepName(self: &uni, e: &Expr, sc: &uni FnScope) Option[FnExpr] {
     match e {
       case let Path(p) {
+        if sc.handler { return self.handlerName(e, &p.names, p.at, sc); }
         let first = *p.names[0usize];
         if first == N_NOTHING && p.names.len() == 1usize { return Some[FnExpr](sx(SX_NONE, ST_OPT)); }    // W763: no part
         // `detailLevel`: the level the part is built at, a number as the code runs (W190a); no local takes its name (clashes)
@@ -8711,6 +8802,10 @@ struct Checker {
         var c = sx(SX_NUM, ST_NUM);
         match self.stepExpr(&b.operands[0usize], sc) { case let Some(v) { a = v; } case is None { return None; } }
         match self.stepExpr(&b.operands[1usize], sc) { case let Some(v) { c = v; } case is None { return None; } }
+        if sc.handler {
+          if !self.handlerJoin(b.at, b.op, &a, &c) { return None; }
+          if a.ty == ST_BOOL && c.ty == ST_BOOL && (b.op == 'E' || b.op == 'N') { return Some[FnExpr](sx2(SX_CMP, ST_BOOL, b.op, a, c)); }
+        }
         self.stepJoin(b.at, b.op, &b.operands[1usize], a, c)
       }
       else { None[FnExpr] }
@@ -8816,6 +8911,7 @@ struct Checker {
   }
 
   fn stepCalled(self: &uni, e: &Expr, sc: &uni FnScope) Option[FnExpr] {
+    if sc.handler { return self.handlerCall(e, sc); }
     match e {
       case let Call(c) {
         if c.callee.len() == 1usize && (*c.callee[0usize] == N_LENGTH || *c.callee[0usize] == N_DOT) {
@@ -8946,6 +9042,13 @@ struct Checker {
         let made = unitDim(n.unit);
         if n.unit != N_NONE && made != Ty.Length && made != Ty.Duration && made != Ty.Speed && made != Ty.Acceleration
           && n.unit != N_DEG && n.unit != N_DEGSIGN && n.unit != N_RAD && n.unit != N_HZ {
+          if sc.handler {
+            // a handler's number in another unit (a light's strength, a turning speed ...) is read as a formula reads it
+            match self.number(n.value, n.unit, n.at, unitDim(n.unit)) {
+              case let Some(v) { var x = sx(SX_NUM, ST_NUM); x.num = numOf(&v); return Some[FnExpr](x); }
+              case is None { return None; }
+            }
+          }
           self.fail(n.at, "a number in a function is plain, or in m, cm, mm, s, ms, min, hours, days, deg, rad, Hz or a length over s or s², for now", "", "");
           return None;
         }
