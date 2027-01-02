@@ -24,8 +24,8 @@ function Ok($what, $ok) { Write-Host ("{0} {1}" -f $(if ($ok) { 'ok  ' } else { 
 function Near($v, $want, $by = 0.015) { [math]::Abs($v - $want) -le $by }
 function Same($a, $b, $by = 0.01) { (Near $a.x $b.x $by) -and (Near $a.y $b.y $by) -and (Near $a.z $b.z $by) }
 $done = [bool](Select-String -Path $log -Pattern '^xrsim: done' -Quiet)
-Ok 'the script ran to its end with every reading and no failed step' ($done -and $at.Count -eq 8 -and -not (Select-String -Path $log -Pattern '^xrsim: FAILED' -Quiet))
-if ($at.Count -eq 8) {
+Ok 'the script ran to its end with every reading and no failed step' ($done -and $at.Count -eq 9 -and -not (Select-String -Path $log -Pattern '^xrsim: FAILED' -Quiet))
+if ($at.Count -eq 9) {
   $s = $at.start; $d = $at.seated
   Ok "seated, the eyes are 0.72 m over the chair's 0.46 m seat (y $($d.y))" (Near $d.y 1.18 0.02)
   Ok "seated, the eyes are over the middle of the seat, behind where they stood (z $($d.z))" ($d.z - $s.z -gt 0.35 -and $d.z - $s.z -lt 0.6 -and (Near $d.x $s.x))
