@@ -10,6 +10,7 @@ $given = $Exe      # (drive-lib sets $exe, which is this same variable)
 $out = Join-Path (Split-Path -Parent $PSScriptRoot) "build\run-ground-back"
 New-Item -ItemType Directory -Force $out | Out-Null
 Remove-Item "$out\*" -Recurse -Force -ErrorAction SilentlyContinue
+. (Join-Path $PSScriptRoot 'testenv.ps1')     # W408: the test window stays off the screen
 . (Join-Path $PSScriptRoot 'drive-lib.ps1')   # $pg, $exe, $fail, Check, Run-Script
 if ($given) { $exe = $given }
 $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "ground-back-cache-$PID"
