@@ -3,11 +3,16 @@
 **The large pattern:** a world is scenes, each closed and simulated by one Sim; what spans them has an owner of its
 own; a person is in one at a time and gets from one to another through Player.
 
-**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** a world is one scene. Player holds several worlds
-at once, each with its own Sim and Loader (at most three prepared and not entered), and crosses by a fixed order:
-prepare, be admitted, show the new one when what is near is ready, then release the old (`crossing.cone`,
-`zonesinks.cone`). A world's server keeps its lasting values (`worldstore\`). Several scenes in one world, and an owner
-for state that spans them, were not found in the code. The code's "zone" for a held world is not this note's zone.
+**In Pegasus (2 Jan 2027):** a world may name other places as its own scenes with `scene NAME, from: "file";` lines
+(W791; [content-language](content-language.md), "Scenes of a world"). Each scene is a file of its own, held while the
+person is in it exactly as a world is: its own Sim and Loader, with at most three prepared and not entered, crossed to
+by the same fixed order (prepare, be admitted, show the new one when what is near is ready, then release the old:
+`crossing.cone`, `zonesinks.cone`). Player shows every scene's address as the world's with the scene after `#`, and
+keeps the world's scene list and own waypoints while the person is in the world or one of its scenes, so the menu's
+one list of waypoints is the same from anywhere in it. The world left for a scene is let go like any world left and
+starts afresh on return: nothing is shared or kept between scenes, and nothing is yet of a world with a server (its
+`scene` lines are told as not working yet). An owner for state that spans scenes does not exist. A world's server keeps
+its lasting values (`worldstore\`). The code's "zone" for a held world is not this note's zone.
 
 This note covers what a world is made of while it runs, and how a person enters and leaves one.
 
