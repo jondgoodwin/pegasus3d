@@ -1,0 +1,516 @@
+// What a block reads of other parts (W790): their places in the frame of the block's own `place`, and what is near it
+// (`nearby(KIND, within:, atMost:)`). simrules.cone holds one `NearbyState` in its table of handles and asks it from its
+// imports; the places themselves are the rules' RULE_PLACES, three words a slot, where each slot stands in its holder.
+//
+// THE FRAME of a block is that of its own `place`: its part's holder, or the world for a top part, which holds itself.
+// A part in the same frame is given as it is held, to the last bit; any other is composed up to the world, in f64, as
+// `Slots.refresh` composes it, and taken down into that frame. `nearby` measures with the same numbers `host.place`
+// gives, so `within: 2 m` and `distance(place, p.place) < 2 m` agree.
+//
+// A VISITOR'S ENTRY is a part number past the last slot: one for each body and hand. It has a place only, the point of
+// the solid nearest the part asking.
+//
+// THE GRID. Each kind asked about is put in a grid when first asked after places changed, and the buffers are kept.
+
+/// The slot no part has, and the asker when no block is running.
+const NO_ASKER = 0xFFFFFFFFu32;
+/// The frame of a top part: the world.
+const WORLD_FRAME = 0xFFFFFFFFu32;
+/// Part numbers from this up are the lists `nearby` gives, by their number above it.
+const NEAR_LIST_BASE = 0x80000000u64;
+
+/// The radius in metres of the sphere that a visitor's hand is to `nearby`.
+pub const HAND_RADIUS: f32 = 0.06;
+
+/// A visitor's body or hand: a capsule from `a` to `b` of radius `radius`, in the world, in metres. A hand has `a` and `b`
+/// at its centre.
+pub struct VisitorSolid {
+  /// One end of the capsule's core.
+  pub a: Vec3;
+  /// The other end.
+  pub b: Vec3;
+  /// How far its surface stands from the core.
+  pub radius: f32;
+}
+
+// A point or a way in f64, as the places are read
+struct Spot64 {
+  x: f64;
+  y: f64;
+  z: f64;
+}
+
+fn plus64(a: Spot64, b: Spot64) Spot64 { Spot64(a.x + b.x, a.y + b.y, a.z + b.z) }
+fn less64(a: Spot64, b: Spot64) Spot64 { Spot64(a.x - b.x, a.y - b.y, a.z - b.z) }
+fn times64(a: Spot64, k: f64) Spot64 { Spot64(a.x * k, a.y * k, a.z * k) }
+fn dot64(a: Spot64, b: Spot64) f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn cross64(a: Spot64, b: Spot64) Spot64 { Spot64(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+fn of32(v: Vec3) Spot64 { Spot64(f64.from(v.x), f64.from(v.y), f64.from(v.z)) }
+
+// A turn in f64
+struct Turn64 {
+  x: f64;
+  y: f64;
+  z: f64;
+  w: f64;
+}
+
+fn turned(q: Turn64, v: Spot64) Spot64 {
+  let u = Spot64(q.x, q.y, q.z);
+  let t = times64(cross64(u, v), 2.0f64);
+  plus64(plus64(v, times64(t, q.w)), cross64(u, t))
+}
+
+fn turnBy(a: Turn64, b: Turn64) Turn64 {
+  Turn64(a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+    a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+    a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)
+}
+
+fn untwisted(q: Turn64) Turn64 { Turn64(0.0f64 - q.x, 0.0f64 - q.y, 0.0f64 - q.z, q.w) }
+
+// Where a slot stands in the world, and how it is turned and scaled
+struct Stand {
+  p: Spot64;
+  q: Turn64;
+  s: f64;
+}
+
+// One part `nearby` found, by how far it is
+struct NearFound {
+  d: f64;
+  slot: u32;
+}
+
+// Nearer first, ties by slot
+fn nearerFirst(a: &NearFound, b: &NearFound) i32 {
+  if a.d < b.d { return 0i32 - 1i32; }
+  if a.d > b.d { return 1i32; }
+  if a.slot < b.slot { 0i32 - 1i32 } else if a.slot > b.slot { 1i32 } else { 0i32 }
+}
+
+// The grid of one kind: the kind's slots by the cube of space each stands in
+struct KindGrid {
+  built: u64;              // the count of places it was built for; 0 none
+  cell: f64;               // the side of a cube
+  low: Spot64;             // the corner the cubes are counted from
+  nx: i64;                 // cubes along each side of the box that holds them all
+  ny: i64;
+  nz: i64;
+  at: List[Spot64];        // by entry (its index in the kind's slots): where it stands in the world
+  cube: List[i64];         // by entry, three numbers: its cube
+  bucket: List[u32];       // by entry: its bucket
+  starts: List[u32];       // by bucket and one more: where its entries begin in 'order'
+  order: List[u32];        // entries, by bucket
+}
+
+fn newGrid() KindGrid {
+  KindGrid(0u64, 1.0f64, Spot64(0.0f64, 0.0f64, 0.0f64), 1i64, 1i64, 1i64, List[Spot64](), List[i64](), List[u32](), List[u32](), List[u32]())
+}
+
+fn cubeOf(v: f64, low: f64, cell: f64) i64 {
+  let t = (v - low) / cell;
+  let c = i64.from(t);
+  if f64.from(c) > t { c - 1i64 } else { c }
+}
+
+fn bucketOf(x: i64, y: i64, z: i64, mask: u64) usize {
+  usize.from(u64.from(x * 73856093i64 + y * 19349663i64 + z * 83492791i64) & mask)
+}
+
+/// What a block's reads of other parts need: each slot's holder, turn and scale, the part asking, the kinds asked about
+/// with their grids, the visitors, and the lists `nearby` has given this run. The rules hold one in their handle table.
+pub struct NearbyState {
+  /// The slot of the part whose block or `when` is running, or NO_ASKER for a step function, a `moveTo` or a derive.
+  pub asker: u32;
+  holders: List[u32];
+  turns: List[Turn64];
+  scales: List[f64];
+  askers: List[u32];       // by unit: the slot its block is written on, or NO_ASKER
+  kinds: List[List[u32]];  // by kind less 1: the slots that are copies of its template, in slot order
+  visitors: List[VisitorSolid];
+  moves: u64;              // counts the times places changed; a grid built before is built again
+  grids: List[KindGrid];
+  found: List[NearFound];  // the answer being made
+  listAt: List[usize];     // where each list of this run begins in 'listed', and one past the last
+  listed: List[u32];
+  /// The time spent answering `nearby` since this was last set to 0, in nanoseconds.
+  pub spentNs: i64 = 0i64;
+
+  /// Makes a state for a world with no slots yet.
+  pub fn make() NearbyState {
+    var lists = List[usize]();
+    lists.push(0usize);
+    NearbyState(NO_ASKER, List[u32](), List[Turn64](), List[f64](), List[u32](), List[List[u32]](), List[VisitorSolid](), 1u64,
+      List[KindGrid](), List[NearFound](), lists, List[u32]())
+  }
+
+  /// Gives the kinds of the world, by kind less 1: the slots that are copies of each template asked about.
+  pub fn setKinds(self: &mut, kinds: &List[List[u32]]) {
+    self.kinds.clear();
+    self.grids.clear();
+    var k = 0usize;
+    while k < kinds.len() {
+      var slots = List[u32].withCapacity(kinds[k].len());
+      each s in &kinds[k] { slots.push(*s); }
+      self.kinds.push(slots);
+      self.grids.push(newGrid());
+      k = k + 1usize;
+    }
+  }
+
+  /// Takes each slot's holder, turn and own scale from the frames, as the rules are set up.
+  pub fn setFrames(self: &mut, slots: &Slots) {
+    self.holders.clear(); self.turns.clear(); self.scales.clear();
+    var s = 0usize;
+    while s < slots.count() {
+      self.holders.push(slots.parentOf(u32.from(s)));
+      let q = slots.turnOf(u32.from(s));
+      self.turns.push(Turn64(f64.from(q.x), f64.from(q.y), f64.from(q.z), f64.from(q.w)));
+      self.scales.push(f64.from(slots.ownScaleOf(u32.from(s))));
+      s = s + 1usize;
+    }
+    self.moves = self.moves + 1u64;
+  }
+
+  /// Tells whether any block or `when` of the world runs, which is what reads across holders.
+  pub fn hasBlocks(self: &) bool { askers.len() > 0usize }
+
+  /// Notes that places may have changed, as a step begins.
+  pub fn placesChanged(self: &mut) { self.moves = self.moves + 1u64; }
+
+  /// Takes a slot's turn again, as it may have changed.
+  pub fn setTurn(self: &mut, slot: u32, q: Quat) {
+    if usize.from(slot) < self.turns.len() { self.turns.set(usize.from(slot), Turn64(f64.from(q.x), f64.from(q.y), f64.from(q.z), f64.from(q.w))); }
+  }
+
+  /// Says that the block whose unit is `unit` is written on the part at `slot`.
+  pub fn setAsker(self: &mut, unit: u32, slot: u32) {
+    while self.askers.len() <= usize.from(unit) { self.askers.push(NO_ASKER); }
+    self.askers.set(usize.from(unit), slot);
+  }
+
+  /// Readies a run of `unit`: its asker, and no lists yet.
+  pub fn begin(self: &mut, unit: u32) {
+    self.asker = if usize.from(unit) < self.askers.len() { *self.askers[usize.from(unit)] } else { NO_ASKER };
+    self.clearLists();
+  }
+
+  /// Readies a run with no asker: a step function's.
+  pub fn beginUnasked(self: &mut) {
+    self.asker = NO_ASKER;
+    self.clearLists();
+  }
+
+  fn clearLists(self: &mut) {
+    while self.listAt.len() > 1usize { _ = self.listAt.pop(); }
+    self.listed.clear();
+  }
+
+  /// Gives the visitors as they stand now: every body and hand, in order.
+  pub fn setVisitors(self: &mut, solids: &List[VisitorSolid]) {
+    self.visitors.clear();
+    var i = 0usize;
+    while i < solids.len() {
+      let a = solids[i].a;
+      let b = solids[i].b;
+      let radius = solids[i].radius;
+      self.visitors.push(VisitorSolid(a, b, radius));
+      i = i + 1usize;
+    }
+  }
+
+  /// Tells whether `slot` is a visitor's body or hand.
+  pub fn isEntry(self: &, slot: u64) bool {
+    let n = u64.from(self.holders.len());
+    slot >= n && slot - n < u64.from(self.visitors.len())
+  }
+
+  // The frame a part's place is written in
+  fn holderFrame(self: &, slot: usize) u32 {
+    let h = *self.holders[slot];
+    if usize.from(h) == slot { WORLD_FRAME } else { h }
+  }
+
+  fn held(places: &List[u64], slot: usize) Spot64 {
+    Spot64(f64.fromBits(*places[3usize * slot]), f64.fromBits(*places[3usize * slot + 1usize]), f64.fromBits(*places[3usize * slot + 2usize]))
+  }
+
+  fn stand(self: &, places: &List[u64], slot: usize) Stand {
+    let at = NearbyState.held(places, slot);
+    let q = *self.turns[slot];
+    let h = usize.from(*self.holders[slot]);
+    if h >= slot { return Stand(at, q, *self.scales[slot]); }       // a top part (a holder's slot is the lower)
+    let up = self.stand(places, h);
+    Stand(plus64(up.p, turned(up.q, times64(at, up.s))), turnBy(up.q, q), *self.scales[slot] * up.s)
+  }
+
+  // A point of the world in the frame 'frame'
+  fn taken(self: &, places: &List[u64], frame: u32, w: Spot64) Spot64 {
+    if frame == WORLD_FRAME { return w; }
+    let f = self.stand(places, usize.from(frame));
+    times64(turned(untwisted(f.q), less64(w, f.p)), 1.0f64 / f.s)
+  }
+
+  // Where the part at 'slot' stands in 'frame', its place in the world being 'w'
+  fn inFrame(self: &, places: &List[u64], frame: u32, slot: usize, w: Spot64) Spot64 {
+    if self.holderFrame(slot) == frame { return NearbyState.held(places, slot); }
+    self.taken(places, frame, w)
+  }
+
+  // The point of visitor 'v' nearest the asker, in the asker's frame. An asker inside it is the nearest point itself
+  fn visitorPlace(self: &, places: &List[u64], v: usize) Spot64 {
+    let asker = usize.from(self.asker);
+    let frame = self.holderFrame(asker);
+    let from = self.stand(places, asker).p;
+    let solid = &self.visitors[v];
+    let a = of32(solid.a);
+    let along = less64(of32(solid.b), a);
+    let length = dot64(along, along);
+    var t = if length > 0.0f64 { dot64(less64(from, a), along) / length } else { 0.0f64 };
+    if t < 0.0f64 { t = 0.0f64; }
+    if t > 1.0f64 { t = 1.0f64; }
+    let core = plus64(a, times64(along, t));
+    let out = less64(from, core);
+    let far = dot64(out, out).sqrt();
+    let r = f64.from(solid.radius);
+    if far <= r { return NearbyState.held(places, asker); }
+    self.taken(places, frame, plus64(core, times64(out, r / far)))
+  }
+
+  /// Writes into `out` the three words of where the part or visitor at `slot` stands, as the block asking reads it. It
+  /// returns false where there is no such part. With no block running it gives the part's place in its holder, as held.
+  pub fn placeOf(self: &, places: &List[u64], slot: u64, out: &mut Array[u64]) bool {
+    let n = self.holders.len();
+    var at = Spot64(0.0f64, 0.0f64, 0.0f64);
+    if self.isEntry(slot) {
+      if self.asker == NO_ASKER { return false; }
+      at = self.visitorPlace(places, usize.from(slot) - n);
+    } else {
+      if slot >= u64.from(n) { return false; }
+      let s = usize.from(slot);
+      let asker = usize.from(self.asker);
+      if self.asker == NO_ASKER || self.holderFrame(s) == self.holderFrame(asker) { at = NearbyState.held(places, s); }
+      else { at = self.taken(places, self.holderFrame(asker), self.stand(places, s).p); }
+    }
+    out[0usize] = at.x.bits(); out[1usize] = at.y.bits(); out[2usize] = at.z.bits();
+    true
+  }
+
+  /// Makes the list of what of `kind` (0 visitors, else a template's copies) is within `within` of the part asking, as its
+  /// frame measures, nearest first, ties by slot, at most `atMost` of them (below 0, all), and never the part itself. It
+  /// gives the list's part number, or None where no block is asking.
+  pub fn ask(self: &mut, places: &List[u64], kind: u64, within: f64, atMost: f64) Option[u64] {
+    if self.asker == NO_ASKER { return None; }
+    let asker = usize.from(self.asker);
+    let frame = self.holderFrame(asker);
+    let own = NearbyState.held(places, asker);
+    var most = usize.from(0xFFFFFFFFu32);
+    if atMost >= 0.0f64 && atMost < 4294967295.0f64 { most = usize.from(u32.from(atMost)); }
+    self.found.clear();
+    if within >= 0.0f64 && most > 0usize {
+      if kind == 0u64 {
+        var v = 0usize;
+        while v < self.visitors.len() {
+          let away = less64(self.visitorPlace(places, v), own);
+          self.keepIfNear(dot64(away, away).sqrt(), u32.from(self.holders.len() + v), within, most);
+          v = v + 1usize;
+        }
+      } else if kind <= u64.from(self.kinds.len()) {
+        self.search(places, usize.from(kind - 1u64), frame, own, within, most);
+      }
+    }
+    // 'keepIfNear' keeps them in order only where it also cuts them: where 'most' is below the slot count, which the
+    // visitors may outnumber
+    self.found.sortBy((a, b) => nearerFirst(a, b));
+    while self.found.len() > most { _ = self.found.pop(); }
+    var i = 0usize;
+    while i < self.found.len() { self.listed.push(self.found[i].slot); i = i + 1usize; }
+    self.listAt.push(self.listed.len());
+    Some[u64](NEAR_LIST_BASE + u64.from(self.listAt.len() - 2usize))
+  }
+
+  // Keeps a part 'd' away when it is within reach. While fewer than all are wanted the kept stay in order, the 'most'
+  // nearest of them; else they are sorted at the end
+  fn keepIfNear(self: &mut, d: f64, slot: u32, within: f64, most: usize) {
+    if !(d <= within) { return; }
+    let ordered = most < self.holders.len();
+    if !ordered { self.found.push(NearFound(d, slot)); return; }
+    var k = self.found.len();
+    while k > 0usize && (self.found[k - 1usize].d > d || (self.found[k - 1usize].d == d && self.found[k - 1usize].slot > slot)) { k = k - 1usize; }
+    if k >= most { return; }
+    if self.found.len() < most { self.found.push(NearFound(d, slot)); }
+    var j = self.found.len() - 1usize;
+    while j > k { let before = NearFound(self.found[j - 1usize].d, self.found[j - 1usize].slot); self.found.set(j, before); j = j - 1usize; }
+    self.found.set(k, NearFound(d, slot));
+  }
+
+  // Builds the grid of kind 'k': cubes about as big as the room each entry has, no more than the first reach asked
+  fn build(self: &mut, places: &List[u64], k: usize, reach: f64) {
+    let count = self.kinds[k].len();
+    let grid = &mut self.grids[k];
+    grid.built = self.moves;
+    grid.at.clear(); grid.cube.clear(); grid.bucket.clear(); grid.starts.clear(); grid.order.clear();
+    if count == 0usize { return; }
+    var low = Spot64(1.0e30f64, 1.0e30f64, 1.0e30f64);
+    var high = Spot64(-1.0e30f64, -1.0e30f64, -1.0e30f64);
+    var i = 0usize;
+    while i < count {
+      let p = self.stand(places, usize.from(*self.kinds[k][i])).p;
+      grid.at.push(p);
+      if p.x < low.x { low.x = p.x; }
+      if p.y < low.y { low.y = p.y; }
+      if p.z < low.z { low.z = p.z; }
+      if p.x > high.x { high.x = p.x; }
+      if p.y > high.y { high.y = p.y; }
+      if p.z > high.z { high.z = p.z; }
+      i = i + 1usize;
+    }
+    var wide = high.x - low.x;
+    if high.y - low.y > wide { wide = high.y - low.y; }
+    if high.z - low.z > wide { wide = high.z - low.z; }
+    var side = 1usize;
+    while (side + 1usize) * (side + 1usize) * (side + 1usize) <= count { side = side + 1usize; }
+    var cell = wide / f64.from(side);
+    if cell > reach { cell = reach; }
+    if cell < wide / 1024.0f64 { cell = wide / 1024.0f64; }
+    if cell < 0.001f64 { cell = 0.001f64; }
+    grid.cell = cell;
+    grid.low = low;
+    grid.nx = cubeOf(high.x, low.x, cell) + 1i64;
+    grid.ny = cubeOf(high.y, low.y, cell) + 1i64;
+    grid.nz = cubeOf(high.z, low.z, cell) + 1i64;
+    var buckets = 16usize;
+    while buckets < 2usize * count { buckets = buckets * 2usize; }
+    let mask = u64.from(buckets - 1usize);
+    i = 0usize;
+    while i <= buckets { grid.starts.push(0u32); i = i + 1usize; }
+    i = 0usize;
+    while i < count {
+      let p = *grid.at[i];
+      let x = cubeOf(p.x, low.x, cell);
+      let y = cubeOf(p.y, low.y, cell);
+      let z = cubeOf(p.z, low.z, cell);
+      grid.cube.push(x); grid.cube.push(y); grid.cube.push(z);
+      let b = bucketOf(x, y, z, mask);
+      grid.bucket.push(u32.from(b));
+      grid.starts.set(b + 1usize, *grid.starts[b + 1usize] + 1u32);
+      grid.order.push(0u32);
+      i = i + 1usize;
+    }
+    i = 1usize;
+    while i <= buckets { grid.starts.set(i, *grid.starts[i] + *grid.starts[i - 1usize]); i = i + 1usize; }
+    // each entry into its bucket, in entry order: 'starts' counts up as it fills, then is moved back one bucket
+    i = 0usize;
+    while i < count {
+      let b = usize.from(*grid.bucket[i]);
+      grid.order.set(usize.from(*grid.starts[b]), u32.from(i));
+      grid.starts.set(b, *grid.starts[b] + 1u32);
+      i = i + 1usize;
+    }
+    i = buckets;
+    while i > 0usize { grid.starts.set(i, *grid.starts[i - 1usize]); i = i - 1usize; }
+    grid.starts.set(0usize, 0u32);
+  }
+
+  // One entry of kind 'k', measured and kept if near enough
+  fn weigh(self: &mut, places: &List[u64], k: usize, entry: usize, frame: u32, own: Spot64, within: f64, most: usize) {
+    let slot = usize.from(*self.kinds[k][entry]);
+    if slot == usize.from(self.asker) { return; }
+    let away = less64(self.inFrame(places, frame, slot, *self.grids[k].at[entry]), own);
+    self.keepIfNear(dot64(away, away).sqrt(), u32.from(slot), within, most);
+  }
+
+  // Looks outward from the asker's cube, shell by shell, until nothing nearer than what is wanted can be left, or at every
+  // entry where that is less work
+  fn search(self: &mut, places: &List[u64], k: usize, frame: u32, own: Spot64, within: f64, most: usize) {
+    let count = self.kinds[k].len();
+    if count == 0usize { return; }
+    let scale = if frame == WORLD_FRAME { 1.0f64 } else { self.stand(places, usize.from(frame)).s };
+    let reach = within * scale * 1.000001f64 + 0.000001f64;
+    if self.grids[k].built != self.moves { self.build(places, k, reach); }
+    let from = self.stand(places, usize.from(self.asker)).p;
+    let cell = self.grids[k].cell;
+    let low = self.grids[k].low;
+    let nx = self.grids[k].nx;
+    let ny = self.grids[k].ny;
+    let nz = self.grids[k].nz;
+    let cx = cubeOf(from.x, low.x, cell);
+    let cy = cubeOf(from.y, low.y, cell);
+    let cz = cubeOf(from.z, low.z, cell);
+    let mask = u64.from(self.grids[k].starts.len() - 2usize);
+    var seen = 0i64;
+    var shell = 0i64;
+    while true {
+      var limit = reach;
+      if self.found.len() >= most {
+        let worst = self.found[self.found.len() - 1usize].d * scale * 1.000001f64 + 0.000001f64;
+        if worst < limit { limit = worst; }
+      }
+      if f64.from(shell - 1i64) * cell > limit { return; }
+      let x0 = if cx - shell > 0i64 { cx - shell } else { 0i64 };
+      let x1 = if cx + shell < nx - 1i64 { cx + shell } else { nx - 1i64 };
+      let y0 = if cy - shell > 0i64 { cy - shell } else { 0i64 };
+      let y1 = if cy + shell < ny - 1i64 { cy + shell } else { ny - 1i64 };
+      let z0 = if cz - shell > 0i64 { cz - shell } else { 0i64 };
+      let z1 = if cz + shell < nz - 1i64 { cz + shell } else { nz - 1i64 };
+      if x0 <= x1 && y0 <= y1 && z0 <= z1 { seen = seen + (x1 - x0 + 1i64) * (y1 - y0 + 1i64) * (z1 - z0 + 1i64); }
+      if seen > i64.from(count) + 27i64 || shell > 2048i64 {
+        self.found.clear();
+        var e = 0usize;
+        while e < count { self.weigh(places, k, e, frame, own, within, most); e = e + 1usize; }
+        return;
+      }
+      var x = x0;
+      while x <= x1 {
+        var y = y0;
+        while y <= y1 {
+          var z = z0;
+          while z <= z1 {
+            let dx = if x > cx { x - cx } else { cx - x };
+            let dy = if y > cy { y - cy } else { cy - y };
+            let dz = if z > cz { z - cz } else { cz - z };
+            if dx == shell || dy == shell || dz == shell {
+              let b = bucketOf(x, y, z, mask);
+              var i = usize.from(*self.grids[k].starts[b]);
+              let end = usize.from(*self.grids[k].starts[b + 1usize]);
+              while i < end {
+                let e = usize.from(*self.grids[k].order[i]);
+                if *self.grids[k].cube[3usize * e] == x && *self.grids[k].cube[3usize * e + 1usize] == y && *self.grids[k].cube[3usize * e + 2usize] == z {
+                  self.weigh(places, k, e, frame, own, within, most);
+                }
+                i = i + 1usize;
+              }
+            }
+            z = z + 1i64;
+          }
+          y = y + 1i64;
+        }
+        x = x + 1i64;
+      }
+      // past the box of the entries on every side there is nothing more to see
+      if cx - shell <= 0i64 && cx + shell >= nx - 1i64 && cy - shell <= 0i64 && cy + shell >= ny - 1i64 && cz - shell <= 0i64 && cz + shell >= nz - 1i64 { return; }
+      shell = shell + 1i64;
+    }
+  }
+
+  /// Gives how many are in the list at the part number `handle`, or None where it is no list of this run.
+  pub fn listCount(self: &, handle: u64) Option[u64] {
+    if handle < NEAR_LIST_BASE || handle - NEAR_LIST_BASE + 1u64 >= u64.from(self.listAt.len()) { return None; }
+    let i = usize.from(handle - NEAR_LIST_BASE);
+    Some[u64](u64.from(*self.listAt[i + 1usize] - *self.listAt[i]))
+  }
+
+  /// Gives the `k`-th of the list at `handle`.
+  pub fn listItem(self: &, handle: u64, k: u64) Option[u64] {
+    match self.listCount(handle) {
+      case let Some(count) {
+        if k >= count { return None; }
+        let from = *self.listAt[usize.from(handle - NEAR_LIST_BASE)];
+        Some[u64](u64.from(*self.listed[from + usize.from(k)]))
+      }
+      case is None { None }
+    }
+  }
+}
