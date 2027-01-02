@@ -104,7 +104,7 @@ Check "Pamela's world cut in five: four files imported" ((Count $cut.out 'loader
 Check "Pamela's world cut in five: the same mesh and material keys ($($cut.keys))" ($one.keys -and $cut.keys -ceq $one.keys)
 Check "Pamela's world cut in five: the same mesh hashes" ($one.hashes -and $cut.hashes -ceq $one.hashes)
 Write-Output "opening times, all keys landed: one file $($one.landed) ms, cut in five $($cut.landed) ms (a cold mesh cache each)"
-$view = '-4000,9000,34000,0,1000,0,60'
+$view = '600,900,3200,300,100,600,60'       # (centimetres: from south of the garden, the dome near, cottage B beyond)
 # (a warm cache, so that nothing is drawn before its texture is baked: all three from the one-file run's)
 $shotA = Shot $pamela 'pamela-one-shot' $view 'pamela-one'
 $shotB = Shot $pamela 'pamela-one-shot-again' $view 'pamela-one'
