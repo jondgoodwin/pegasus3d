@@ -23,12 +23,12 @@ function Invoke-Address($name, $address, $more = @()) {
   if (-not $p.WaitForExit(120000)) { Write-Host "TIMEOUT: pid $($p.Id)"; Stop-Process -Id $p.Id -Force }
   @(Get-Content "$out\$name.log")
 }
-$plain = Invoke-Address 'plain' $isle
-Check 'the world opens at its first waypoint' ([bool]($plain -match "the person arrives at 'beach'"))
+$plain = Invoke-Address 'plain' $isle @('--no-proximity')   # (nothing near prepares a scene)
+Check 'the world opens at its first waypoint' ([bool]($plain -match 'feet \(-4\.000, 0\.020'))
 Check 'its three scenes are listed' ([bool]($plain -match 'names 3 scenes: space garden gone'))
 Check 'no scene file is read before it is asked for' (-not ($plain -match 'scenes-space\.ddd|garden\.ddd|scenes-missing'))
 $a = Invoke-Address 'space' "$isle#space"
-Check "a scene's address opens its first waypoint" ([bool]($a -match "the person arrives at 'hatch'"))
+Check "a scene's address opens its first waypoint" ([bool]($a -match 'feet \(-3\.000, 0\.020'))
 Check 'only the scene is built' (($a -match 'loader: world .*scenes-space\.ddd: \d+ parts') -and -not ($a -match 'loader: world .*scenes\.ddd: \d+ parts'))
 Check "a scene's own scene lines do nothing" (-not ($a -match 'scenes: .*junk'))
 $a = Invoke-Address 'dock' "$isle#space.dock"
@@ -38,7 +38,7 @@ Check "a waypoint's address as before, with no second reading" (($a -match "the 
 $a = Invoke-Address 'nothing' "$isle#nothing"
 Check 'a name that is neither is told and lands at the first' ([bool]($a -match "no waypoint named 'nothing': the person is at the first one"))
 $a = Invoke-Address 'space-nothing' "$isle#space.nothing"
-Check '... in a scene too' ([bool]($a -match "no waypoint named 'nothing'") -and [bool]($a -match "the person arrives at 'hatch'"))
+Check '... in a scene too' ([bool]($a -match "no waypoint named 'nothing': the person is at the first one") -and [bool]($a -match 'feet \(-3\.000, 0\.020'))
 
 # ---- portals: to a scene by its name, and back to the world from a scene in another folder ----
 $a = Invoke-Address 'portal' $isle @('--no-proximity', '--cross-at', '60')
@@ -61,11 +61,11 @@ $r = Run-Script @(
   @{ Name = 'back'; World = $isle; Script = "$out\back.drive" },
   @{ Name = 'missing'; World = $isle; Script = "$out\missing.drive" })
 $l = @(Get-Content $r['menu'].Log)
-Check 'menu: Space was crossed to through a doorway' (($l -match 'a doorway opens to .*scenes\.ddd#space') -and ($l -match "the person arrives at 'hatch'"))
+Check 'menu: Space was crossed to through a doorway' (($l -match 'a doorway opens to .*scenes\.ddd#space') -and ($l -match 'through the doorway') -and ($l -match "lists 2 places: 'The hatch'"))
 Check 'menu: its other waypoint is jumped to' ([bool]($l -match "the person arrives at 'dock'"))
 Check "menu: the world's lodge is crossed to from the scene, and landed on" (($l -match 'a doorway opens to .*scenes\.ddd#lodge') -and ($l -match "the person arrives at 'lodge'"))
 $l = @(Get-Content $r['back'].Log)
-Check 'back: the garden was crossed to' ([bool]($l -match "the person arrives at 'gate'"))
+Check 'back: the garden was crossed to' (($l -match 'through the doorway') -and ($l -match "lists 1 places: 'The gate'"))
 Check 'Back returns to the world, where the person stood' (($l -match 'travels to .*scenes\.ddd\s*$') -and ($l -match 'back to where the person left'))
 Check 'Forward goes to the garden again' (@($l -match '\(the scene garden of').Count -ge 2)
 $l = @(Get-Content $r['missing'].Log)
@@ -83,18 +83,18 @@ try {
   if (-not $win.Proc.WaitForExit(90000)) { Write-Host 'TIMEOUT: reload'; Stop-Process -Id $win.Proc.Id -Force }
 } finally { if (-not $win.Proc.HasExited) { Stop-Process -Id $win.Proc.Id -Force } }
 $l = @(Get-Content $win.Log)
-Check 'reload: the scene is reloaded, not the world' (($l -match 'reloading it in place') -and (@($l -match 'started for the world .*scenes-space\.ddd').Count -ge 1) -and -not ($l -match 'started for the world .*scenes\.ddd\b'))
+Check 'reload: the scene is reloaded, not the world' (($l -match 'reloading it in place') -and (@($l -match 'started for the world .*scenes-space\.ddd').Count -ge 1) -and -not ($l -match 'started for the world [^(]*scenes\.ddd'))
 
 # ---- the headset: the wrist menu's list, choose the scene, walk into the doorway, arrive, come back ----
-Set-Content "$out\xr.xrsim" @('wait 3000', 'menu', 'wait 800', 'aim menu Waypoints', 'pull', 'wait 800', 'say list', 'aim menu Space', 'pull', 'wait 1500',
-  'stick up 2500', 'wait 3000', 'say arrived', 'menu', 'wait 800', 'aim menu Waypoints', 'pull', 'wait 800', 'aim menu The lodge', 'pull', 'wait 1500',
+Set-Content "$out\xr.xrsim" @('wait 3000', 'menu', 'wait 800', 'aim menu Travel', 'pull', 'wait 800', 'say list', 'aim menu Space', 'pull', 'wait 1500',
+  'stick up 2500', 'wait 3000', 'say arrived', 'menu', 'wait 800', 'aim menu Travel', 'pull', 'wait 800', 'aim menu The lodge', 'pull', 'wait 1500',
   'stick up 2500', 'wait 3000', 'say back')
 $env:PEGASUS_XR_SIM = "$out\xr.xrsim"
 $p = Start-Process -FilePath $exe -ArgumentList @('--no-audio', '--world', $isle) -WorkingDirectory $pg -RedirectStandardOutput "$out\xr.log" -RedirectStandardError "$out\xr.err" -PassThru -WindowStyle Hidden
 Remove-Item Env:PEGASUS_XR_SIM
 if (-not $p.WaitForExit(120000)) { Write-Host "TIMEOUT: pid $($p.Id)"; Stop-Process -Id $p.Id -Force }
 $l = @(Get-Content "$out\xr.log")
-Check 'headset: Space chosen on the wrist, walked into, arrived' (($l -match 'a doorway opens to .*#space') -and ($l -match "the person arrives at 'hatch'"))
+Check 'headset: Space chosen on the wrist, walked into, arrived' (($l -match 'a doorway opens to .*#space') -and ($l -match 'through the doorway') -and ($l -match 'the person inhabits zone'))
 Check 'headset: and back to the lodge' (($l -match 'a doorway opens to .*#lodge') -and ($l -match "the person arrives at 'lodge'"))
 
 if ($fail) { Write-Host "scenes-test: $fail check(s) FAILED" } else { Write-Host 'scenes-test: all checks passed' }
