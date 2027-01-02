@@ -42,4 +42,8 @@ foreach ($shot in @(@('first', 'the first visit'), @('back', 'the first return')
   $waves = Measure-Shot 'sea' $shot[0]
   Check "$($shot[1]): the sea is drawn (its brightness varies by $waves)" ($waves -ge 12)
 }
+# the island's grass is a thing of the world too: let go with it, and built again on each return
+$built = (Lines $r['ground'].Log "^render: the island's grass is built").Count
+$gone = (Lines $r['ground'].Log "^render: the island's grass is let go").Count
+Check "the grass is let go with the world and built again ($built built, $gone let go)" ($built -eq 3 -and $gone -eq 2)
 Finish-Test
