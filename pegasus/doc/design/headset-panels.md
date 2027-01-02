@@ -107,8 +107,8 @@ desktop places the same card in the window (`menuDeskSheet`).
   could meet on one pixel and says which part is first and how far off (`beampick.cone`), so it passes through a doorway, a
   leaf's hole and the gaps of a mesh, and meets glass, water and a moving body where they are drawn. Meeting nothing, it
   runs to the far plane (4 km). The answer is a frame or two old. An open screen stops it; a portal card stops it at any
-  distance. Its width grows with distance, so that it stays visible far off: at the far end it is the larger of 4 mm and
-  0.15 % of the length each side of the ray, and the dot's diameter is the larger of 2 cm and 0.3 % of the length.
+  distance. Its width grows with distance, so that it stays visible far off: 8 mm near the hand, at the far end the
+  larger of 8 mm and 0.15 % of the length, and the dot's diameter the larger of 2 cm and 0.3 % of the length.
   It has a dot only where a press or grab would act at that distance: a part that answers a click, itself or through a
   holder (`SimRules.clickable`, the rule `clickBy` runs), within its `usableWithin:`, or within 10 m where it writes none;
   a part that can be grabbed, within 10 m and its `usableWithin:`; or a card within 1.5 m. A press acts on the part the
