@@ -121,10 +121,13 @@ function Mouse($name, $world, $envs, $clicks) {
     $top = 720 - $hpx
     foreach ($c in $clicks) {
       if ($c -is [string]) { $lines += $c; continue }
-      $tx = ($c[0] - $eye[0]) / ($eye[2] - $c[2]); $ty = ($c[1] - $eye[1]) / ($eye[2] - $c[2])
+      $drag = $c -is [hashtable]      # @{ drag = point }: the button held on it, moved 80 pixels to the right and let go
+      $to = if ($drag) { $c.drag } else { $c }
+      $tx = ($to[0] - $eye[0]) / ($eye[2] - $to[2]); $ty = ($to[1] - $eye[1]) / ($eye[2] - $to[2])
       $px = [Math]::Round(($tx * $hpx / $tanHalf + 1280) / 2)
       $py = [Math]::Round($top + (1 - $ty / $tanHalf) / 2 * $hpx)
-      $lines += "click $px $py"
+      if ($drag) { $lines += "down $px $py", 'wait 1500', "move $($px + 80) $py", 'wait 800', "up $($px + 80) $py" }
+      else { $lines += "click $px $py" }
     }
   }
   Set-Content $more ($lines + 'wait 3000')
@@ -241,6 +244,14 @@ Check 'mouse reach: a part with no usableWithin is clicked 15 m off' ($b.Count -
 $p = @(Toward $m.presses $eye $near2)
 Check 'mouse reach: 2 m, 3 m off: the click reaches nothing' ($p.Count -eq 1 -and $p[0].Name -eq '')
 Check 'mouse sky through a doorway: the click presses nothing' (@(Toward $m.presses $eye $sky).Count -eq 0)
+
+# The mouse's take, in Build (turned on from the menu, whose places are those at scale 1): the button held on the box seen
+# through the doorway drags that box and writes it into the world's file (the test's own copy, so this run is the last)
+$build = @('key esc', 'wait-log shell: menu open', 'wait 400', 'click 428 130', 'wait-log browser: menu You', 'wait 400', 'click 392 222',
+  'wait-log shell: menu shut', 'wait 800')
+$m = Mouse 'reach-take' 'beam-reach.ddd' @{ PEGASUS_UI_SCALE = '1.0' } ($build + @(@{ drag = $grab }, 'wait 1500'))
+$moved = @($m.out -match '^sim: edit: .* moved to .* and written')
+Check "mouse take through a doorway: the drag moves the box seen, not the wall round it ($($moved -join '; '))" ($moved.Count -eq 1 -and $moved[0] -match 'grabBox')
 
 if (-not $Keep -and $fail -eq 0) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue } else { Write-Host "logs: $tmp" }
 if ($fail -eq 0) { Write-Host 'beam-pick-test: all passed'; exit 0 } else { Write-Host "beam-pick-test: $fail FAILED"; exit 1 }
