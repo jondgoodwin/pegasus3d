@@ -40,9 +40,10 @@ Inherits: [Strangers' worlds](strangers-worlds.md) (a world learns only what Pla
   context Player switches on with focus (SDL's key and text streams); body tracking under permission; raw streams.
   `[design choice]`
 - **A click means what the person saw.** Player sends, as an action in an event, "pressed, along this ray, at the
-  time of the frame the person saw", addressed to the avatar's hand. The client Sim picks against its pick shapes as
-  they were in that frame and fires `Clicked` on the part hit. Connected, the client Sim forwards the resolved press
-  to the server Sim, which accepts it. `[design choice]`
+  time of the frame the person saw", addressed to the avatar's hand. The press carries the part that was drawn under
+  the ray, found by Render's pick pass, and the client Sim fires `Clicked` on it; Sim picks against its own pick shapes
+  only for a press by name or by a script, and with no graphics device. Connected, the client Sim forwards the
+  resolved press to the server Sim, which accepts it. `[design choice]`
 - **While text goes to a focused field, the browser's own controls stay live** (leaving the field, the browser's
   exit). Which inputs are reserved from worlds in general is a separate question, deferred with safety. `[design choice]`
 
