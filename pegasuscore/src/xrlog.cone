@@ -4,20 +4,165 @@
 // `xrLogStart` (the browser) starts a new pegasus-xr.log beside the executable, renaming the last one to a dated name
 // (xrhands.cone), and leaves the path of the log in use in PEGASUS_XR_LOG; any actor's `xrLog` then adds a line to it.
 // With no such variable `xrLog` does nothing, as in every run of the server.
+//
+// W788: NOBODY WHO CALLS `xrLog` WRITES THE FILE. A call stamps the line with the time it was said and puts it on a
+// bounded queue; one thread of its own, started by the first line, takes the lines in the order they came and appends them
+// to the file, several at a time when several wait. A line is in the file within milliseconds unless the disk is slow.
+// When the writer falls behind, lines wait (XR_LOG_LIMIT of them); past that they are dropped, and the writer says how
+// many in the log. `xrLogEnd` waits, for a bounded time, for what is queued to be written, before the process ends.
 
 /// The name of the environment variable that holds the path of the headset log file; when it is not set there is no log.
 pub const XR_LOG_VAR = "PEGASUS_XR_LOG";
 
-/// Adds one line to the headset log, stamped with the time in seconds, when this run has a log; it does nothing otherwise, as on a server.
-pub fn xrLog(line: &str) {
+const XR_LOG_LIMIT = 4096u64;                 // lines that may wait for the writer
+const XR_LOG_BATCH = 512u64;                  // the most the writer appends at once
+
+// A line as a caller said it: when, on time.Instant's clock in nanoseconds, and what
+struct XrLogLine {
+  at: u64;
+  text: String;
+}
+
+// What the callers and the writer both change
+struct XrLogCounts {
+  sent: Atomic[u64];                          // lines put on the queue
+  written: Atomic[u64];                       // lines the writer has appended (or tried to)
+  dropped: Atomic[u64];                       // lines refused because the queue was full
+}
+
+// What the writer thread is given
+struct XrLogJob {
+  rx: Receiver[XrLogLine];
+  counts: Arc[imm, XrLogCounts];
+  path: String;
+  slowMs: u64;                                // 0, or how long a check makes each append take
+}
+
+/// A log file with a writer thread of its own. `xrLog` uses one for the run's log; a check makes its own.
+pub struct XrLogQueue {
+  tx: Sender[XrLogLine];
+  counts: Arc[imm, XrLogCounts];
+
+  /// A queue of at most `limit` lines (rounded up to a power of two) whose writer appends to the file at `path`.
+  /// `slowMs` above 0 makes every append take that much longer: for a check only.
+  pub fn start(path: &str, limit: u64, slowMs: u64) XrLogQueue {
+    var tx: Sender[XrLogLine];
+    var rx: Receiver[XrLogLine];
+    tx, rx = Channel[XrLogLine].bounded(limit);
+    let counts = Arc[imm, XrLogCounts](XrLogCounts(Atomic[u64].of(0u64), Atomic[u64].of(0u64), Atomic[u64].of(0u64)));
+    let writer = thread.start(XrLogJob(rx, counts, String.from(path), slowMs), &xrLogWriter);
+    writer.detach();
+    XrLogQueue(tx, counts)
+  }
+
+  /// Queues one line, stamped with the time now; never waits. A line the full queue refuses is counted as dropped.
+  pub fn say(self: &, line: &str) {
+    match self.tx.trySend(XrLogLine(u64.from(Instant.now().nanos()), String.from(line))) {
+      case is None[XrLogLine] { _ = self.counts.sent.add(1u64); }
+      else { _ = self.counts.dropped.add(1u64); }
+    }
+  }
+
+  /// Waits until every line queued so far is in the file, at most `withinMs` milliseconds. False if the time ran out.
+  pub fn finish(self: &, withinMs: u64) bool {
+    let target = self.counts.sent.load();
+    let began = u64.from(Instant.now().nanos());
+    while self.counts.written.load() < target {
+      if u64.from(Instant.now().nanos()) - began >= withinMs * 1000000u64 { return false; }
+      thread.sleep(Duration.fromMillis(1i64));
+    }
+    true
+  }
+}
+
+// The writer: waits for a line, takes those that wait with it, appends them in one go, and says what was dropped
+fn xrLogWriter(job: XrLogJob) void {
+  var j = job;
+  let file = Path.fromString(String.from(j.path.view()));
+  var said = 0u64;                            // the drops already written in the log
+  while true {
+    var text = String();
+    var n = 0u64;
+    match j.rx.recv() {
+      case let Some(line) { xrLogFormat(&uni text, line.at, line.text.view()); n = 1u64; }
+      case is None[XrLogLine] { break; }
+    }
+    while n < XR_LOG_BATCH {
+      match j.rx.tryRecv() {
+        case let Some(line) { xrLogFormat(&uni text, line.at, line.text.view()); n = n + 1u64; }
+        case is None[XrLogLine] { break; }
+      }
+    }
+    let dropped = j.counts.dropped.load();
+    if dropped > said {
+      var note = String();
+      note <- "log: ", dropped - said, " lines dropped, the writer fell behind";
+      xrLogFormat(&uni text, u64.from(Instant.now().nanos()), note.view());
+      said = dropped;
+    }
+    if j.slowMs > 0u64 { thread.sleep(Duration.fromMillis(i64.from(j.slowMs))); }
+    match fs.appendFile(&file, text.view()) { else {} }
+    _ = j.counts.written.add(n);
+  }
+}
+
+// One line of the file: the time in seconds, and the text
+fn xrLogFormat(text: &uni String, at: u64, line: &str) {
+  *text <- format.fixed(f64.from(at) * 1.0e-9, 3), " ", line, "\n";
+}
+
+// The run's queue, made by the first line said with a log to write to: its address, 0 before that
+let xrLogStarting: Once;
+let xrLogAt: Atomic[usize];
+
+fn @initpure init() {
+  xrLogStarting = Once.make();
+  xrLogAt = Atomic[usize].of(0usize);
+}
+
+fn xrLogOpen() {
   match env.get(XR_LOG_VAR) {
     case let Some(p) {
-      var text = String();
-      text <- format.fixed(f64.from(Instant.now().nanos()) * 1.0e-9, 3), " ", line, "\n";
-      match fs.appendFile(&Path.fromString(p), text.view()) { else {} }
+      // (kept for the life of the process: actors may say a line until the very end)
+      let at = RawBlocks.alloc(mem.sizeof[XrLogQueue](), 16usize);
+      if at == null { return; }
+      trust { mem.writeRaw[XrLogQueue](at as *XrLogQueue, XrLogQueue.start(p.view(), XR_LOG_LIMIT, 0u64)); }
+      xrLogAt.store(at as usize);
     }
     case is None[String] {}
   }
+}
+
+/// Whether this run has a headset log: ask before building a line that would otherwise be thrown away.
+pub fn xrLogOn() bool {
+  if xrLogAt.load() != 0usize { return true; }
+  match env.get(XR_LOG_VAR) {
+    case is Some[String] { return true; }
+    else {}
+  }
+  false
+}
+
+/// Adds one line to the headset log, stamped with the time in seconds, when this run has a log; it does nothing otherwise, as on a server.
+/// It hands the line to the log's writer and does not wait for the file.
+pub fn xrLog(line: &str) {
+  var at = xrLogAt.load();
+  if at == 0usize {
+    if !xrLogOn() { return; }
+    xrLogStarting.callOnce(&xrLogOpen);
+    at = xrLogAt.load();
+    if at == 0usize { return; }
+  }
+  let queue = trust &*(at as *XrLogQueue);
+  queue.say(line);
+}
+
+/// Waits, at most `withinMs` milliseconds, for the lines said so far to be in the log file: call it before the process ends.
+pub fn xrLogEnd(withinMs: u64) {
+  let at = xrLogAt.load();
+  if at == 0usize { return; }
+  let queue = trust &*(at as *XrLogQueue);
+  _ = queue.finish(withinMs);
 }
 
 /// Writes a point or direction as the text "(x, y, z)", in metres to the millimetre, for use in a log line.
