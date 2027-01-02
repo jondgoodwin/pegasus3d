@@ -15,12 +15,17 @@
 //
 // THE HANDS are read with the head pose, last (`RenderCore.readHeadPose`), and drawn as the island browser draws them
 // (`browser\src\renderactor.cone`, drawHands): a handle at each tracked controller's grip pose (xrhandle.cone; a band of
-// light round it, blue on the left, orange on the right), and from its aim pose a thin beam ahead, to the first part whose drawn bounds it meets (at most XR_BEAM_MAX),
-// with a dot where it meets one. Either trigger past XR_TRIGGER_DOWN presses along its own hand's ray, as the island's do.
+// light round it, blue on the left, orange on the right), and from its aim pose a beam ahead, to the surface seen along it,
+// however far, as render's pick pass finds it (beampick.cone); meeting nothing, to the far plane. It widens with distance.
+// A dot marks where it meets only what a press or grab would act on from there. Either trigger past XR_TRIGGER_DOWN
+// presses the part its own hand's beam shows; a beam that meets no part presses nothing.
 
 const XR_LOG_FILE = "pegasus-xr.log";
 const XR_LOG_EVERY = 10u64;                   // the focused input's state is logged every this many frames (and on change)
-pub const XR_BEAM_MAX: f32 = 10.;                 // a beam that meets nothing is drawn this long, in metres
+const BEAM_HALF: f32 = 0.004;                // the beam's half width near the hand, in metres,
+const BEAM_SPREAD: f32 = 0.0015;             // and its whole width at the far end at least this much a metre of length,
+const DOT_ACROSS: f32 = 0.02;                // the dot where it ends is this wide,
+const DOT_SPREAD: f32 = 0.003;               // or this much for each metre, whichever is more
 const BEAM_POINT: f32 = 0.1;                 // the line starts as a point and is its whole width this far out, in metres (as
                                              // far as xrpanel.cone's XR_STRIP_LEAD, where the strip over a screen starts)
 const XR_DEAD_ZONE: f32 = 0.2;               // the island's stick conventions (browser\src\xrhands.cone)
@@ -291,24 +296,72 @@ fn readHandJoints(headset: &Headset, frame: &HeadsetFrame) Array[openxr.HandJoin
 const ON_SCREEN: u32 = 4294967294u32;
 // The `hit` of the right beam while it runs to the part held
 const ON_HELD: u32 = 4294967293u32;
+// The `hit` of a beam a portal card stops: below the three above, so that every part's id is below all of them
+const ON_CARD: u32 = 4294967292u32;
 
-// Where the beam is drawn: the art's cube reaches 1 each way, so half of `len` along it runs the beam from `from` to `len` on.
-// The mutant `beam-drawn-long` scales it by the whole length, and it runs on past what it stops at
-fn beamPlace(from: Vec3, along: Vec3, aim: Quat, len: f32, long: bool) Mat4 {
-  Mat4.fromTrs(from + along * (len * 0.5), aim, Vec3(0.004, 0.004, if long { len } else { len * 0.5 }))
+// Where the beam is drawn: its mesh reaches from 0 to 1 along -z, so `len` along the aim runs it from `from` to `len` on.
+// The mutant `beam-drawn-long` scales it by twice the length, and it runs on past what it stops at
+fn beamPlace(from: Vec3, aim: Quat, len: f32, long: bool) Mat4 {
+  Mat4.fromTrs(from, aim, Vec3(1., 1., if long { len * 2. } else { len }))
+}
+
+// The half width of a beam `len` long at its far end, and how wide its dot is
+fn beamEndHalf(len: f32) f32 { (BEAM_SPREAD * len * 0.5).max(BEAM_HALF) }     // (half the dot's width, once far off)
+fn beamDotAcross(len: f32) f32 { (DOT_SPREAD * len).max(DOT_ACROSS) }
+
+// The beam's shaft: a four-sided tube from z = 0 to z = -1, half width 1 at each end, its near ring on bone 0 and its far
+// ring on bone 1, so that the two bones set the width at each end apart (a frustum, which no placing of a box can make).
+// Two points in no triangle widen the bounds render culls it by, as the far end grows past the modelled 1 (to 6 at 4 km)
+fn beamShaftMesh(skin: &uni Skin) Mesh {
+  var m = Mesh();
+  let corners: Array[f32, 8] = [-1., -1., 1., -1., 1., 1., -1., 1.];
+  var i = 0usize;
+  while i < 4usize {
+    let k = (i + 1usize) % 4usize;
+    let a = Vec3(corners[2usize * i], corners[2usize * i + 1usize], 0.);
+    let b = Vec3(corners[2usize * k], corners[2usize * k + 1usize], 0.);
+    let normal = Vec3(a.x + b.x, a.y + b.y, 0.).normalize();
+    let first = u32.from(m.positions.len());
+    var v = 0usize;
+    while v < 4usize {
+      let far = v >= 2usize;
+      let p = if v == 0usize || v == 3usize { a } else { b };
+      m.positions.push(Vec3(p.x, p.y, if far { -1.f } else { 0.f }));
+      m.normals.push(normal);
+      skin.push(if far { 1u32 } else { 0u32 }, 0u32, 0u32, 0u32, 1., 0., 0., 0.);
+      v = v + 1usize;
+    }
+    m.indices.push(first);
+    m.indices.push(first + 1u32);
+    m.indices.push(first + 2u32);
+    m.indices.push(first);
+    m.indices.push(first + 2u32);
+    m.indices.push(first + 3u32);
+    i = i + 1usize;
+  }
+  var c = 0usize;
+  while c < 2usize {
+    let x: f32 = if c == 0usize { -8. } else { 8. };
+    m.positions.push(Vec3(x, x, if c == 0usize { 0.f } else { -1.f }));
+    m.normals.push(Vec3(0., 1., 0.));
+    skin.push(0u32, 0u32, 0u32, 0u32, 1., 0., 0., 0.);
+    c = c + 1usize;
+  }
+  m
 }
 
 // Whether the drawn beam starts at the hand and ends where it stops (identity aim: it points toward -z)
 fn checkBeamDrawn(long: bool) bool {
   let from = Vec3(0.2, 1.2, -0.1);
   let along = Vec3(0., 0., -1.);
-  let cube = Mesh.cube(1.);
-  let at = beamPlace(from, along, Quat(0., 0., 0., 1.), 2., long);
+  var skin = Skin();
+  let shaft = beamShaftMesh(&uni skin);
+  let at = beamPlace(from, Quat(0., 0., 0., 1.), 2., long);
   var near: f32 = 100.;
   var far: f32 = -100.;
   var i = 0usize;
-  while i < cube.positions.len() {
-    let t = (at.transformPoint(*cube.positions[i]) - from).dot(along);
+  while i < 16usize {                    // (the four sides' points; the two after them only widen the bounds)
+    let t = (at.transformPoint(*shaft.positions[i]) - from).dot(along);
     if t < near { near = t; }
     if t > far { far = t; }
     i = i + 1usize;
@@ -385,11 +438,11 @@ fn xrArtMaterial(which: u32, exposure: f32) Material {
   Material.shiny(colour, 0.3, 24.).glowing(colour, xrGlowNits(shown, exposure))
 }
 
-// What the controllers are drawn with: a unit cube (scaled to a beam) and the beam's point, a ball for the dot where a beam
+// What the controllers are drawn with: the beam's shaft (a skinned frustum) and its point, a ball for the dot where a beam
 // meets a part and the tracked hands' joints, and their materials; made on the first frame that draws them
 struct XrArt {
   made: bool;
-  cube: MeshHandle;
+  shaft: MeshHandle;
   ball: MeshHandle;
   leftBody: MaterialHandle;
   rightBody: MaterialHandle;
@@ -424,7 +477,8 @@ struct XrArt {
 
   // (the island's colours)
   fn make(renderer: &uni Renderer, device: &uni Device, exposure: f32) XrArt {
-    let cube = Mesh.cube(1.);
+    var skin = Skin();
+    let shaft = beamShaftMesh(&uni skin);
     let ball = Mesh.sphere(0.5, 12);
     let left = xrArtMaterial(0u32, exposure);
     let right = xrArtMaterial(1u32, exposure);
@@ -433,7 +487,7 @@ struct XrArt {
     let mark = xrArtMaterial(4u32, exposure);
     let build = xrArtMaterial(5u32, exposure);
     let point = beamPointMesh();
-    XrArt(true, renderer.addMesh(device, &cube), renderer.addMesh(device, &ball), renderer.addMaterial(device, &left),
+    XrArt(true, renderer.addSkinnedMesh(device, &shaft, &skin), renderer.addMesh(device, &ball), renderer.addMaterial(device, &left),
       renderer.addMaterial(device, &right), renderer.addMaterial(device, &beam), renderer.addMaterial(device, &dot),
       renderer.addMaterial(device, &mark), renderer.addMaterial(device, &build),
       renderer.addMesh(device, &point))
@@ -444,8 +498,8 @@ struct XrArt {
 // it meets, the triggers' state, and what the log last said
 struct XrHands {
   hands: Array[HeadsetHand, 2];    // left, right, in the headset's space, read with the head pose (readHeadPose)
-  beam: Array[f32, 2];             // how long each beam was drawn: to the part it meets, else XR_BEAM_MAX
-  hit: Array[u32, 2];           // the part each beam meets (NO_PART: none)
+  beam: Array[f32, 2];             // how long each beam was drawn: to what it meets, else SCENE_FAR
+  hit: Array[u32, 2];           // what each beam ends on (NO_PART: nothing; else a part, ON_SCREEN, ON_HELD or ON_CARD)
   down: Array[bool, 2];            // the trigger is held past XR_TRIGGER_DOWN (a press, until it is back under XR_TRIGGER_UP)
   half: Array[bool, 2];            // the trigger is past XR_TRIGGER_UP (the log's pull)
   pulledNow: u32;                  // the hands (bit 0 left, 1 right) whose trigger crossed XR_TRIGGER_UP upward this frame
@@ -487,9 +541,16 @@ struct XrHands {
   gripping: bool = false;                    // the right hand holds a part (Sim's snapshot): its line ends at 'gripAt'
   gripAt: Vec3 = Vec3(0., 0., 0.);           // where in the world it is gripped
   lit: f32 = 0.;                             // the exposure the glows of 'art' and 'handles' are written for (0: none yet)
+  // W773: what Render asks the pick of, as the last `aimBeams` found it, and the part each line ends on (none for a card,
+  // a screen or the held part)
+  wants: Array[bool, 2] = [false, false];
+  rayFrom: Array[Vec3, 2] = [Vec3(0., 0., 0.), Vec3(0., 0., 0.)];
+  rayAlong: Array[Vec3, 2] = [Vec3(0., 0., -1.), Vec3(0., 0., -1.)];
+  met: Array[u32, 2] = [NO_PART, NO_PART];
+  metAt: Array[f32, 2] = [0., 0.];
 
   fn make() XrHands {
-    XrHands([HeadsetHand.none(), HeadsetHand.none()], [XR_BEAM_MAX, XR_BEAM_MAX], [NO_PART, NO_PART], [false, false], [false, false],
+    XrHands([HeadsetHand.none(), HeadsetHand.none()], [SCENE_FAR, SCENE_FAR], [NO_PART, NO_PART], [false, false], [false, false],
       0u32, 0u32, [false, false], XrArt.empty(), 0i32, String(), 0u64, [HandView.none(), HandView.none()], false, String(), String(), [false, false], [false, false], mutantIs("simple-controller-held"), mutantIs("pinch-inverted"), mutantIs("handle-with-hands"), 0., 0., 0., 0., Vec3(0., 0., 0.), false, 0., HandCounts.make(), false, false, WalkStick.make(), WalkChoice(WALK_LEFT_TURNS, WALK_TURN_STEPS, false), 0., 0., 0u64, String(), 0., [false, false], XrHandles.none())
   }
 
@@ -607,27 +668,38 @@ struct XrHands {
   }
 
   // How long the pointing hand's line was drawn (the hand handsRay's ray is from)
-  pub fn pointingLine(self: &) f32 {
+  pub fn pointingLine(self: &) f32 { beam[self.pointingHand()] }
+
+  // The hand handsRay's ray is from
+  fn pointingHand(self: &) usize {
     var which = usize.from(counts.pointing);
     let other = 1usize - which;
     if !(hands[which].active && hands[which].aim.valid) && hands[other].active && hands[other].aim.valid { which = other; }
-    beam[which]
+    which
+  }
+
+  // The part the pointing hand's line ends on and how far, then the right hand's: what a press and a grip take
+  pub fn pointingMet(self: &) u32, f32, u32, f32 {
+    let p = self.pointingHand();
+    met[p], metAt[p], met[1usize], metAt[1usize]
   }
 
   // Each beam's length this frame: along the hand's aim ray from 'base' (where the headset's space stands in the world) to
-  // the nearest of the drawn parts' bounds or portal cards it meets
-  // A screen that is open stops the beam where Player's press would land, whatever part of the world is nearer: it is drawn over the world
-  // The beam has a dot where a pull would do something: a part that answers a click, or a portal card within reach. A part
-  // whose box holds the hand is passed over, as Sim's pick passes it, and so is a part placed around the eye
-  // A part farther than its usableWithin has no dot. While a part is held, the right line ends at it, with the dot, and nothing
-  // else has one
-  fn aimBeams(self: &uni, base: Vec3, chosen: &List[Chosen], bounds: &Residents, cards: &CardArt, shown: u32, screens: &uni XrPanels) {
+  // what the pick last found on it ('picks'; a frame or two old), or to the far plane where it found nothing; a portal card
+  // or an open screen stops it. A screen that is open stops the beam where Player's press would land, whatever part of the
+  // world is nearer: it is drawn over the world.
+  // The beam has a dot where a press or grab would do something from there: a part that answers a click within its reach, one
+  // that can be grabbed within a grab's, or a portal card within reach. While a part is held, the right line ends at it,
+  // with the dot, and nothing else has one. Sets what Render asks the pick of this frame, and what each line ends on
+  fn aimBeams(self: &uni, base: Vec3, chosen: &List[Chosen], picks: &BeamPick, cards: &CardArt, shown: u32, screens: &uni XrPanels) {
     var h = 0usize;
     while h < 2usize {
-      beam[h] = XR_BEAM_MAX;
+      beam[h] = SCENE_FAR;
       hit[h] = NO_PART;
       dotted[h] = false;
-      var usable = false;
+      wants[h] = false;
+      met[h] = NO_PART;
+      metAt[h] = 0.;
       let hd = hands[h];
       var onScreen = false;
       var stop = Vec3(0., 0., 0.);
@@ -635,24 +707,26 @@ struct XrHands {
       if hd.active && hd.aim.valid {
         from = base + self.turned() * hd.aim.position;
         let along = (self.turned() * hd.aim.forward()).normalize();
-        each c in chosen {
-          if c.atCamera { continue; }
-          each r in bounds {
-            if r.key == c.meshKey {
-              let t = rayPlaced(from, along, &c.place, &r.bounds, false);
-              if t > 0. && t < beam[h] {
-                beam[h] = t;
-                hit[h] = c.id;
-                usable = c.usable && (c.usableWithin <= 0. || t <= c.usableWithin);
-              }
-            }
+        rayFrom[h] = from;
+        rayAlong[h] = along;
+        wants[h] = true;
+        let part = picks.handPart(h);
+        if part != NO_PART {
+          beam[h] = picks.handAt(h);
+          hit[h] = part;
+          var k = 0usize;
+          while k < chosen.len() && chosen[k].id != part { k = k + 1usize; }
+          if k < chosen.len() {
+            let c = &chosen[k];
+            let pressed = c.clickable && pressReaches(c.usableWithin, beam[h], XR_PRESS_REACH);
+            // With the marker on, the right trigger draws rather than presses the world
+            dotted[h] = (pressed || (c.usable && grabReaches(c.usableWithin, beam[h]))) && !(markerOn && h == 1usize);
           }
         }
-        // With the marker on, the right trigger draws rather than presses the world
-        dotted[h] = usable && !(markerOn && h == 1usize);
         let card = cards.lineStop(shown, from, along);
-        if card >= 0. && card <= XR_BEAM_MAX && card <= beam[h] + CARD_SKIN {
+        if card >= 0. && card <= beam[h] + CARD_SKIN {
           if card < beam[h] { beam[h] = card; }
+          hit[h] = ON_CARD;
           dotted[h] = card <= CARD_REACH;
         }
         // A menu, portal or sheet that is up takes the pulls: nothing in the world is usable then
@@ -663,6 +737,7 @@ struct XrHands {
           hit[h] = ON_SCREEN;
           dotted[h] = false;                  // a screen's dot is XrPanels'
           onScreen = true;
+          wants[h] = false;
           stop = from + along * s;
         }
         if gripping && !onScreen {
@@ -671,8 +746,10 @@ struct XrHands {
             beam[h] = (gripAt - from).length();
             hit[h] = ON_HELD;
             dotted[h] = true;
+            wants[h] = false;
           }
         }
+        if hit[h] < ON_CARD && hit[h] != NO_PART { met[h] = hit[h]; metAt[h] = beam[h]; }
       }
       let colour = if buildingOn { 2u32 } else if markerOn && h == 1usize { 1u32 } else { 0u32 };
       screens.setDot(h, onScreen, from, stop, colour);
@@ -690,6 +767,7 @@ struct XrHands {
     if hit[1usize] == ON_HELD { line <- "the held part"; }
     else if hit[1usize] == NO_PART { line <- "no part"; }
     else if hit[1usize] == ON_SCREEN { line <- "a screen"; }
+    else if hit[1usize] == ON_CARD { line <- "a card"; }
     else { line <- "part ", hit[1usize]; }
     line <- if dotted[1usize] { ", dot" } else { ", no dot" };
     if line.view() != lineSaid.view() {
@@ -699,9 +777,9 @@ struct XrHands {
     }
   }
 
-  // PEGASUS_XR_SIM: the script's ray as the right hand's aim, and where each hand's controller is held (the headset's space is
-  // the world's: no turn, no shift). The left hand has no aim here, so it draws no line
-  fn simHand(self: &uni, from: Vec3, aim: Quat, rightGrip: HeadsetPose, leftGrip: HeadsetPose) {
+  // PEGASUS_XR_SIM: the script's ray as the right hand's aim, where each hand's controller is held (the headset's space is
+  // the world's: no turn, no shift), the left hand's aim ('leftAim' invalid: it draws no line), and which hand points
+  fn simHand(self: &uni, from: Vec3, aim: Quat, rightGrip: HeadsetPose, leftGrip: HeadsetPose, leftAim: HeadsetPose, pointing: u32) {
     var rh = HeadsetHand.none();
     rh.active = true;
     rh.aim = HeadsetPose(true, from, aim);
@@ -710,7 +788,9 @@ struct XrHands {
     var lh = HeadsetHand.none();
     lh.active = true;
     lh.grip = leftGrip;
+    lh.aim = leftAim;
     hands[0usize] = lh;
+    counts.pointing = pointing;
   }
 
   // Whether hand h is a controller being held, so that it has a handle. It is not while the tracked hands are the pointers, nor
@@ -751,14 +831,18 @@ struct XrHands {
             along = to;
           }
           let beamMat = if buildingOn || (markerOn && h == 1usize) { art.bodyOf(h, markerOn, buildingOn) } else { art.beam };
-          // a point at its start, so that it runs out of the nub's, then its whole width
+          // a point at its start, so that it runs out of the nub's, then widening from its near width to its far one
           let start = if len < BEAM_POINT { len } else { BEAM_POINT };
-          list.add(art.point, beamMat, Mat4.fromTrs(from, turn, Vec3(0.004, 0.004, start)));
+          list.add(art.point, beamMat, Mat4.fromTrs(from, turn, Vec3(BEAM_HALF, BEAM_HALF, start)));
           list.dontCastShadow();
-          list.add(art.cube, beamMat, beamPlace(from + along * start, along, turn, len - start, mutantIs("beam-drawn-long")));
+          let far = beamEndHalf(len);
+          let pose: Array[Mat4, 2] = [Mat4.fromTrs(Vec3(0., 0., 0.), Quat(0., 0., 0., 1.), Vec3(BEAM_HALF, BEAM_HALF, 1.)),
+            Mat4.fromTrs(Vec3(0., 0., 0.), Quat(0., 0., 0., 1.), Vec3(far, far, 1.))];
+          list.addSkinned(art.shaft, beamMat, beamPlace(from + along * start, turn, len - start, mutantIs("beam-drawn-long")), &pose);
           list.dontCastShadow();
           if dotted[h] {                                      // (a screen's dot is XrPanels', drawn over the screen)
-            list.add(art.ball, art.dot, Mat4.fromTrs(from + along * len, Quat(0., 0., 0., 1.), Vec3(0.02, 0.02, 0.02)));
+            let across = beamDotAcross(len);
+            list.add(art.ball, art.dot, Mat4.fromTrs(from + along * len, Quat(0., 0., 0., 1.), Vec3(across, across, across)));
             list.dontCastShadow();
           }
         }
@@ -873,6 +957,7 @@ struct XrHands {
             vecText((self.turned() * hd.aim.forward()).normalize()).view(), " in the world; the beam ";
           if hit[h] == NO_PART { line <- "meets nothing"; }
           else if hit[h] == ON_SCREEN { line <- "meets a screen at ", format.fixed(f64.from(beam[h]), 2), " m"; }
+          else if hit[h] == ON_CARD { line <- "meets a card at ", format.fixed(f64.from(beam[h]), 2), " m"; }
           else { line <- "meets part ", hit[h], " at ", format.fixed(f64.from(beam[h]), 2), " m"; }
         } else {
           line <- ", the aim pose NOT valid: no press";
@@ -883,7 +968,8 @@ struct XrHands {
       if (pressedNow & (1u32 << u32.from(h))) != 0u32 {
         var pl = String();
         pl <- "press: ", if h == 0usize { "left" } else { "right" }, if pinchDriven[h] { " pinch " } else { " trigger " }, format.fixed(f64.from(hands[h].trigger), 2),
-          ", frame ", frame, if hit[h] == NO_PART { ", the beam meets nothing" } else if hit[h] == ON_SCREEN { ", the beam meets a screen" } else { ", the beam meets a part" };
+          ", frame ", frame, if hit[h] == NO_PART { ", the beam meets nothing" } else if hit[h] == ON_SCREEN { ", the beam meets a screen" }
+          else if hit[h] == ON_CARD { ", the beam meets a card" } else { ", the beam meets a part" };
         xrLog(pl.view());
       }
       h = h + 1usize;

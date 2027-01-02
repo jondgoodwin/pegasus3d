@@ -103,12 +103,18 @@ desktop places the same card in the window (`menuDeskSheet`).
   bodies 0.15, the hands' bodies and joints 0.04, a handle's band 0.3 and its line-yellow nub 0.33. They are kept in one place
   (the head of `xrhands.cone`'s pointer code). A material's nits are the value over the exposure from before a jump's fade, and
   are written again only when the exposure has moved more than 2%. The beam and dot have no surface colour of their own.
-- **The line in the world** (27 Dec) is 10 m at most and ends at the first part or portal card it meets; a part whose box
-  holds the hand (a room's shell, the land) is passed over. It has a dot only where a pull would do something: a part that
-  answers a click, itself or through a holder (`SimRules.clickable`, the rule `clickBy` runs), or a card within 1.5 m. A
-  headset's press goes no farther than the line. There is no dot on the world while a menu, portal or sheet is up, nor on
-  parts for the right hand with the marker on. A joined computer fetches the world's state file
-  too and asks it the same question; if it cannot, or its copy differs from the server's, every part has the dot there. A part farther than its `usableWithin:` has no dot. **While a part is held** (`grabbed`) the right line runs
+- **The line in the world** (1 Jan 2027, W773) ends on the surface seen, however far: render's pick pass draws what the ray
+  could meet on one pixel and says which part is first and how far off (`beampick.cone`), so it passes through a doorway, a
+  leaf's hole and the gaps of a mesh, and meets glass, water and a moving body where they are drawn. Meeting nothing, it
+  runs to the far plane (4 km). The answer is a frame or two old. An open screen stops it; a portal card stops it at any
+  distance. Its width grows with distance, so that it stays visible far off: 8 mm near the hand, at the far end the
+  larger of 8 mm and 0.15 % of the length, and the dot's diameter the larger of 2 cm and 0.3 % of the length.
+  It has a dot only where a press or grab would act at that distance: a part that answers a click, itself or through a
+  holder (`SimRules.clickable`, the rule `clickBy` runs), within its `usableWithin:`, or within 10 m where it writes none;
+  a part that can be grabbed, within 10 m and its `usableWithin:`; or a card within 1.5 m. A press acts on the part the
+  line ends on; where it ends on nothing, no press is sent. There is no dot on the world while a menu, portal or sheet is
+  up, nor on parts for the right hand with the marker on. A joined computer fetches the world's state file
+  too and asks it the same question; if it cannot, or its copy differs from the server's, every part has the dot there. **While a part is held** (`grabbed`) the right line runs
   to the point it was gripped by, with the dot, wherever the hand points; the right trigger tells the part (`useBegan`,
   `useEnded`) and neither trigger clicks or draws; the right stick's up and down pushes the part away or pulls it in (1 m a
   second within 2 m, faster in proportion beyond) and neither scrolls nor climbs. `pegasus/worlds/grab.ddd` is a world to try

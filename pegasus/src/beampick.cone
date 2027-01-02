@@ -1,0 +1,375 @@
+// W773: what a pointer's ray meets is what is drawn along it. Render alone decides it, with render's pick pass
+// (packages\render\src\pick.cone: up to 64 things, each drawn on one pixel with its own vertex work, read back a frame or
+// two later without waiting). The boxes only choose the candidates; they never end a beam or name a part.
+//
+// CANDIDATES. Of the parts chosen to be drawn (`chooseDrawnAt`, the whole snapshot, not only what the camera sees), less
+// those placed round the camera and mist: every part one of whose meshes has a box the ray meets, a box holding its start
+// included. A part is one thing with all its meshes and tiles, at the nearest of them. The nearest 64 are drawn.
+//
+// THE BOXES say where a mesh may be drawn: a bending body's is its reach (`BodyKept.reach`); a land tile's spans the
+// heights its vertex shader lifts it to, the sea's the waves (their meshes are flat); a growing plant's chunk its own.
+// Each is a little larger than that.
+//
+// WHEN. A hand whose ray is valid asks every frame, unless its beam stops on an open screen or it is the right hand and
+// holds a part. The mouse asks when it clicks or takes: Player sends the ray with a number of its own, and is sent the
+// answer to that ray and no other (`ClickAnswer`).
+//
+// PEGASUS_BEAM_PICK (read once): "off" asks nothing, for measuring what the pass costs; "log" prints a line an answer;
+// "late" reads the answers only every PICK_LATE frames, so that a test can click again before the first is answered.
+
+const PICK_MOST = 64usize;             // the most things render's pick takes
+const PICK_ASKS = 16usize;             // asks that may be remembered; render holds at most 12 waiting
+const PICK_CLICKS = 8usize;            // clicks and takes that may wait
+const PICK_NEAR: f32 = 0.02;           // the pick's near plane, metres from the ray's start
+const PICK_PAD: f32 = 0.1;             // each box is this much larger all round, in the mesh's own frame
+const SEA_LIFT: f32 = 0.3;             // the sea's two waves lift and drop it by up to 0.26 m,
+const SEA_SIDE: f32 = 0.25;            // and move it sideways by up to 0.21 m
+const PICK_TOLD_NS = 1000000000u64;    // "more than 64" is said this often at most
+const PICK_LATE = 60u32;               // "late": the frames between two readings of the answers
+
+const BEAM_PICK_ON = 0u32;
+const BEAM_PICK_OFF = 1u32;
+const BEAM_PICK_LOG = 2u32;
+const BEAM_PICK_LATE = 3u32;
+
+// Who an ask is for: a hand (0 left, 1 right) or a click
+const PICK_CLICK = 2u32;
+
+// The answer to a click's or a take's own ray, Render to Player
+pub struct ClickAnswer {
+  pub number: u32;                     // Player's number for the ray
+  pub part: PartId;                    // the part met, or NO_PART
+  pub distance: f32;                   // how far along the ray, in metres
+  pub zone: u32;                       // the zone it was asked of
+}
+
+// A part whose box the ray meets: how far along it, and its run of `Chosen` entries
+struct PickCand {
+  id: PartId;
+  at: f32;
+  first: usize;
+  end: usize;
+}
+
+// An ask waiting for its answer
+struct PickAsk {
+  tag: u64;                            // 0: none
+  who: u32;
+  number: u32;                         // a click's
+  zone: u32;
+  frame: u64;
+  candidates: u32;                     // the parts whose boxes the ray met
+  cpuUs: u64;                          // the processor's time to choose and ask
+  ids: List[PartId];                   // each thing's part, in the ask's order
+}
+
+// What a hand's newest answer said
+struct PickHand {
+  part: PartId;
+  at: f32;
+  newest: u64;                         // the tag that said it
+  since: u64;                          // an ask older than this is no answer for the hand (it stopped asking since)
+}
+
+// A click or a take, in the order Player sent them
+struct PickClick {
+  number: u32;
+  zone: u32;
+  from: Vec3;
+  along: Vec3;
+  asked: bool;
+}
+
+// The lowest and highest the land is lifted under a tile's mesh
+struct PickTile {
+  mesh: MeshHandle;
+  low: f32;
+  high: f32;
+}
+
+// The lowest and highest of the land's heights over the samples a flat mesh of bounds `box` covers
+fn tileSpan(land: &TerrainContent, box: &BoxShape) f32, f32 {
+  let nx = i32.from(land.nx);
+  let nz = i32.from(land.nz);
+  if nx <= 0 || nz <= 0 || land.cell <= 0. || land.heights.len() < usize.from(nx) * usize.from(nz) { return 0., 0.; }
+  var x0 = i32.from((box.centre.x - box.half.x - land.ox) / land.cell);
+  var x1 = i32.from((box.centre.x + box.half.x - land.ox) / land.cell) + 1;
+  var z0 = i32.from((box.centre.z - box.half.z - land.oz) / land.cell);
+  var z1 = i32.from((box.centre.z + box.half.z - land.oz) / land.cell) + 1;
+  if x0 < 0 { x0 = 0; }
+  if z0 < 0 { z0 = 0; }
+  if x1 > nx - 1 { x1 = nx - 1; }
+  if z1 > nz - 1 { z1 = nz - 1; }
+  var low: f32 = 1000000000.;
+  var high: f32 = -1000000000.;
+  var j = z0;
+  while j <= z1 {
+    var i = x0;
+    while i <= x1 {
+      let h = *land.heights[usize.from(j * nx + i)];
+      if h < low { low = h; }
+      if h > high { high = h; }
+      i = i + 1;
+    }
+    j = j + 1;
+  }
+  if low > high { return 0., 0.; }
+  low, high
+}
+
+// Whether the ray can end on `c` at all
+fn pickable(c: &Chosen) bool { !c.atCamera && !c.mesh.isNone() && !c.mist }
+
+pub struct BeamPick {
+  list: DrawList;                      // the candidates' meshes, refilled for each ask
+  ends: List[u32];                     // where each thing ends in `list`
+  cands: List[PickCand];               // the nearest PICK_MOST parts whose boxes the ray meets, nearest first
+  asks: List[PickAsk];                 // by tag % PICK_ASKS
+  nextTag: u64;
+  hands: List[PickHand];               // left, right
+  clicks: List[PickClick];
+  tiles: List[PickTile];               // the land's tiles' spans, as they are first wanted
+  replies: Option[Sender[ClickAnswer]];
+  zone: u32;                           // the zone the answers kept are of
+  mode: u32;
+  toldNs: u64;
+  held: u32 = 0u32;                    // "late": the frames since the answers were last read
+
+  pub fn make() BeamPick {
+    var asks = List[PickAsk].withCapacity(PICK_ASKS);
+    var i = 0usize;
+    while i < PICK_ASKS {
+      asks.push(PickAsk(0u64, 0u32, 0u32, 0u32, 0u64, 0u32, 0u64, List[PartId].withCapacity(PICK_MOST)));
+      i = i + 1usize;
+    }
+    var hands = List[PickHand].withCapacity(2usize);
+    hands.push(PickHand(NO_PART, 0., 0u64, 0u64));
+    hands.push(PickHand(NO_PART, 0., 0u64, 0u64));
+    let said = envText("PEGASUS_BEAM_PICK");
+    let mode = if said.view() == "off" { BEAM_PICK_OFF } else if said.view() == "log" { BEAM_PICK_LOG }
+      else if said.view() == "late" { BEAM_PICK_LATE } else { BEAM_PICK_ON };
+    BeamPick(DrawList(), List[u32].withCapacity(PICK_MOST), List[PickCand].withCapacity(PICK_MOST), asks, 1u64, hands,
+      List[PickClick].withCapacity(PICK_CLICKS), List[PickTile](), None[Sender[ClickAnswer]], 0u32,
+      mode, 0u64)
+  }
+
+  pub fn replyTo(self: &uni, to: Sender[ClickAnswer]) { replies = Some[Sender[ClickAnswer]](to); }
+
+  // The land is new: its tiles are measured again
+  pub fn newLand(self: &uni) { tiles.clear(); }
+
+  // The part hand `h`'s newest answer names (NO_PART: none, or no answer yet), and how far along its ray
+  pub fn handPart(self: &, h: usize) PartId { hands[h].part }
+  pub fn handAt(self: &, h: usize) f32 { hands[h].at }
+
+  // A click or a take to be asked about: the ray from `from` along `along`, of zone `shown`
+  pub fn click(self: &uni, number: u32, shown: u32, from: Vec3, along: Vec3) {
+    if clicks.len() >= PICK_CLICKS {
+      print <- "beampick: "; print <- u32.from(clicks.len()); print <- " clicks wait: one more is dropped\n";
+      return;
+    }
+    clicks.push(PickClick(number, shown, from, along, false));
+  }
+
+  // Every answer render has ready: a hand's kept, a click's sent to Player. Never waits
+  pub fn take(self: &uni, renderer: &uni Renderer, device: &uni Device, shown: u32) {
+    if shown != zone {      // a crossing: what was met is another world's, and what waits was for the world left
+      zone = shown;
+      self.forget(0usize);
+      self.forget(1usize);
+      clicks.clear();
+    }
+    if mode == BEAM_PICK_LATE {
+      held = held + 1u32;
+      if held < PICK_LATE { return; }
+      held = 0u32;
+    }
+    var more = true;
+    while more {
+      match renderer.takePick(&*device) {
+        case let Some(answer) { self.heard(&answer, shown); }
+        case is None[PickAnswer] { more = false; }
+      }
+    }
+  }
+
+  fn heard(self: &uni, answer: &PickAnswer, shown: u32) {
+    let slot = usize.from(answer.tag % u64.from(PICK_ASKS));
+    if asks[slot].tag != answer.tag { return; }
+    let ask = &asks[slot];
+    var part = NO_PART;
+    var at = 0.f;
+    match answer.thing {
+      case let Some(k) {
+        if usize.from(k) < ask.ids.len() { part = *ask.ids[usize.from(k)]; at = answer.distance; }
+      }
+      case is None[u32] {}
+    }
+    if mode == BEAM_PICK_LOG {
+      var line = String();
+      line <- "beampick-cost frame ", ask.frame, " who ", ask.who, " candidates ", ask.candidates, " draws ", answer.drawCalls,
+        " card ", format.fixed(answer.gpuMs, 4), " ms cpu ", format.fixed(f64.from(ask.cpuUs) * 0.001, 4), " ms";
+      printStr(line.view());
+      print <- "\n";
+    }
+    if ask.zone != shown { return; }      // a zone the person has left
+    if ask.who == PICK_CLICK {
+      let number = ask.number;
+      var k = 0usize;
+      while k < clicks.len() && clicks[k].number != number { k = k + 1usize; }
+      if k >= clicks.len() { return; }
+      _ = clicks.remove(k);
+      match &uni replies {
+        case var &uni Some(to) { _ = to.send(ClickAnswer(number, part, at, shown)); }
+        else {}
+      }
+      return;
+    }
+    let h = usize.from(ask.who);
+    if answer.tag < hands[h].since || answer.tag <= hands[h].newest { return; }
+    let keep = &uni hands.viewUni()[h];
+    keep.part = part;
+    keep.at = at;
+    keep.newest = answer.tag;
+  }
+
+  // Hand `h` asks nothing this frame: what it last met is forgotten, and so is the answer to anything asked before now
+  pub fn forget(self: &uni, h: usize) {
+    let now = nextTag;
+    let hand = &uni hands.viewUni()[h];
+    hand.part = NO_PART;
+    hand.at = 0.;
+    hand.since = now;
+  }
+
+  // The box `c`'s mesh is drawn within, in its own frame
+  fn boxOf(self: &uni, c: &Chosen, land: &TerrainContent, haveLand: bool) BoxShape {
+    var half = c.box.half;
+    var centre = c.box.centre;
+    if c.shader == SHADER_TERRAIN && haveLand {
+      var k = 0usize;
+      while k < tiles.len() && tiles[k].mesh.slot != c.mesh.slot { k = k + 1usize; }
+      if k >= tiles.len() {
+        let low, high = tileSpan(land, &c.box);
+        tiles.push(PickTile(c.mesh, low, high));
+      }
+      half.y = (tiles[k].high - tiles[k].low) * 0.5;
+      centre.y = (tiles[k].high + tiles[k].low) * 0.5;
+    } else if c.shader == SHADER_WATER {
+      half = half + Vec3(SEA_SIDE, SEA_LIFT, SEA_SIDE);
+    }
+    BoxShape(half + Vec3(PICK_PAD, PICK_PAD, PICK_PAD), centre)
+  }
+
+  // A part's box met at `at`: kept if among the nearest PICK_MOST
+  fn keepCand(self: &uni, c: PickCand) {
+    var k = cands.len();
+    while k > 0usize && cands[k - 1usize].at > c.at { k = k - 1usize; }
+    if k >= PICK_MOST { return; }
+    if cands.len() >= PICK_MOST { _ = cands.pop(); }
+    cands.insert(k, c);
+  }
+
+  // The candidates of the ray, and how many parts' boxes it meets
+  fn choose(self: &uni, chosen: &List[Chosen], land: &TerrainContent, haveLand: bool, from: Vec3, along: Vec3) u32 {
+    cands.clear();
+    var met = 0u32;
+    var i = 0usize;
+    while i < chosen.len() {
+      let id = chosen[i].id;
+      var best = -1.f;
+      var end = i;
+      while end < chosen.len() && chosen[end].id == id {      // (a part's entries lie together)
+        let c = &chosen[end];
+        if pickable(c) {
+          let box = self.boxOf(c, land, haveLand);
+          let t = rayPlaced(from, along, &c.place, &box, false);
+          if t >= 0. && (best < 0. || t < best) { best = t; }
+        }
+        end = end + 1usize;
+      }
+      if best >= 0. && best <= SCENE_FAR {
+        met = met + 1u32;
+        self.keepCand(PickCand(id, best, i, end));
+      }
+      i = end;
+    }
+    met
+  }
+
+  // Asks render what the ray from `from` along `along` meets first. False: render has no room, ask again next frame
+  fn ask(self: &uni, renderer: &uni Renderer, device: &uni Device, chosen: &List[Chosen], bones: &List[Mat4],
+      land: &TerrainContent, haveLand: bool, eye: Vec3, who: u32, number: u32, frame: u64, from: Vec3, along: Vec3) bool {
+    let began = u64.from(Instant.now().nanos());
+    let way = along.normalize();
+    let met = self.choose(chosen, land, haveLand, from, way);
+    if usize.from(met) > PICK_MOST && began - toldNs >= PICK_TOLD_NS {
+      toldNs = began;
+      print <- "beampick: "; print <- met; print <- " parts' boxes on a ray, the nearest 64 drawn\n";
+    }
+    let tag = nextTag;
+    let slot = usize.from(tag % u64.from(PICK_ASKS));
+    let keep = &uni asks.viewUni()[slot];
+    keep.tag = 0u64;
+    keep.ids.clear();
+    list.clear();
+    ends.clear();
+    var k = 0usize;
+    while k < cands.len() {
+      let cand = cands[k];
+      var j = cand.first;
+      while j < cand.end {
+        let c = &chosen[j];
+        if pickable(c) {
+          if c.boneCount > 0u32 {
+            let first = usize.from(c.boneFirst);
+            list.addSkinnedTinted(c.mesh, c.material, c.place, grayOf(c.tint), &bones.view()[first ..< first + usize.from(c.boneCount)]);
+          } else {
+            list.addTinted(c.mesh, c.material, c.place, grayOf(c.tint));
+          }
+        }
+        j = j + 1usize;
+      }
+      keep.ids.push(cand.id);
+      ends.push(u32.from(list.len()));
+      k = k + 1usize;
+    }
+    // a ray that meets no box is asked too, of one empty thing, so that every answer comes in the order it was asked
+    if ends.len() == 0usize { ends.push(0u32); }
+    if !renderer.askPick(device, from, way, PICK_NEAR, SCENE_FAR, eye, &list, &ends.view()[0usize ..< ends.len()], tag) { return false; }
+    nextTag = tag + 1u64;
+    keep.tag = tag;
+    keep.who = who;
+    keep.number = number;
+    keep.zone = zone;
+    keep.frame = frame;
+    keep.candidates = met;
+    keep.cpuUs = (u64.from(Instant.now().nanos()) - began) / 1000u64;
+    true
+  }
+
+  // This frame's asks: a hand of `wants` for its ray, and the clicks not yet asked, in order. After `take`, whose zone
+  // it asks of
+  pub fn askAll(self: &uni, renderer: &uni Renderer, device: &uni Device, chosen: &List[Chosen], bones: &List[Mat4],
+      land: &TerrainContent, haveLand: bool, eye: Vec3, frame: u64, wants: Array[bool, 2], from: Array[Vec3, 2], along: Array[Vec3, 2]) {
+    var h = 0usize;
+    while h < 2usize {
+      if !wants[h] { self.forget(h); }
+      else if mode != BEAM_PICK_OFF {
+        _ = self.ask(renderer, device, chosen, bones, land, haveLand, eye, u32.from(h), 0u32, frame, from[h], along[h]);
+      }
+      h = h + 1usize;
+    }
+    if mode == BEAM_PICK_OFF { return; }
+    var k = 0usize;
+    while k < clicks.len() {
+      let c = clicks[k];
+      if c.asked { k = k + 1usize; continue; }
+      if c.zone != zone { _ = clicks.remove(k); continue; }      // a ray of a zone that is not the one drawn
+      if !self.ask(renderer, device, chosen, bones, land, haveLand, eye, PICK_CLICK, c.number, frame, c.from, c.along) { return; }
+      let done = &uni clicks.viewUni()[k];
+      done.asked = true;
+      k = k + 1usize;
+    }
+  }
+}

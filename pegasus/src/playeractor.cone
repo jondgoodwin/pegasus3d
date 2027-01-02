@@ -141,7 +141,19 @@ struct HandHold {
   carryNs: u64 = 0u64;          // the headset's hand: when it last carried, for the stick's push
   triggerWas: bool = false;     // ... whether the right trigger was down at the last look
   inUse: bool = false;          // ... and whether the held part was told it is in use
+  asked: u32 = 0u32;            // W773: the number of the mouse's take that waits for Render's pick (0: none)
 }
+
+// W773: a mouse's click or take waiting for what Render's pick sees on its ray
+struct PickWait {
+  number: u32;
+  zone: u32;
+  from: Vec3;
+  along: Vec3;
+  atNs: u64;
+  take: bool;                   // a take (the button held), not a press
+}
+const PICK_WAITS = 8usize;      // the most that may wait
 
 // A zone Player runs (W151): the first Sim's, or one it prepared for a portal's far world
 pub struct Zone {
@@ -340,6 +352,7 @@ actor Player {
   watchLast: u64;                   // when they were last looked at (ns)
   watchPending: bool;               // a difference is being waited on until every file holds still
   watchSince: u64;                  // ... and since when they have all been the same (ns)
+  pickWaits: List[PickWait];        // W773: the mouse's clicks and takes Render has not yet answered, oldest first
   paceTold: u32 = 0u32;             // W683: what Render was last told of the speed button (1) and the keep-moving button (2)
   jumpNs: u64 = 0u64;               // W683: when the jump button went down (0: it is up; 1: it went down where it does nothing)
   runAt: u64 = 0u64;               // PEGASUS_RUN_AT=STEP (W635), a headless run: the person walks and runs from this step; 0: no
@@ -347,6 +360,8 @@ actor Player {
   roomWalked: Vec3 = Vec3(0., 0., 0.);   // the headset's real steps and eye height, as the last ray had them: every MoveIntent carries them
   roomUp: f32 = 0.;
   jumpsRun: bool = false;          // PEGASUS_JUMP's script (a test aid) was started
+  pickNo: u32 = 0u32;              // W773: the last number given to a pointer's ray
+  pickNews: Option[Receiver[ClickAnswer]] = None[Receiver[ClickAnswer]];   // Render's answers
 
   fn init(self: &new, render: Render, loader: Loader, audio: Audio, moves: StateWriter[MoveIntent],
       looks: StateWriter[LookIntent], drawn: StateReader[DrawnFrame], rays: StateReader[HandRay], finished: Sender[i32], mutant: bool, xr: bool,
@@ -395,7 +410,7 @@ actor Player {
       0u64, String(), 0u64,
       false, 0u32, Doorway.shut(), 0u32, false, 0u64, slow, 0u32, 0u32, 0u64,
       false, kbLayout(), -1i32, false, Pen.none(), 0u32, 0u32, false, xs, HandHold(0u64, false, false),
-      false, WatchedFiles(), Dict[String, usize](), 0u64, false, 0u64);
+      false, WatchedFiles(), Dict[String, usize](), 0u64, false, 0u64, List[PickWait].withCapacity(PICK_WAITS));
     let re = libc.getenv("PEGASUS_RUN_AT");
     if (re as usize) != 0usize { self.runAt = argNumber(re); }
   }
@@ -458,7 +473,60 @@ actor Player {
       self.reload(u64.from(Instant.now().nanos()));
     }
     self.watchFile();
+    var answered = true;
+    while answered {
+      var got = None[ClickAnswer];
+      match &uni pickNews {
+        case var &uni Some(r) { got = r.tryRecv(); }
+        else {}
+      }
+      match got {
+        case let Some(a) { self.picked(a); }
+        case is None[ClickAnswer] { answered = false; }
+      }
+    }
   }
+
+  // W773: a click or a take along the ray, which waits for Render's pick to say what is seen on it
+  fn askPick(self: &uni, from: Vec3, along: Vec3, atNs: u64, take: bool) u32 {
+    if pickWaits.len() >= PICK_WAITS {
+      print <- "pick: 8 clicks wait: this one is dropped\n";
+      return 0u32;
+    }
+    pickNo = pickNo + 1u32;
+    pickWaits.push(PickWait(pickNo, current, from, along, atNs, take));
+    render.pickRay(pickNo, current, from, along);
+    pickNo
+  }
+
+  // W773: a menu or sheet opened, or a crossing began: nothing waiting is acted on
+  fn dropPicks(self: &uni) {
+    pickWaits.clear();
+    hand.asked = 0u32;
+  }
+
+  // W773: Render's answer to the ray `a.number`. The press or take is made along the ray kept under that number
+  fn picked(self: &uni, a: ClickAnswer) {
+    var k = 0usize;
+    while k < pickWaits.len() && pickWaits[k].number != a.number { k = k + 1usize; }
+    if k >= pickWaits.len() { return; }
+    let w = pickWaits[k];
+    var n = 0usize;
+    while n <= k { _ = pickWaits.remove(0usize); n = n + 1usize; }      // (one asked before it and never answered is gone)
+    if w.zone != current || a.zone != current || sheet.up || chrome.open { return; }
+    let seen = Some[PickedPart](PickedPart(a.part, a.distance));
+    if w.take {
+      if hand.asked != w.number { return; }      // the button came up before the answer
+      hand.asked = 0u32;
+      hand.grabbed = true;
+      match &sim { case let Some(s) { s.takePart(w.from, w.along, w.atNs, true, seen); } case is None[Sim] {} }
+    } else if a.part != NO_PART {
+      self.press(w.from, w.along, w.atNs, 0., seen);
+    }
+  }
+
+  // Render -> Player (W773): where its answers to `pickRay` come
+  pub async fn pickReplies(self, from: Receiver[ClickAnswer]) { pickNews = Some[Receiver[ClickAnswer]](from); }
 
   fn setBadge(self: &uni, badge: String, guest: bool, line: String) {
     if chrome.badge.view() == badge.view() { return; }
@@ -2104,6 +2172,17 @@ actor Player {
     let c = w.view();
     if c == "wait" { xsim.due = now + simNumber(rest.view()) * ms; }
     else if c == "menu" { xsim.menuEnd = now + 150u64 * ms; xsim.due = now + 700u64 * ms; }
+    else if c == "leftaim" {                // W773: the left hand's own aim, `at X Y Z` in hundredths as `aim at`
+      let kind = simWord(rest.view());
+      xsim.leftAim = kind.view() == "at";
+      if xsim.leftAim {
+        let xr1 = simRest(rest.view());
+        let yr = simRest(xr1.view());
+        let zr = simRest(yr.view());
+        xsim.leftAimAt = Vec3(simCm(xr1.view()), simCm(yr.view()), simCm(zr.view()));
+      } else if kind.view() != "away" { self.simFail(line.view()); }
+      xsim.due = now + 200u64 * ms;
+    }
     else if c == "aim" {
       xsim.target = rest.clone();
       xsim.due = now + 200u64 * ms;
@@ -2401,12 +2480,13 @@ actor Player {
       leftAt = d.eye + look * xsim.poseAt[0usize];
       leftGrip = handleGripOf(handleAimFrom(leftAt, aim), aim);
     }
-    render.simHand(from, turned, handleGripOf(from, turned), leftGrip);
     let q = Quat.fromVectors(Vec3(0., 0., -1.), along);
+    // W773 (`leftaim`): the left hand's own aim, from where it is held; without one it aims as the right does
+    let lq = if xsim.leftAim { Quat.fromVectors(Vec3(0., 0., -1.), (xsim.leftAimAt - leftAt).normalize()) } else { q };
     var lh = HeadsetHand.none();
     lh.active = true;
-    lh.aim = HeadsetPose(true, from, q);
-    lh.grip = HeadsetPose(true, leftAt, q);
+    lh.aim = HeadsetPose(true, if xsim.leftAim { leftAt } else { from }, lq);
+    lh.grip = HeadsetPose(true, leftAt, lq);
     var rh = HeadsetHand.none();
     rh.active = true;
     rh.aim = HeadsetPose(true, from, q);
@@ -2414,6 +2494,7 @@ actor Player {
     let mask = xsim.mask;
     xsim.mask = 0u32;
     var ray = handsRay(&[lh, rh], mask, &[xsim.leftHeld, xsim.held], Quat(0., 0., 0., 1.), Vec3(0., 0., 0.), &uni xsim.counts);
+    render.simHand(from, turned, handleGripOf(from, turned), leftGrip, HeadsetPose(xsim.leftAim, leftAt, lq), xsim.counts.pointing);
     ray.atNs = now;
     // W678: the sticks walk and turn by the function the headset's steer calls (walkstick.cone); the head is Player's own yaw
     let dt: f32 = if xsim.steppedNs == 0u64 { 0. } else { f32.from(f64.from(now - xsim.steppedNs) * 1.0e-9) };
@@ -2431,6 +2512,11 @@ actor Player {
     let seen = rays.newest();     // the real steps are Render's to count, a script's as a headset's (`realstep`)
     ray.walked = seen.walked;
     ray.headUp = seen.headUp;
+    // (and what Render's pick saw each ray meet, W773)
+    ray.met = seen.met;
+    ray.metAt = seen.metAt;
+    ray.rightMet = seen.rightMet;
+    ray.rightMetAt = seen.rightMetAt;
     ray
   }
 
@@ -2456,6 +2542,7 @@ actor Player {
   // W479: a crossing begins: the marker goes off and Building goes back to Using, so neither follows the person into another world
   // (PEGASUS_MUTANT=marker-stays and build-follows keep them)
   fn crossingBegins(self: &uni) {
+    self.dropPicks();      // W773: a click or take waiting was for the world left
     if !penAfterEvent(pen.on, false, true, mutantIs("marker-stays")) { self.penOff("crossing"); }
     let after = modeAfterCrossing(inputMap.currentMode(), MODE_USING, mutantIs("build-follows"));
     if after != inputMap.currentMode() {
@@ -2566,6 +2653,7 @@ actor Player {
       if i.stripButton != STRIP_NONE { self.stripPress(i.stripButton, u64.from(Instant.now().nanos())); }
     }
     self.drainNews();
+    if sheet.up || chrome.open { self.dropPicks(); }
     // W320: while the sheet is up the world is told nothing. PEGASUS_MUTANT=sheet-lets-world-in
     if sheet.up && !mutantIs("sheet-lets-world-in") {
       if heldIn == current && hand.grabbed { match &sim { case let Some(s) { s.letGo(); } case is None[Sim] {} } }
@@ -2667,13 +2755,20 @@ actor Player {
     if t.usePress && !doorHit && !inHand {
       let d = drawn.newest();
       let along = aimedAlong(d.yaw, d.pitch, g.aimOn, g.aimX, g.aimY);
-      if anyFrame || d.zone == current { self.press(d.eye, along, d.displayNs); }
+      // (W773: in a window the press waits for Render's pick along this ray; with no window Sim picks by boxes)
+      if anyFrame || d.zone == current {
+        if inWindow { _ = self.askPick(d.eye, along, d.displayNs, false); }
+        else { self.press(d.eye, along, d.displayNs, 0., None[PickedPart]); }
+      }
     }
     // In the headset: the trigger's pulls Render counted since the last look become presses along the controller's ray
     // (the ray is the one Render drew, the same pointer action as a mouse press; on the desktop the count stays 0)
     if pulled {
       seenPulls = ray.pulls;
-      if !aimed && !doorHit && ray.valid && (anyFrame || ray.zone == current) { self.press(ray.from, ray.along, ray.atNs, XR_BEAM_MAX); }
+      // (W773: the part the beam shows, at its distance; a beam that meets no part presses nothing)
+      if !aimed && !doorHit && ray.valid && (anyFrame || ray.zone == current) && ray.met != NO_PART {
+        self.press(ray.from, ray.along, ray.atNs, XR_PRESS_REACH, Some[PickedPart](PickedPart(ray.met, ray.metAt)));
+      }
     }
     // the pointer on a portal card (W198): the headset's controller ray, or the desktop's look; the button or trigger down (a press that
     // went down and up between two looks counts too). A look off the zone's own frame only records the button, whether or not the zone's
@@ -2684,10 +2779,12 @@ actor Player {
       // W443: the right grip (bit 8) takes the part under the beam and carries it at that distance; letting go writes it; the left Y (bit 1) undoes
       // (the right B, A and stick click are the marker's, the trigger the press's)
       let grip = ray.valid && (ray.buttons & 256u32) != 0u32;
-      // what is held follows the right hand's line, even while the left one points
-      let right = inHand && ray.rightValid;
+      // the grip is the right hand's: it takes along that hand's line, the part the line shows, and what is held follows it,
+      // even while the left one points
+      let right = ray.rightValid;
+      let seen = if right { PickedPart(ray.rightMet, ray.rightMetAt) } else { PickedPart(ray.met, ray.metAt) };
       self.handStep(if right { ray.rightFrom } else { ray.from }, if right { ray.rightAlong } else { ray.along }, ray.atNs, nowNs, grip,
-        (ray.buttons & 2u32) != 0u32, ray.zone == current, 0u64, push);
+        (ray.buttons & 2u32) != 0u32, ray.zone == current, 0u64, push, Some[PickedPart](seen));
       if click.offFrame(ray.zone, current, down, nowNs, anyFrame) {}
       else if cards.len() > 0usize {
         if ray.valid { self.cardLook(ray.from, ray.along, down, nowNs, ray.line); }
@@ -2697,7 +2794,7 @@ actor Player {
       let d = drawn.newest();
       let down = g.down || g.pressed;
       let zBits = deviceLevelBit("key.ctrl") | deviceLevelBit("key.z");
-      self.handStep(d.eye, aimedAlong(d.yaw, d.pitch, g.aimOn, g.aimX, g.aimY), d.displayNs, nowNs, down, (g.levels & zBits) == zBits, d.zone == current, HOLD_TAKE_NS);
+      self.handStep(d.eye, aimedAlong(d.yaw, d.pitch, g.aimOn, g.aimX, g.aimY), d.displayNs, nowNs, down, (g.levels & zBits) == zBits, d.zone == current, HOLD_TAKE_NS, 0., None[PickedPart]);
       if click.offFrame(d.zone, current, down, nowNs, anyFrame) {}
       else if cards.len() > 0usize {
         let along = aimedAlong(d.yaw, d.pitch, g.aimOn, g.aimX, g.aimY);
@@ -2856,7 +2953,7 @@ actor Player {
             case is None[Sim] {}
           }
         } else {
-          self.press(Vec3(plan[planned].x, PRESS_FROM_HEIGHT, plan[planned].z), Vec3(0., -1., 0.), d.displayNs);
+          self.press(Vec3(plan[planned].x, PRESS_FROM_HEIGHT, plan[planned].z), Vec3(0., -1., 0.), d.displayNs, 0., None[PickedPart]);
         }
         planned = planned + 1usize;
       }
@@ -2878,7 +2975,7 @@ actor Player {
       if walks && !pressed && plan.len() == 0usize && d.step >= PRESS_AT {
         pressed = true;
         let along = (BOX_A_CENTRE - d.eye).normalize();
-        self.press(d.eye, along, d.displayNs);
+        self.press(d.eye, along, d.displayNs, 0., None[PickedPart]);
       }
     }
     var e = ended;
@@ -3415,7 +3512,8 @@ actor Player {
   // The headset's hand (grip on the right controller: no wait; the left Y undoes) comes here too, with holdNs 0. Outside
   // Build the headset's grip drags nothing: it takes hold, in the simulation, of a part that can be grabbed, and writes nothing
   // `push` is the right stick while a part is held, -1 to 1: away from the hand (up) or toward it, 1 m a second
-  fn handStep(self: &uni, eye: Vec3, along: Vec3, atNs: u64, nowNs: u64, down: bool, undo: bool, here: bool, holdNs: u64, push: f32 = 0.) {
+  // `seen` is what the headset's grip line was seen to meet; None for the mouse, whose take asks Render's pick first (W773)
+  fn handStep(self: &uni, eye: Vec3, along: Vec3, atNs: u64, nowNs: u64, down: bool, undo: bool, here: bool, holdNs: u64, push: f32, seen: Option[PickedPart]) {
     var dt: f32 = if hand.carryNs == 0u64 { 0. } else { f32.from(f64.from(nowNs - hand.carryNs) * 1.0e-9) };
     if dt > 0.1 { dt = 0.1; }
     hand.carryNs = nowNs;
@@ -3432,24 +3530,35 @@ actor Player {
       if hand.grabbed { match &sim { case let Some(s) { s.putPart(); } case is None[Sim] {} } }
       hand.grabbed = false;
       hand.downNs = 0u64;
+      hand.asked = 0u32;      // a take's answer still to come takes nothing
       return;
     }
     if hand.downNs == 0u64 { hand.downNs = nowNs; }
     if !here { return; }
     if hand.grabbed {
       match &sim { case let Some(s) { s.carryPart(eye, along, push * dt); } case is None[Sim] {} }
-    } else if nowNs - hand.downNs >= holdNs {
-      hand.grabbed = true;
+    } else if nowNs - hand.downNs >= holdNs && hand.asked == 0u32 {
       let drag = holdNs != 0u64 || inputMap.currentMode() == MODE_BUILDING;
-      match &sim { case let Some(s) { s.takePart(eye, along, atNs, drag); } case is None[Sim] {} }
+      // (W773: the mouse in a window asks what is under the pointer and takes when the answer comes)
+      if holdNs != 0u64 && inWindow { hand.asked = self.askPick(eye, along, atNs, true); return; }
+      hand.grabbed = true;
+      match &sim { case let Some(s) { s.takePart(eye, along, atNs, drag, seen); } case is None[Sim] {} }
     }
   }
 
-  // 'reach' as Action's: a headset's press goes no farther than its line; the mouse's has no limit (0)
-  fn press(self: &uni, from: Vec3, along: Vec3, atNs: u64, reach: f32 = 0.) {
+  // 'reach' as Action's: how far the press reaches on a part with no `usableWithin:` (10 m for a headset's, 0, no limit, for
+  // the mouse's). 'seen' is the part Render's pick found on the ray (W773) and how far; None: a script's press, which Sim
+  // picks by boxes
+  fn press(self: &uni, from: Vec3, along: Vec3, atNs: u64, reach: f32, seen: Option[PickedPart]) {
     if sheet.up && !mutantIs("sheet-lets-world-in") { return; }
+    var part = NO_PART;
+    var at = 0.f;
+    match seen {
+      case let Some(s) { part = s.part; at = s.distance; }
+      case is None {}
+    }
     match &sim {
-      case let Some(s) { s.act(Action(VERB_PRESS, NO_PART, from, along, atNs, ORIGIN_PERSON, 0xFFFFFFFFu32, reach)); }
+      case let Some(s) { s.act(Action(VERB_PRESS, part, from, along, atNs, ORIGIN_PERSON, 0xFFFFFFFFu32, reach, at)); }
       case is None[Sim] {}
     }
   }
