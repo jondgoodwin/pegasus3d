@@ -75,12 +75,61 @@ fn cmpOp(s: u8) u8 {
   OP_F64_NE
 }
 
+// Stages the number on the stack as the next word of the message being sent
+fn emitSendArg(lw: &uni Lowering) {
+  let sig = sendArgSignature(&uni lw.cw.code.types);
+  let n = lw.imp(NS_HOST, HOST_SEND_ARG, sig);
+  lw.cw.opU(OP_IMPORT, n);
+}
+
+// A value a host takes as a number: a truth as 1 or 0, a part as its slot, `None` as -1
+fn emitNumber(lw: &uni Lowering, w: &Understood, e: &FnExpr) {
+  if e.op == SX_FORMULA { lw.calc(&w.formulas[usize.from(e.index)]); return; }     // a formula gives numbers already
+  if e.op == SX_PART { lw.cw.f64Const(f64.from(u64.from(e.index))); return; }
+  if e.op == SX_NONE { lw.cw.f64Const(-1.); return; }
+  if e.op == SX_IF {
+    emitStep(lw, w, &e.args[0usize]);
+    let none = List[u32]();
+    let bt = lw.cw.code.types.sig(none.view(), &[TY_F64]);
+    lw.cw.opU(OP_IF, bt);
+    emitNumber(lw, w, &e.args[1usize]);
+    lw.cw.op(OP_ELSE);
+    emitNumber(lw, w, &e.args[2usize]);
+    lw.cw.op(OP_END);
+    return;
+  }
+  emitStep(lw, w, e);
+  if e.ty == ST_BOOL { lw.cw.op(OP_F64_FROM_BOOL); }
+  // a part becomes its slot, -1 for None
+  if e.ty == ST_PART || e.ty == ST_OPT {
+    lw.cw.op(OP_I64_FROM_PART);
+    let l = lw.cw.local(TY_I64);
+    lw.cw.opU(OP_LOCAL_SET, l);
+    lw.cw.f64Const(-1.);
+    lw.cw.opU(OP_LOCAL_GET, l); lw.cw.op(OP_F64_FROM_I64);
+    lw.cw.opU(OP_LOCAL_GET, l); lw.cw.i64Const(i64.from(NONE_SLOT)); lw.cw.op(OP_I64_EQ);
+    lw.cw.opU(OP_SELECT, TY_F64);
+  }
+}
+
 fn emitStep(lw: &uni Lowering, w: &Understood, e: &FnExpr) {
   let op = e.op;
+  if op == SX_FORMULA {
+    lw.calc(&w.formulas[usize.from(e.index)]);
+    if e.ty == ST_BOOL { lw.cw.op(OP_BOOL_FROM_F64); }
+    return;
+  }
   if op == SX_NUM { lw.cw.f64Const(e.num); return; }
   if op == SX_TRUTH { lw.cw.boolConst(e.num != 0.); return; }
   if op == SX_LOCAL { lw.cw.opU(OP_LOCAL_GET, e.index); return; }
   if op == SX_PART { lw.cw.opU(OP_PART_CONST, e.index); return; }
+  if op == SX_ARGPART {
+    lw.cw.i64Const(i64.from(e.index));
+    let sig = argPartSignature(&uni lw.cw.code.types);
+    let n = lw.imp(NS_HOST, HOST_ARG_PART, sig);
+    lw.cw.opU(OP_IMPORT, n);
+    return;
+  }
   if op == SX_LEVEL {
     let n = hostImport(lw, HOST_LEVEL, 6u32);
     lw.cw.opU(OP_IMPORT, n);
@@ -375,8 +424,12 @@ fn emitStep(lw: &uni Lowering, w: &Understood, e: &FnExpr) {
     return;
   }
   if op == SX_CMP {
-    emitStep(lw, w, &e.args[0usize]);
-    emitStep(lw, w, &e.args[1usize]);
+    var side = 0usize;
+    while side < 2usize {                                       // a handler also compares two truths, as numbers
+      emitStep(lw, w, &e.args[side]);
+      if e.args[side].ty == ST_BOOL { lw.cw.op(OP_F64_FROM_BOOL); }
+      side = side + 1usize;
+    }
     lw.cw.op(cmpOp(e.sym));
     return;
   }
@@ -475,7 +528,11 @@ fn emitStmt(lw: &uni Lowering, w: &Understood, s: &FnStmt, ctl: &uni List[u32]) 
   }
   if s.op == SS_BREAK { lw.cw.opU(OP_BR, depthOf(ctl, CTL_EXIT)); return; }
   if s.op == SS_CONTINUE { lw.cw.opU(OP_BR, depthOf(ctl, CTL_PASS)); return; }
-  if s.op == SS_RETURN { emitStep(lw, w, &s.value[0usize]); lw.cw.op(OP_RETURN); return; }
+  if s.op == SS_RETURN {
+    if s.value.len() > 0usize { emitStep(lw, w, &s.value[0usize]); }     // a handler's `return;` gives nothing
+    lw.cw.op(OP_RETURN);
+    return;
+  }
   if s.op == SS_WHILE {
     // block { loop { if !cond break; pass; br 0 } }
     let bt = voidBlock(&uni lw.cw);
@@ -558,6 +615,37 @@ fn emitStmt(lw: &uni Lowering, w: &Understood, s: &FnStmt, ctl: &uni List[u32]) 
     lw.cw.op(OP_END);
     _ = ctl.pop();
     _ = ctl.pop();
+    return;
+  }
+  // a handler's writes and sends: what a run sends is kept with what it sets and dropped with it if the run is stopped
+  if s.op == SS_FIELD || s.op == SS_PLAYER {
+    lw.cw.i64Const(i64.from(s.index));
+    emitNumber(lw, w, &s.value[0usize]);
+    let sig = setFieldSignature(&uni lw.cw.code.types);
+    let n = lw.imp(NS_HOST, if s.op == SS_FIELD { HOST_SET_FIELD } else if s.n == 1u32 { HOST_ADD_PLAYER } else { HOST_SET_PLAYER }, sig);
+    lw.cw.opU(OP_IMPORT, n);
+    return;
+  }
+  if s.op == SS_SEND {
+    // the arguments are staged, then the send itself
+    let at = usize.from(s.index);
+    var a = 0usize;
+    while a < w.sends[at].args.len() {
+      let arg = &w.sends[at].args[a];
+      if arg.ty == ST_POINT {             // three words, one for each coordinate
+        let t3 = point3(&uni lw.cw.code.types);
+        let p = keep(lw, w, arg);
+        var k = 0u32;
+        while k < 3u32 { coord(lw, t3, p, k); emitSendArg(lw); k = k + 1u32; }
+      }
+      else { emitNumber(lw, w, arg); emitSendArg(lw); }
+      a = a + 1usize;
+    }
+    lw.cw.i64Const(i64.from(s.index));
+    emitNumber(lw, w, &w.sends[at].target);
+    let sig = setFieldSignature(&uni lw.cw.code.types);
+    let n = lw.imp(NS_HOST, HOST_SEND, sig);
+    lw.cw.opU(OP_IMPORT, n);
     return;
   }
   // the acts: the part, the field's number for a place field, the point
@@ -752,8 +840,9 @@ fn lowerFixedFns(lw: &uni Lowering, w: &Understood) {
   }
 }
 
-// The step functions, their steppers and the place fields' starting values, after lowerSim's other units
-fn lowerSteps(lw: &uni Lowering, w: &Understood) {
+// The functions that run as the world runs (what a stepper, a `moveTo` or a handler calls), numbered and lowered before
+// lowerSim's other units, which call them
+fn lowerSimFns(lw: &uni Lowering, w: &Understood) {
   let base = u32.from(lw.cw.code.units.len());
   var wanted = List[bool]();
   var f = 0usize;
@@ -768,6 +857,11 @@ fn lowerSteps(lw: &uni Lowering, w: &Understood) {
     if *lowered[f] { _ = lowerFn(lw, w, f, false); }
     f = f + 1usize;
   }
+  lw.within = NO_FN;
+}
+
+// The steppers, the `moveTo`s and the place fields' starting values, after lowerSim's other units
+fn lowerSteps(lw: &uni Lowering, w: &Understood) {
   var ordinal = 0u32;
   var r = 0usize;
   while r < w.steppers.len() {
@@ -787,7 +881,7 @@ fn lowerSteps(lw: &uni Lowering, w: &Understood) {
   }
   // each `moveTo`: a unit () -> place that reads the wanted place as arguments 0 to 2, entry ENTRY_MOVE_TO, a = its part.
   // It reaches no acting import (the verifier's rule for it)
-  f = 0usize;
+  var f = 0usize;
   while f < w.functions.len() {
     if *lw.fnUnits[f] != NO_FN_UNIT && w.names.text(w.functions[f].name) == "moveTo" {
       let t3 = point3(&uni lw.cw.code.types);
