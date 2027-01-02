@@ -179,7 +179,7 @@ $gaugeView = '150,100,0,150,30,-200,40'
 foreach ($c in @(@('changes', '8'), @('stands', '100000'))) {
   $name = $c[0]
   Save "rule-$name\hearth.ddd" "part grate: box(width: 0.4, height: 0.4, depth: 0.4), material: matte(color(0.8, 0.2, 0.2)), at: (-2, 0, -2) {`n  field fire: place = (0.05, 0, 0), mutable: true;`n}`nfn heat(p: part, dt: duration) bool {`n  if now > $($c[1]) { set(p.fire, (1, 0, 0)); }`n  true`n}`non(created, start(stepAnimator(grate, step: heat)));"
-  Save "rule-$name\gauge.ddd" "part gauge: box(width: 0.8, height: 0.8, depth: 0.8), material: matte(color(0.9, 0.9, 0.9)), at: (1.5, 0, -2);`nfn follow(g: part, dt: duration) bool {`n  if hearth.grate.fire.x > 0.5 { set(g.place, (1.5, 1, -2)); }`n  true`n}`non(created, start(stepAnimator(gauge, step: follow)));"
+  Save "rule-$name\gauge.ddd" "part gauge: box(width: 0.8, height: 0.8, depth: 0.8), material: matte(color(0.9, 0.9, 0.9)), at: (1.5, 0, -2);`nfn follow(g: part, dt: duration) bool {`n  if hearth.grate.fire.x > 0.5 m { set(g.place, (1.5, 1, -2)); }`n  true`n}`non(created, start(stepAnimator(gauge, step: follow)));"
   Save "rule-$name\w.ddd" "world w {`n$floor`n$sun`n  import `"hearth`";`n  import `"gauge`";`n$arrive`n}"
 }
 $env:PEGASUS_MESH_HASHES = ''
