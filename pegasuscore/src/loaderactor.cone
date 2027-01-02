@@ -127,11 +127,20 @@ actor Worker {
   stamp: u64;
   /// Which mutants read cache entries without checking the checksum or the stamp; 0 in normal use.
   lax: u32;
+  /// W786: what this worker's cache reads and builds have taken since the Loader last took it.
+  work: StageTimes;
 
   /// Makes a worker with no builder yet.
   fn init(self: &new) {
     let e = libc.getenv("PEGASUS_MESH_HASHES");
-    *self = Self(None[PartBuilder], List[String](), List[String](), (e as usize) != 0usize, Path.from(""), 0u64, cacheLax());
+    *self = Self(None[PartBuilder], List[String](), List[String](), (e as usize) != 0usize, Path.from(""), 0u64, cacheLax(), StageTimes.none());
+  }
+
+  /// Gives what the worker's cache reads and builds have taken since it was last asked, and starts counting again.
+  pub async fn takeWork(self) StageTimes {
+    var out = StageTimes.none();
+    out <-> self.work;
+    out
   }
 
   // A job's slot means a part only in a builder made from a text that numbers it as the reading which gave the job did: a longer
@@ -141,23 +150,32 @@ actor Worker {
   /// messages, `cacheDir` the mesh cache's folder and `stamp` this build's stamp. Worker 0 reports the code the verifier refused, and
   /// only when `whole` says the text is every file's. With `keep` false the builder is made only for that report and the one the worker
   /// has stays.
-  pub async fn open(self, index: usize, file: String, source: WorldSource, cacheDir: String, stamp: u64, whole: bool, keep: bool) {
+  pub async fn open(self, index: usize, file: String, source: WorldSource, cacheDir: String, stamp: u64, whole: bool, keep: bool, opened: Instant) {
     mark(" worker open begins\n", u64.from(index));
     self.cacheDir = Path.from(cacheDir.view());
     self.stamp = stamp;
+    var watch = StageWatch.start();
     var names = Names.standard();
     let vocab = vocabulary(&uni names);
     let reading = source.reading(names, vocab);
     let w = &reading.understood;
+    var out = String();                              // W786: the worker's line, when it is ready
+    out <- "open-time:   beside: worker ", u64.from(index), ": read ", watch.wallUs() / 1000u64, " ms (", watch.busyUs() / 1000u64, " busy)";
+    watch = StageWatch.start();
     match PartBuilder.make(w, toolImports(&w.vocab, &w.names)) {
       case let Ok(made) {
         var bld = made;
+        out <- ", code lowered ", watch.wallUs() / 1000u64, " ms (", watch.busyUs() / 1000u64, " busy)";
+        watch = StageWatch.start();
         var i = 0usize;
         while i < w.order.len() {
           let slot = *w.order[i];
           if w.nodes[slot].kind == Kind.Material { bld.buildPart(slot, Kind.Material); }
           i = i + 1usize;
         }
+        out <- ", materials ", watch.wallUs() / 1000u64, " ms (", watch.busyUs() / 1000u64, " busy), ready ",
+          u64.from((Instant.now() - opened).micros() / 1000i64), " ms after the open\n";
+        printStr(out.view());
         // a unit the verifier refused leaves out the parts that use it; one line each, from the first worker only
         if index == 0usize && whole {
           let refused = bld.refusals();
@@ -283,13 +301,17 @@ actor Worker {
       var cached = plainProducts(Mesh(), Color(0.5, 0.5, 0.5, 1.), Vec3(0., 0., 0.));
       var outcome = 0u32;
       if !cacheDir.isEmpty() {
+        let watch = StageWatch.start();
         outcome = loadEntry(&cacheDir, job.key, CACHE_MATERIAL, stamp, lax, &uni cached);
+        work.add("materials looked up and read from the cache", &watch);
         // (W552: a material that asks for a texture set is built again: the request is never kept in the cache, only the set's key)
         if outcome == LOAD_HIT && cached.material.surface.setKey == 0u64 { return Built(cached, outcome, List[u8](), MeshSkin.none(), List[String]()); }
       }
       match &uni builder {
         case var &uni Some(b) {
+          let watch = StageWatch.start();
           var p = b.buildMaterial(usize.from(job.recipe.slot));
+          work.add("materials made", &watch);
           var told = List[String]();
           let plant = plants[usize.from(job.recipe.slot)].view();
           each note in &p.notes {
@@ -317,7 +339,9 @@ actor Worker {
       // (a step of a growing plant carries the positions it grows from, which an entry doesn't keep: never read, never kept)
       if !cacheDir.isEmpty() && !isGrid && !job.forDrawnStep {
         mark(" mesh cache read begins\n", u64.from(job.recipe.slot));
+        let watch = StageWatch.start();
         outcome = loadEntry(&cacheDir, job.key, CACHE_MESH, stamp, lax, &uni cached);
+        work.add("meshes looked up and read from disk", &watch);
         mark(" mesh cache read ends (1 hit, 2 miss, 3 corrupt, 4 old)\n", u64.from(outcome));
         if outcome == LOAD_HIT {
           if hashes {
@@ -334,7 +358,9 @@ actor Worker {
           b.keepPieces = dumpPolyOn();
           b.setDetailLevel(job.recipe.lod);                  // the key's level of detail (0 for every world part today)
           b.setAges(job.recipe.from, job.recipe.to);         // and its ages (full grown but for a step of a growing plant)
+          let buildWatch = StageWatch.start();
           var p = b.buildPart(usize.from(job.recipe.slot), Kind.Shape);
+          work.add("meshes built", &buildWatch);
           mark(" mesh build ends\n", u64.from(job.recipe.slot));
           // W743: a piece of a plant names the plant, and the Loader says each such line once, however many pieces say it
           var told = List[String]();
@@ -804,6 +830,11 @@ pub actor Loader {
   plantSaid: List[String];
   /// W743: each plant's piece and the key of its mesh, so that the count of parts left out takes a plant as one part.
   pieceKeys: List[PieceKey];
+  /// W786: how long each stage of the world's opening has taken, until the parts are known (opentimes.cone).
+  openTimes: StageTimes;
+  /// When the parts of the world were known, and whether the first mesh sent after that is still to be said.
+  openKnown: Instant;
+  openWaiting: bool;
 
   /// Makes a Loader that reports to `report`. `render` is where built content goes, `expectBuilds` how many keys the world makes (0 if not
   /// known), `retire` and `offByOne` are check switches, `simOnly` makes it a server's Loader that sends the renderer nothing, `web` is
@@ -832,7 +863,7 @@ pub actor Loader {
       WorldSource(List[WorldSourceFile](), false, List[String](), String()), 0u64, WorldSource(List[WorldSourceFile](), false, List[String](), String()), 0u64, List[ContentKey](), has, 0u64, 0u64, 0u64, List[ManifestEntry](), List[bool](), None[BrowserSink], 0u32, false, 0usize, Writer(), lost, false, buildBound(),
       mutantIs("no-build-bound"), List[ContentKey](), 0u64, 0xFFFFFFFFFFFFFFFFu64, leftOutFails, leftOutOnly, 0u64,
       UsedFiles(), 0usize, List[bool](), List[String](), &noTextureSets, List[MeshCount](), TextureSetAsks.make(), SetMaker(web), List[WorldBakeJob](), 0u32, None[BrowserSink], false,
-      None[AudioSink], false, SoundMaker(web), List[ContentKey](), List[String](), List[PieceKey]());
+      None[AudioSink], false, SoundMaker(web), List[ContentKey](), List[String](), List[PieceKey](), StageTimes.none(), Instant.now(), false);
   }
 
   /// Gives the Loader the source of the texture sets that materials name by `surface.setKey` (`noTextureSets` for none) and
@@ -981,6 +1012,8 @@ pub actor Loader {
   pub async fn openWorld(self, asked: String, sim: Sim, role: u32) {
     var world = wholeAddress(asked.view());          // (`file:` is the disk path it means)
     self.opened = Instant.now();
+    openTimes = StageTimes.none();
+    openWaiting = false;
     self.forClient = role == SIM_CLIENT;
     mark(" the world is opened\n", 0u64);
     self.sim = Some[Sim](sim.clone());
@@ -1063,7 +1096,10 @@ pub actor Loader {
       if isUrl(world.view()) { world = one.at.clone(); pendingWorld = world.clone(); }
       // the designs the world uses (W165) and the files it imports, and theirs (W636), by disk or by web
       var source = await fetcher.sourceOf(world.clone(), text, true);
+      openTimes.addTime("reading the files (waited for, no busy time)", u64.from((Instant.now() - opened).micros()), 0u64, 1u32);
+      let pointerWatch = StageWatch.start();
       let pointer = statePointerOf(source.files[0usize].text.view());
+      openTimes.add("reading the main file for its state pointer", &pointerWatch);
       if pointer.bad.len() > 0usize && !mutantIs("run-bad-pointer") {
         // a pointer that cannot be read is said; the world is not run whole in its place (the mutant runs it whole, as W161 did)
         printStr("loader: the world "); printStr(world.view()); printStr(": "); printStr(pointer.bad.view()); printStr(". The world does not open.\n");
@@ -1385,6 +1421,12 @@ pub actor Loader {
 
   /// Takes in the whole world once it is read: the part of it that was not declared early goes to Sim with its rules, derives and looks.
   fn finish(self: &uni, text: String, img: &uni ImageWorld) {
+    // W786: a world in files is read early too, beside the fetching, so those reads are in the first line
+    let soFar = u64.from((Instant.now() - opened).micros());
+    let read = img.times.wallUs();
+    openTimes.addTime("fetching the files, and the early reads", if soFar > read { soFar - read } else { 0u64 }, 0u64, 1u32);
+    openTimes.addAll(&img.times);
+    let finishWatch = StageWatch.start();
     // the keys only the early reading has are still built from its text, if asked for before Sim drops them (W239)
     var e = 0usize;
     while e < earlyKeys.len() {
@@ -1400,7 +1442,7 @@ pub actor Loader {
     // worker 0 reads the whole world to report what the verifier refuses. It keeps that builder only if it has no job: a job
     // handed out before may not be sent yet, and its slot is the earlier text's. The others are opened before their next job
     let idle = !busy[0usize];
-    workers[0usize].open(0usize, pendingWorld.clone(), latest.copy(), String.from(cache.dir.view()), cache.stamp, true, idle);
+    workers[0usize].open(0usize, pendingWorld.clone(), latest.copy(), String.from(cache.dir.view()), cache.stamp, true, idle, opened);
     if idle { has.set(0usize, textGen); }
     var same = !earlyBroken && earlySlots.len() <= img.parts.len();
     var i = 0usize;
@@ -1436,6 +1478,8 @@ pub actor Loader {
     if core.worldRead(READY_RADIUS, keysNamed) { self.checkReady(); }
     if arrival.allIn() { pieces = List[String](); }
     printStr(numberLine("arrival: parts declared at +", self.sinceOpenedMs(), " ms\n").view());
+    openTimes.add("the parts into the catalog, and sending them to Sim", &finishWatch);
+    self.sayOpenTimes();
   }
 
   /// Gives the milliseconds since the world was opened.
@@ -1449,26 +1493,75 @@ pub actor Loader {
     // the check's mutant: the workers are given a world's main file alone, so their builder numbers the parts otherwise
     let firstOnly = source.imports && mutantIs("import-workers-main-only");
     plantSaid = List[String]();
+    let startWatch = StageWatch.start();
     var w = 0usize;
     while w < WORKERS {
       var given = if firstOnly { WorldSource.one(source.files[0usize].name.view(), source.files[0usize].text.view()) } else { source.copy() };
-      workers[w].open(w, pendingWorld.clone(), given, String.from(cache.dir.view()), cache.stamp, true, true);
+      workers[w].open(w, pendingWorld.clone(), given, String.from(cache.dir.view()), cache.stamp, true, true, opened);
       w = w + 1usize;
     }
+    openTimes.add("handing the workers the world", &startWatch);
     let worldName = pendingWorld.clone();          // a copy: self changes while it reads the name
     mark(" world image read begins\n", 0u64);
     // a client's world is made from the rendering alone, as it is shown: its state is read only for what Sim asks
     var none = String();
     var image = self.imageOfText(worldName.view(), &source, if forClient { none.view() } else { state.view() }, stateFile.view());
+    var watch = StageWatch.start();
     if haveRules { self.tellRules(&uni image, worldName.view(), &source, state.view()); }
+    openTimes.add("the rules' sum", &watch);
     latest = source;                               // (kept: what this world was read from)
     mark(" world image read ends, sent to Sim\n", 0u64);
+    watch = StageWatch.start();
     match &sim {
       case let Some(s) { s.world(image); }
       case is None[Sim] {}
     }
+    openTimes.add("sending the parts to Sim", &watch);
     if core.worldRead(READY_RADIUS, keysNamed) { self.checkReady(); }
     printStr(numberLine("arrival: parts declared at +", self.sinceOpenedMs(), " ms\n").view());
+    self.sayOpenTimes();
+  }
+
+  // W786: the stages' lines, once the parts are known
+  fn sayOpenTimes(self: &uni) {
+    openKnown = Instant.now();
+    openWaiting = true;
+    printStr(openTimeLines(pendingWorld.view(), &openTimes, u64.from((openKnown - opened).micros())).view());
+  }
+
+  // W786: the first mesh of the world sent to the display: how long after the parts were known (the Sim's ask, a free worker,
+  // the cache read or the build), and the display told, to end the timing at its first picture
+  fn sayFirstSent(self: &uni) {
+    openWaiting = false;
+    let now = Instant.now();
+    var out = String();
+    openWaitLine(&uni out, "first mesh asked for, read and sent", u64.from((now - openKnown).micros()));
+    printStr(out.view());
+    if !simOnly { render.openTimes(u64.from(opened.nanos()), u64.from(now.nanos())); }
+  }
+
+  // W786: what the workers did beside the Loader's own stages, taken from each once every key has landed
+  /// Prints what each stage of the workers' work took, all three together.
+  pub async fn sayWork(self) {
+    var all = StageTimes.none();
+    var w = 0usize;
+    while w < WORKERS {
+      let worker = workers[w].clone();
+      var one = await worker.takeWork();
+      all.addAll(&one);
+      w = w + 1usize;
+    }
+    var out = String();
+    out <- "open-time: ";
+    out.append(pendingWorld.view());
+    out <- ": beside the Loader, on the ", u64.from(WORKERS), " workers together (not part of the sum above)\n";
+    var i = 0usize;
+    while i < all.stages.len() {
+      let s = &all.stages[i];
+      openTimeLine(&uni out, s.name.view(), s.wallUs, s.busyUs, s.runs);
+      i = i + 1usize;
+    }
+    printStr(out.view());
   }
 
   /// Puts in `image` the sum of the texts its rules are read from and, for a client of a shared world, the rules read with
@@ -1484,10 +1577,14 @@ pub actor Loader {
   /// Reads what a world was read from into a world image, with the state in `state` read against it, and prepares it for Sim.
   fn imageOfText(self: &uni, file: &str, source: &WorldSource, state: &str, stateFile: &str) WorldImage {
     var image = readImageOf(file, source, state);
+    openTimes.addAll(&image.times);
+    let watch = StageWatch.start();
     let previews = previewsOf(file, &image);
     self.tellReads(file, source, &previews, image.problems.len() == 0usize && image.dropped.len() == 0usize);
     let fileNames = source.names();
-    self.imageOf(file, &fileNames, &uni image, 0usize, 0usize, stateFile)
+    let out = self.imageOf(file, &fileNames, &uni image, 0usize, 0usize, stateFile);
+    openTimes.add("the parts into the catalog and Sim's message", &watch);
+    out
   }
 
   // W190 d: a level is the same recipe at lod k, built when Sim asks for the coarsest or the renderer wants one.
@@ -1736,7 +1833,7 @@ pub actor Loader {
               let gen = if early { earlyGen } else { textGen };
               if *has[w] != gen {
                 let source = if early { earlySource.copy() } else { latest.copy() };
-                workers[w].open(w, pendingWorld.clone(), source, String.from(cache.dir.view()), cache.stamp, false, true);
+                workers[w].open(w, pendingWorld.clone(), source, String.from(cache.dir.view()), cache.stamp, false, true, opened);
                 has.set(w, gen);
               }
             }
@@ -1764,7 +1861,7 @@ pub actor Loader {
               let gen = if job.early { earlyGen } else { textGen };
               if *has[w] != gen {
                 let source = if job.early { earlySource.copy() } else { latest.copy() };
-                workers[w].open(w, pendingWorld.clone(), source, String.from(cache.dir.view()), cache.stamp, false, true);
+                workers[w].open(w, pendingWorld.clone(), source, String.from(cache.dir.view()), cache.stamp, false, true, opened);
                 has.set(w, gen);
               }
             }
@@ -2227,6 +2324,7 @@ pub actor Loader {
         }
         self.countMesh(key, &p, isLand || hasGrid);
         mark(" mesh sent to Render for upload\n", 0u64);
+        if openWaiting { self.sayFirstSent(); }
         if !simOnly {
           if (isLand || hasGrid) && p.tiles.len() > 0usize {
             each t in tileContentsOf(key, p) { render.content(t); }
@@ -2256,6 +2354,7 @@ pub actor Loader {
       print <- " ms after the world was opened; mesh cache: "; print <- hits; print <- " hits, "; print <- built; print <- " built, ";
       print <- damaged; print <- " damaged\n";
       self.sayLeftOut();
+      selfactor.sayWork();
     }
     // a refusal after that line, or in a world whose key count is not known (no such line): said when the builds are next done
     if refusals > 0u64 && refusals != saidRefusals && (arrived || expectBuilds == 0u64) && core.inFlight() == 0usize && core.queued() == 0usize {
