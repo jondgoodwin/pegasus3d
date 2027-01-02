@@ -58,11 +58,18 @@ Set-Content "$out\back.drive" (@('wait-log arrival: all parts drawn', 'wait 1000
   'wait-log inhabits zone 1', 'wait 1500', 'key lalt down', 'key left', 'key lalt up', 'wait-log inhabits zone 2', 'wait 1500', 'shot back.bmp',
   'key lalt down', 'key right', 'key lalt up', 'wait-log inhabits zone 3', 'wait 1000'))
 Set-Content "$out\missing.drive" (@('wait-log arrival: all parts drawn', 'wait 1000') + $toPlaces + @('click 640 454', 'key w down', 'wait-log the doorway closes', 'key w up', 'wait 800', 'shot missing.bmp'))
+# W793: a world that is not a scene, typed into the address: the same two faults close its doorway at once
+foreach ($case in @(@('gone-world', 'nothing.ddd'), @('broken-world', 'scenes-broken.ddd'))) {
+  Set-Content "$out\$($case[0]).drive" @('wait-log arrival: all parts drawn', 'wait 1000', 'key ctrl-l', 'wait 500', "type $($w -replace '\\', '/')/$($case[1])", 'wait 300', 'key enter',
+    'wait-log a doorway opens', 'wait 1500', 'key w down', 'wait-log the doorway closes', 'key w up', 'wait 500')
+}
 $r = Run-Script @(
   @{ Name = 'menu'; World = $isle; Script = "$out\menu.drive" },
   @{ Name = 'back'; World = $isle; Script = "$out\back.drive" },
   @{ Name = 'missing'; World = $isle; Script = "$out\missing.drive" },
-  @{ Name = 'broken'; World = $isle; Script = "$out\broken.drive" })
+  @{ Name = 'broken'; World = $isle; Script = "$out\broken.drive" },
+  @{ Name = 'gone-world'; World = $isle; Script = "$out\gone-world.drive" },
+  @{ Name = 'broken-world'; World = $isle; Script = "$out\broken-world.drive" })
 $l = @(Get-Content $r['menu'].Log)
 Check 'menu: Space was crossed to through a doorway' (($l -match 'a doorway opens to .*scenes\.ddd#space') -and ($l -match 'through the doorway') -and ($l -match "lists 2 places: 'The hatch'"))
 Check 'menu: its other waypoint is jumped to' ([bool]($l -match "the person arrives at 'dock'"))
@@ -76,7 +83,13 @@ $l = @(Get-Content $r['missing'].Log)
 Check 'a scene with no file: the doorway closes and the person stays' (($l -match 'the doorway closes: the world could not be reached') -and -not ($l -match 'inhabits zone'))
 Check '... and it is said on the screen' ([bool]($l -match 'browser: toast: Could not open gone'))
 $l = @(Get-Content $r['broken'].Log)
-Check 'a scene a mistake stops: told at its line, the doorway closes and the person stays' (($l -match 'scenes-broken\.ddd:1:1: ') -and ($l -match 'the doorway closes') -and -not ($l -match 'inhabits zone'))
+# (W793: "could not be reached" is the doorway closed because the world is known not to open, at once; at its limit of 60 s it says
+# "did not become ready in time")
+Check 'a scene a mistake stops: told at its line, the doorway closes at once and the person stays' (($l -match 'scenes-broken\.ddd:1:1: ') -and ($l -match 'the doorway closes: the world could not be reached') -and -not ($l -match 'inhabits zone'))
+foreach ($case in @(@('gone-world', 'a world with no file'), @('broken-world', 'a world a mistake stops'))) {
+  $l = @(Get-Content $r[$case[0]].Log)
+  Check "$($case[1]), not a scene: the doorway closes at once and the person stays" (($l -match 'the doorway closes: the world could not be reached') -and -not ($l -match 'did not become ready') -and -not ($l -match 'inhabits zone'))
+}
 
 # ---- reload: the scene's own file changed reloads the scene in place ----
 Set-Content "$out\reload.drive" @('wait-log the world''s file changed', 'wait-log inhabits zone 1', 'wait 500')
