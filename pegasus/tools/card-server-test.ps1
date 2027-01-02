@@ -79,8 +79,8 @@ try {
   # not there), then eight crossings, four of them by a Home card, ending in a Home that works. cardsa is rewritten as this run's hub: card 0
   # a local world (cardsd), card 1 the server's world, card 2 a world that is not there. (The server world's Home card leads to cardsa.)
   # PEGASUS_MUTANT=zone-starts-spent never gets a start back after the session's first three: the same run must then fail.
-  # (--cross-back-at never fires; it gives each later zone 900 steps, 15 s, in place of 300: the card to the missing world must reach
-  # the 10 s crossing limit before that world's zone, which never gets a world to hold at, ends the headless run.)
+  # (--cross-back-at never fires; it gives each later zone 900 steps, 15 s, in place of 300. W793: the card to the missing world is
+  # cancelled as soon as its Loader refuses it, so its zone, which never gets a world to hold at, is retired before it can end the run.)
   $m =(Get-Content (Join-Path $fixtures 'cardshub.ddd') -Raw) -replace '(?m)^world cardshub\b', 'world cardsa' -replace 'to: cardsb, as: card, title: "Desert"', 'to: cardsd, as: card, title: "Desert"' `
     -replace 'to: "https://localhost:@PORT@/cardsb.ddd"', 'to: cardsserver' -replace 'to: cardsb, as: card, title: "Far card"', 'to: nowhere, as: card, title: "Nowhere"' -replace 'at: \(0, 0.97, -4.5\)', 'at: (0, 1.15, -1.0)'   # the card's middle stays at 1.3: a Guide 1 box stands on its origin
   Set-Content (Join-Path $dir 'cardsa.ddd') $m -NoNewline
