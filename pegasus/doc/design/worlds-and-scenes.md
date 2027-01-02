@@ -58,7 +58,7 @@ Inherits: [Strangers' worlds](strangers-worlds.md) (the world is the unit of iso
 ### World state and the world's owner
 
 - State that spans scenes, or must outlive them, is world-wide state, distinct from scene state. The person's possessions in a world travel from scene to scene and are world-wide state.
-- A world has an owner beside its scene Sims. What it holds, where it runs and who starts it are open (see Open). Until worlds have more than one scene, Player starts a scene's Sim and asks the Loader to open the world for it; that job moves to the world's owner after ([Sim](../actors/sim.md)).
+- A world has an owner beside its scene Sims. What it holds, where it runs and who starts it are open (see Open). As built, Player starts a scene's Sim and asks the Loader to open it, for each scene of a world as for a world (W791); that job is to move to the world's owner once there is one ([Sim](../actors/sim.md)).
 
 ### A world's state and its rendering
 

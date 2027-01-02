@@ -148,7 +148,7 @@ could have gone the other way.
 | [Strangers' worlds](strangers-worlds.md) | One world cannot affect another, or the browser | a limit of work per rule run; all worlds share one process and one pool |
 | [Isolation and ownership](isolation.md) | The means of isolation is chosen per structure | actors own their data; the ownership table is unchecked |
 | [Local and connected](local-and-connected.md) | The server owns a shared world's truth; a world alone runs whole on one machine | built; no riding a platform, no takeover, connection not encrypted |
-| [Worlds and scenes](worlds-and-scenes.md) | A world is scenes, each closed and simulated alone, with world-wide state apart | portals between worlds built; one scene a world |
+| [Worlds and scenes](worlds-and-scenes.md) | A world is scenes, each closed and simulated alone, with world-wide state apart | portals between worlds built; a world may name other places as its scenes, one held at a time; no world-wide state |
 | [The person](person.md) | Player acts for the human; the avatar is the world's part and the person's choice | sign-in built; no chosen avatar, no grants, no per-world settings |
 | [Actions and triggers](actions-and-triggers.md) | One reactive currency from device to world | named actions and declared messages, not one structure |
 | [Parts and imports](parts-and-imports.md) | Worlds are built of parts, their own and imported | imports built; no registry or published part |
