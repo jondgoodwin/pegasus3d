@@ -5,10 +5,11 @@
 // on if that is taken); if it cannot be renamed it is left alone and this run writes to a file named by its own start
 // time in the same form. Pegasus deletes no log: whoever reads a dated one deletes it. The path in use is left in
 // PEGASUS_XR_LOG, so that any actor's `xrLog` adds a line to it (Render's frames, Sim's picks) without being
-// handed it. Each line starts with the time in seconds on time.Instant's clock (the clock of the "arrival:" lines). It
-// holds every session state change; while the session is FOCUSED, every tenth frame and every frame that differs, the
-// input's state (were the actions synced, each hand's interaction profile, active, aim pose valid, trigger); every
-// trigger pull (crossing XR_TRIGGER_UP upward) with its aim pose, its ray in the world and what the beam meets; and
+// handed it; a thread of its own writes the file, never the caller (pegasuscore\src\xrlog.cone). Each line starts with the
+// time in seconds on time.Instant's clock (the clock of the "arrival:" lines). It holds every session state change; while
+// the session is FOCUSED, the input's state (were the actions synced, each hand's interaction profile, active, aim pose
+// valid, trigger) and the hands', when something on or off changes and otherwise every XR_LOG_EVERY frames; every trigger
+// pull (crossing XR_TRIGGER_UP upward) with its aim pose, its ray in the world and what the beam meets; and
 // Sim's pick for each press (the part's name, or nothing). Every 90 focused pictures it also holds a `times` line:
 // where each picture's time went, stage by stage on the processor and the card, with the periods missed, how busy the
 // machine was and where the person stood (frametimes.cone says what each stage is).
@@ -21,7 +22,9 @@
 // presses the part its own hand's beam shows; a beam that meets no part presses nothing.
 
 const XR_LOG_FILE = "pegasus-xr.log";
-const XR_LOG_EVERY = 10u64;                   // the focused input's state is logged every this many frames (and on change)
+const XR_LOG_EVERY = 90u64;                   // the focused input's state is logged every this many frames (and when something on or off changes)
+const XR_GRIP_DOWN: f32 = 0.5;                  // for the log, a grip past this is pressed (what Render takes as pressed),
+const XR_GRIP_UP: f32 = 0.4;                    // and under this it is let go
 const BEAM_HALF: f32 = 0.004;                // the beam's half width near the hand, in metres,
 const BEAM_SPREAD: f32 = 0.0015;             // and its whole width at the far end at least this much a metre of length,
 const DOT_ACROSS: f32 = 0.02;                // the dot where it ends is this wide,
@@ -177,6 +180,141 @@ fn checkXrLog(mutant: bool) bool {
   }
   if failed.view().len() == 0usize { return true; }
   print <- "pegasus: FAILED: xr log kept:"; printStr(failed.view()); print <- "\n";
+  false
+}
+
+// ---- The driven checks of the log's lines and its writer (`pegasus --checks`, W788) ----
+
+fn textHas(text: &str, part: &str) bool {
+  match text.find(part) {
+    case is Some[usize] { return true; }
+    else {}
+  }
+  false
+}
+
+// How many of `lines` hold `part`
+fn countHolding(lines: &List[String], part: &str) u64 {
+  var n = 0u64;
+  each l in &*lines { if textHas(l.view(), part) { n = n + 1u64; } }
+  n
+}
+
+// Runs the focused frames from `first` to `last` with a stick that moves every frame, adding the lines they write to `lines`
+fn logFrames(h: &uni XrHands, input: &XrInput, first: u64, last: u64, lines: &uni List[String]) {
+  var frame = first;
+  while frame <= last {
+    h.hands[0usize].stickX = f32.from(u32.from(frame % 19u64)) / 20.;
+    h.hands[0usize].trigger = f32.from(u32.from(frame % 7u64)) / 20.;
+    h.stateLines(input, frame, lines);
+    frame = frame + 1u64;
+  }
+}
+
+// A moving stick writes nothing of its own; something on or off writes a line at once
+fn checkXrLogLines() bool {
+  var failed = String();
+  var h = XrHands.make();
+  h.hands[0usize].active = true;
+  h.hands[1usize].active = true;
+  var input = XrInput(true, 0u64, 0u64, String.from("touch"), String.from("touch"), true);
+  var lines = List[String]();
+  logFrames(&uni h, &input, 1u64, 900u64, &uni lines);
+  if countHolding(&lines, ": input ") != 10u64 || countHolding(&lines, ": hands:") != 10u64 { failed <- " stick-moving"; }
+  // frames 901 and 991 are due; between them only a change writes
+  logFrames(&uni h, &input, 901u64, 904u64, &uni lines);
+  var press = List[String]();
+  h.hands[1usize].primary.down = true;
+  logFrames(&uni h, &input, 905u64, 905u64, &uni press);
+  if countHolding(&press, ", A") != 1u64 { failed <- " button-pressed"; }
+  var held = List[String]();
+  logFrames(&uni h, &input, 906u64, 920u64, &uni held);
+  if held.len() != 0usize { failed <- " button-held"; }
+  h.hands[1usize].primary.down = false;
+  logFrames(&uni h, &input, 921u64, 921u64, &uni held);
+  if countHolding(&held, ": input ") != 1u64 { failed <- " button-let-go"; }
+  var grip = List[String]();
+  h.hands[1usize].squeeze = 0.9;
+  logFrames(&uni h, &input, 922u64, 930u64, &uni grip);
+  h.down[1usize] = true;
+  logFrames(&uni h, &input, 931u64, 939u64, &uni grip);
+  if countHolding(&grip, ": input ") != 2u64 { failed <- " grip-or-trigger"; }
+  if failed.view().len() == 0usize { return true; }
+  print <- "pegasus: FAILED: xr log lines:"; printStr(failed.view()); print <- "\n";
+  false
+}
+
+// Says `lines` lines of its own, numbered, on a thread of its own
+struct XrLogSayer {
+  queue: Arc[imm, XrLogQueue];
+  who: u64;
+  lines: u64;
+}
+
+fn xrLogSay(s: XrLogSayer) bool {
+  var i = 0u64;
+  while i < s.lines {
+    var line = String();
+    line <- "who ", s.who, " line ", i, " end";
+    s.queue.say(line.view());
+    i = i + 1u64;
+  }
+  true
+}
+
+fn logText(file: &Path) String {
+  match fs.readFile(file) {
+    case let Ok(got) { return String.from(got.view()); }
+    else {}
+  }
+  String()
+}
+
+// Lines from several threads all arrive, each thread's in order, and what waits is written at the end; a slow file holds
+// up no caller; past the queue's limit lines are dropped and counted
+fn checkXrLogWriter() bool {
+  var failed = String();
+  match fs.tempDir() {
+    case let Ok(scratch) {
+      let folder = scratch.path();
+      let many = folder.join("many.log");
+      let queue = Arc[imm, XrLogQueue](XrLogQueue.start(many.view(), 4096u64, 0u64));
+      var sayers = List[thread.Thread[bool]]();
+      each who in 0u64 ..< 4u64 { sayers.push(thread.start(XrLogSayer(queue, who, 200u64), &xrLogSay)); }
+      while sayers.len() > 0usize { match sayers.pop() { case let Some(s) { _ = s.join(); } else {} } }
+      if !queue.finish(5000u64) { failed <- " not-written-at-the-end"; }
+      let text = logText(&many);
+      each who in 0u64 ..< 4u64 {
+        var at = 0usize;
+        var i = 0u64;
+        while i < 200u64 {
+          var want = String();
+          want <- " who ", who, " line ", i, " end\n";
+          match (&text.view()[at..<text.view().len()]).find(want.view()) {
+            case let Some(n) { at = at + n + want.view().len(); }
+            case is None[usize] { failed <- " lost-or-out-of-order"; i = 200u64; }
+          }
+          i = i + 1u64;
+        }
+      }
+      let slowFile = folder.join("slow.log");
+      let slow = XrLogQueue.start(slowFile.view(), 4096u64, 300u64);
+      let began = u64.from(Instant.now().nanos());
+      each i in 0u64 ..< 50u64 { slow.say("slow"); }
+      if u64.from(Instant.now().nanos()) - began >= 100000000u64 { failed <- " caller-held-up"; }
+      if slow.finish(10u64) { failed <- " end-not-bounded"; }
+      if !slow.finish(5000u64) { failed <- " slow-not-written"; }
+      let fullFile = folder.join("full.log");
+      let full = XrLogQueue.start(fullFile.view(), 4u64, 100u64);
+      each i in 0u64 ..< 100u64 { full.say("full"); }
+      _ = full.finish(5000u64);
+      let kept = logText(&fullFile);
+      if !textHas(kept.view(), " lines dropped, the writer fell behind\n") { failed <- " drops-not-said"; }
+    }
+    else { failed <- " no-scratch-folder"; }
+  }
+  if failed.view().len() == 0usize { return true; }
+  print <- "pegasus: FAILED: xr log writer:"; printStr(failed.view()); print <- "\n";
   false
 }
 
@@ -494,6 +632,16 @@ struct XrArt {
   }
 }
 
+// What the headset says of the input, as the log writes it
+struct XrInput {
+  attached: bool;
+  syncFailures: u64;
+  syncs: u64;
+  leftProfile: String;
+  rightProfile: String;
+  handTracked: bool;
+}
+
 // Render's controllers between frames (--xr): the hands as the head pose's read found them, each beam's length and what
 // it meets, the triggers' state, and what the log last said
 struct XrHands {
@@ -508,11 +656,11 @@ struct XrHands {
   pinchDriven: Array[bool, 2];     // this frame the hand is a pointer by its pinch, so XR_PINCH_DOWN and XR_PINCH_UP are its thresholds
   art: XrArt;
   state: i32;                      // the session state last logged
-  said: String;                    // the input's state as last logged (a frame that differs is logged)
+  saidKey: String;                 // what is on or off in the input, as last logged (a change is logged)
   focusedFrames: u64;
   views: Array[HandView, 2];       // the tracked hands of this frame (none is tracked while a controller is held)
   handsUsed: bool;                 // this frame the hands, not the controllers, are the pointers
-  handsSaid: String;               // the hands' state as last logged
+  handsSaidKey: String;            // what is on or off in the hands' state, as last logged
   pointerSaid: String;             // the pointer kind (and the profiles) as last logged: a change is logged
   simple: Array[bool, 2];          // this frame, each hand's controller profile is khr/simple_controller (the runtime's stand-in while hands are tracked)
   selected: Array[bool, 2];        // this frame, a simple_controller's select was down on that hand (alongside a pinch: still one press)
@@ -548,6 +696,8 @@ struct XrHands {
   rayAlong: Array[Vec3, 2] = [Vec3(0., 0., -1.), Vec3(0., 0., -1.)];
   met: Array[u32, 2] = [NO_PART, NO_PART];
   metAt: Array[f32, 2] = [0., 0.];
+  gripDown: Array[bool, 2] = [false, false];   // the grip is past XR_GRIP_DOWN, for the log
+  failuresWas: u64 = 0u64;                    // the input's sync failures at the last focused frame
 
   fn make() XrHands {
     XrHands([HeadsetHand.none(), HeadsetHand.none()], [SCENE_FAR, SCENE_FAR], [NO_PART, NO_PART], [false, false], [false, false],
@@ -897,18 +1047,30 @@ struct XrHands {
     t
   }
 
-  // The log's lines for this frame: while the session is focused, the input's state every XR_LOG_EVERY frames and when
-  // it differs; and each pull, with its ray in the world from 'base' (the session's changes are logged as they are polled)
-  fn log(self: &uni, headset: &Headset, frame: u64, base: Vec3) {
-    if headset.sessionState != openxr.SESSION_STATE_FOCUSED { return; }
+  // The lines of the input's state and the hands' for one focused frame, added to `lines`. Each is written when something
+  // that is on or off has changed (attached, a sync failing, profile, active, a pose valid, a button or stick click, a trigger
+  // or grip pressed or let go, a hand tracked) and otherwise every XR_LOG_EVERY frames. A stick's, trigger's, squeeze's or
+  // pinch's changing number writes nothing; the numbers are in the lines that are written (checkXrLogLines)
+  fn stateLines(self: &uni, input: &XrInput, frame: u64, lines: &uni List[String]) {
     focusedFrames = focusedFrames + 1u64;
+    let due = focusedFrames % XR_LOG_EVERY == 1u64;
+    let failing = input.syncFailures != failuresWas;
+    failuresWas = input.syncFailures;
+    var key = String();
+    key <- if input.attached { "a" } else { "-" }, if failing { "f" } else { "-" };
     var now = String();
-    now <- "input ", if headset.hasInput() { "attached" } else { "NOT attached" }, ", sync failures ", headset.inputSyncFailures();
+    now <- "input ", if input.attached { "attached" } else { "NOT attached" }, ", sync failures ", input.syncFailures;
     var h = 0usize;
     while h < 2usize {
       let hd = hands[h];
+      let profile = if h == 0usize { input.leftProfile.view() } else { input.rightProfile.view() };
+      let squeeze = if hd.active { hd.squeeze } else { 0. };
+      if !gripDown[h] && squeeze > XR_GRIP_DOWN { gripDown[h] = true; }
+      else if gripDown[h] && squeeze < XR_GRIP_UP { gripDown[h] = false; }
+      key <- "|", profile, if hd.active { "a" } else { "-" }, if hd.aim.valid { "v" } else { "-" }, if hd.grip.valid { "g" } else { "-" },
+        if down[h] { "t" } else { "-" }, if gripDown[h] { "s" } else { "-" }, if hd.stickClick.down { "c" } else { "-" },
+        if hd.primary.down { "1" } else { "-" }, if hd.secondary.down { "2" } else { "-" }, if hd.menu.down { "m" } else { "-" };
       now <- "; ", if h == 0usize { "left " } else { "right " };
-      let profile = headset.profileName(h);
       now <- if profile.len() == 0usize { "no profile" } else { profile };
       now <- if hd.active { ", active" } else { ", inactive" }, ", aim ", if hd.aim.valid { "valid" } else { "not valid" },
         ", grip ", if hd.grip.valid { "valid" } else { "not valid" }, ", trigger ", format.fixed(f64.from(hd.trigger), 1),
@@ -918,20 +1080,38 @@ struct XrHands {
         if hd.secondary.down { if h == 0usize { ", Y" } else { ", B" } } else { "" }, if hd.menu.down { ", menu" } else { "" };
       h = h + 1usize;
     }
-    // (the synced count changes every frame: it is written, not compared)
-    if focusedFrames % XR_LOG_EVERY == 1u64 || now != said {
+    if due || key != saidKey {
       var line = String();
-      line <- "frame ", frame, ": ", now.view(), "; synced ", headset.inputSyncs();
-      xrLog(line.view());
-      said = now;
+      line <- "frame ", frame, ": ", now.view(), "; synced ", input.syncs;
+      lines.push(line);
+      saidKey = key;
     }
-    let handsNow = self.handsText(headset.handTracked);
-    if focusedFrames % XR_LOG_EVERY == 1u64 || handsNow != handsSaid {
+    var handsKey = String();
+    handsKey <- if input.handTracked { "t" } else { "-" }, if handsUsed { "h" } else { "-" };
+    h = 0usize;
+    while h < 2usize {
+      let v = views[h];
+      handsKey <- "|", if v.tracked { "t" } else { "-" }, if v.valid > 0u32 { "j" } else { "-" }, if v.aimOk { "v" } else { "-" },
+        if v.strength >= 0. { "s" } else if v.distance >= 0. { "f" } else { "-" }, if pinchDriven[h] && down[h] { "p" } else { "-" };
+      h = h + 1usize;
+    }
+    if due || handsKey != handsSaidKey {
       var line = String();
-      line <- "frame ", frame, ": ", handsNow.view();
-      xrLog(line.view());
-      handsSaid = handsNow;
+      line <- "frame ", frame, ": ", self.handsText(input.handTracked).view();
+      lines.push(line);
+      handsSaidKey = handsKey;
     }
+  }
+
+  // The log's lines for this frame: while the session is focused, the input's state (`stateLines`) and the hands',
+  // the eyes' times and the pointer; and each pull, with its ray in the world from 'base' (the session's changes are logged as they are polled)
+  fn log(self: &uni, headset: &Headset, frame: u64, base: Vec3) {
+    if headset.sessionState != openxr.SESSION_STATE_FOCUSED { return; }
+    var input = XrInput(headset.hasInput(), headset.inputSyncFailures(), headset.inputSyncs(), String.from(headset.profileName(0usize)),
+      String.from(headset.profileName(1usize)), headset.handTracked);
+    var lines = List[String]();
+    self.stateLines(&input, frame, &uni lines);
+    each l in &lines { xrLog(l.view()); }
     if focusedFrames % GPU_LOG_EVERY == 0u64 {
       var line = String();
       line <- "frame ", frame, ": ", XrHands.timesText(headset).view();
@@ -945,7 +1125,7 @@ struct XrHands {
       xrLog(line.view());
       pointerSaid = pointers;
     }
-    h = 0usize;
+    var h = 0usize;
     while h < 2usize {
       if (pulledNow & (1u32 << u32.from(h))) != 0u32 {
         let hd = hands[h];
