@@ -193,7 +193,7 @@ def island_case(root, name):
         env = {'PEGASUS_LAB_NO_LAMPS': '1'}
     elif name == 'noTrees':
         edit(root, ISLAND, drop_lines(r'^ *import "islandTrees";.*\n'))
-    elif name == 'noCover':
+    elif name == 'noCover':      # the eye bench draws no grass (only the window's path does), so this takes nothing out until it does
         env = {'PEGASUS_COVER': 'off'}
     elif name == 'noPlants':
         edit(root, ISLAND, drop_lines(r'^ *import "islandPlants";.*\n'))
