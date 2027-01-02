@@ -30,7 +30,7 @@ Check 'no scene file is read before it is asked for' (-not ($plain -match 'scene
 $a = Invoke-Address 'space' "$isle#space"
 Check "a scene's address opens its first waypoint" ([bool]($a -match 'feet \(-3\.000, 0\.020'))
 Check 'only the scene is built' (($a -match 'loader: world .*scenes-space\.ddd: \d+ parts') -and -not ($a -match 'loader: world .*scenes\.ddd: \d+ parts'))
-Check "a scene's own scene lines do nothing" (-not ($a -match 'scenes: .*junk'))
+Check "a scene's own scene lines do nothing, and are told at their line" ((-not ($a -match 'scenes: .*junk')) -and [bool]($a -match 'scenes-space\.ddd line 7: a scene line does nothing'))
 $a = Invoke-Address 'dock' "$isle#space.dock"
 Check "a scene's waypoint in an address" ([bool]($a -match "the person arrives at 'dock'"))
 $a = Invoke-Address 'lodge' "$isle#lodge"
