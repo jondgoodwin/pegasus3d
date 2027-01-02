@@ -1,4 +1,4 @@
-# Covers: pegasus/src/playeractor.cone, pegasuscore/src/loaderactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/messages.cone, conescript/src/understand.cone, conescript/src/parser.cone, pegasus/tools/fixtures/scenes.ddd, pegasus/tools/fixtures/scenes-space.ddd, pegasus/tools/fixtures/scenes-far/garden.ddd
+# Covers: pegasus/src/playeractor.cone, pegasuscore/src/loaderactor.cone, pegasuscore/src/worldimage.cone, pegasuscore/src/messages.cone, conescript/src/understand.cone, conescript/src/parser.cone, pegasus/tools/fixtures/scenes.ddd, pegasus/tools/fixtures/scenes-space.ddd, pegasus/tools/fixtures/scenes-far/garden.ddd, pegasus/tools/fixtures/scenes-broken.ddd
 # A world's scenes (W791): every address "x.ddd#scene[.waypoint]" opens cold and builds only what it names; a scene's file is
 # not read before it is asked for; the menu's one list goes there and back, on the screen and (PEGASUS_XR_SIM) in the headset;
 # a portal names a scene, and a portal in a scene is read from its own file's folder; Back returns to where the person stood;
@@ -14,7 +14,7 @@ $env:PEGASUS_MESH_CACHE = Join-Path $env:TEMP "scenes-test-cache-$PID"
 # a copy of the three worlds, so that the reload check can change a file
 $w = Join-Path $out 'w'
 New-Item -ItemType Directory -Force "$w\scenes-far" | Out-Null
-foreach ($f in 'scenes.ddd', 'scenes-space.ddd', 'scenes-far\garden.ddd') { Copy-Item (Join-Path $PSScriptRoot "fixtures\$f") (Join-Path $w $f) }
+foreach ($f in 'scenes.ddd', 'scenes-space.ddd', 'scenes-far\garden.ddd', 'scenes-broken.ddd') { Copy-Item (Join-Path $PSScriptRoot "fixtures\$f") (Join-Path $w $f) }
 $isle = "$w\scenes.ddd"
 
 # ---- every address, opened cold, without a window ----
@@ -25,7 +25,7 @@ function Invoke-Address($name, $address, $more = @()) {
 }
 $plain = Invoke-Address 'plain' $isle @('--no-proximity')   # (nothing near prepares a scene)
 Check 'the world opens at its first waypoint' ([bool]($plain -match 'feet \(-4\.000, 0\.020'))
-Check 'its three scenes are listed' ([bool]($plain -match 'names 3 scenes: space garden gone'))
+Check 'its four scenes are listed' ([bool]($plain -match 'names 4 scenes: space garden gone broken'))
 Check 'no scene file is read before it is asked for' (-not ($plain -match 'scenes-space\.ddd|garden\.ddd|scenes-missing'))
 $a = Invoke-Address 'space' "$isle#space"
 Check "a scene's address opens its first waypoint" ([bool]($a -match 'feet \(-3\.000, 0\.020'))
@@ -51,7 +51,9 @@ $toPlaces = @('key esc', 'wait-log shell: menu open', 'wait 400', 'click 680 130
 $walk = @('key w down', 'wait-log player: through the doorway', 'key w up')
 Set-Content "$out\menu.drive" (@('wait-log arrival: all parts drawn', 'wait 1000') + $toPlaces + @('shot list-world.bmp', 'click 640 342') + $walk + @(
   'wait-log inhabits zone 1', 'wait 1500') + $toPlaces + @('shot list-space.bmp', 'click 640 398', 'wait-log player: jumped', 'wait 1200') + $toPlaces + @(
-  'click 640 286') + @('key w down', 'wait-log started for the world', 'wait-log inhabits zone 2', 'key w up', 'wait 1500', 'shot back-lodge.bmp'))
+  'click 640 454', 'key w down', 'wait-log inhabits zone 2', 'key w up', 'wait 1500') + $toPlaces + @(   # (scene to scene: the garden's row, under the dock's)
+  'click 640 286', 'key w down', 'wait-log inhabits zone 3', 'key w up', 'wait 1500', 'shot back-lodge.bmp'))
+Set-Content "$out\broken.drive" (@('wait-log arrival: all parts drawn', 'wait 1000') + $toPlaces + @('click 640 510', 'key w down', 'wait-log the doorway closes', 'key w up', 'wait 800', 'shot broken.bmp'))
 Set-Content "$out\back.drive" (@('wait-log arrival: all parts drawn', 'wait 1000') + $toPlaces + @('click 640 398') + $walk + @(
   'wait-log inhabits zone 1', 'wait 1500', 'key lalt down', 'key left', 'key lalt up', 'wait-log inhabits zone 2', 'wait 1500', 'shot back.bmp',
   'key lalt down', 'key right', 'key lalt up', 'wait-log inhabits zone 3', 'wait 1000'))
@@ -59,10 +61,12 @@ Set-Content "$out\missing.drive" (@('wait-log arrival: all parts drawn', 'wait 1
 $r = Run-Script @(
   @{ Name = 'menu'; World = $isle; Script = "$out\menu.drive" },
   @{ Name = 'back'; World = $isle; Script = "$out\back.drive" },
-  @{ Name = 'missing'; World = $isle; Script = "$out\missing.drive" })
+  @{ Name = 'missing'; World = $isle; Script = "$out\missing.drive" },
+  @{ Name = 'broken'; World = $isle; Script = "$out\broken.drive" })
 $l = @(Get-Content $r['menu'].Log)
 Check 'menu: Space was crossed to through a doorway' (($l -match 'a doorway opens to .*scenes\.ddd#space') -and ($l -match 'through the doorway') -and ($l -match "lists 2 places: 'The hatch'"))
 Check 'menu: its other waypoint is jumped to' ([bool]($l -match "the person arrives at 'dock'"))
+Check 'menu: from one scene to another, from the same list' (($l -match 'a doorway opens to .*scenes\.ddd#garden') -and ($l -match "lists 1 places: 'The gate'"))
 Check "menu: the world's lodge is crossed to from the scene, and landed on" (($l -match 'a doorway opens to .*scenes\.ddd#lodge') -and ($l -match "the person arrives at 'lodge'"))
 $l = @(Get-Content $r['back'].Log)
 Check 'back: the garden was crossed to' (($l -match 'through the doorway') -and ($l -match "lists 1 places: 'The gate'"))
@@ -71,6 +75,8 @@ Check 'Forward goes to the garden again' (@($l -match '\(the scene garden of').C
 $l = @(Get-Content $r['missing'].Log)
 Check 'a scene with no file: the doorway closes and the person stays' (($l -match 'the doorway closes: the world could not be reached') -and -not ($l -match 'inhabits zone'))
 Check '... and it is said on the screen' ([bool]($l -match 'browser: toast: Could not open gone'))
+$l = @(Get-Content $r['broken'].Log)
+Check 'a scene a mistake stops: told at its line, the doorway closes and the person stays' (($l -match 'scenes-broken\.ddd:1:1: ') -and ($l -match 'the doorway closes') -and -not ($l -match 'inhabits zone'))
 
 # ---- reload: the scene's own file changed reloads the scene in place ----
 Set-Content "$out\reload.drive" @('wait-log the world''s file changed', 'wait-log inhabits zone 1', 'wait 500')
