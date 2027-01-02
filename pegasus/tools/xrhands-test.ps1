@@ -8,7 +8,7 @@
 #              Go to a world opens the list, a left-trigger pull does an option; marker on then Menu: menu open, marker off, a pull
 #              reaches the world (no stroke); Pamela's garden pulled and entered without scrolling; a right pull through the left
 #              grip presses the card behind it and opens no menu
-#   2 Jon's path: marker on with B, the Elsewhere card pulled and held (left hand away): it crosses, no stroke is drawn, the marker is
+#   2 Jon's path: in Build (the marker's only mode), marker on with B, the Elsewhere card pulled and held (left hand away): it crosses, no stroke is drawn, the marker is
 #              off on the far side, and a pull on the bird there brings it down (the server logs `shot is now`)
 #   3 building: the Build row on, then a crossing: the mode is Using
 #   4 reload:   the menu's Reload in a shared world (W635): the menu shuts and the person is joined to the server again
@@ -111,8 +111,10 @@ try {
   $l = Run-Case 'left' @('menu', 'wait 800', 'expect menu', 'aim menu You', 'pull', 'wait 800', 'aim menu Travel', 'pull left', 'wait 1500', 'expect menu')
   Check '1b a left-trigger pull on an option does it' ((Ran $l) -and (Has $l 'browser: menu Travel'))
   # (c) marker on, then Menu: the menu opens and the marker is off; then a pull reaches the world, no stroke
-  $l = Run-Case 'markx' @('marker toggle', 'expect marker on', 'menu', 'wait 800', 'expect menu', 'expect marker off', 'menu', 'wait 800', 'expect closed',
-    'aim at 0 350 0', 'pull', 'wait 800', 'expect marker off')
+  # (W783: the marker is Build's, so (c) and Jon's path go into Build first)
+  $build = @('menu', 'wait 800', 'aim menu You', 'pull', 'wait 800', 'aim menu Build this world', 'pull', 'wait 800', 'expect closed')
+  $l = Run-Case 'markx' ($build + @('marker toggle','expect marker on', 'menu', 'wait 800', 'expect menu', 'expect marker off', 'menu', 'wait 800', 'expect closed',
+    'aim at 0 350 0', 'pull', 'wait 800', 'expect marker off'))
   Check '1c marker on, then Menu: the menu opens, the marker is off, a pull afterwards draws nothing' ((Ran $l) -and ((Count $l 'marker: stroke') -eq 0))
   # (d) Pamela's garden pulled without scrolling
   $l = Run-Case 'pamela' @('menu', 'wait 800', 'aim menu You', 'pull', 'wait 800', 'aim menu Travel', 'pull', 'wait 800', 'aim menu Showcase', 'pull', 'wait 800', 'aim menu Pamela', 'pull', 'wait 6000',
@@ -127,8 +129,8 @@ try {
   Check '1f a right pull through the left grip presses the card behind it (crosses to the gallery); no menu opens' ((Ran $l) -and (Has $l 'completes: crossing to .*gallery'))
 
   # --- 2: Jon's path
-  $l = Run-Case 'jon' @('button b', 'wait 300', 'expect marker on', 'aim at 28 112 -100', 'hold on', 'wait 3000', 'hold off', 'aim away', 'wait 12000',
-    'expect marker off', 'aim at 0 350 0', 'pull', 'wait 2500')
+  $l = Run-Case 'jon' ($build + @('button b','wait 300', 'expect marker on', 'aim at 28 112 -100', 'hold on', 'wait 3000', 'hold off', 'aim away', 'wait 12000',
+    'expect marker off', 'aim at 0 350 0', 'pull', 'wait 2500'))
   $so = $srv.out
   Check '2a the card pulled and held with the marker on: it crosses to the gallery' ((Has $l 'completes: crossing to .*galleryg') -or (Has $l 'completes: crossing to .*gallery'))
   Check '2b no stroke is drawn' ((Count $l 'marker: stroke') -eq 0)
