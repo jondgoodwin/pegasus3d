@@ -3,11 +3,16 @@
 **The large pattern:** a world is scenes, each closed and simulated by one Sim; what spans them has an owner of its
 own; a person is in one at a time and gets from one to another through Player.
 
-**In Pegasus (checked on `origin/master`, 1 Jan 2027, by reading):** a world is one scene. Player holds several worlds
-at once, each with its own Sim and Loader (at most three prepared and not entered), and crosses by a fixed order:
-prepare, be admitted, show the new one when what is near is ready, then release the old (`crossing.cone`,
-`zonesinks.cone`). A world's server keeps its lasting values (`worldstore\`). Several scenes in one world, and an owner
-for state that spans them, were not found in the code. The code's "zone" for a held world is not this note's zone.
+**In Pegasus (2 Jan 2027):** a world may name other places as its own scenes with `scene NAME, from: "file";` lines
+(W791; [content-language](content-language.md), "Scenes of a world"). Each scene is a file of its own, held while the
+person is in it exactly as a world is: its own Sim and Loader, with at most three prepared and not entered, crossed to
+by the same fixed order (prepare, be admitted, show the new one when what is near is ready, then release the old:
+`crossing.cone`, `zonesinks.cone`). Player shows every scene's address as the world's with the scene after `#`, and
+keeps the world's scene list and own waypoints while the person is in the world or one of its scenes, so the menu's
+one list of waypoints is the same from anywhere in it. The world left for a scene is let go like any world left and
+starts afresh on return: nothing is shared or kept between scenes, and nothing is yet of a world with a server (its
+`scene` lines are told as not working yet). An owner for state that spans scenes does not exist. A world's server keeps
+its lasting values (`worldstore\`). The code's "zone" for a held world is not this note's zone.
 
 This note covers what a world is made of while it runs, and how a person enters and leaves one.
 
@@ -15,7 +20,7 @@ This note covers what a world is made of while it runs, and how a person enters 
 
 For whoever builds a world. Whatever lies on or against something else (a rug on a floor, a beam on a wall, a path on a lawn) stands 5 mm to 2 cm proud of it, or ends inside it. Two faces that look different, lie in one plane and overlap flicker as the eye moves. A depth offset per part is no answer: it hides the fault and shows through at a distance.
 
-`worldlint WORLD` (installed beside Pegasus; a file or an address) reads a world as Pegasus does, with what it imports, and tells its mistakes, the parts that can't be built and each pair that flickers, one a line as `FILE:LINE:COL: what is wrong`. It takes surfaces within 1 mm of each other as one place (`--gap MM` for another), and `--since OLD`, an earlier copy of the world, tells only the flicker a change adds. `--obj FILE` also writes every built part's triangles, placed in the world, to FILE, for looking at or measuring, and tells each part's mesh counts (triangles, points, open edges, edges with three or more faces, crossing edges). `tools/world.ps1 -Show` names those pairs after it has copied the files, and `-Keep` (`tools/merge-checks.ps1 -Since`) refuses them. A pair that nobody can see is let through by a line anywhere in the world's own file, or a file it imports: `// Hidden: partA / partB, why`.
+`worldlint WORLD` (installed beside Pegasus; a file or an address) reads a world as Pegasus does, with what it imports (and then each file a `scene` line names, under its own name), and tells its mistakes, the parts that can't be built and each pair that flickers, one a line as `FILE:LINE:COL: what is wrong`. It takes surfaces within 1 mm of each other as one place (`--gap MM` for another), and `--since OLD`, an earlier copy of the world, tells only the flicker a change adds. `--obj FILE` also writes every built part's triangles, placed in the world, to FILE, for looking at or measuring, and tells each part's mesh counts (triangles, points, open edges, edges with three or more faces, crossing edges). `tools/world.ps1 -Show` names those pairs after it has copied the files, and `-Keep` (`tools/merge-checks.ps1 -Since`) refuses them. A pair that nobody can see is let through by a line anywhere in the world's own file, or a file it imports: `// Hidden: partA / partB, why`.
 
 ## Principles
 
@@ -53,7 +58,7 @@ Inherits: [Strangers' worlds](strangers-worlds.md) (the world is the unit of iso
 ### World state and the world's owner
 
 - State that spans scenes, or must outlive them, is world-wide state, distinct from scene state. The person's possessions in a world travel from scene to scene and are world-wide state.
-- A world has an owner beside its scene Sims. What it holds, where it runs and who starts it are open (see Open). Until worlds have more than one scene, Player starts a scene's Sim and asks the Loader to open the world for it; that job moves to the world's owner after ([Sim](../actors/sim.md)).
+- A world has an owner beside its scene Sims. What it holds, where it runs and who starts it are open (see Open). As built, Player starts a scene's Sim and asks the Loader to open it, for each scene of a world as for a world (W791); that job is to move to the world's owner once there is one ([Sim](../actors/sim.md)).
 
 ### A world's state and its rendering
 

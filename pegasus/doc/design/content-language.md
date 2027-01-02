@@ -208,6 +208,14 @@ A world can shape a body by sculpting, so that a body made by a program needs no
 - **A world writes `waypoint NAME, at:, facing:, eye:, camera:, title:;`** for a named place where a visitor can arrive, and a portal names one with `portal(self, to: world, waypoint: NAME)`. It is the word players know from other games and the one the browser's menu shows. A waypoint stands directly in the world (or at the top of an imported file, where it stands where the `import` does), never in a part; the first one written is where a link that names none arrives. `waypoint` is a word only as the first word of a line and as that label, so a part may be named so. `arrive: instant` is unchanged. `[Jon, 30 Dec]`
 - **The old word is read until the worlds have moved.** `arrival`, the label `arrival:`, a `folder arrivals { ... }` and an address's `#arrivals.NAME` read as before, with no warning. Every line that is there only for them is marked `W716: old word, goes`.
 
+### Scenes of a world: `scene` (W791, 2 Jan 2027)
+
+- **A world names other places as its own with `scene NAME, from: "file", title: "Space";`**, as many as wanted, in the world itself only: not in a part, a template or an imported file. The path is read as `import`'s is (`.ddd` added to a name with none) and must be on the same site as the world's. Nothing of the file is fetched until the scene is asked for (`worldlint` reads each one, and tells its mistakes under its own name). `title:` is what a person reads; without it the name is read.
+- **Its name is one of the world's names:** one that a part, folder, material or waypoint of the world's own part has, a zone of it, or another scene, is refused. A world with a server offers no scene, and its lines are told as not working yet. A scene's own `scene` lines do nothing when it is opened as a scene.
+- **An address names it:** `x.ddd#space` is the scene's first waypoint and `x.ddd#space.dock` its waypoint `dock`; a scene's name is looked for first, then a waypoint's. A scene opened by its address builds only the scene.
+- **A portal leads to it:** `portal(self, to: NAME)` goes to the scene of that name, else to the file of that name beside this one, as before. A portal inside a scene whose `to:` is the world's own file goes back to the world, at the waypoint it names; its relative paths are read from the scene's folder.
+- **The browser lists one set of waypoints** from anywhere in the world: the world's own, then a row for each scene, with the scene the person is in showing its other waypoints under its row.
+
 ### Plants grown from their settings (W742, 31 Dec 2026)
 
 `partbuild`'s grower makes any tree or flower from a species' settings and a seed. No species is built in: the manual's page `conescript\plants.html` is the contract for the settings, and no code branches on a species. A world writes it as below. `[design choice]`
