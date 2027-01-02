@@ -118,6 +118,11 @@ try {
     Remove-Item "$log.out", "$log.err" -ErrorAction SilentlyContinue
   }
 
+  Check 'a scene is read and told under its own name, one with no file cannot be read' @('scenes/main.ddd') 2 @(
+    'worldlint: scenes/main.ddd: clean',
+    'scenes/hall.ddd:2:64: nothing named ''noSuchMaterial'' is in reach here',
+    'worldlint: scenes/hall.ddd: 1 mistake, 0 parts not built, 0 flicker',
+    'worldlint: scenes/hall.ddd: its scene lines do nothing when it is opened as a scene')   # (missing.ddd: told on the error output, exit 2)
   Check 'a file that is not there' @('nothere.ddd') 2 @()
   Check 'no arguments, the usage on the error output' @() 2 @()
 } finally { Pop-Location }
