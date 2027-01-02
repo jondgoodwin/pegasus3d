@@ -1,6 +1,6 @@
 # Covers: pegasuscore/src/worldfetch.cone, pegasuscore/src/loaderactor.cone, conescript/src/imports.cone, conescript/src/worldfiles.cone, pegasus/tools/shotdiff.py, pegasus/tools/worldserve.py, pegasus/tools/selfsigned.ps1
-# W636, driven: a world brings in other files with `import "path";`. The lodge cut into a main file and four pieces (two in a
-# subfolder) is the lodge: 0 left out, the same mesh hashes and picture, with both opening times printed. A marketplace beside two
+# W636, driven: a world brings in other files with `import "path";`. Pamela's world cut into a main file and four pieces (two in a
+# subfolder) is Pamela's world: 0 left out, the same mesh hashes and picture, with both opening times printed. A marketplace beside two
 # worlds, one item placed three times; two items with the same names and their own wood.png keep their own; an item imported by two
 # files is read once; two main files in one folder open as two worlds; each mistake of an import is told once with its file and
 # line and the rest runs; a world with imports is served, visited, read over https and read with a state file, and is refused,
@@ -77,42 +77,42 @@ $floor = '  part floor: box(width: 40, height: 0.1, depth: 40), at: (0, -0.1, 0)
 $sun = '  light sun: sunLight(direction: (0.2, 0.6, 0.75), color: color(1, 0.95, 0.88), lux: 70000 lux, castsShadow: true);'
 $arrive = "  waypoint start, at: (0, 0, 6), facing: (0, 0, -1);"
 
-# ---- acceptance 6: the lodge, cut into a main file and four pieces, two of them in a subfolder
-$lodge = (Resolve-Path (Join-Path $here '..\worlds\lodge.ddd')).Path
-$lines = [Collections.Generic.List[string]][IO.File]::ReadAllLines($lodge)
-function At($pattern) { for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -cmatch $pattern) { return $i } } throw "lodge.ddd has no line matching $pattern" }
+# ---- acceptance 6: Pamela's world, cut into a main file and four pieces, two of them in a subfolder
+$pamela = (Resolve-Path (Join-Path $here '..\worlds\pamela.ddd')).Path
+$lines = [Collections.Generic.List[string]][IO.File]::ReadAllLines($pamela)
+function At($pattern) { for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -cmatch $pattern) { return $i } } throw "pamela.ddd has no line matching $pattern" }
 function Cut($from, $to, $file, $importLine) {
-  $a = At $from; $b = At $to
+  $a = At $from; $b = (At $to) - 1            # $to is the first line after the run
   Save $file ($lines.GetRange($a, $b - $a + 1) -join "`n")
   $lines.RemoveRange($a, $b - $a + 1)
   $lines.Insert($a, $importLine)
 }
 $m = At '^  folder materials \{'
 for ($end = $m + 1; $lines[$end] -cne '  }'; $end++) {}
-Save 'lodge6\materials.ddd' ($lines.GetRange($m, $end - $m + 1) -join "`n")
+Save 'pamela6\materials.ddd' ($lines.GetRange($m, $end - $m + 1) -join "`n")
 $lines.RemoveRange($m, $end - $m + 1)
 $lines.Insert($m, '  import "materials";')
-Cut '^    part deckBoards:' '^    part gcoffeeTable:' 'lodge6\furnishing.ddd' '    import "furnishing";'
-Cut '^    part porchFloor:' '^    part porticoTruss:' 'lodge6\inside\porch.ddd' '    import "inside/porch";'
-Cut '^    part chimCore:' '^    part flamesInner:' 'lodge6\inside\fire.ddd' '    import "inside/fire";'
-Save 'lodge6\world.ddd' ($lines -join "`n")
-$one = Open-World $lodge 'lodge-one'
-$cut = Open-World (Join-Path $dir 'lodge6\world.ddd') 'lodge-cut'
-Check "the lodge in one file: ok, $($one.parts) parts" (Good $one)
-Check "the lodge cut in five: ok, 0 left out, no problem told ($($cut.parts) parts)" (Good $cut)
-Check "the lodge cut in five: four files imported" ((Count $cut.out 'loader: imported ') -eq 4)
-Check "the lodge cut in five: the same mesh and material keys ($($cut.keys))" ($one.keys -and $cut.keys -ceq $one.keys)
-Check "the lodge cut in five: the same mesh hashes" ($one.hashes -and $cut.hashes -ceq $one.hashes)
+Cut '^  part cottageB,' '^  part bridgeB,' 'pamela6\cottage.ddd' '  import "cottage";'
+Cut '^  part maze,' '^  part bf0:' 'pamela6\inside\maze.ddd' '  import "inside/maze";'
+Cut '^  part dome,' '^  part pond,' 'pamela6\inside\dome.ddd' '  import "inside/dome";'
+Save 'pamela6\world.ddd' ($lines -join "`n")
+$one = Open-World $pamela 'pamela-one'
+$cut = Open-World (Join-Path $dir 'pamela6\world.ddd') 'pamela-cut'
+Check "Pamela's world in one file: ok, $($one.parts) parts" (Good $one)
+Check "Pamela's world cut in five: ok, 0 left out, no problem told ($($cut.parts) parts)" (Good $cut)
+Check "Pamela's world cut in five: four files imported" ((Count $cut.out 'loader: imported ') -eq 4)
+Check "Pamela's world cut in five: the same mesh and material keys ($($cut.keys))" ($one.keys -and $cut.keys -ceq $one.keys)
+Check "Pamela's world cut in five: the same mesh hashes" ($one.hashes -and $cut.hashes -ceq $one.hashes)
 Write-Output "opening times, all keys landed: one file $($one.landed) ms, cut in five $($cut.landed) ms (a cold mesh cache each)"
-$view = '-1600,1000,34500,-1600,600,32500,60'
-# (a warm cache, so that no rock is drawn before its texture is baked: all three from the one-file run's)
-$shotA = Shot $lodge 'lodge-one-shot' $view 'lodge-one'
-$shotB = Shot $lodge 'lodge-one-shot-again' $view 'lodge-one'
-$shotC = Shot (Join-Path $dir 'lodge6\world.ddd') 'lodge-cut-shot' $view 'lodge-one'
-Check 'the three pictures of the lodge were taken' ((Test-Path $shotA) -and (Test-Path $shotB) -and (Test-Path $shotC))
+$view = '-4000,9000,34000,0,1000,0,60'
+# (a warm cache, so that nothing is drawn before its texture is baked: all three from the one-file run's)
+$shotA = Shot $pamela 'pamela-one-shot' $view 'pamela-one'
+$shotB = Shot $pamela 'pamela-one-shot-again' $view 'pamela-one'
+$shotC = Shot (Join-Path $dir 'pamela6\world.ddd') 'pamela-cut-shot' $view 'pamela-one'
+Check "the three pictures of Pamela's world were taken" ((Test-Path $shotA) -and (Test-Path $shotB) -and (Test-Path $shotC))
 $same = Differing $shotA $shotB
 $other = Differing $shotA $shotC
-Check "the lodge cut in five: the picture of the one file (pixels differing: two shots of one file $same, one file and cut $other)" ($same -ge 0 -and $other -ge 0 -and $other -le [Math]::Max($same * 2, 500))
+Check "Pamela's world cut in five: the picture of the one file (pixels differing: two shots of one file $same, one file and cut $other)" ($same -ge 0 -and $other -ge 0 -and $other -le [Math]::Max($same * 2, 500))
 
 # ---- acceptance 1 and 8: a marketplace beside two worlds, and two main files in one folder
 Save 'shop\market\furniture.ddd' "// a shelf`nimport `"furniture/sofa/sofa`";`nimport `"furniture/lamp/lamp`";"
@@ -269,7 +269,7 @@ if (Test-Path $serverExe) {
 Save 'refused\up.ddd' "world u {`n$floor`n  folder finishes { material up: [pbr(color: color(1, 1, 1), roughness: 1), textured(by: imageFile(`"../x.png`"), size: 1 m)]; }`n  part p: uvBox(box(width: 1, height: 1, depth: 1)), material: finishes.up;`n  part card: box(width: 0.42, height: 0.3, depth: 0.02), at: (0, 1.5, 0), material: matte(color(0.7, 0.6, 0.5)) {`n    portal(self, to: `"w.ddd`", as: card, title: `"Home`", preview: `"../y.png`");`n  }`n$arrive`n}"
 # (the mutant: the workers are given the main file alone, so their parts number otherwise than the Loader's)
 $env:PEGASUS_MUTANT = 'import-workers-main-only'
-$mu = Open-World (Join-Path $dir 'lodge6\world.ddd') 'mutant'
+$mu = Open-World (Join-Path $dir 'pamela6\world.ddd') 'mutant'
 $env:PEGASUS_MUTANT = ''
 Check "the mutant import-workers-main-only is caught (left out $($mu.lost))" (-not ((Good $mu) -and $mu.hashes -ceq $one.hashes))
 
